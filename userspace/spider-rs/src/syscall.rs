@@ -119,29 +119,40 @@ pub fn exit(status: i32) -> ! {
     }
 }
 
-pub fn spawn(path: &str, argv: &[&str], _env: &[(&str, &str)]) -> Result<isize, isize> {
-    let ret = unsafe {
-        syscall4(
-            SYS_SPAWN,
-            path.as_ptr() as usize,
-            path.len(),
-            argv.as_ptr() as usize,
-            argv.len(),
-        )
-    };
-    if ret >= 0 {
-        Ok(ret)
-    } else {
-        Err(ret)
+pub fn spawn(path: &str, argv: &[&str], env: &[(&str, &str)]) -> Result<isize, isize> {
+    if argv.len() > 16 || !env.is_empty() { return Err(-22); }
+    let mut strings = [[0u8; 129]; 16];
+    let mut pointers = [0usize; 16];
+    for (i, arg) in argv.iter().enumerate() {
+        if arg.len() >= strings[i].len() || arg.as_bytes().contains(&0) { return Err(-22); }
+        strings[i][..arg.len()].copy_from_slice(arg.as_bytes());
+        pointers[i] = strings[i].as_ptr() as usize;
     }
+    #[cfg(target_arch = "x86_64")]
+    let ret: isize = unsafe {
+        let result;
+        core::arch::asm!("syscall",
+            inlateout("rax") SYS_SPAWN as isize => result,
+            in("rdi") path.as_ptr() as usize, in("rsi") path.len(),
+            in("rdx") pointers.as_ptr() as usize, in("r10") argv.len(),
+            in("r8") 0usize, in("r9") 0usize,
+            lateout("rcx") _, lateout("r11") _, options(nostack));
+        result
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let ret = -38;
+    if ret < 0 { Err(ret) } else { Ok(ret) }
 }
 
 pub fn wait(pid: isize) -> Result<isize, isize> {
-    let ret = unsafe { syscall1(SYS_WAIT, pid as usize) };
-    if ret >= 0 {
-        Ok(ret)
-    } else {
-        Err(ret)
+    // wait4 returns a PID, not the child's exit status. Poll WNOHANG to
+    // avoid depending on the incomplete early blocked-syscall resume path.
+    loop {
+        let mut status = 0i32;
+        let ret = unsafe { syscall3(SYS_WAIT, pid as usize, &mut status as *mut i32 as usize, 1) };
+        if ret < 0 { return Err(ret); }
+        if ret == 0 { yield_now(); continue; }
+        return Ok(status as isize);
     }
 }
 
@@ -186,20 +197,35 @@ pub fn close(fd: usize) -> Result<(), isize> {
     }
 }
 
+// Mirage GETDENTS64 consumes a count of fixed CDirEntry records.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DirEntry {
+    pub ino: u64, pub offset: i64, pub reclen: u16, pub kind: u8, pub name: [u8; 33],
+}
+impl DirEntry {
+    pub const fn empty() -> Self { Self { ino: 0, offset: 0, reclen: 0, kind: 0, name: [0; 33] } }
+}
+pub fn read_entries(fd: usize, entries: &mut [DirEntry]) -> Result<usize, isize> {
+    let ret = unsafe { syscall3(SYS_GETDENTS64, fd, entries.as_mut_ptr() as usize, entries.len()) };
+    if ret < 0 { Err(ret) } else { Ok(ret as usize) }
+}
 pub fn read_dir(fd: usize, buffer: &mut [u8]) -> Result<usize, isize> {
-    let ret = unsafe {
-        syscall3(
-            SYS_GETDENTS64,
-            fd,
-            buffer.as_mut_ptr() as usize,
-            buffer.len(),
-        )
-    };
-    if ret >= 0 {
-        Ok(ret as usize)
-    } else {
-        Err(ret)
+    let mut entries = [DirEntry::empty(); 8];
+    let size = core::mem::size_of::<DirEntry>();
+    let capacity = (buffer.len() / size).min(entries.len());
+    let count = read_entries(fd, &mut entries[..capacity])?;
+    if count > capacity { return Err(-5); }
+    for (i, entry) in entries[..count].iter().enumerate() {
+        let out = &mut buffer[i*size..(i+1)*size];
+        out.fill(0);
+        out[..8].copy_from_slice(&entry.ino.to_ne_bytes());
+        out[8..16].copy_from_slice(&entry.offset.to_ne_bytes());
+        out[16..18].copy_from_slice(&(size as u16).to_ne_bytes());
+        out[18] = entry.kind;
+        out[19..52].copy_from_slice(&entry.name);
     }
+    Ok(count * size)
 }
 
 #[cfg(test)]

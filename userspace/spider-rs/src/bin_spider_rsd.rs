@@ -39,13 +39,14 @@ mod mirage_dispatcher {
     };
 
     const UNIT_DIRS: [&str; 2] = ["/etc/spider/units", "/usr/lib/spider/units"];
-    const REQUIRED_UNITS: [(&str, &str); 3] = [
+    const REQUIRED_UNITS: [(&str, &str); 4] = [
         ("/etc/spider/units/default.target", "default.target"),
         ("/etc/spider/units/basic.target", "basic.target"),
         (
             "/etc/spider/units/m1-terminal.service",
             "m1-terminal.service",
         ),
+        ("/etc/spider/units/terminator-rs.service", "terminator-rs.service"),
     ];
 
     #[cfg(target_os = "none")]
@@ -67,6 +68,12 @@ mod mirage_dispatcher {
         let _ = syscall::write(1, b"SYSTEM DISPATCHER [ONLINE]\n");
         for name in plan.order {
             dispatcher.start_unit(&name);
+        }
+        // Start the interactive service only after the finite boot target.
+        if dispatcher.units.get("default.target").map(|u| u.state) == Some(UnitState::Running) {
+            dispatcher.start_unit("terminator-rs.service");
+        } else {
+            let _ = syscall::write(1, b"TERMINATOR-RS [SKIPPED: default target failed]\n");
         }
         loop {
             syscall::yield_now();
@@ -117,7 +124,7 @@ mod mirage_dispatcher {
                 while offset + 19 <= read {
                     let reclen =
                         u16::from_ne_bytes([buffer[offset + 16], buffer[offset + 17]]) as usize;
-                    if reclen == 0 || offset + reclen > read {
+                    if reclen < 19 || offset + reclen > read {
                         break;
                     }
                     let name_start = offset + 19;
@@ -196,7 +203,9 @@ mod mirage_dispatcher {
                     Ok(pid) => {
                         self.set_state(name, UnitState::Running);
                         if name == "m1-terminal.service" {
-                            let _ = syscall::write(1, b"M1 TERMINAL [STARTED]\n");
+                            let _ = syscall::write(1, b"M1 TERMINAL [SPAWNED]\n");
+                        } else if name == "terminator-rs.service" {
+                            let _ = syscall::write(1, b"TERMINATOR-RS [SPAWNED]\n");
                         }
                         match syscall::wait(pid) {
                             Ok(0) => {
@@ -291,7 +300,10 @@ mod mirage_dispatcher {
         let mut out = Vec::new();
         let mut buffer = [0u8; 512];
         loop {
-            let read = io.read(fd as usize, &mut buffer).ok()?;
+            let read = match io.read(fd as usize, &mut buffer) {
+                Ok(n) if n <= buffer.len() => n,
+                _ => { let _ = io.close(fd as usize); return None; }
+            };
             if read == 0 {
                 break;
             }
@@ -350,6 +362,7 @@ mod mirage_dispatcher {
                     .insert("/etc/spider/units/basic.target", BASIC_TARGET);
                 io.files
                     .insert("/etc/spider/units/m1-terminal.service", M1_TERMINAL_SERVICE);
+                io.files.insert("/etc/spider/units/terminator-rs.service", include_bytes!("../units/terminator-rs.service"));
                 io
             }
         }
@@ -404,6 +417,7 @@ mod mirage_dispatcher {
 
             assert!(dispatcher.units.contains_key("default.target"));
             assert!(dispatcher.units.contains_key("basic.target"));
+            assert!(dispatcher.units.contains_key("terminator-rs.service"));
             assert_eq!(
                 dispatcher
                     .units

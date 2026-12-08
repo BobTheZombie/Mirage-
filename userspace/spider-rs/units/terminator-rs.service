@@ -1,0 +1,8 @@
+[Unit]
+Description=Terminator interactive system console
+Requires=basic.target m1-terminal.service default.target
+After=default.target
+
+[Service]
+ExecStart=/usr/bin/terminator-rs
+Restart=on-failure

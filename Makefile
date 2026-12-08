@@ -21,6 +21,7 @@ KERNEL_ELF := target/x86_64-mirage/release/mirage-kernel
 SPIDER_RS_ELF := target/x86_64-mirage/release/spider-rs
 SPIDER_RSD_ELF := target/x86_64-mirage/release/spider-rsd
 M1_TERMINAL_ELF := target/x86_64-mirage/release/m1-terminal
+TERMINATOR_RS_ELF := target/x86_64-mirage/release/terminator-rs
 # Backward-compatible manual feature variables. Leave empty to use mirage.conf.
 KERNEL_FEATURES ?=
 QEMU_FEATURES ?=
@@ -41,6 +42,7 @@ spider-rs: userspace-spider-rs
 	cp $(SPIDER_RS_ELF) $(BUILD_DIR)/userspace/spider-rs
 	cp $(SPIDER_RSD_ELF) $(BUILD_DIR)/userspace/spider-rsd
 	cp $(M1_TERMINAL_ELF) $(BUILD_DIR)/userspace/m1-terminal
+	cp $(TERMINATOR_RS_ELF) $(BUILD_DIR)/userspace/terminator-rs
 
 spider-rs-clean:
 	rm -f $(BUILD_DIR)/userspace/spider-rs
@@ -66,7 +68,15 @@ install-spider-rs: spider-rs
 	rm -rf $(BUILD_DIR)/rootfs/spider-rt
 	mkdir -p $(BUILD_DIR)/rootfs/usr/bin $(BUILD_DIR)/rootfs/etc/spider/units $(BUILD_DIR)/rootfs/usr/lib/spider/units
 	cp $(BUILD_DIR)/userspace/m1-terminal $(BUILD_DIR)/rootfs/usr/bin/m1-terminal
-	cp userspace/spider-rs/units/default.target userspace/spider-rs/units/basic.target userspace/spider-rs/units/m1-terminal.service $(BUILD_DIR)/rootfs/etc/spider/units/
+	cp $(BUILD_DIR)/userspace/terminator-rs $(BUILD_DIR)/rootfs/usr/bin/terminator-rs
+	chmod 0755 $(BUILD_DIR)/rootfs/usr/bin/m1-terminal $(BUILD_DIR)/rootfs/usr/bin/terminator-rs
+	cp userspace/spider-rs/units/default.target userspace/spider-rs/units/basic.target userspace/spider-rs/units/m1-terminal.service userspace/spider-rs/units/terminator-rs.service $(BUILD_DIR)/rootfs/etc/spider/units/
+
+.PHONY: boot-rootfs-image
+boot-rootfs-image: install-spider-rs
+	rm -f $(BUILD_DIR)/rootfs.img
+	truncate -s 32M $(BUILD_DIR)/rootfs.img
+	mkfs.ext4 -q -F -b 4096 -O none,filetype,extent,sparse_super,large_file -d $(BUILD_DIR)/rootfs $(BUILD_DIR)/rootfs.img
 
 spider-rt-tree: spider-rs
 	rm -rf $(BUILD_DIR)/spider-rt
@@ -243,13 +253,14 @@ $(LIMINE_BIN):
 
 image: config-generate iso
 
-iso: config-generate qemu-kernel runtime-images install-spider-rs limine
+iso: config-generate qemu-kernel runtime-images boot-rootfs-image limine
 	rm -rf $(ISO_ROOT)
 	mkdir -p $(ISO_ROOT)/boot/limine $(ISO_ROOT)/EFI/BOOT
 	cp $(KERNEL_ELF) $(ISO_ROOT)/boot/mirage-kernel
 	./tools/verify-seed-rs-elf.sh $(KERNEL_ELF) $(ISO_ROOT)/boot/mirage-kernel
 	cp boot/limine/limine.conf $(ISO_ROOT)/boot/limine/limine.conf
 	cp $(BUILD_DIR)/spider-rt.img $(ISO_ROOT)/spider-rt.img
+	cp $(BUILD_DIR)/rootfs.img $(ISO_ROOT)/rootfs.img
 	cp -a $(BUILD_DIR)/rootfs/. $(ISO_ROOT)/
 	cp $(LIMINE_DIR)/limine-bios.sys $(ISO_ROOT)/boot/limine/
 	cp $(LIMINE_DIR)/limine-bios-cd.bin $(ISO_ROOT)/boot/limine/
@@ -430,7 +441,9 @@ ext4-image: spider-rs
 	mkdir -p $(BUILD_DIR)/ext4-staging/spider-rt/sbin $(BUILD_DIR)/ext4-staging/etc/spider/units $(BUILD_DIR)/ext4-staging/usr/lib/spider/units $(BUILD_DIR)/ext4-staging/usr/bin; \
 	cp $(BUILD_DIR)/userspace/spider-rs $(BUILD_DIR)/ext4-staging/spider-rt/sbin/spider-rs; \
 	cp $(BUILD_DIR)/userspace/spider-rsd $(BUILD_DIR)/ext4-staging/spider-rt/sbin/spider-rsd; \
-	cp userspace/spider-rs/units/* $(BUILD_DIR)/ext4-staging/etc/spider/units/; \
+	cp $(BUILD_DIR)/userspace/m1-terminal $(BUILD_DIR)/userspace/terminator-rs $(BUILD_DIR)/ext4-staging/usr/bin/; \
+	chmod 0755 $(BUILD_DIR)/ext4-staging/usr/bin/m1-terminal $(BUILD_DIR)/ext4-staging/usr/bin/terminator-rs; \
+	cp userspace/spider-rs/units/default.target userspace/spider-rs/units/basic.target userspace/spider-rs/units/m1-terminal.service userspace/spider-rs/units/terminator-rs.service $(BUILD_DIR)/ext4-staging/etc/spider/units/; \
 	printf '#!/bin/sh\necho hello from GNU/Mirage ext4 rootfs\n' > $(BUILD_DIR)/ext4-staging/usr/bin/hello; \
 	chmod +x $(BUILD_DIR)/ext4-staging/usr/bin/hello; \
 	truncate -s $(EXT4_ROOT_SIZE) $(EXT4_ROOT_IMAGE); \

@@ -1,7 +1,7 @@
 [Unit]
 Name=Default Target
 Description=Mirage default boot target
-Wants=basic.target m1-terminal.service
+Requires=basic.target m1-terminal.service
 After=basic.target
 
 [Target]

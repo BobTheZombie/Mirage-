@@ -12,7 +12,7 @@ pub fn spider_main() -> ! {
         let _ = syscall::write(1, b"SPIDER-RSD [STARTING]\n");
         match syscall::spawn(DISPATCHER, &[DISPATCHER], &[]) {
             Ok(pid) => {
-                let _ = syscall::write(1, b"SPIDER-RSD [RUNNING]\n");
+                let _ = syscall::write(1, b"SPIDER-RSD [SPAWNED]\n");
                 match syscall::wait(pid) {
                     Ok(0) => {
                         let _ = syscall::write(1, b"SPIDER-RSD [EXITED: 0]\n");
