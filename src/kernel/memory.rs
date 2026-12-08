@@ -1076,12 +1076,21 @@ pub fn mmap_user_fixed(
         return None;
     }
     let actual_size = align_up_u64(length as u64) as usize;
-    let region = mmap_for(owner, actual_size, protection)?;
+    // The kernel alias is a writable, non-executable backing allocation.
+    // The separate user PTE and mapping record enforce the requested access.
+    let mut region = mmap_for(owner, actual_size, MemoryProtection::read_write())?;
+    region.protection = protection;
     let mut offset = 0usize;
     while offset < actual_size {
         let kernel_va = region.as_ptr() as u64 + offset as u64;
-        let physical = paging::translate_kernel_address(kernel_va)
-            .unwrap_or_else(|| paging::active_translator().physical_for_virtual(kernel_va));
+        let Some(physical) = paging::translate_kernel_address(kernel_va) else {
+            // Do not guess a physical frame for an unmapped kernel heap address.
+            for mapped_offset in (0..offset).step_by(PAGE_SIZE) {
+                let _ = paging::unmap_user_page(address_space_root, virtual_address + mapped_offset as u64);
+            }
+            let _ = munmap(region);
+            return None;
+        };
         if paging::map_user_page(
             address_space_root,
             virtual_address + offset as u64,
@@ -1090,6 +1099,9 @@ pub fn mmap_user_fixed(
         )
         .is_none()
         {
+            for mapped_offset in (0..offset).step_by(PAGE_SIZE) {
+                let _ = paging::unmap_user_page(address_space_root, virtual_address + mapped_offset as u64);
+            }
             let _ = munmap(region);
             return None;
         }
@@ -1110,6 +1122,10 @@ pub fn mmap_user_fixed(
             return Some(region);
         }
         idx += 1;
+    }
+    drop(table);
+    for mapped_offset in (0..actual_size).step_by(PAGE_SIZE) {
+        let _ = paging::unmap_user_page(address_space_root, virtual_address + mapped_offset as u64);
     }
     let _ = munmap(region);
     None
