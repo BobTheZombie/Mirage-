@@ -118,6 +118,10 @@ pub extern "Rust" fn kernel_main(boot_info: BootInfo) -> ! {
         boot_phase_ok(BootPhase::BootInfoApplied);
         bootflow(3, "boot_info_applied", "ok");
         mirage::kprintln!("boot info applied");
+        if let Err(error) = kernel.reserve_boot_pid1() {
+            mirage::kprintln!("PID1 reservation failed: {:?}", error);
+            loop { core::hint::spin_loop(); }
+        }
 
         if cpu::MAX_CORES > 1 {
             kernel.bring_up_secondary_cores(cpu::MAX_CORES - 1);

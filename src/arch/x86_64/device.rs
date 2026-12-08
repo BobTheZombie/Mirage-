@@ -41,6 +41,10 @@ pub fn register_real_drivers<const MAX: usize>(
         manager.register_driver(&AHCI_ATAPI0_DRIVER)?;
     }
 
+    #[cfg(feature = "hw-usb-hid")]
+    if super::xhci_keyboard::usb_storage_ready() {
+        manager.register_driver(&super::xhci_keyboard::USB_BOT_DRIVER)?;
+    }
     #[cfg(feature = "hw-nvme")]
     if super::nvme::namespace().is_some() {
         match manager.register_driver(&super::nvme::NVME0_DRIVER) {

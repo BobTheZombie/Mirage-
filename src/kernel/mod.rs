@@ -1322,6 +1322,15 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         self.admit_pid1_through_mtss(image, parsed)
     }
 
+    /// Reserve the conventional init PID before boot services allocate tasks.
+    pub fn reserve_boot_pid1(&mut self) -> KernelResult<()> {
+        if self.next_pid != 1 || self.locate_process(ProcessId::new(1)).is_ok() {
+            return Err(KernelError::InvalidArgument);
+        }
+        self.next_pid = 2;
+        Ok(())
+    }
+
     fn admit_pid1_through_mtss(
         &mut self,
         image: &[u8],
@@ -1329,6 +1338,9 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
     ) -> KernelResult<ProcessId> {
         #[cfg(test)]
         let _ = image;
+        if self.locate_process(ProcessId::new(1)).is_ok() {
+            return Err(KernelError::InvalidArgument);
+        }
         let entry_point = parsed.entry.0;
         self.dump_pid1_elf_diagnostics(parsed, false, 0, false);
         #[cfg(test)]
@@ -1415,12 +1427,18 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             )
             .map_err(map_core_mtss_error)?;
 
-        let pid = self.spawn_task(SpawnTaskRequest {
+        // PID1 was reserved before supervisor startup. Do not consume or rewind
+        // the ordinary process sequence when admitting the reserved task.
+        let next_pid = self.next_pid;
+        self.next_pid = 1;
+        let result = self.spawn_task(SpawnTaskRequest {
             parent: None,
             entry_point,
             priority: ProcessPriority::Normal,
             credentials: Credentials::system(),
-        })?;
+        });
+        self.next_pid = self.next_pid.max(next_pid);
+        let pid = result?;
         if pid.raw() != mtss_task.raw() {
             return Err(KernelError::InvalidArgument);
         }
