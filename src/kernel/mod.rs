@@ -856,6 +856,7 @@ pub struct Kernel<const MAX_PROC: usize, const MSG_DEPTH: usize> {
     root_fs: RootFileSystem,
     boot_runtime_image: Option<crate::kernel::boot_runtime::BootRuntimeRamFs>,
     terminal_owner: Option<ProcessId>,
+    terminal_foreground: Option<ProcessId>,
     boot_dispatcher_pid: Option<ProcessId>,
     boot_m1_pid: Option<ProcessId>,
     pid1_syscall_seen: bool,
@@ -1023,6 +1024,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             root_fs: RootFileSystem::new(),
             boot_runtime_image: None,
             terminal_owner: None,
+            terminal_foreground: None,
             boot_dispatcher_pid: None,
             boot_m1_pid: None,
             pid1_syscall_seen: false,
@@ -1720,7 +1722,9 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         status: ExitStatus,
     ) -> Option<ProcessExitReport> {
         if let Ok(index) = self.locate_process(pid) {
+            if self.terminal_foreground == Some(pid) { self.terminal_foreground = None; }
             if self.terminal_owner == Some(pid) {
+                self.terminal_foreground = None;
                 self.terminal_owner = None;
                 #[cfg(feature = "hw-framebuffer")]
                 crate::arch::x86_64::framebuffer_console::release_terminal();
@@ -3096,10 +3100,13 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                 .map_err(KernelError::SecurityViolation)?;
             if self.terminal_owner.is_some() { return Err(KernelError::InvalidArgument); }
         }
+        let foreground = self.terminal_owner == Some(context.caller);
+        if foreground && self.terminal_foreground.is_some() { return Err(KernelError::InvalidArgument); }
         let child = self.spawn_loaded_task(
             context.caller, &resolved, stat, argv, envp, ProcessPriority::Normal,
             self.current_credentials(context.caller)?,
         )?;
+        if foreground { self.terminal_foreground = Some(child); }
         if self.boot_dispatcher_pid == Some(context.caller)
             && resolved.as_str() == "/usr/bin/m1-terminal" {
             self.boot_m1_pid = Some(child);
@@ -3491,7 +3498,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                 .device_read(context.caller, handle.id(), buffer)
                 .map(|read| read as u64),
             DescriptorObject::Console(ConsoleDescriptor::Stdin)
-                if self.terminal_owner == Some(context.caller) =>
+                if self.terminal_foreground.or(self.terminal_owner) == Some(context.caller) =>
             {
                 Ok(crate::kernel::input::read_terminal_input(buffer) as u64)
             }
@@ -3559,7 +3566,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                 .map(|written| written as u64),
             DescriptorObject::Console(ConsoleDescriptor::Stdin) => Err(KernelError::InvalidArgument),
             DescriptorObject::Console(console) => {
-                if self.terminal_owner == Some(context.caller) && !data.is_empty() {
+                if (self.terminal_owner == Some(context.caller) || self.terminal_foreground == Some(context.caller)) && !data.is_empty() {
                     #[cfg(feature = "hw-framebuffer")]
                     crate::arch::x86_64::framebuffer_console::write_terminal(data);
                     // Keep serial as a usable terminal; form-feed clears it with ANSI.

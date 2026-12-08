@@ -107,6 +107,30 @@ mod terminal {
         out("\n");
     }
     fn clear() { out("\x0c"); }
+    fn external(cmd: &str, tail: &str) {
+        let mut path_buf = [0u8; 129];
+        let path = if cmd.starts_with('/') { cmd } else {
+            if cmd.contains('/') || cmd.len() > 32 { error("exec"); return; }
+            let prefix = b"/usr/bin/";
+            path_buf[..prefix.len()].copy_from_slice(prefix);
+            path_buf[prefix.len()..prefix.len()+cmd.len()].copy_from_slice(cmd.as_bytes());
+            core::str::from_utf8(&path_buf[..prefix.len()+cmd.len()]).unwrap_or("")
+        };
+        let mut args = [""; 16];
+        args[0] = path;
+        let mut n = 1;
+        for arg in tail.split_ascii_whitespace() {
+            if n == args.len() { out("exec: too many arguments\n"); return; }
+            args[n] = arg; n += 1;
+        }
+        match syscall::spawn(path, &args[..n], &[]) {
+            Ok(pid) => match syscall::wait(pid) {
+                Ok(status) => { let _ = writeln!(Output, "[exit {}]", if status & 127 == 0 { (status >> 8) & 255 } else { 128 + (status & 127) }); },
+                Err(e) => { let _ = writeln!(Output, "wait: error {:#x}", e as usize); }
+            },
+            Err(e) => { let _ = writeln!(Output, "{}: spawn error {:#x}", cmd, e as usize); }
+        }
+    }
     fn command(line: &str) -> bool {
         let line = line.trim();
         let split = line.find(char::is_whitespace).unwrap_or(line.len());
@@ -114,7 +138,7 @@ mod terminal {
         let arg = tail.trim();
         match cmd {
             "" => {},
-            "help" => out("help  clear  echo  pwd  cd  ls  cat  uname  id  pid  exit\nCtrl-C cancels input; Ctrl-L clears the console.\n"),
+            "help" => out("help  clear  echo  pwd  cd  ls  cat  uname  id  pid  exit\nExternal commands: /usr/bin/NAME or NAME; whitespace-separated arguments.\nCtrl-C cancels input; Ctrl-L clears the console.\n"),
             "clear" => clear(),
             "echo" => { out(arg); out("\n"); },
             "pwd" => { out(cstr(&cwd())); out("\n"); },
@@ -127,7 +151,7 @@ mod terminal {
             "id" => { let _ = writeln!(Output, "uid={} euid={} gid={}", unsafe { syscall::syscall0(120) }, unsafe { syscall::syscall0(121) }, unsafe { syscall::syscall0(123) }); },
             "pid" => { let _ = writeln!(Output, "{}", syscall::getpid()); },
             "exit" => return false,
-            _ => { let _ = writeln!(Output, "{}: command not found", cmd); }
+            _ => external(cmd, arg),
         }
         true
     }

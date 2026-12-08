@@ -31,7 +31,7 @@ $(LIB)/crt0.o: src/crt0.S
 	mkdir -p $(LIB)
 	$(CC) -m64 -fno-pie -c $< -o $@
 $(OBJDIR)/gnu-smoke: tests/smoke.c $(LIB)/libc.a $(LIB)/crt0.o
-	$(CC) $(CFLAGS) -nostdlib -static -no-pie -Wl,-e,_start -Wl,-z,noexecstack -Wl,--build-id=none $(LIB)/crt0.o $< $(LIB)/libc.a -o $@
+	$(CC) $(CFLAGS) -nostdlib -static -no-pie -Wl,-e,_start -Wl,-z,noexecstack -Wl,--build-id=none -Wl,-T,$(ROOT)/linker/x86_64-user.ld $(LIB)/crt0.o $< $(LIB)/libc.a -o $@
 check: all $(OBJDIR)/gnu-smoke
 	$(READELF) -h $(OBJDIR)/gnu-smoke | grep -E 'Type:.*EXEC'
 	! $(READELF) -l $(OBJDIR)/gnu-smoke | grep -q INTERP

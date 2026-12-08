@@ -81,7 +81,7 @@ FIRMWARE_DIR ?= /lib/firmware
 install-intel-firmware:
 	python3 tools/stage-intel-firmware.py "$(FIRMWARE_DIR)" "$(BUILD_DIR)/rootfs/usr/lib/firmware"
 
-boot-rootfs-image: install-spider-rs
+boot-rootfs-image: install-spider-rs install-gnu-programs
 	rm -f $(BUILD_DIR)/rootfs.img
 	truncate -s 32M $(BUILD_DIR)/rootfs.img
 	mkfs.ext4 -q -F -b 4096 -O none,filetype,extent,sparse_super,large_file -d $(BUILD_DIR)/rootfs $(BUILD_DIR)/rootfs.img
@@ -516,3 +516,12 @@ gnu-sysroot-check:
 .PHONY: inspiron5505-iso
 inspiron5505-iso:
 	MIRAGE_FEATURES="full-boot hw-dell-inspiron-5505 bootdiag-serial" $(MAKE) iso
+
+# Native GNU bootstrap ports; sources are pinned local release archives.
+GNU_SOURCE_DIR ?= $(CURDIR)/sources
+.PHONY: gnu-programs install-gnu-programs
+gnu-programs: gnu-sysroot-check
+	$(MAKE) -C userspace/gnu ROOT=$(CURDIR) BUILD=$(abspath $(BUILD_DIR)) SOURCE_DIR=$(abspath $(GNU_SOURCE_DIR)) all
+install-gnu-programs: gnu-programs
+	mkdir -p $(BUILD_DIR)/rootfs/usr/bin
+	install -m755 $(BUILD_DIR)/libmirage/gnu-smoke $(BUILD_DIR)/gnu/bin/hello $(BUILD_DIR)/gnu/bin/true $(BUILD_DIR)/gnu/bin/false $(BUILD_DIR)/rootfs/usr/bin/
