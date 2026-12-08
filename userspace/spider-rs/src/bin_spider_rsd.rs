@@ -70,10 +70,10 @@ mod mirage_dispatcher {
             dispatcher.start_unit(&name);
         }
         // Start the interactive service only after the finite boot target.
-        if dispatcher.units.get("default.target").map(|u| u.state) == Some(UnitState::Running) {
+        if dispatcher.terminal_ready() {
             dispatcher.start_unit("terminator-rs.service");
         } else {
-            let _ = syscall::write(1, b"TERMINATOR-RS [SKIPPED: default target failed]\n");
+            let _ = syscall::write(1, b"TERMINATOR-RS [SKIPPED: boot prerequisites incomplete]\n");
         }
         loop {
             syscall::yield_now();
@@ -163,6 +163,12 @@ mod mirage_dispatcher {
             }
         }
 
+        fn terminal_ready(&self) -> bool {
+            self.units.get("basic.target").map(|u| u.state) == Some(UnitState::Running)
+                && self.units.get("default.target").map(|u| u.state) == Some(UnitState::Running)
+                && self.units.get("m1-terminal.service").map(|u| u.state) == Some(UnitState::Exited)
+        }
+
         fn start_unit(&mut self, name: &str) {
             if self.required_failed(name) {
                 self.set_state(name, UnitState::Failed);
@@ -201,7 +207,7 @@ mod mirage_dispatcher {
                 let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
                 match syscall::spawn(path, &refs, &[]) {
                     Ok(pid) => {
-                        self.set_state(name, UnitState::Running);
+                        // Spawn admits a runnable process, not proof of execution.
                         if name == "m1-terminal.service" {
                             let _ = syscall::write(1, b"M1 TERMINAL [SPAWNED]\n");
                         } else if name == "terminator-rs.service" {
@@ -436,6 +442,20 @@ mod mirage_dispatcher {
             assert!(opened
                 .iter()
                 .any(|path| path == "/etc/spider/units/m1-terminal.service"));
+        }
+
+        #[test]
+        fn terminal_requires_completed_boot() {
+            let io = MockIo::with_required_units();
+            let mut dispatcher = Dispatcher { units: BTreeMap::new() };
+            assert!(dispatcher.load_units(&io));
+            assert!(!dispatcher.terminal_ready());
+            dispatcher.set_state("basic.target", UnitState::Running);
+            dispatcher.set_state("default.target", UnitState::Running);
+            dispatcher.set_state("m1-terminal.service", UnitState::Failed);
+            assert!(!dispatcher.terminal_ready());
+            dispatcher.set_state("m1-terminal.service", UnitState::Exited);
+            assert!(dispatcher.terminal_ready());
         }
 
         #[test]
