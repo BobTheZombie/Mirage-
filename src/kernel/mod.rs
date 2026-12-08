@@ -1380,7 +1380,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         #[cfg(test)]
         let kernel_stack_top: u64 = 0x0000_0000_0001_0000;
         #[cfg(not(test))]
-        let kernel_stack_top = x86_64::kernel_stack_top(0).saturating_sub(0x4000);
+        let kernel_stack_top = x86_64::kernel_stack_top(0);
         if kernel_stack_top == 0 {
             return Err(KernelError::InvalidArgument);
         }

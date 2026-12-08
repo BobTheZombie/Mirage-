@@ -32,6 +32,8 @@ pub mod acpi_ec;
 pub mod acpi_madt;
 #[cfg(feature = "hw-ahci")]
 pub mod ahci;
+#[cfg(feature = "hw-nvme")]
+pub mod nvme;
 pub mod apic;
 pub mod boot;
 pub mod clock;
@@ -1112,16 +1114,26 @@ fn initialize_storage_hardware(
     if nvme_present {
         boot_phase_detected(BootPhase::Nvme);
         boot_phase_start(BootPhase::Nvme);
-        print_block_descriptor_diagnostic("nvme", 0, 0);
-        // Kernel policy is honest: discovering PCIe NVMe hardware is not the same as
-        // registering a namespace. The hardware driver crates contain bounded queue
-        // mechanics, but this early arch path does not claim Online until a namespace
-        // is registered through the block layer.
-        boot_phase_failed(
-            BootPhase::Nvme,
-            "NVMe controller detected; namespace registration not wired in this boot path",
-        );
-        boot_phase_skipped(BootPhase::NvmeNamespace, "no NVMe namespace registered");
+        #[cfg(feature = "hw-nvme")]
+        match nvme::bring_up(platform, boot_info.hhdm_offset) {
+            Ok(ns) => {
+                boot_phase_online(BootPhase::Nvme);
+                boot_phase_detected(BootPhase::NvmeNamespace);
+                boot_phase_start(BootPhase::NvmeNamespace);
+                // A real LBA0 read completed; logical registration follows during BootInfoApplied.
+                crate::kprintln!("[nvme] namespace {} read verified, logical registration pending", ns.nsid);
+                print_block_descriptor_diagnostic("nvme", ns.block_size, ns.block_count);
+            }
+            Err(reason) => {
+                boot_phase_failed(BootPhase::Nvme, reason);
+                boot_phase_skipped(BootPhase::NvmeNamespace, "no readable namespace");
+            }
+        }
+        #[cfg(not(feature = "hw-nvme"))]
+        {
+            boot_phase_skipped(BootPhase::Nvme, "hw-nvme feature disabled");
+            boot_phase_skipped(BootPhase::NvmeNamespace, "hw-nvme feature disabled");
+        }
     } else {
         boot_phase_skipped(BootPhase::Nvme, "NVMe controller not present");
         boot_phase_skipped(BootPhase::NvmeNamespace, "NVMe controller not present");
@@ -1228,7 +1240,13 @@ fn initialize_storage_hardware(
         boot_phase_skipped(BootPhase::OpticalDisk, "AHCI controller not present");
     }
 
-    if sata_online {
+    let nvme_online = {
+        #[cfg(feature = "hw-nvme")]
+        { nvme::namespace().is_some() }
+        #[cfg(not(feature = "hw-nvme"))]
+        { false }
+    };
+    if sata_online || nvme_online {
         boot_phase_online(BootPhase::M2Storage);
     } else if nvme_present || ahci_present {
         boot_phase_skipped(

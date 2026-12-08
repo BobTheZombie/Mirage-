@@ -188,6 +188,7 @@ struct XhciController {
     command_index: usize,
     command_cycle: bool,
     event_cycle: bool,
+    event_index: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -898,7 +899,7 @@ impl DriverModule for UsbKeyboardModule {
                 configured = true;
                 crate::kprintln!(
                     "[usbkbd] interrupt IN ep={} max_packet={} interval={} configured",
-                    u32::from(hid.interrupt_in_endpoint & 0x0f),
+                    u32::from(hid.interrupt_in_endpoint & 0x0f) * 2 + 1,
                     hid.max_packet_size,
                     hid.interval
                 );
@@ -1707,6 +1708,7 @@ unsafe fn bring_up_xhci(
         command_index: 0,
         command_cycle: true,
         event_cycle: true,
+        event_index: 0,
     })
 }
 
@@ -1842,7 +1844,7 @@ unsafe fn configure_static_xhci_rings(
         64,
     )?;
     XHCI_COMMAND_RING.0[62] = command_ring_dma;
-    XHCI_COMMAND_RING.0[63] = ((6u64) << 10) | (1 << 1) | 1;
+    XHCI_COMMAND_RING.0[63] = ((6u64) << 42) | (1 << 33) | (1 << 32);
 
     let dcbaa = xhci_dma_address(
         core::ptr::addr_of_mut!(XHCI_DCBAA.0) as u64,
@@ -1862,7 +1864,7 @@ unsafe fn configure_static_xhci_rings(
     )?;
 
     XHCI_ERST.0[0] = event_ring;
-    XHCI_ERST.0[1] = 64;
+    XHCI_ERST.0[1] = 32; // 64 u64 words = 32 sixteen-byte TRBs
 
     mmio_write32(op, 0x30, dcbaa as u32);
     mmio_write32(op, 0x34, (dcbaa >> 32) as u32);
@@ -1875,8 +1877,8 @@ unsafe fn configure_static_xhci_rings(
     mmio_write32(interrupter, 0x08, 1);
     mmio_write32(interrupter, 0x10, erst as u32);
     mmio_write32(interrupter, 0x14, (erst >> 32) as u32);
-    mmio_write32(interrupter, 0x18, event_ring as u32);
-    mmio_write32(interrupter, 0x1c, ((event_ring >> 32) as u32) | (1 << 3));
+    mmio_write32(interrupter, 0x18, event_ring as u32 | (1 << 3));
+    mmio_write32(interrupter, 0x1c, (event_ring >> 32) as u32);
     Ok(())
 }
 
@@ -2127,12 +2129,14 @@ unsafe fn submit_command_and_wait_raw(
     control: u64,
     stage: &'static str,
 ) -> Result<XhciCommandEvent, UsbKbdError> {
-    XHCI_EVENT_RING.0[0] = 0;
-    XHCI_EVENT_RING.0[1] = 0;
     let index = controller.command_index.min(30);
+    if index == 30 {
+        XHCI_COMMAND_RING.0[63] = ((6u64) << 42) | (1u64 << 33) | (u64::from(controller.command_cycle) << 32);
+    }
     let cycle_control = (control & !1) | u64::from(controller.command_cycle);
     XHCI_COMMAND_RING.0[index * 2] = parameter;
     XHCI_COMMAND_RING.0[index * 2 + 1] = ((status as u64) & 0xffff_ffff) | (cycle_control << 32);
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
     mmio_write32(controller.doorbells as *mut u8, 0, 0);
     let event = wait_command_completion(controller, stage)?;
     controller.command_index += 1;
@@ -2149,7 +2153,7 @@ unsafe fn wait_command_completion(
 ) -> Result<XhciCommandEvent, UsbKbdError> {
     let mut count = 0usize;
     while count < EVENT_POLL_LIMIT {
-        let event1 = core::ptr::read_volatile(core::ptr::addr_of!(XHCI_EVENT_RING.0[1]));
+        let event1 = core::ptr::read_volatile(core::ptr::addr_of!(XHCI_EVENT_RING.0[controller.event_index * 2 + 1]));
         let status = event1 as u32;
         let control = (event1 >> 32) as u32;
         if (control & 1) == controller.event_cycle as u32
@@ -2157,7 +2161,7 @@ unsafe fn wait_command_completion(
         {
             let completion_code = ((status >> 24) & 0xff) as u8;
             let slot_id = ((control >> 24) & 0xff) as u8;
-            acknowledge_event(*controller, 1)?;
+            acknowledge_event(controller)?;
             if completion_code == 1 {
                 return Ok(XhciCommandEvent {
                     completion_code,
@@ -2173,16 +2177,21 @@ unsafe fn wait_command_completion(
 }
 
 unsafe fn acknowledge_event(
-    controller: XhciController,
-    consumed_trbs: usize,
+    controller: &mut XhciController,
 ) -> Result<(), UsbKbdError> {
+    controller.event_index += 1;
+    if controller.event_index == 32 {
+        controller.event_index = 0;
+        controller.event_cycle = !controller.event_cycle;
+    }
     let erdp =
-        dma_address(core::ptr::addr_of!(XHCI_EVENT_RING.0[consumed_trbs * 2]) as u64)? | (1 << 3);
+        dma_address(core::ptr::addr_of!(XHCI_EVENT_RING.0[controller.event_index * 2]) as u64)? | (1 << 3);
     let interrupter = (controller.runtime as *mut u8).add(0x20);
     mmio_write32(interrupter, 0x18, erdp as u32);
     mmio_write32(interrupter, 0x1c, (erdp >> 32) as u32);
     let sts = mmio_read32(controller.op as *mut u8, 0x04);
-    mmio_write32(controller.op as *mut u8, 0x04, sts | USBSTS_EINT);
+    let _ = sts;
+    mmio_write32(controller.op as *mut u8, 0x04, USBSTS_EINT);
     Ok(())
 }
 
@@ -2228,7 +2237,7 @@ unsafe fn prepare_device_contexts(
     let ep0_ring_dma =
         dma_address(core::ptr::addr_of_mut!(XHCI_EP0_TRANSFER_RINGS[index].0) as u64)?;
     XHCI_EP0_TRANSFER_RINGS[index].0[62] = ep0_ring_dma;
-    XHCI_EP0_TRANSFER_RINGS[index].0[63] = ((6u64) << 42) | (1u64 << 33) | 1;
+    XHCI_EP0_TRANSFER_RINGS[index].0[63] = ((6u64) << 42) | (1u64 << 33) | (1u64 << 32);
 
     let ep0_type_control = 4u32 << 3;
     write_context_u32(
@@ -2298,13 +2307,11 @@ unsafe fn ep0_get_descriptor(
         | (((descriptor_index as u64) | ((descriptor_type as u64) << 8)) << 16)
         | ((out.len() as u64) << 48);
     ring[start * 2] = setup;
-    ring[start * 2 + 1] = ((8u64) | ((2u64) << 16)) | (((2u64 << 10) | (3u64 << 16) | cycle) << 32);
+    ring[start * 2 + 1] = 8u64 | (((2u64 << 10) | (1u64 << 6) | (3u64 << 16) | cycle) << 32);
     ring[start * 2 + 2] = buffer_dma;
     ring[start * 2 + 3] = (out.len() as u64) | (((3u64 << 10) | (1u64 << 16) | cycle) << 32);
     ring[start * 2 + 4] = 0;
-    ring[start * 2 + 5] = ((4u64 << 10) | (1u64 << 16) | cycle) << 32;
-    XHCI_EVENT_RING.0[0] = 0;
-    XHCI_EVENT_RING.0[1] = 0;
+    ring[start * 2 + 5] = ((4u64 << 10) | (1u64 << 5) | cycle) << 32;
     mmio_write32(
         (controller.doorbells as *mut u8).add(slot_id as usize * 4),
         0,
@@ -2328,14 +2335,14 @@ unsafe fn wait_transfer_completion(
 ) -> Result<(), UsbKbdError> {
     let mut count = 0usize;
     while count < EVENT_POLL_LIMIT {
-        let event1 = core::ptr::read_volatile(core::ptr::addr_of!(XHCI_EVENT_RING.0[1]));
+        let event1 = core::ptr::read_volatile(core::ptr::addr_of!(XHCI_EVENT_RING.0[controller.event_index * 2 + 1]));
         let status = event1 as u32;
         let control = (event1 >> 32) as u32;
         if (control & 1) == controller.event_cycle as u32
             && ((control >> 10) & 0x3f) as u8 == TRB_TYPE_TRANSFER_EVENT
             && ((control >> 24) & 0xff) as u8 == slot_id
         {
-            acknowledge_event(*controller, 1)?;
+            acknowledge_event(controller)?;
             if ((status >> 24) & 0xff) as u8 == 1 {
                 return Ok(());
             }
@@ -2366,11 +2373,9 @@ unsafe fn ep0_control_no_data(
         | ((value as u64) << 16)
         | ((index_value as u64) << 32);
     ring[start * 2] = setup;
-    ring[start * 2 + 1] = ((8u64) | ((2u64) << 16)) | (((2u64 << 10) | cycle) << 32);
+    ring[start * 2 + 1] = 8u64 | (((2u64 << 10) | (1u64 << 6) | cycle) << 32);
     ring[start * 2 + 2] = 0;
-    ring[start * 2 + 3] = ((4u64 << 10) | (1u64 << 16) | cycle) << 32;
-    XHCI_EVENT_RING.0[0] = 0;
-    XHCI_EVENT_RING.0[1] = 0;
+    ring[start * 2 + 3] = ((4u64 << 10) | (1u64 << 16) | (1u64 << 5) | cycle) << 32;
     mmio_write32(
         (controller.doorbells as *mut u8).add(slot_id as usize * 4),
         0,
@@ -2434,6 +2439,8 @@ unsafe fn configure_interrupt_in_endpoint_context(
         return Err(UsbKbdError::InvalidMmio("invalid HID interrupt endpoint"));
     }
     let endpoint_context_index = endpoint_number * 2 + 1;
+    // Input context has a control context before the slot and endpoint contexts.
+    let input_endpoint_index = endpoint_context_index + 1;
     XHCI_INPUT_CONTEXTS[device_index].0.fill(0);
     write_context_u32(
         controller,
@@ -2445,41 +2452,41 @@ unsafe fn configure_interrupt_in_endpoint_context(
     let ring_dma =
         dma_address(core::ptr::addr_of_mut!(XHCI_INTERRUPT_IN_RINGS[device_index].0) as u64)?;
     XHCI_INTERRUPT_IN_RINGS[device_index].0[62] = ring_dma;
-    XHCI_INTERRUPT_IN_RINGS[device_index].0[63] = ((6u64) << 42) | (1u64 << 33) | 1;
+    XHCI_INTERRUPT_IN_RINGS[device_index].0[63] = ((6u64) << 42) | (1u64 << 33) | (1u64 << 32);
     let interval = hid.interval.max(1) as u32;
     let ep_type_interrupt_in = 7u32 << 3;
     write_context_u32(
         controller,
         &mut XHCI_INPUT_CONTEXTS[device_index],
-        endpoint_context_index,
+        input_endpoint_index,
         0,
         interval << 16,
     );
     write_context_u32(
         controller,
         &mut XHCI_INPUT_CONTEXTS[device_index],
-        endpoint_context_index,
+        input_endpoint_index,
         1,
         ep_type_interrupt_in | (3 << 1) | ((hid.max_packet_size as u32) << 16),
     );
     write_context_u32(
         controller,
         &mut XHCI_INPUT_CONTEXTS[device_index],
-        endpoint_context_index,
+        input_endpoint_index,
         2,
         (ring_dma as u32) | 1,
     );
     write_context_u32(
         controller,
         &mut XHCI_INPUT_CONTEXTS[device_index],
-        endpoint_context_index,
+        input_endpoint_index,
         3,
         (ring_dma >> 32) as u32,
     );
     write_context_u32(
         controller,
         &mut XHCI_INPUT_CONTEXTS[device_index],
-        endpoint_context_index,
+        input_endpoint_index,
         4,
         hid.max_packet_size as u32,
     );
@@ -2510,8 +2517,6 @@ unsafe fn prime_interrupt_in_transfer(
     let report_dma = dma_address(report.as_mut_ptr() as u64)?;
     ring[start * 2] = report_dma;
     ring[start * 2 + 1] = (8u64) | (((1u64 << 10) | (1u64 << 5) | cycle) << 32);
-    XHCI_EVENT_RING.0[0] = 0;
-    XHCI_EVENT_RING.0[1] = 0;
     mmio_write32(
         (controller.doorbells as *mut u8).add(hid.slot_id as usize * 4),
         0,
@@ -2550,14 +2555,14 @@ unsafe fn poll_hid_keyboard_once(
 ) -> Result<(), UsbKbdError> {
     let mut count = 0usize;
     while count < 128 {
-        let event1 = core::ptr::read_volatile(core::ptr::addr_of!(XHCI_EVENT_RING.0[1]));
+        let event1 = core::ptr::read_volatile(core::ptr::addr_of!(XHCI_EVENT_RING.0[controller.event_index * 2 + 1]));
         let status = event1 as u32;
         let control = (event1 >> 32) as u32;
         if (control & 1) == controller.event_cycle as u32
             && ((control >> 10) & 0x3f) as u8 == TRB_TYPE_TRANSFER_EVENT
             && ((control >> 24) & 0xff) as u8 == hid.slot_id
         {
-            acknowledge_event(*controller, 1)?;
+            acknowledge_event(controller)?;
             if ((status >> 24) & 0xff) as u8 == 1 {
                 let index = (hid.device_id - 1) as usize;
                 let bytes = core::slice::from_raw_parts(
