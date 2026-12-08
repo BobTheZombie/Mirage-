@@ -4,6 +4,13 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <getopt.h>
+#include <endian.h>
+#include <byteswap.h>
+#include <alloca.h>
+#include <stdalign.h>
+#include <stdnoreturn.h>
+#include <sys/param.h>
 #include <inttypes.h>
 #include <limits.h>
 #include <malloc.h>
@@ -29,6 +36,14 @@ _Static_assert(sizeof(struct timespec)==16,"MirageTimespec");
 _Static_assert(MIRAGE_SYS_WRITE==19,"Mirage ABI, not Linux");
 int main(int argc,char **argv) {
     char msg[64];
+    char *args[]={"test","-ab","--output=file","rest",0};
+    const struct option options[]={{"output",required_argument,0,'o'},{0,0,0,0}};
+    optind=0;opterr=0;
+    assert(getopt_long(4,args,"ab",options,0)=='a');
+    assert(getopt_long(4,args,"ab",options,0)=='b');
+    assert(getopt_long(4,args,"ab",options,0)=='o' && !strcmp(optarg,"file"));
+    assert(getopt_long(4,args,"ab",options,0)==-1 && optind==3);
+    assert(be32toh(htobe32(UINT32_C(0x12345678)))==UINT32_C(0x12345678));
     assert(mirage_error_to_errno(MIRAGE_SYSCALL_ERROR_BIT|MIRAGE_ERR_FileNotFound)==ENOENT);
     assert(mirage_error_to_errno((unsigned long)-EINVAL)==EINVAL);
     assert(mirage_error_to_errno(0)==0);

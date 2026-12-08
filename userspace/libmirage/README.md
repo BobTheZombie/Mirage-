@@ -54,3 +54,7 @@ does not execute ELF files on the Linux host (their syscall numbers differ).
   must be installed in a fresh boot root and launched by an authorized
   supervisor to verify ring-3 execution; do not run it as a Linux program.
 
+
+- GNU utility portability helpers: getopt/getopt_long (POSIX ordering, short
+  clusters, long options and unique prefixes; no GNU argv permutation),
+  endian/byteswap, alloca, stdalign, stdnoreturn, sys/param.

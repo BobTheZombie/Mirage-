@@ -1,6 +1,7 @@
 #ifndef _MIRAGE_UNISTD_H
 #define _MIRAGE_UNISTD_H
 #include <sys/types.h>
+#include <getopt.h>
 #include <features.h>
 __BEGIN_DECLS
 #define STDIN_FILENO 0
