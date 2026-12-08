@@ -4327,6 +4327,12 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             .as_ref()
             .ok_or(KernelError::UnknownProcess)?
             .signal_actions[signal as usize];
+        // Default SIGCHLD is a notification, not a userspace handler call.
+        // Keep the zombie waitable and preserve every saved register. In
+        // particular RDI may hold the PID across the cooperative wait loop.
+        if signal == SIGCHLD && action.handler == 0 {
+            return Ok(());
+        }
         if action.handler == 0 && matches!(signal, SIGKILL | SIGTERM) {
             self.exit_process(pid, ExitStatus::signaled(signal));
             return Ok(());
@@ -6475,6 +6481,34 @@ mod tests {
         assert!(matches!(error, KernelError::InvalidPointer));
         assert_eq!(syscall_error_code(error), SyscallErrorCode::BadAddress);
         assert_eq!(process_state(&kernel, child), ProcessState::Zombie);
+    }
+
+    #[test]
+    fn default_sigchld_preserves_wait_registers_and_exit_status() {
+        let mut kernel = boot_kernel();
+        let parent = kernel.spawn_initial_process(Credentials::system()).unwrap();
+        let child = kernel
+            .spawn_child_process(parent, 0, ProcessPriority::Normal, Credentials::system())
+            .unwrap();
+        let thread = first_thread(&kernel, parent);
+        let mut status = -1i32;
+        let args = [child.raw(), &mut status as *mut i32 as u64, 1, 0, 0, 0];
+        let index = kernel.locate_thread(thread).unwrap();
+        kernel.thread_table[index].as_mut().unwrap().context.stage_syscall_trap(
+            SyscallNumber::Wait4.raw(), args);
+        assert_eq!(kernel.handle_syscall(SyscallNumber::Wait4.raw(),
+            SyscallContext::new(parent, Some(thread), args)).unwrap(), 0);
+        kernel.exit_process(child, ExitStatus::exited(7)).unwrap();
+        kernel.deliver_signal_checkpoint(parent, thread).unwrap();
+        let context = &kernel.thread_table[index].as_ref().unwrap().context;
+        assert_eq!(context.syscall_args(), args);
+        assert_eq!(context.syscall_number(), SyscallNumber::Wait4.raw());
+        assert_eq!(kernel.thread_table[index].as_ref().unwrap().active_signal, None);
+        assert_eq!(process_state(&kernel, child), ProcessState::Zombie);
+        assert_eq!(kernel.handle_syscall(SyscallNumber::Wait4.raw(),
+            SyscallContext::new(parent, Some(thread), args)).unwrap(), child.raw());
+        assert_eq!(status, ExitStatus::exited(7).raw());
+        assert!(matches!(kernel.locate_process(child), Err(KernelError::UnknownProcess)));
     }
 
     #[test]
