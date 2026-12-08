@@ -347,9 +347,19 @@ impl<const NPROC: usize, const MSG_DEPTH: usize> Kernel<NPROC, MSG_DEPTH> {
         creds: Credentials,
         context_template: Option<CpuContext>,
     ) -> KernelResult<ProcessId> {
-        let slot = self.find_free_slot().ok_or(KernelError::ProcessTableFull)?;
         let pid = self.allocate_pid();
+        self.create_process_task_with_pid(pid, entry_point, priority, parent, creds, context_template, 0)
+    }
+
+    pub(super) fn create_process_task_with_pid(
+        &mut self, pid: ProcessId, entry_point: u64, priority: ProcessPriority,
+        parent: Option<ProcessId>, creds: Credentials, context_template: Option<CpuContext>,
+        address_space_root: u64,
+    ) -> KernelResult<ProcessId> {
+        let slot = self.find_free_slot().ok_or(KernelError::ProcessTableFull)?;
+        if self.locate_process(pid).is_ok() { return Err(KernelError::InvalidArgument); }
         let mut pcb = ProcessControlBlock::new(pid, entry_point, priority, parent);
+        pcb.address_space_root = address_space_root;
         pcb.update_credentials(creds);
         if let Some(parent_pid) = parent {
             pcb.files = self.inherit_process_file_table(parent_pid)?;

@@ -58,7 +58,7 @@ unsafe fn transfer(c: &mut XhciController, hids: &mut [Option<HidDeviceRecord>],
     let endpoint = if input { disk.in_dci } else { disk.out_dci };
     mmio_write32((c.doorbells as *mut u8).add(disk.slot as usize * 4), 0, endpoint as u32);
     for _ in 0..EVENT_POLL_LIMIT {
-        let event = core::ptr::addr_of!(XHCI_EVENT_RING.0[c.event_index*2]);
+        let event = core::ptr::addr_of!(XHCI_EVENT_RING.0) .cast::<u64>().add(c.event_index*2);
         let word = core::ptr::read_volatile(event.add(1));
         let control = (word >> 32) as u32;
         if control & 1 != u32::from(c.event_cycle) { core::hint::spin_loop(); continue; }
@@ -201,6 +201,7 @@ impl BlockStorageDevice for UsbBotDriver {
     }
     fn write_sectors(&self,_:u64,_:&[u8])->Result<usize,DeviceError> { Err(DeviceError::Unsupported) }
     fn flush(&self)->Result<(),DeviceError> { Ok(()) }
+    fn discard(&self,_:u64,_:u64)->Result<(),DeviceError> { Err(DeviceError::Unsupported) }
 }
 #[cfg(test)]
 mod tests {

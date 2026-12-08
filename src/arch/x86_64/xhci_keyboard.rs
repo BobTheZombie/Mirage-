@@ -1695,7 +1695,8 @@ unsafe fn bring_up_xhci(
     configure_static_xhci_rings(op, base.add(rtsoff), max_scratchpads)?;
     mmio_write32(op, 0x38, max_slots as u32);
 
-    cmd = mmio_read32(op, 0x00) | USBCMD_RUN | USBCMD_INTE;
+    // The early transport polls the event ring; do not enable an unowned IRQ.
+    cmd = (mmio_read32(op, 0x00) | USBCMD_RUN) & !USBCMD_INTE;
     mmio_write32(op, 0x00, cmd);
     wait_status(op, USBSTS_HCH, false, "timeout waiting for controller run")?;
     Ok(XhciController {
@@ -1875,7 +1876,7 @@ unsafe fn configure_static_xhci_rings(
     mmio_write32(op, 0x1c, (command_ring >> 32) as u32);
 
     let interrupter = runtime.add(0x20);
-    mmio_write32(interrupter, 0x00, 0x3);
+    mmio_write32(interrupter, 0x00, 0x1);
     mmio_write32(interrupter, 0x04, 0);
     mmio_write32(interrupter, 0x08, 1);
     mmio_write32(interrupter, 0x10, erst as u32);
@@ -2247,12 +2248,13 @@ unsafe fn prepare_device_contexts(
     XHCI_EP0_TRANSFER_RINGS[index].0[63] = ((6u64) << 42) | (1u64 << 33) | (1u64 << 32);
 
     let ep0_type_control = 4u32 << 3;
+    let ep0_packet = match port_speed { 3 => 64, 4 => 512, _ => 8 };
     write_context_u32(
         controller,
         &mut XHCI_INPUT_CONTEXTS[index],
         2,
         1,
-        ep0_type_control | (3 << 1) | (8 << 16),
+        ep0_type_control | (3 << 1) | (ep0_packet << 16),
     );
     write_context_u32(
         controller,
@@ -2268,7 +2270,7 @@ unsafe fn prepare_device_contexts(
         3,
         (ep0_ring_dma >> 32) as u32,
     );
-    write_context_u32(controller, &mut XHCI_INPUT_CONTEXTS[index], 2, 4, 8);
+    write_context_u32(controller, &mut XHCI_INPUT_CONTEXTS[index], 2, 4, ep0_packet);
     Ok(())
 }
 
@@ -2454,12 +2456,19 @@ unsafe fn configure_interrupt_in_endpoint_context(
     // Input context has a control context before the slot and endpoint contexts.
     let input_endpoint_index = endpoint_context_index + 1;
     XHCI_INPUT_CONTEXTS[device_index].0.fill(0);
+    let stride = controller.context_size as usize / 8;
+    for i in 0..stride {
+        XHCI_INPUT_CONTEXTS[device_index].0[stride+i] = core::ptr::read_volatile(core::ptr::addr_of!(XHCI_DEVICE_CONTEXTS[device_index].0[i]));
+    }
+    let slot_word = XHCI_INPUT_CONTEXTS[device_index].0[stride] as u32;
+    write_context_u32(controller, &mut XHCI_INPUT_CONTEXTS[device_index], 1, 0,
+        (slot_word & !(31 << 27)) | ((endpoint_context_index as u32) << 27));
     write_context_u32(
         controller,
         &mut XHCI_INPUT_CONTEXTS[device_index],
         0,
         1,
-        1u32 << endpoint_context_index,
+        1 | (1u32 << endpoint_context_index),
     );
     let ring_dma =
         dma_address(core::ptr::addr_of_mut!(XHCI_INTERRUPT_IN_RINGS[device_index].0) as u64)?;
@@ -2527,8 +2536,10 @@ unsafe fn prime_interrupt_in_transfer(
     let report = &mut USB_INTERRUPT_REPORT_BUFFER[index].0;
     report.fill(0);
     let report_dma = dma_address(report.as_mut_ptr() as u64)?;
+    if start == 30 { ring[63] = (6u64 << 42) | (1 << 33) | (cycle << 32); }
     ring[start * 2] = report_dma;
     ring[start * 2 + 1] = (8u64) | (((1u64 << 10) | (1u64 << 5) | cycle) << 32);
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
     mmio_write32(
         (controller.doorbells as *mut u8).add(hid.slot_id as usize * 4),
         0,
@@ -2894,6 +2905,7 @@ pub fn scan_configuration_descriptor(bytes: &[u8]) -> Result<UsbConfigurationSca
         bulk_out: None,
     };
     let mut offset = 0usize;
+    let mut interface_kind = 0u8;
     while offset < total_length as usize {
         let remaining = total_length as usize - offset;
         if remaining < 2 {
@@ -2906,23 +2918,26 @@ pub fn scan_configuration_descriptor(bytes: &[u8]) -> Result<UsbConfigurationSca
         }
         match descriptor_type {
             4 if length >= 9 => {
+                interface_kind = 0;
                 let interface = UsbInterfaceDescriptor {
                     number: bytes[offset + 2],
                     class: bytes[offset + 5],
                     subclass: bytes[offset + 6],
                     protocol: bytes[offset + 7],
                 };
-                if interface.class == 0x03
+                if bytes[offset+3] == 0 && scan.hid_boot_keyboard.is_none() && interface.class == 0x03
                     && interface.subclass == 0x01
                     && interface.protocol == 0x01
                 {
                     scan.hid_boot_keyboard = Some(interface);
+                    interface_kind = 1;
                 }
-                if interface.class == 0x08
+                if bytes[offset+3] == 0 && scan.mass_storage_bot.is_none() && interface.class == 0x08
                     && interface.subclass == 0x06
                     && interface.protocol == 0x50
                 {
                     scan.mass_storage_bot = Some(interface);
+                    interface_kind = 2;
                 }
             }
             5 if length >= 7 => {
@@ -2932,13 +2947,13 @@ pub fn scan_configuration_descriptor(bytes: &[u8]) -> Result<UsbConfigurationSca
                     max_packet_size: u16::from_le_bytes([bytes[offset + 4], bytes[offset + 5]]),
                     interval: bytes[offset + 6],
                 };
-                if endpoint.is_interrupt_in() && endpoint.max_packet_size >= 8 {
+                if interface_kind == 1 && endpoint.is_interrupt_in() && endpoint.max_packet_size >= 8 {
                     scan.interrupt_in = Some(endpoint);
                 }
-                if endpoint.is_bulk_in() {
+                if interface_kind == 2 && endpoint.is_bulk_in() {
                     scan.bulk_in = Some(endpoint);
                 }
-                if endpoint.is_bulk_out() {
+                if interface_kind == 2 && endpoint.is_bulk_out() {
                     scan.bulk_out = Some(endpoint);
                 }
             }

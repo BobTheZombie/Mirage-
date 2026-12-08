@@ -12,12 +12,18 @@ command errors. Timeouts are bounded polling iterations, not calibrated time.
 
 The xHCI fixes correct ERST size, event dequeue/cycle tracking, Link TRB encoding,
 ERDP EHB placement, control-transfer setup/status flags, HID endpoint context
-index and doorbell target. Bulk-only transport, USB block registration,
-multi-device/event routing and transfer-ring wrap/recovery remain incomplete.
+index and doorbell target. The early BOT transport now configures two bulk
+endpoints, issues CBW/data/CSW transactions with tag/residue validation and
+SCSI READ CAPACITY(10)/READ(10), and publishes usb0 after a successful read.
+Scope: one direct-attached high-speed USB2 SCSI-transparent BOT disk, LUN0,
+512/4096-byte sectors, read-only; no UAS, hubs, hotplug, write, stall/reset
+recovery or USB3 mass storage. The stack is polling-only. General multi-device
+routing and EP0 wrap remain incomplete.
 
-PID1 uses the top of its reserved kernel stack instead of the base. The complete
-Supervisor/MTSS PID assignment, actual ring-3 execution, dispatcher spawn, and
-root selection remain unverified. Do not interpret runnable as running.
+PID1 uses the top of its reserved kernel stack instead of the base. The boot
+path reserves PID1 before supervisor allocation and installs the actual user
+address-space root before scheduler admission. Actual ring-3 execution,
+dispatcher spawn and root selection remain unverified. Do not interpret runnable as running.
 
 Validation required: fresh full-boot image, QEMU scratch NVMe with known LBA
 contents, USB keyboard and mass-storage enumeration; validate serial output and

@@ -1427,25 +1427,16 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             )
             .map_err(map_core_mtss_error)?;
 
-        // PID1 was reserved before supervisor startup. Do not consume or rewind
-        // the ordinary process sequence when admitting the reserved task.
-        let next_pid = self.next_pid;
-        self.next_pid = 1;
-        let result = self.spawn_task(SpawnTaskRequest {
-            parent: None,
-            entry_point,
-            priority: ProcessPriority::Normal,
-            credentials: Credentials::system(),
-        });
-        self.next_pid = self.next_pid.max(next_pid);
-        let pid = result?;
-        if pid.raw() != mtss_task.raw() {
-            return Err(KernelError::InvalidArgument);
-        }
-        let index = self.locate_process(pid)?;
-        if let Some(pcb) = self.process_table[index].as_mut() {
-            pcb.address_space_root = address_space_root;
-        }
+        // Admit the reserved PID with its actual CR3 and initial user frame
+        // before adding it to the runnable scheduler queue.
+        if mtss_task.raw() != 1 { return Err(KernelError::InvalidArgument); }
+        self.next_pid = self.next_pid.max(2);
+        let pid = self.create_process_task_with_pid(
+            ProcessId::new(1), entry_point, ProcessPriority::Normal, None,
+            Credentials::system(),
+            Some(CpuContext::new(entry_point, stack_top, PrivilegeMode::User)),
+            address_space_root,
+        )?;
         self.configure_pid1_user_frame(pid, entry_point, stack_top)?;
         Ok(pid)
     }
