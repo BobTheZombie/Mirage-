@@ -291,6 +291,7 @@ impl SocketHandle {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConsoleDescriptor {
+    Stdin,
     Stdout,
     Stderr,
 }

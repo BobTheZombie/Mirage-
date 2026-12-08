@@ -58,6 +58,13 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         argv: ExecVectorMetadata,
         envp: ExecVectorMetadata,
     ) -> KernelResult<ExecImageMetadata> {
+        self.load_exec_image_for(caller, caller, resolved, stat, argv, envp)
+    }
+
+    pub(super) fn load_exec_image_for(
+        &mut self, owner: ProcessId, caller: ProcessId, resolved: &KernelPathBuf,
+        stat: crate::kernel::fs::inode::Stat, argv: ExecVectorMetadata, envp: ExecVectorMetadata,
+    ) -> KernelResult<ExecImageMetadata> {
         if stat.kind != InodeKind::RegularFile {
             return Err(KernelError::Filesystem(VfsError::PermissionDenied));
         }
@@ -74,10 +81,10 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             .map_err(KernelError::Filesystem)?;
         let header = self.read_elf_header(&file, stat.size)?;
         let address_space_root =
-            memory::create_user_address_space(caller).ok_or(KernelError::AllocationFailed)?;
+            memory::create_user_address_space(owner).ok_or(KernelError::AllocationFailed)?;
         let entry_point = relocated_address(header.entry, header.file_type)?;
         if let Err(error) = self.load_elf_segments(
-            caller,
+            owner,
             address_space_root,
             &file,
             stat.size,
@@ -88,7 +95,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             memory::destroy_user_address_space(address_space_root);
             return Err(error);
         }
-        let stack_pointer = match self.build_initial_stack(caller, address_space_root, argv, envp) {
+        let stack_pointer = match self.build_initial_stack(owner, address_space_root, argv, envp) {
             Ok(stack_pointer) => stack_pointer,
             Err(error) => {
                 let _ = self.root_fs.close(file);
@@ -323,6 +330,8 @@ impl InitialStackBuilder {
         envc: usize,
     ) -> KernelResult<u64> {
         self.sp &= !0xf;
+        // Align the final argc slot, not merely the top before pushing vectors.
+        if (5 + argc + envc) % 2 != 0 { self.push_u64(0)?; }
         self.push_u64(0)?;
         self.push_u64(0)?;
         self.push_u64(0)?;

@@ -64,6 +64,8 @@ pub enum BootRenderMode {
     DebugShell = 3,
     /// Verbose diagnostic mode mirrors boot logs to framebuffer.
     VerboseFramebufferLog = 4,
+    /// Foreground userspace console; normal kernel logs remain serial-only.
+    Terminal = 5,
 }
 
 impl BootRenderMode {
@@ -73,6 +75,7 @@ impl BootRenderMode {
             2 => Self::FailureScreen,
             3 => Self::DebugShell,
             4 => Self::VerboseFramebufferLog,
+            5 => Self::Terminal,
             _ => Self::MilestoneUi,
         }
     }
@@ -200,6 +203,34 @@ pub fn try_write_str(text: &str) {
 pub fn write_byte(byte: u8) {
     if let Some(console) = CONSOLE.lock().as_mut() {
         console.write_byte(byte);
+    }
+}
+
+/// Transfer the display only when the authorized terminal actually writes.
+pub fn write_terminal(data: &[u8]) {
+    if let Some(console) = CONSOLE.lock().as_mut() {
+        if matches!(render_mode(), BootRenderMode::FailureScreen | BootRenderMode::DebugShell) { return; }
+        if render_mode() != BootRenderMode::Terminal {
+            set_render_mode(BootRenderMode::Terminal);
+            console.clear(DEFAULT_BACKGROUND);
+        }
+        for &byte in data {
+            match byte {
+                0x0c => console.clear(DEFAULT_BACKGROUND),
+                0x08 => {
+                    if console.cursor_column > 0 { console.cursor_column -= 1; }
+                    else if console.cursor_row > 0 { console.cursor_row -= 1; console.cursor_column = console.columns() - 1; }
+                }
+                b'\n' | b'\r' | b'\t' | 0x20..=0x7e => console.write_byte(byte),
+                _ => {}
+            }
+        }
+    }
+}
+
+pub fn release_terminal() {
+    if render_mode() == BootRenderMode::Terminal {
+        set_render_mode(BootRenderMode::FramebufferConsole);
     }
 }
 

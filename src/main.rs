@@ -426,7 +426,7 @@ pub extern "Rust" fn kernel_main(boot_info: BootInfo) -> ! {
         let mut observed_timer_ticks = x86_64::timer_ticks();
         if boot_deps.pid1_runnable { kernel.tick(); }
         loop {
-            if x86_64::poll_debug_shell_hotkey() {
+            if !kernel.terminal_active() && x86_64::poll_debug_shell_hotkey() {
                 debug_shell::enter_early_debug_shell(kernel);
             }
             if x86_64::timer_tick_pending(&mut observed_timer_ticks) {

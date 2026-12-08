@@ -855,6 +855,7 @@ pub struct Kernel<const MAX_PROC: usize, const MSG_DEPTH: usize> {
     service_registry: ServiceRegistry<MAX_SERVICE_REGISTRATIONS, MAX_DEVICE_CLAIMS>,
     root_fs: RootFileSystem,
     boot_runtime_image: Option<crate::kernel::boot_runtime::BootRuntimeRamFs>,
+    terminal_owner: Option<ProcessId>,
     open_files: FileTable<MAX_OPEN_FILES>,
     core_states: [CpuCoreState; cpu::MAX_CORES],
     thread_table: [Option<ThreadControlBlock>; MAX_THREADS],
@@ -1018,6 +1019,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             service_registry: ServiceRegistry::new(),
             root_fs: RootFileSystem::new(),
             boot_runtime_image: None,
+            terminal_owner: None,
             open_files: FileTable::new(),
             core_states: [CpuCoreState::new(); cpu::MAX_CORES],
             thread_table: [None; MAX_THREADS],
@@ -1709,6 +1711,11 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         status: ExitStatus,
     ) -> Option<ProcessExitReport> {
         if let Ok(index) = self.locate_process(pid) {
+            if self.terminal_owner == Some(pid) {
+                self.terminal_owner = None;
+                #[cfg(feature = "hw-framebuffer")]
+                crate::arch::x86_64::framebuffer_console::release_terminal();
+            }
             if let Some(pcb) = self.process_table[index].as_ref() {
                 if pcb.state == ProcessState::Zombie {
                     return None;
@@ -3058,16 +3065,32 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             context.arg(5) as usize,
             MAX_EXEC_ENVS,
         )?;
-        self.spawn_loaded_task(
-            context.caller,
-            &resolved,
-            stat,
-            argv,
-            envp,
-            ProcessPriority::Normal,
+        let terminal = resolved.as_str() == "/usr/bin/terminator-rs";
+        if terminal {
+            self.security.authorize_service_control(context.caller)
+                .map_err(KernelError::SecurityViolation)?;
+            if self.terminal_owner.is_some() { return Err(KernelError::InvalidArgument); }
+        }
+        let child = self.spawn_loaded_task(
+            context.caller, &resolved, stat, argv, envp, ProcessPriority::Normal,
             self.current_credentials(context.caller)?,
-        )
-        .map(|pid| pid.raw())
+        )?;
+        if terminal {
+            let index = self.locate_process(child)?;
+            let mut files = self.process_table[index].as_ref().ok_or(KernelError::UnknownProcess)?.files;
+            // A dispatcher should not pass an unrelated file as stdin.
+            if files.get(0).is_ok() {
+                let _ = self.exit_process(child, ExitStatus::exited(1));
+                return Err(KernelError::InvalidArgument);
+            }
+            if let Err(error) = self.ensure_console_descriptor(&mut files, 0, ConsoleDescriptor::Stdin) {
+                self.exit_process(child, ExitStatus::exited(1));
+                return Err(error);
+            }
+            self.process_table[index].as_mut().ok_or(KernelError::UnknownProcess)?.files = files;
+            self.terminal_owner = Some(child);
+        }
+        Ok(child.raw())
     }
 
     // Narrow boot-runtime executable source, authorized as a child of PID1.
@@ -3438,6 +3461,11 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             DescriptorObject::Device(handle) => self
                 .device_read(context.caller, handle.id(), buffer)
                 .map(|read| read as u64),
+            DescriptorObject::Console(ConsoleDescriptor::Stdin)
+                if self.terminal_owner == Some(context.caller) =>
+            {
+                Ok(crate::kernel::input::read_terminal_input(buffer) as u64)
+            }
             DescriptorObject::Socket(_) | DescriptorObject::Console(_) => {
                 Err(KernelError::InvalidArgument)
             }
@@ -3500,8 +3528,28 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             DescriptorObject::Device(handle) => self
                 .device_write(context.caller, handle.id(), data)
                 .map(|written| written as u64),
+            DescriptorObject::Console(ConsoleDescriptor::Stdin) => Err(KernelError::InvalidArgument),
             DescriptorObject::Console(console) => {
-                self.write_console_descriptor(console, data);
+                if self.terminal_owner == Some(context.caller) && !data.is_empty() {
+                    #[cfg(feature = "hw-framebuffer")]
+                    crate::arch::x86_64::framebuffer_console::write_terminal(data);
+                    // Keep serial as a usable terminal; form-feed clears it with ANSI.
+                    let mut start = 0;
+                    for (i, &byte) in data.iter().enumerate() {
+                        if byte == 0x0c {
+                            if let Ok(text) = core::str::from_utf8(&data[start..i]) {
+                                x86_64::uart16550::early_print(format_args!("{}", text));
+                            }
+                            x86_64::uart16550::early_print(format_args!("\x1b[2J\x1b[H"));
+                            start = i + 1;
+                        }
+                    }
+                    if let Ok(text) = core::str::from_utf8(&data[start..]) {
+                        x86_64::uart16550::early_print(format_args!("{}", text));
+                    }
+                } else {
+                    self.write_console_descriptor(console, data);
+                }
                 Ok(data.len() as u64)
             }
             DescriptorObject::Socket(_) => Err(KernelError::InvalidArgument),
@@ -4358,6 +4406,8 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             .map(|descriptor| descriptor.description())
             .map_err(map_process_file_table_error)
     }
+
+    pub fn terminal_active(&self) -> bool { self.terminal_owner.is_some() }
 
     fn ensure_process_console_descriptors(
         &mut self,

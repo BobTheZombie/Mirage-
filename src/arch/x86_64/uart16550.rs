@@ -188,3 +188,12 @@ impl DeviceDriver for Uart16550Driver {
 }
 
 pub static UART16550_COM1_DRIVER: Uart16550Driver = Uart16550Driver::new();
+
+/// Read one available COM1 byte without blocking or allocating.
+pub fn try_read_console_byte() -> Option<u8> {
+    let _guard = EARLY_COM1_LOCK.try_lock()?;
+    init_early_serial();
+    if unsafe { inb(COM1 + LINE_STATUS) } & LSR_DATA_READY != 0 {
+        Some(unsafe { inb(COM1 + DATA) })
+    } else { None }
+}

@@ -140,31 +140,21 @@ impl<const NPROC: usize, const MSG_DEPTH: usize> Kernel<NPROC, MSG_DEPTH> {
     ) -> KernelResult<ProcessId> {
         self.ensure_process_exists(parent)?;
         self.authorize_task_creation(parent, credentials)?;
-        let child = self.create_process_task(0, priority, Some(parent), credentials, None)?;
-        let image = match self.load_exec_image(child, resolved, stat, argv, envp) {
-            Ok(image) => image,
-            Err(error) => {
-                self.rollback_process_shell(child);
-                return Err(error);
-            }
-        };
-        let child_index = self.locate_process(child)?;
-        if let Some(pcb) = self.process_table[child_index].as_mut() {
-            if pcb.address_space_root != 0 && pcb.address_space_root != image.address_space_root {
-                memory::destroy_user_address_space(pcb.address_space_root);
-            }
-            pcb.entry_point = image.entry_point;
-            pcb.address_space_root = image.address_space_root;
-            pcb.state = ProcessState::Ready;
+        // Load the image and establish the actual user frame before admission.
+        let child = self.allocate_pid();
+        let image = self.load_exec_image_for(child, parent, resolved, stat, argv, envp)?;
+        // The generic loader has already checked the executable entry mapping.
+        // Check aligned user stack and mapping before admission as well.
+        if image.stack_pointer & 0xf != 0 ||
+            memory::find_user_mapping_protection(image.address_space_root, image.stack_pointer.saturating_sub(8), 8)
+                .map(|p| p.read && p.write) != Some(true)
+        {
+            memory::destroy_user_address_space(image.address_space_root);
+            return Err(KernelError::InvalidArgument);
         }
-        let thread = self
-            .first_thread_for_process(child)
-            .ok_or(KernelError::UnknownThread)?;
-        let thread_index = self.locate_thread(thread)?;
-        if let Some(tcb) = self.thread_table[thread_index].as_mut() {
-            tcb.replace_exec_image(image.entry_point, image.stack_pointer);
-        }
-        Ok(child)
+        let context = CpuContext::new(image.entry_point, image.stack_pointer, crate::kernel::thread::PrivilegeMode::User);
+        self.create_process_task_with_pid(child, image.entry_point, priority, Some(parent),
+            credentials, Some(context), image.address_space_root)
     }
 
     /// Fork the caller into a new process and preserve POSIX return semantics:
