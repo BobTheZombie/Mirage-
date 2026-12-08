@@ -1,0 +1,60 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <errno.h>
+#include <limits.h>
+struct __mirage_FILE { int fd, eof, error, dynamic; };
+static FILE streams[3]={{0,0,0,0},{1,0,0,0},{2,0,0,0}};
+FILE *stdin=&streams[0],*stdout=&streams[1],*stderr=&streams[2];
+static int mode_flags(const char *m){if(!m||!*m)return -1;int f=*m=='r'?O_RDONLY:*m=='w'?O_WRONLY|O_CREAT|O_TRUNC:*m=='a'?O_WRONLY|O_CREAT|O_APPEND:-1;if(f<0)return -1;for(m++;*m;m++){if(*m=='+')f=(f&~O_ACCMODE)|O_RDWR;else if(*m!='b')return -1;}return f;}
+FILE *fdopen(int fd,const char *m){if(fd<0||mode_flags(m)<0){errno=EINVAL;return 0;}FILE *f=malloc(sizeof *f);if(f)*f=(FILE){fd,0,0,1};return f;}
+FILE *fopen(const char *p,const char *m){int flags=mode_flags(m);if(flags<0){errno=EINVAL;return 0;}int fd=open(p,flags,0666);if(fd<0)return 0;FILE *f=fdopen(fd,m);if(!f){int e=errno;close(fd);errno=e;}return f;}
+int fclose(FILE *f){if(!f||f->fd<0){errno=EBADF;return EOF;}int r=close(f->fd);f->fd=-1;if(f->dynamic)free(f);return r;}
+int fflush(FILE *f){(void)f;return 0;} /* no stdio buffering */
+int fileno(FILE *f){return f->fd;}
+int feof(FILE *f){return f->eof;}
+int ferror(FILE *f){return f->error;}
+void clearerr(FILE *f){f->eof=f->error=0;}
+size_t fread(void *p,size_t s,size_t n,FILE *f){if(!s||!n)return 0;if(n>SIZE_MAX/s){errno=EOVERFLOW;f->error=1;return 0;}size_t k=0,total=s*n;while(k<total){ssize_t r=read(f->fd,(char*)p+k,total-k);if(r<0){f->error=1;break;}if(!r){f->eof=1;break;}k+=(size_t)r;}return k/s;}
+size_t fwrite(const void *p,size_t s,size_t n,FILE *f){if(!s||!n)return 0;if(n>SIZE_MAX/s){errno=EOVERFLOW;f->error=1;return 0;}size_t k=0,total=s*n;while(k<total){ssize_t r=write(f->fd,(const char*)p+k,total-k);if(r<=0){if(!r)errno=EIO;f->error=1;break;}k+=(size_t)r;}return k/s;}
+int fgetc(FILE *f){unsigned char c;return fread(&c,1,1,f)==1?c:EOF;}
+int fputc(int c,FILE *f){unsigned char b=(unsigned char)c;return fwrite(&b,1,1,f)==1?b:EOF;}
+int getchar(void){return fgetc(stdin);}
+int putchar(int c){return fputc(c,stdout);}
+char *fgets(char *p,int n,FILE *f){if(n<=0){errno=EINVAL;return 0;}int i=0;while(i<n-1){int c=fgetc(f);if(c==EOF)break;p[i++]=(char)c;if(c=='\n')break;}p[i]=0;return i||n==1?p:0;}
+int fputs(const char *s,FILE *f){size_t n=strlen(s);return fwrite(s,1,n,f)==n?0:EOF;}
+int puts(const char *s){return fputs(s,stdout)==EOF||fputc('\n',stdout)==EOF?EOF:0;}
+int fseek(FILE *f,long o,int w){if(lseek(f->fd,o,w)<0)return -1;f->eof=0;return 0;}
+long ftell(FILE *f){return lseek(f->fd,0,SEEK_CUR);}
+void rewind(FILE *f){(void)fseek(f,0,SEEK_SET);clearerr(f);}
+void perror(const char *s){int e=errno;if(s&&*s){fputs(s,stderr);fputs(": ",stderr);}fputs(strerror(e),stderr);fputc('\n',stderr);errno=e;}
+/* Bootstrap formatter: strings, chars, integer bases, pointers, %% and l/ll/z.
+ * Reject unsupported flags/width/precision/floats rather than misread varargs. */
+struct sink{FILE *f;char *buf;size_t cap,count;int failed;};
+static void emit(struct sink *s,char c){if(s->failed)return;if(s->count>=INT_MAX){errno=EOVERFLOW;s->failed=1;return;}if(s->f){if(fputc(c,s->f)==EOF){s->failed=1;return;}}else if(s->cap&&s->count<s->cap-1)s->buf[s->count]=c;s->count++;}
+static void textout(struct sink *s,const char *p){while(*p)emit(s,*p++);}
+static void number(struct sink *s,unsigned long long n,unsigned base,int upper){char b[65];size_t k=0;const char *digits=upper?"0123456789ABCDEF":"0123456789abcdef";do{b[k++]=digits[n%base];n/=base;}while(n);while(k)emit(s,b[--k]);}
+static int format(struct sink *s,const char *fmt,va_list args){
+    va_list a;va_copy(a,args);
+    while(*fmt&&!s->failed){char c=*fmt++;if(c!='%'){emit(s,c);continue;}
+        int len=0;if(*fmt=='l'){fmt++;len=1;if(*fmt=='l'){fmt++;len=2;}}else if(*fmt=='z'){fmt++;len=3;}else if(*fmt=='j'){fmt++;len=1;}
+        c=*fmt;if(!c){errno=EINVAL;s->failed=1;break;}fmt++;
+        if(!len&&c=='%')emit(s,'%');
+        else if(!len&&c=='s'){const char *p=va_arg(a,const char*);textout(s,p?p:"(null)");}
+        else if(!len&&c=='c')emit(s,(char)va_arg(a,int));
+        else if(!len&&c=='p'){textout(s,"0x");number(s,(uintptr_t)va_arg(a,void*),16,0);}
+        else if(c=='d'||c=='i'){long long v=len==2?va_arg(a,long long):len==1?va_arg(a,long):len==3?va_arg(a,ssize_t):va_arg(a,int);if(v<0)emit(s,'-');number(s,v<0?0ULL-(unsigned long long)v:(unsigned long long)v,10,0);}
+        else if(c=='u'||c=='o'||c=='x'||c=='X'){unsigned long long v=len==2?va_arg(a,unsigned long long):len==1?va_arg(a,unsigned long):len==3?va_arg(a,size_t):va_arg(a,unsigned int);number(s,v,c=='o'?8:c=='u'?10:16,c=='X');}
+        else{errno=ENOTSUP;s->failed=1;}
+    }
+    va_end(a);if(!s->f&&s->cap)s->buf[s->count<s->cap?s->count:s->cap-1]=0;return s->failed?-1:(int)s->count;
+}
+int vfprintf(FILE *f,const char *fmt,va_list a){struct sink s={.f=f};return format(&s,fmt,a);}
+int vprintf(const char *fmt,va_list a){return vfprintf(stdout,fmt,a);}
+int vsnprintf(char *p,size_t n,const char *fmt,va_list a){struct sink s={.buf=p,.cap=n};return format(&s,fmt,a);}
+int fprintf(FILE *f,const char *fmt,...){va_list a;va_start(a,fmt);int r=vfprintf(f,fmt,a);va_end(a);return r;}
+int printf(const char *fmt,...){va_list a;va_start(a,fmt);int r=vprintf(fmt,a);va_end(a);return r;}
+int snprintf(char *p,size_t n,const char *fmt,...){va_list a;va_start(a,fmt);int r=vsnprintf(p,n,fmt,a);va_end(a);return r;}
+

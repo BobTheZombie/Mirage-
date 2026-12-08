@@ -1,0 +1,64 @@
+#include <stdlib.h>
+#include <string.h>
+#include <ctype.h>
+#include <limits.h>
+#include <errno.h>
+#include <unistd.h>
+#include <stdio.h>
+/* Bounded, process-private arena: never expose the kernel's backing pointers.
+ * Single-threaded bootstrap allocator until user VM/TLS semantics are complete. */
+#define HEAP_BYTES (128UL*1024)
+#define BLOCKS 256
+static _Alignas(4096) unsigned char arena[HEAP_BYTES];
+static struct allocation { size_t offset, size; int used; } blocks[BLOCKS];
+static void *allocate(size_t n,size_t align) {
+    if(!n)n=1;
+    if(!align || (align&(align-1)) || align>4096){errno=EINVAL;return 0;}
+    int slot=-1;
+    for(int i=0;i<BLOCKS;i++)if(!blocks[i].used){slot=i;break;}
+    if(slot<0||n>HEAP_BYTES){errno=ENOMEM;return 0;}
+    size_t at=0;
+    while(at<=HEAP_BYTES-n){
+        at=(at+align-1)&~(align-1);
+        if(at>HEAP_BYTES-n)break;
+        int collision=0;
+        for(int i=0;i<BLOCKS;i++)if(blocks[i].used && at<blocks[i].offset+blocks[i].size && blocks[i].offset<at+n){
+            at=blocks[i].offset+blocks[i].size;collision=1;break;
+        }
+        if(!collision){blocks[slot]=(struct allocation){at,n,1};return arena+at;}
+    }
+    errno=ENOMEM;return 0;
+}
+void *malloc(size_t n){return allocate(n,16);}
+void free(void *p){if(!p)return;for(int i=0;i<BLOCKS;i++)if(blocks[i].used&&p==arena+blocks[i].offset){blocks[i].used=0;return;}}
+void *calloc(size_t n,size_t s){if(s&&n>SIZE_MAX/s){errno=ENOMEM;return 0;}void *p=malloc(n*s);if(p)memset(p,0,n*s);return p;}
+void *realloc(void *p,size_t n){if(!p)return malloc(n);if(!n){free(p);return 0;}for(int i=0;i<BLOCKS;i++)if(blocks[i].used&&p==arena+blocks[i].offset){size_t old=blocks[i].size;if(n<=old){blocks[i].size=n;return p;}void *q=malloc(n);if(q){memcpy(q,p,old);free(p);}return q;}errno=EINVAL;return 0;}
+void *reallocarray(void *p,size_t n,size_t s){if(s&&n>SIZE_MAX/s){errno=ENOMEM;return 0;}return realloc(p,n*s);}
+void *memalign(size_t a,size_t n){return allocate(n,a);}
+void *aligned_alloc(size_t a,size_t n){if(!a||n%a){errno=EINVAL;return 0;}return allocate(n,a);}
+int posix_memalign(void **p,size_t a,size_t n){if(!p||a<sizeof(void*)||(a&(a-1)))return EINVAL;int saved=errno;void *q=allocate(n,a);int e=q?0:errno;errno=saved;if(q)*p=q;return e;}
+char **environ;
+char *getenv(const char *name){if(!name||!*name||strchr(name,'='))return 0;size_t n=strlen(name);if(environ)for(char **p=environ;*p;p++)if(!strncmp(*p,name,n)&&(*p)[n]=='=')return *p+n+1;return 0;}
+static unsigned long parse(const char *s,char **end,int base,int *neg,int *overflow,unsigned long limit_pos,unsigned long limit_neg){
+    const char *original=s;while(isspace((unsigned char)*s))s++;
+    *neg=(*s=='-');if(*s=='+'||*s=='-')s++;
+    if(base && (base<2||base>36)){errno=EINVAL;if(end)*end=(char*)original;return 0;}
+    if((base==0||base==16)&&s[0]=='0'&&(s[1]=='x'||s[1]=='X')&&isxdigit((unsigned char)s[2])){base=16;s+=2;}
+    if(!base)base=*s=='0'?8:10;
+    unsigned long limit=*neg?limit_neg:limit_pos,value=0;const char *start=s;
+    for(;*s;s++){int c=tolower((unsigned char)*s),d=isdigit(c)?c-'0':c>='a'&&c<='z'?c-'a'+10:99;if(d>=base)break;
+        if(value>(limit-(unsigned long)d)/(unsigned long)base){*overflow=1;value=limit;}else if(!*overflow)value=value*(unsigned long)base+(unsigned long)d;}
+    if(end)*end=(char*)(s==start?original:s);
+    if(*overflow)errno=ERANGE;
+    return value;
+}
+unsigned long strtoul(const char *s,char **end,int base){int neg=0,ov=0;unsigned long u=parse(s,end,base,&neg,&ov,ULONG_MAX,ULONG_MAX);return neg&&!ov?0UL-u:u;}
+long strtol(const char *s,char **end,int base){int neg=0,ov=0;unsigned long u=parse(s,end,base,&neg,&ov,LONG_MAX,(unsigned long)LONG_MAX+1);return neg?(u==(unsigned long)LONG_MAX+1?LONG_MIN:-(long)u):(long)u;}
+int atoi(const char *s){return (int)strtol(s,0,10);}
+long atol(const char *s){return strtol(s,0,10);}
+int abs(int n){return n<0?-n:n;}
+long labs(long n){return n<0?-n:n;}
+void exit(int n){(void)fflush(0);_exit(n);}
+void abort(void){_exit(134);}
+void __mirage_assert_fail(const char *e,const char *f,int line){fprintf(stderr,"%s:%d: assertion failed: %s\n",f,line,e);abort();}
+

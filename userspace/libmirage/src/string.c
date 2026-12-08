@@ -1,0 +1,45 @@
+#include <string.h>
+#include <strings.h>
+#include <stdlib.h>
+#include <ctype.h>
+#include <errno.h>
+#include <stdint.h>
+void *memcpy(void *d,const void *s,size_t n){unsigned char *a=d;const unsigned char *b=s;for(size_t i=0;i<n;i++)a[i]=b[i];return d;}
+void *memmove(void *d,const void *s,size_t n){unsigned char *a=d;const unsigned char *b=s;if((uintptr_t)a<(uintptr_t)b)for(size_t i=0;i<n;i++)a[i]=b[i];else while(n){--n;a[n]=b[n];}return d;}
+void *memset(void *d,int c,size_t n){unsigned char *a=d;for(size_t i=0;i<n;i++)a[i]=(unsigned char)c;return d;}
+int memcmp(const void *a,const void *b,size_t n){const unsigned char *x=a,*y=b;for(size_t i=0;i<n;i++)if(x[i]!=y[i])return x[i]-y[i];return 0;}
+void *memchr(const void *p,int c,size_t n){const unsigned char *a=p;for(size_t i=0;i<n;i++)if(a[i]==(unsigned char)c)return (void *)(a+i);return 0;}
+size_t strlen(const char *s){size_t n=0;while(s[n])n++;return n;}
+size_t strnlen(const char *s,size_t m){size_t n=0;while(n<m&&s[n])n++;return n;}
+int strncmp(const char *a,const char *b,size_t n){while(n--){unsigned char x=*a++,y=*b++;if(x!=y||!x)return x-y;}return 0;}
+int strcmp(const char *a,const char *b){return strncmp(a,b,SIZE_MAX);}
+char *strcpy(char *d,const char *s){memcpy(d,s,strlen(s)+1);return d;}
+char *strncpy(char *d,const char *s,size_t n){size_t k=strnlen(s,n);memcpy(d,s,k);memset(d+k,0,n-k);return d;}
+char *strcat(char *d,const char *s){strcpy(d+strlen(d),s);return d;}
+char *strncat(char *d,const char *s,size_t n){size_t k=strnlen(s,n),i=strlen(d);memcpy(d+i,s,k);d[i+k]=0;return d;}
+char *strchr(const char *s,int c){do{if((unsigned char)*s==(unsigned char)c)return (char *)s;}while(*s++);return 0;}
+char *strrchr(const char *s,int c){const char *p=0;do{if((unsigned char)*s==(unsigned char)c)p=s;}while(*s++);return (char *)p;}
+char *strstr(const char *s,const char *p){size_t n=strlen(p);if(!n)return (char *)s;for(;*s;s++)if(!strncmp(s,p,n))return (char *)s;return 0;}
+char *strndup(const char *s,size_t n){size_t k=strnlen(s,n);char *p=malloc(k+1);if(p){memcpy(p,s,k);p[k]=0;}return p;}
+char *strdup(const char *s){return strndup(s,strlen(s));}
+void bzero(void *p,size_t n){memset(p,0,n);}
+void bcopy(const void *s,void *d,size_t n){memmove(d,s,n);}
+int bcmp(const void *a,const void *b,size_t n){return memcmp(a,b,n);}
+int isdigit(int c){return c>='0'&&c<='9';}
+int isupper(int c){return c>='A'&&c<='Z';}
+int islower(int c){return c>='a'&&c<='z';}
+int isalpha(int c){return isupper(c)||islower(c);}
+int isalnum(int c){return isalpha(c)||isdigit(c);}
+int isblank(int c){return c==' '||c=='\t';}
+int isspace(int c){return c==' '||(c>=9&&c<=13);}
+int iscntrl(int c){return (c>=0&&c<32)||c==127;}
+int isprint(int c){return c>=32&&c<127;}
+int isgraph(int c){return c>32&&c<127;}
+int ispunct(int c){return isgraph(c)&&!isalnum(c);}
+int tolower(int c){return isupper(c)?c+32:c;}
+int toupper(int c){return islower(c)?c-32:c;}
+int isxdigit(int c){return isdigit(c)||(tolower(c)>='a'&&tolower(c)<='f');}
+int strncasecmp(const char *a,const char *b,size_t n){while(n--){int x=tolower((unsigned char)*a++),y=tolower((unsigned char)*b++);if(x!=y||!x)return x-y;}return 0;}
+int strcasecmp(const char *a,const char *b){return strncasecmp(a,b,SIZE_MAX);}
+char *strerror(int e){switch(e){case 0:return "Success";case ENOENT:return "No such file or directory";case EACCES:return "Permission denied";case EINVAL:return "Invalid argument";case ENOMEM:return "Out of memory";case EBADF:return "Bad file descriptor";case EIO:return "I/O error";case EAGAIN:return "Try again";case EROFS:return "Read-only filesystem";case ENOSYS:return "Not implemented";case ENOTSUP:return "Not supported";case EEXIST:return "File exists";case ENOTDIR:return "Not a directory";case EISDIR:return "Is a directory";case ENOSPC:return "No space left";case ERANGE:return "Result out of range";default:return "Unknown error";}}
+

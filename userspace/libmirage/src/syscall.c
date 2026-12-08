@@ -1,0 +1,79 @@
+#include <mirage/syscall.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/stat.h>
+#include <stdio.h>
+#include <time.h>
+#include <stdarg.h>
+static int error_number;
+int *__errno_location(void) { return &error_number; }
+unsigned long mirage_syscall6(unsigned long n,unsigned long a,unsigned long b,unsigned long c,unsigned long d,unsigned long e,unsigned long f) {
+    register unsigned long r10 __asm__("r10")=d, r8 __asm__("r8")=e, r9 __asm__("r9")=f;
+    __asm__ volatile("syscall" : "+a"(n) : "D"(a),"S"(b),"d"(c),"r"(r10),"r"(r8),"r"(r9) : "rcx","r11","memory","cc");
+    return n;
+}
+int mirage_error_to_errno(unsigned long n) {
+    if (!(n & MIRAGE_SYSCALL_ERROR_BIT)) return 0;
+    /* Also accept conventional negative errno if a trap path uses it. */
+    if (n >= (unsigned long)-4095L) return (int)(0UL-n);
+    switch (n & ~MIRAGE_SYSCALL_ERROR_BIT) { MIRAGE_ERROR_CASES default: return EIO; }
+}
+#define U(x) ((unsigned long)(x))
+static long call(unsigned long n,unsigned long a,unsigned long b,unsigned long c,unsigned long d,unsigned long e,unsigned long f) {
+    unsigned long result=mirage_syscall6(n,a,b,c,d,e,f);
+    int err=mirage_error_to_errno(result);
+    if(err) { errno=err; return -1; }
+    return (long)result;
+}
+#define C0(n) call(MIRAGE_SYS_##n,0,0,0,0,0,0)
+#define C1(n,a) call(MIRAGE_SYS_##n,U(a),0,0,0,0,0)
+#define C2(n,a,b) call(MIRAGE_SYS_##n,U(a),U(b),0,0,0,0)
+#define C3(n,a,b,c) call(MIRAGE_SYS_##n,U(a),U(b),U(c),0,0,0)
+#define C4(n,a,b,c,d) call(MIRAGE_SYS_##n,U(a),U(b),U(c),U(d),0,0)
+#define C5(n,a,b,c,d,e) call(MIRAGE_SYS_##n,U(a),U(b),U(c),U(d),U(e),0)
+static int do_open(int fd,const char *p,int flags,mode_t mode) {
+    const int supported=O_ACCMODE|O_CREAT|O_EXCL|O_TRUNC|O_APPEND|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC;
+    if ((flags & ~supported) || (flags&O_ACCMODE)==O_ACCMODE) { errno=EINVAL; return -1; }
+    /* Kernel currently does not consume openat mode; avoid falsely promising it. */
+    return (int)C4(OPENAT,fd,p,flags,mode);
+}
+int open(const char *p,int flags,...) { mode_t m=0; if(flags&O_CREAT){va_list a;va_start(a,flags);m=va_arg(a,mode_t);va_end(a);} return do_open(AT_FDCWD,p,flags,m); }
+int openat(int fd,const char *p,int flags,...) { mode_t m=0; if(flags&O_CREAT){va_list a;va_start(a,flags);m=va_arg(a,mode_t);va_end(a);} return do_open(fd,p,flags,m); }
+int close(int fd){return (int)C1(CLOSE,fd);}
+ssize_t read(int fd,void *p,size_t n){return C3(READ,fd,p,n);}
+ssize_t write(int fd,const void *p,size_t n){return C3(WRITE,fd,p,n);}
+ssize_t pread(int fd,void *p,size_t n,off_t o){if(o<0){errno=EINVAL;return -1;}return C4(PREAD64,fd,p,n,o);}
+ssize_t pwrite(int fd,const void *p,size_t n,off_t o){if(o<0){errno=EINVAL;return -1;}return C4(PWRITE64,fd,p,n,o);}
+off_t lseek(int fd,off_t o,int w){return C3(LSEEK,fd,o,w);}
+int fsync(int fd){return (int)C1(FSYNC,fd);}
+int ftruncate(int fd,off_t o){if(o<0){errno=EINVAL;return -1;}return (int)C2(FTRUNCATE,fd,o);}
+int fstat(int fd,struct stat *s){return (int)C4(NEWFSTATAT,fd,0,s,0);}
+int fstatat(int fd,const char *p,struct stat *s,int flags){if(flags||!p){errno=EINVAL;return -1;}return (int)C4(NEWFSTATAT,fd,p,s,0);}
+int stat(const char *p,struct stat *s){return fstatat(AT_FDCWD,p,s,0);}
+int mkdirat(int fd,const char *p,mode_t m){return (int)C3(MKDIRAT,fd,p,m);}
+int mkdir(const char *p,mode_t m){return mkdirat(AT_FDCWD,p,m);}
+int chmod(const char *p,mode_t m){return (int)C4(FCHMODAT,AT_FDCWD,p,m,0);}
+int unlinkat(int fd,const char *p,int flags){if(flags&~AT_REMOVEDIR){errno=EINVAL;return -1;}return (int)C3(UNLINKAT,fd,p,flags);}
+int unlink(const char *p){return unlinkat(AT_FDCWD,p,0);}
+int rmdir(const char *p){return unlinkat(AT_FDCWD,p,AT_REMOVEDIR);}
+int rename(const char *a,const char *b){return (int)C5(RENAMEAT2,AT_FDCWD,a,AT_FDCWD,b,0);}
+int remove(const char *p){if(unlink(p)==0)return 0; if(errno==EISDIR)return rmdir(p);return -1;}
+int chdir(const char *p){return (int)C1(CHDIR,p);}
+int fchdir(int fd){return (int)C1(FCHDIR,fd);}
+char *getcwd(char *p,size_t n){if(!p||!n){errno=EINVAL;return 0;}long r=C2(GETCWD,p,n);return r<0?0:p;}
+int access(const char *p,int m){return (int)C4(FACCESSAT,AT_FDCWD,p,m,0);}
+int dup(int fd){return (int)C1(DUP,fd);}
+int dup2(int a,int b){return (int)C2(DUP2,a,b);}
+int pipe(int p[2]){return (int)C2(PIPE2,p,0);}
+pid_t getpid(void){return (pid_t)C0(GETPID);}
+pid_t getppid(void){return (pid_t)C0(GETPPID);}
+uid_t getuid(void){return (uid_t)C0(GETUID);}
+uid_t geteuid(void){return (uid_t)C0(GETEUID);}
+gid_t getgid(void){return (gid_t)C0(GETGID);}
+gid_t getegid(void){return getgid();}
+int setuid(uid_t u){return (int)C1(SETUID,u);}
+int setgid(gid_t g){return (int)C1(SETGID,g);}
+int clock_gettime(clockid_t id,struct timespec *t){if(id!=CLOCK_MONOTONIC){errno=ENOTSUP;return -1;}return (int)C2(CLOCK_GETTIME,id,t);}
+void _exit(int status){(void)C1(EXIT,status);for(;;)(void)C0(YIELD);}
+

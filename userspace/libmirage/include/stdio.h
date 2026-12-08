@@ -1,0 +1,48 @@
+#ifndef _MIRAGE_STDIO_H
+#define _MIRAGE_STDIO_H
+#include <stddef.h>
+#include <sys/types.h>
+#include <stdarg.h>
+#include <features.h>
+__BEGIN_DECLS
+typedef struct __mirage_FILE FILE;
+extern FILE *stdin, *stdout, *stderr;
+#define EOF (-1)
+#define BUFSIZ 1024
+#define SEEK_SET 0
+#define SEEK_CUR 1
+#define SEEK_END 2
+FILE *fopen(const char *,const char *);
+FILE *fdopen(int,const char *);
+int fclose(FILE *);
+int fflush(FILE *);
+int fileno(FILE *);
+int feof(FILE *);
+int ferror(FILE *);
+void clearerr(FILE *);
+size_t fread(void *,size_t,size_t,FILE *);
+size_t fwrite(const void *,size_t,size_t,FILE *);
+int fgetc(FILE *);
+int fputc(int,FILE *);
+int getchar(void);
+int putchar(int);
+char *fgets(char *,int,FILE *);
+int fputs(const char *,FILE *);
+int puts(const char *);
+int fseek(FILE *,long,int);
+long ftell(FILE *);
+void rewind(FILE *);
+int rename(const char *,const char *);
+int remove(const char *);
+void perror(const char *);
+int printf(const char *,...) __MIRAGE_PRINTF(1,2);
+int fprintf(FILE *,const char *,...) __MIRAGE_PRINTF(2,3);
+int snprintf(char *,size_t,const char *,...) __MIRAGE_PRINTF(3,4);
+int vprintf(const char *,va_list) __MIRAGE_PRINTF(1,0);
+int vfprintf(FILE *,const char *,va_list) __MIRAGE_PRINTF(2,0);
+int vsnprintf(char *,size_t,const char *,va_list) __MIRAGE_PRINTF(3,0);
+#define getc fgetc
+#define putc fputc
+#define fopen64 fopen
+__END_DECLS
+#endif /* _MIRAGE_STDIO_H */

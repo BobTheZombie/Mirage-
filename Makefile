@@ -494,3 +494,10 @@ qemu-spider-bootrt: install-spider-rs image
 
 qemu-spider-rt: runtime-images image
 	MIRAGE_REUSE_IMAGE=1 MIRAGE_ISO_IMAGE=$(ISO_IMAGE) tools/run-qemu.sh
+
+# GNU/POSIX bootstrap C SDK (separate from the kernel Rust libc).
+.PHONY: gnu-sysroot gnu-sysroot-check
+gnu-sysroot:
+	$(MAKE) -C userspace/libmirage SYSROOT=$(abspath $(BUILD_DIR)/sysroot) OBJDIR=$(abspath $(BUILD_DIR)/libmirage) all
+gnu-sysroot-check:
+	$(MAKE) -C userspace/libmirage SYSROOT=$(abspath $(BUILD_DIR)/sysroot) OBJDIR=$(abspath $(BUILD_DIR)/libmirage) check

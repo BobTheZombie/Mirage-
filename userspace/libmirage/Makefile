@@ -1,0 +1,40 @@
+# Cross-build a freestanding x86_64 Mirage SDK. No host libc headers/libraries.
+ROOT := $(abspath ../..)
+SYSROOT ?= $(ROOT)/build/sysroot
+OBJDIR ?= $(ROOT)/build/libmirage
+CC ?= cc
+AR ?= ar
+PYTHON ?= python3
+READELF ?= readelf
+NM ?= nm
+INC := $(SYSROOT)/usr/include
+LIB := $(SYSROOT)/usr/lib
+ABI := $(ROOT)/crates/mirage-abi/src/syscall.rs
+HEADERS := $(shell find include -type f)
+CFLAGS := -std=gnu11 -O2 -Wall -Wextra -Werror -m64 -mgeneral-regs-only -mno-red-zone -ffreestanding -fno-builtin -fno-pie -fno-stack-protector -fno-asynchronous-unwind-tables -nostdinc -I$(INC)
+OBJECTS := $(addprefix $(OBJDIR)/,syscall.o string.o stdlib.o stdio.o dirent.o)
+.PHONY: all headers check
+all: $(LIB)/libc.a $(LIB)/crt0.o
+headers: $(INC)/mirage/abi-numbers.h $(addprefix $(INC)/,$(patsubst include/%,%,$(HEADERS)))
+$(INC)/%: include/%
+	mkdir -p $(dir $@)
+	cp $< $@
+$(INC)/mirage/abi-numbers.h: gen-abi.py $(ABI)
+	$(PYTHON) gen-abi.py $(ABI) $@
+$(OBJDIR)/%.o: src/%.c $(addprefix $(INC)/,$(patsubst include/%,%,$(HEADERS))) $(INC)/mirage/abi-numbers.h
+	mkdir -p $(OBJDIR)
+	$(CC) $(CFLAGS) -c $< -o $@
+$(LIB)/libc.a: $(OBJECTS)
+	mkdir -p $(LIB)
+	$(AR) rcs $@ $^
+$(LIB)/crt0.o: src/crt0.S
+	mkdir -p $(LIB)
+	$(CC) -m64 -fno-pie -c $< -o $@
+$(OBJDIR)/gnu-smoke: tests/smoke.c $(LIB)/libc.a $(LIB)/crt0.o
+	$(CC) $(CFLAGS) -nostdlib -static -no-pie -Wl,-e,_start -Wl,-z,noexecstack -Wl,--build-id=none $(LIB)/crt0.o $< $(LIB)/libc.a -o $@
+check: all $(OBJDIR)/gnu-smoke
+	$(READELF) -h $(OBJDIR)/gnu-smoke | grep -E 'Type:.*EXEC'
+	! $(READELF) -l $(OBJDIR)/gnu-smoke | grep -q INTERP
+	test -z "$$($(NM) -u $(OBJDIR)/gnu-smoke)"
+	@echo "Mirage C SDK compile/link checks passed (not a runtime test)"
+
