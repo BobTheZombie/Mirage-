@@ -224,7 +224,9 @@ pub fn run_thread_slice(mut run_context: ThreadSliceRunContext<'_>) -> ThreadRun
         return ThreadRunOutcome::UserEntryInvalid;
     }
 
-    enter_thread_slice(&mut run_context);
+    if !enter_thread_slice_checked(&mut run_context) {
+        return ThreadRunOutcome::UserEntryInvalid;
+    }
 
     match run_context.context.trap_vector {
         SYSCALL_TRAP_VECTOR => ThreadRunOutcome::Syscall(SyscallTrap {
@@ -263,6 +265,12 @@ pub fn switch_to_thread(mut run_context: ThreadSliceRunContext<'_>) {
 /// [`CpuContext`] trap frame, then calls back into Rust to copy that frame into
 /// the running [`ThreadControlBlock`].
 pub fn enter_thread_slice(run_context: &mut ThreadSliceRunContext<'_>) {
+    let _ = enter_thread_slice_checked(run_context);
+}
+
+fn enter_thread_slice_checked(run_context: &mut ThreadSliceRunContext<'_>) -> bool {
+    // Do not allow a kernel-mode IRQ to race publication of a user context.
+    interrupts::without_interrupts(|| {
     prepare_core_entry_state(run_context.core_index, run_context.kernel_stack_top);
 
     __mirage_current_core.store(run_context.core_index, Ordering::SeqCst);
@@ -273,26 +281,24 @@ pub fn enter_thread_slice(run_context: &mut ThreadSliceRunContext<'_>) {
     );
 
     #[cfg(not(test))]
-    {
-        if paging::switch_address_space(run_context.address_space_root).is_some() {
-            unsafe {
-                __mirage_context_restore(run_context.context as *mut CpuContext);
-            }
-        }
-    }
+    let entered = if paging::switch_address_space(run_context.address_space_root).is_some() {
+        unsafe { __mirage_context_restore(run_context.context as *mut CpuContext); }
+        true
+    } else {
+        false
+    };
 
     #[cfg(test)]
-    {
-        let _ = (
-            run_context.process,
-            run_context.address_space_root,
-            run_context.kernel_stack_top,
-        );
-    }
+    let entered = {
+        let _ = (run_context.process, run_context.address_space_root, run_context.kernel_stack_top);
+        true
+    };
 
     CURRENT_CONTEXT.store(0, Ordering::SeqCst);
     __mirage_current_thread.store(0, Ordering::SeqCst);
     __mirage_current_core.store(usize::MAX, Ordering::SeqCst);
+    entered
+    })
 }
 
 /// Rust callback used by x86_64 trap entry to persist the hardware frame.
@@ -303,7 +309,7 @@ pub extern "C" fn __mirage_arch_save_trap_frame(
     thread_raw: u64,
 ) {
     let context_ptr = CURRENT_CONTEXT.load(Ordering::SeqCst) as *mut CpuContext;
-    if !frame.is_null() && !context_ptr.is_null() {
+    if !frame.is_null() && !context_ptr.is_null() && unsafe { (*frame).privilege_mode == crate::kernel::thread::PrivilegeMode::User } {
         unsafe {
             *context_ptr = *frame;
         }

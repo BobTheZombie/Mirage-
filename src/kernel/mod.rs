@@ -856,6 +856,9 @@ pub struct Kernel<const MAX_PROC: usize, const MSG_DEPTH: usize> {
     root_fs: RootFileSystem,
     boot_runtime_image: Option<crate::kernel::boot_runtime::BootRuntimeRamFs>,
     terminal_owner: Option<ProcessId>,
+    boot_dispatcher_pid: Option<ProcessId>,
+    boot_m1_pid: Option<ProcessId>,
+    pid1_syscall_seen: bool,
     open_files: FileTable<MAX_OPEN_FILES>,
     core_states: [CpuCoreState; cpu::MAX_CORES],
     thread_table: [Option<ThreadControlBlock>; MAX_THREADS],
@@ -1020,6 +1023,9 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             root_fs: RootFileSystem::new(),
             boot_runtime_image: None,
             terminal_owner: None,
+            boot_dispatcher_pid: None,
+            boot_m1_pid: None,
+            pid1_syscall_seen: false,
             open_files: FileTable::new(),
             core_states: [CpuCoreState::new(); cpu::MAX_CORES],
             thread_table: [None; MAX_THREADS],
@@ -1059,6 +1065,9 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         self.security.reset();
         self.devices.reset();
         self.boot_runtime_image = None;
+        self.boot_dispatcher_pid = None;
+        self.boot_m1_pid = None;
+        self.pid1_syscall_seen = false;
         self.service_registry.reset();
         self.open_files.clear();
         self.timers.reset();
@@ -1735,6 +1744,12 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                 let _ = self.mtss_scheduler.reap_task(Self::mtss_task_id(pid));
             }
             self.remove_threads_for_process(pid);
+            // Never free the page tables currently loaded in CR3.
+            #[cfg(not(test))]
+            if self.process_table[index].as_ref().is_some_and(|pcb|
+                pcb.address_space_root == x86_64::paging::current_address_space_root()) {
+                let _ = x86_64::paging::switch_address_space(0);
+            }
             memory::release_process(pid);
             self.security.revoke_task(pid);
             self.timers.release_process(pid);
@@ -3038,7 +3053,17 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         if context.caller.raw() == 1 && resolved.as_str() == crate::kernel::boot_runtime::BOOTRT_MOUNTED_DISPATCHER {
             let image = self.boot_runtime_image.as_ref().and_then(|fs| fs.file_bytes(resolved.as_str()))
                 .ok_or(KernelError::Filesystem(VfsError::NotFound))?;
-            return self.spawn_boot_dispatcher(context.caller, image).map(|pid| pid.raw());
+            return match self.spawn_boot_dispatcher(context.caller, image) {
+                Ok(pid) => {
+                    self.boot_dispatcher_pid = Some(pid);
+                    crate::kprintln!("[pid1] dispatcher admitted pid={}", pid.raw());
+                    Ok(pid.raw())
+                }
+                Err(error) => {
+                    crate::kprintln!("[pid1] dispatcher spawn failed: {:?}", error);
+                    Err(error)
+                }
+            };
         }
         let path = resolved.as_path()?;
         let stat = match self.root_fs.stat(path) {
@@ -3075,6 +3100,10 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             context.caller, &resolved, stat, argv, envp, ProcessPriority::Normal,
             self.current_credentials(context.caller)?,
         )?;
+        if self.boot_dispatcher_pid == Some(context.caller)
+            && resolved.as_str() == "/usr/bin/m1-terminal" {
+            self.boot_m1_pid = Some(child);
+        }
         if terminal {
             let index = self.locate_process(child)?;
             let mut files = self.process_table[index].as_ref().ok_or(KernelError::UnknownProcess)?.files;
@@ -3549,6 +3578,18 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                     }
                 } else {
                     self.write_console_descriptor(console, data);
+                }
+                // Milestones reflect actual output from the authorized boot
+                // processes, not the existence of an ELF or a queued task.
+                use crate::kernel::kso::{kso_transition, KsoBootNode, KsoState};
+                if self.boot_dispatcher_pid == Some(context.caller)
+                    && data == b"SYSTEM DISPATCHER [ONLINE]\n" {
+                    kso_transition(KsoBootNode::SystemDispatcher, KsoState::Online, "running");
+                }
+                if self.boot_m1_pid == Some(context.caller)
+                    && data == crate::supervisor::pid1::M1_TERMINAL_OUTPUT.as_bytes() {
+                    kso_transition(KsoBootNode::M1Terminal, KsoState::Online, "running");
+                    kso_transition(KsoBootNode::Userspace, KsoState::Online, "running");
                 }
                 Ok(data.len() as u64)
             }
@@ -4749,6 +4790,18 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         Ok(ready)
     }
 
+    /// Dispatch a real MTSS selection without advancing the hardware clock.
+    /// Only the BSP is supported during early cooperative bring-up.
+    pub fn dispatch_cooperative(&mut self) -> bool {
+        if !self.mtss_initialized || !self.core_states[0].online {
+            return false;
+        }
+        let Some(next) = self.kernel_schedule_next() else { return false; };
+        self.pending_mtss_decision = Some(next);
+        self.run_core(0);
+        true
+    }
+
     pub fn tick(&mut self) {
         self.kernel_on_timer_tick();
         device::system_timer().tick();
@@ -4873,6 +4926,17 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                 return;
             }
 
+            if run_outcome == ThreadRunOutcome::UserEntryInvalid {
+                crate::kprintln!("[dispatch] user entry rejected pid={} thread={}", scheduled.process.raw(), scheduled.thread.raw());
+                if scheduled.process.raw() == 1 {
+                    crate::kernel::kso::kso_transition(crate::kernel::kso::KsoBootNode::Pid1,
+                        crate::kernel::kso::KsoState::Failed, "user entry rejected");
+                }
+                self.handle_isolation_fault(scheduled.process, IsolationError::PolicyViolation);
+                self.core_states[core_index].finish_cycle();
+                return;
+            }
+
             self.set_process_running_via_mtss(scheduled.process, process_index)
                 .unwrap_or_else(|_| {
                     self.handle_isolation_fault(scheduled.process, IsolationError::PolicyViolation)
@@ -4883,6 +4947,12 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
 
             match run_outcome {
                 ThreadRunOutcome::Syscall(trap) => {
+                    if scheduled.process.raw() == 1 && !self.pid1_syscall_seen {
+                        self.pid1_syscall_seen = true;
+                        crate::kprintln!("[pid1] first ring3 syscall number={}", trap.number);
+                        crate::kernel::kso::kso_transition(crate::kernel::kso::KsoBootNode::Pid1,
+                            crate::kernel::kso::KsoState::Online, "running");
+                    }
                     let context =
                         SyscallContext::new(scheduled.process, Some(trap.thread), trap.args);
                     let result = self

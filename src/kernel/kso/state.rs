@@ -636,7 +636,6 @@ pub fn maybe_launch_pid1<const NPROC: usize, const MSG_DEPTH: usize>(
         KsoState::Degraded,
         "runnable; ring3 entry awaiting first dispatch",
     );
-    kso_transition(KsoBootNode::SystemDispatcher, KsoState::Starting, "started");
     kso_transition(
         KsoBootNode::SystemDispatcher,
         KsoState::WaitingDeps,

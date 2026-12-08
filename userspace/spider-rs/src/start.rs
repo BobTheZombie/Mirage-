@@ -44,6 +44,7 @@ pub fn spider_main() -> ! {
                 let _ = syscall::write(1, b"SPIDER-RSD [FAILED: spawn syscall failed]\n");
             }
         }
-        syscall::yield_now();
+        // Do not restart a failed dispatcher forever after the bounded retry budget.
+        loop { syscall::yield_now(); }
     }
 }

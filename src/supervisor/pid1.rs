@@ -301,7 +301,7 @@ impl Supervisor {
         report.admitted_through_mtss = true;
         report.handoff_state = SpiderPid1HandoffState::Runnable;
         report.dispatcher_state =
-            SpiderDispatcherState::Pending("user-mode transition not implemented");
+            SpiderDispatcherState::Pending("awaiting first userspace syscall and dispatcher initialization");
         report
     }
 }

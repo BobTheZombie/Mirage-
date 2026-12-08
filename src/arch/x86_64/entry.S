@@ -158,6 +158,9 @@ __mirage_interrupt_entry:
         mov rdx, [rip + __mirage_current_thread]
         call __mirage_arch_save_trap_frame
 
+        /* Only a user-mode trap may unwind a dispatched user slice. */
+        cmp qword ptr [rsp + 208], 3
+        jne 4f
         mov rax, [rsp + 192]
         cmp rax, 32
         je 3f
