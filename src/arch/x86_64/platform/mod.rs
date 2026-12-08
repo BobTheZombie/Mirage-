@@ -5,3 +5,6 @@
 //! userspace driver services.
 
 pub mod amd;
+
+#[cfg(feature = "hw-dell-inspiron-5505")]
+pub mod inspiron5505;

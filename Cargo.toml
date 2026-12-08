@@ -82,6 +82,8 @@ seed-rs-qemu-emergency = ["emergency-boot"]
 hw-amdgpu = ["hw-pci", "hw-framebuffer"]
 hw-apu-renoir = ["hw-amd64", "hw-ryzen", "hw-amd-chipset", "hw-acpi", "hw-pci"]
 hw-ryzen-4500u = ["hw-apu-renoir"]
+# Conservative laptop profile; experimental controller initialization is opt-in.
+hw-dell-inspiron-5505 = ["hw-ryzen-4500u", "hw-amd-iommu", "hw-amd-telemetry", "hw-renoir-kernel-boot", "supervisor-renoir-mtss-policy", "hw-framebuffer", "hw-ps2-keyboard", "hw-intel-wifi", "hw-amdgpu"]
 # Enables host/testing QFS adapters backed by the Rust standard library.
 qfs-std = ["dep:mirage-block", "dep:mirage-storage"]
 bootdiag = []

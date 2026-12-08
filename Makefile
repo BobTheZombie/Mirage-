@@ -511,3 +511,8 @@ gnu-sysroot:
 	$(MAKE) -C userspace/libmirage SYSROOT=$(abspath $(BUILD_DIR)/sysroot) OBJDIR=$(abspath $(BUILD_DIR)/libmirage) all
 gnu-sysroot-check:
 	$(MAKE) -C userspace/libmirage SYSROOT=$(abspath $(BUILD_DIR)/sysroot) OBJDIR=$(abspath $(BUILD_DIR)/libmirage) check
+
+# Safe starting profile: do not silently enable unverified MMIO/IRQ paths.
+.PHONY: inspiron5505-iso
+inspiron5505-iso:
+	MIRAGE_FEATURES="full-boot hw-dell-inspiron-5505 bootdiag-serial" $(MAKE) iso

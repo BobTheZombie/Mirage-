@@ -981,6 +981,9 @@ fn initialize_platform_probes(
         crate::kernel::platform::register_platform_device(&mut registry, device.platform_device());
     });
 
+    #[cfg(feature = "hw-dell-inspiron-5505")]
+    platform::inspiron5505::report(&registry);
+
     if boot_info.rsdp.is_some() {
         crate::kernel::platform::register_platform_device(
             &mut registry,
