@@ -76,6 +76,11 @@ install-spider-rs: spider-rs
 	cp userspace/spider-rs/units/default.target userspace/spider-rs/units/basic.target userspace/spider-rs/units/m1-terminal.service userspace/spider-rs/units/terminator-rs.service $(BUILD_DIR)/rootfs/etc/spider/units/
 
 .PHONY: boot-rootfs-image
+FIRMWARE_DIR ?= /lib/firmware
+.PHONY: install-intel-firmware
+install-intel-firmware:
+	python3 tools/stage-intel-firmware.py "$(FIRMWARE_DIR)" "$(BUILD_DIR)/rootfs/usr/lib/firmware"
+
 boot-rootfs-image: install-spider-rs
 	rm -f $(BUILD_DIR)/rootfs.img
 	truncate -s 32M $(BUILD_DIR)/rootfs.img

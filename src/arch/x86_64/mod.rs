@@ -918,34 +918,40 @@ fn scan_pci_devices(mut visitor: impl FnMut(PciProbeDevice)) {
         }
     }
 
-    // Only bus 0 is trusted until bridge enumeration is implemented.
-    let bus = 0u8;
-    let mut device = 0u8;
-    while device < 32 {
-        let function0 = PciProbeFunction {
-            bus,
-            device,
-            function: 0,
-        };
-        if let Some(device0) = pci_probe_function(function0) {
-            crate::boot_trace_substep!("[renoir 03]", "PCI device read");
-            visitor(device0);
-            if pci_is_multifunction(device0.header_type) {
-                let mut function = 1u8;
-                while function < 8 {
-                    if let Some(found) = pci_probe_function(PciProbeFunction {
-                        bus,
-                        device,
-                        function,
-                    }) {
-                        crate::boot_trace_substep!("[renoir 03]", "PCI device read");
-                        visitor(found);
+    // Follow configured PCI-to-PCI bridges. Each bus is visited at most once.
+    let mut pending = [false; 256];
+    let mut visited = [false; 256];
+    pending[0] = true;
+    while let Some(bus_index) = pending.iter().position(|&p| p) {
+        pending[bus_index] = false;
+        if visited[bus_index] { continue; }
+        visited[bus_index] = true;
+        let bus = bus_index as u8;
+        for device in 0..32u8 {
+            let f0 = PciProbeFunction { bus, device, function: 0 };
+            let Some(first) = pci_probe_function(f0) else { continue; };
+            let functions = if pci_is_multifunction(first.header_type) {8} else {1};
+            for function in 0..functions {
+                let f = PciProbeFunction { bus, device, function };
+                let found = if function == 0 { first } else {
+                    let Some(found) = pci_probe_function(f) else { continue; };
+                    found
+                };
+                if found.class == 6 && found.subclass == 4 && found.header_type & 0x7f == 1 {
+                    let buses = pci_probe_read_u32(f, 0x18);
+                    let secondary = ((buses >> 8) & 255) as usize;
+                    let subordinate = ((buses >> 16) & 255) as usize;
+                    if secondary != 0 && secondary <= subordinate && !visited[secondary] {
+                        pending[secondary] = true;
                     }
-                    function += 1;
                 }
+                #[cfg(feature = "hw-intel-wifi")]
+                if crate::kernel::services::network::intel_wifi::matches(found.vendor_id, found.device_id, found.class, found.subclass) {
+                    crate::kprintln!("[intel-wifi] AX200 detected {:02x}:{:02x}.{}; transport not initialized", bus, device, function);
+                }
+                visitor(found);
             }
         }
-        device += 1;
     }
 }
 
