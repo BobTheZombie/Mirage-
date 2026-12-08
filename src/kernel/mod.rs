@@ -854,6 +854,7 @@ pub struct Kernel<const MAX_PROC: usize, const MSG_DEPTH: usize> {
     devices: DeviceManager<MAX_DEVICES>,
     service_registry: ServiceRegistry<MAX_SERVICE_REGISTRATIONS, MAX_DEVICE_CLAIMS>,
     root_fs: RootFileSystem,
+    boot_runtime_image: Option<crate::kernel::boot_runtime::BootRuntimeRamFs>,
     open_files: FileTable<MAX_OPEN_FILES>,
     core_states: [CpuCoreState; cpu::MAX_CORES],
     thread_table: [Option<ThreadControlBlock>; MAX_THREADS],
@@ -1016,6 +1017,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             devices: DeviceManager::new(),
             service_registry: ServiceRegistry::new(),
             root_fs: RootFileSystem::new(),
+            boot_runtime_image: None,
             open_files: FileTable::new(),
             core_states: [CpuCoreState::new(); cpu::MAX_CORES],
             thread_table: [None; MAX_THREADS],
@@ -1054,6 +1056,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         self.pending_mtss_decision = None;
         self.security.reset();
         self.devices.reset();
+        self.boot_runtime_image = None;
         self.service_registry.reset();
         self.open_files.clear();
         self.timers.reset();
@@ -1121,6 +1124,10 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         Ok(())
     }
 
+    pub fn install_boot_runtime_image(&mut self, runtime: crate::kernel::boot_runtime::BootRuntimeRamFs) {
+        self.boot_runtime_image = Some(runtime);
+    }
+
     pub fn mount_root_from_boot_sources(
         &mut self,
         modules: BootModules,
@@ -1171,7 +1178,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         if self.root_fs.mount_qfs(false, built_in).is_ok() {
             return Ok(RootMountSource::DiscoveredBlockQfs);
         }
-        Ok(RootMountSource::BuiltInBlockQfs)
+        Err(KernelError::Filesystem(VfsError::NotFound))
     }
 
     pub fn bootstrap_userspace_init(&mut self) -> KernelResult<(ProcessId, &'static str)> {
@@ -1360,7 +1367,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             })?;
         #[cfg(not(test))]
         let stack_top = self
-            .build_pid1_initial_stack(address_space_root, stack)
+            .build_pid1_initial_stack(address_space_root, stack, b"spider-rs\0")
             .map_err(KernelError::Loader)?;
         #[cfg(test)]
         let stack_top = 0x0000_7fff_feff_ffc0;
@@ -1589,6 +1596,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         &self,
         address_space_root: u64,
         stack: crate::kernel::userspace::memory::UserStack,
+        argv: &[u8],
     ) -> Result<u64, crate::kernel::userspace::LoadError> {
         let region = crate::kernel::memory::find_user_mapping(
             address_space_root,
@@ -1598,7 +1606,6 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         )
         .ok_or(crate::kernel::userspace::LoadError::StackBuildFailed)?;
         let mut sp = stack.top.0 & !0xf;
-        let argv = b"spider-rs\0";
         sp = sp
             .checked_sub(argv.len() as u64)
             .ok_or(crate::kernel::userspace::LoadError::StackBuildFailed)?;
@@ -3020,6 +3027,12 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
 
     fn syscall_spawn(&mut self, context: SyscallContext) -> KernelResult<u64> {
         let resolved = copy_user_path_with_len(context.arg(0), context.arg(1) as usize)?;
+        #[cfg(not(test))]
+        if context.caller.raw() == 1 && resolved.as_str() == crate::kernel::boot_runtime::BOOTRT_MOUNTED_DISPATCHER {
+            let image = self.boot_runtime_image.as_ref().and_then(|fs| fs.file_bytes(resolved.as_str()))
+                .ok_or(KernelError::Filesystem(VfsError::NotFound))?;
+            return self.spawn_boot_dispatcher(context.caller, image).map(|pid| pid.raw());
+        }
         let path = resolved.as_path()?;
         let stat = match self.root_fs.stat(path) {
             Ok(stat) => stat,
@@ -3055,6 +3068,31 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             self.current_credentials(context.caller)?,
         )
         .map(|pid| pid.raw())
+    }
+
+    // Narrow boot-runtime executable source, authorized as a child of PID1.
+    // Construct the actual address space and user frame before MTSS admission.
+    #[cfg(not(test))]
+    fn spawn_boot_dispatcher(&mut self, parent: ProcessId, image: &[u8]) -> KernelResult<ProcessId> {
+        use crate::kernel::userspace::{elf_loader, memory as user_memory};
+        let parsed = elf_loader::parse_elf64(image).map_err(KernelError::Loader)?;
+        elf_loader::validate_elf64(image).map_err(KernelError::Loader)?;
+        let credentials = self.current_credentials(parent)?;
+        self.ensure_process_exists(parent)?;
+        self.authorize_task_creation(parent, credentials)?;
+        let pid = self.allocate_pid();
+        let root = memory::create_user_address_space(pid).ok_or(KernelError::AllocationFailed)?;
+        let result = (|| {
+            self.map_pid1_elf_image(pid, root, image, parsed)?;
+            let stack = user_memory::allocate_user_stack_for(pid, mirage_mtss::AddressSpaceId::new(root), 0x20_000)
+                .map_err(|_| KernelError::Loader(elf_loader::LoadError::StackBuildFailed))?;
+            let sp = self.build_pid1_initial_stack(root, stack, b"spider-rsd\0").map_err(KernelError::Loader)?;
+            self.preflight_pid1_user_entry(root, parsed.entry.0, sp)?;
+            self.create_process_task_with_pid(pid, parsed.entry.0, ProcessPriority::Normal,
+                Some(parent), credentials, Some(CpuContext::new(parsed.entry.0, sp, PrivilegeMode::User)), root)
+        })();
+        if result.is_err() { memory::destroy_user_address_space(root); }
+        result
     }
 
     #[cfg(test)]

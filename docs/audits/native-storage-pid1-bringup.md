@@ -28,3 +28,5 @@ dispatcher spawn and root selection remain unverified. Do not interpret runnable
 Validation required: fresh full-boot image, QEMU scratch NVMe with known LBA
 contents, USB keyboard and mass-storage enumeration; validate serial output and
 real userspace syscalls. No QEMU or compiler run was performed for this patch.
+
+Follow-up: x86_64 scheduler return preserves callee-saved registers and kernel GS across ring-3 traps; PID1 gets a narrow immutable boot-runtime dispatcher spawn path and is dispatched once before waiting on timer ticks. USB HID polling is connected to idle, reset waits for CNR, and endpoint interval/slot state are corrected. These code changes remain uncompiled and unbooted. The dispatcher still requires valid unit files on a functioning root filesystem; no end-to-end boot success is claimed.

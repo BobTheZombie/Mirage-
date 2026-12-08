@@ -232,6 +232,7 @@ pub fn run_thread_slice(mut run_context: ThreadSliceRunContext<'_>) -> ThreadRun
             number: SyscallFrame::from_cpu_context(run_context.context).number,
             args: SyscallFrame::from_cpu_context(run_context.context).args,
         }),
+        14 => ThreadRunOutcome::UserEntryInvalid,
         TIMER_INTERRUPT_VECTOR => {
             run_context.context.clear_trap();
             ThreadRunOutcome::TimerPreempted
@@ -380,6 +381,8 @@ pub fn timer_tick_pending(last_observed_tick: &mut u64) -> bool {
 
 /// Poll all registered early keyboard paths for the ESC debug-shell hotkey.
 pub fn poll_debug_shell_hotkey() -> bool {
+    #[cfg(feature = "hw-usb-hid")]
+    xhci_keyboard::poll_configured_hid_keyboards();
     #[cfg(feature = "hw-ps2-keyboard")]
     PS2_KEYBOARD_DRIVER.poll_hardware();
     #[cfg(feature = "hw-laptop-hotkeys")]

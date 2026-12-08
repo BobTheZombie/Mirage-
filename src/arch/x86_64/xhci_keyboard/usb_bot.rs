@@ -113,6 +113,7 @@ unsafe fn configure(c: &mut XhciController, dev: UsbDeviceRecord, disk: &Disk) -
     let entries = disk.in_dci.max(disk.out_dci);
     let slot_word = context.0[stride] as u32;
     write_context_u32(c,context,1,0,(slot_word & !(31 << 27)) | ((entries as u32) << 27));
+    write_context_u32(c,context,1,3,0);
     write_context_u32(c,context,0,1,1 | (1u32 << disk.in_dci) | (1u32 << disk.out_dci));
     for (endpoint,typ,ring,packet) in [
         (disk.out_dci,2u32,core::ptr::addr_of_mut!(OUT_RING.0),dev.bulk_out_max_packet_size),

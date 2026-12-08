@@ -306,7 +306,7 @@ impl<const NPROC: usize, const MSG_DEPTH: usize> Kernel<NPROC, MSG_DEPTH> {
         self.wait_for_child(parent, None, selector, status_ptr, options)
     }
 
-    fn authorize_task_creation(
+    pub(super) fn authorize_task_creation(
         &self,
         parent: ProcessId,
         requested: Credentials,
@@ -368,7 +368,7 @@ impl<const NPROC: usize, const MSG_DEPTH: usize> Kernel<NPROC, MSG_DEPTH> {
                 pcb.process_group = parent_pcb.process_group;
                 pcb.session = parent_pcb.session;
                 pcb.signal_actions = parent_pcb.signal_actions;
-                if parent_pcb.address_space_root != 0 {
+                if pcb.address_space_root == 0 && parent_pcb.address_space_root != 0 {
                     pcb.address_space_root =
                         memory::clone_user_address_space(pid, parent_pcb.address_space_root)
                             .ok_or(KernelError::AllocationFailed)?;

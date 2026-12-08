@@ -112,6 +112,13 @@ __mirage_interrupt_entry:
         mov [rsp + 128], rax
         mov [rsp + 208], rax
         and qword ptr [rsp + 208], 3
+        /* Native SYSCALL has already swapped GS. Other ring-3 traps must do it here. */
+        cmp qword ptr [rsp + 208], 3
+        jne 8f
+        cmp qword ptr [rsp + 216 + 8], 0x5cca11
+        je 8f
+        swapgs
+8:
         mov rax, [rsp + 216 + 32]
         mov [rsp + 136], rax
         mov rax, [rsp + 216 + 40]
@@ -134,8 +141,7 @@ __mirage_interrupt_entry:
         or rax, rdx
         mov [rsp + 176], rax
 
-        mov rax, [rsp + 192]
-        cmp rax, 128
+        cmp qword ptr [rsp + 208], 3
         jne 1f
         mov ecx, 0xc0000102
         jmp 2f
@@ -156,6 +162,10 @@ __mirage_interrupt_entry:
         cmp rax, 32
         je 3f
         cmp rax, 128
+        je 3f
+        cmp rax, 14
+        jne 4f
+        cmp qword ptr [rsp + 208], 3
         jne 4f
 3:
         mov rax, [rip + __mirage_scheduler_rsp]
@@ -163,10 +173,17 @@ __mirage_interrupt_entry:
         je 4f
         mov qword ptr [rip + __mirage_scheduler_rsp], 0
         mov rsp, rax
+        pop r15
+        pop r14
+        pop r13
+        pop r12
+        pop rbp
+        pop rbx
+        popfq
         ret
 
 4:
-        cmp qword ptr [rsp + 200], 0x5cca11
+        cmp qword ptr [rsp + 208], 3
         jne 5f
         swapgs
 5:
@@ -250,6 +267,14 @@ __mirage_context_save:
     .global __mirage_context_restore
     .type __mirage_context_restore,@function
 __mirage_context_restore:
+        pushfq
+        cli
+        push rbx
+        push rbp
+        push r12
+        push r13
+        push r14
+        push r15
         lea rax, [rip + __mirage_scheduler_rsp]
         mov [rax], rsp
 
@@ -269,15 +294,7 @@ __mirage_context_restore:
         and rax, 3
         cmp rax, 3
         jne 1f
-        cmp qword ptr [rdi + 200], 0x5cca11
-        jne 2f
-        mov rax, [rdi + 120]
-        mov rdx, rax
-        shl rdx, 16
-        sar rdx, 16
-        cmp rdx, rax
-        jne 2f
-        jmp 3f
+        jmp 2f
 
 1:
         mov rax, [rdi + 152]
@@ -321,26 +338,6 @@ __mirage_context_restore:
         mov rax, [rdi + 0]
         mov rdi, [rdi + 40]
         iretq
-
-3:
-        mov rbx, [rdi + 8]
-        mov rdx, [rdi + 24]
-        mov rsi, [rdi + 32]
-        mov rbp, [rdi + 48]
-        mov r8,  [rdi + 56]
-        mov r9,  [rdi + 64]
-        mov r10, [rdi + 72]
-        mov r12, [rdi + 88]
-        mov r13, [rdi + 96]
-        mov r14, [rdi + 104]
-        mov r15, [rdi + 112]
-        mov rsp, [rdi + 144]
-        mov rcx, [rdi + 120]
-        mov r11, [rdi + 136]
-        mov rax, [rdi + 0]
-        mov rdi, [rdi + 40]
-        swapgs
-        sysretq
 
     .global __mirage_return_to_user_mode
     .type __mirage_return_to_user_mode,@function

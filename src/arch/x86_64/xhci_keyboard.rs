@@ -1684,6 +1684,7 @@ unsafe fn bring_up_xhci(
 
     mmio_write32(op, 0x00, cmd | USBCMD_RESET);
     wait_command_clear(op, USBCMD_RESET, "timeout waiting for controller reset")?;
+    wait_status(op, 1 << 11, false, "xHCI Controller Not Ready timeout")?;
 
     let max_slots = (hcsparams1 & 0xff).min(32) as u8;
     let max_ports = ((hcsparams1 >> 24) & 0xff).min(32) as u8;
@@ -2463,6 +2464,7 @@ unsafe fn configure_interrupt_in_endpoint_context(
     let slot_word = XHCI_INPUT_CONTEXTS[device_index].0[stride] as u32;
     write_context_u32(controller, &mut XHCI_INPUT_CONTEXTS[device_index], 1, 0,
         (slot_word & !(31 << 27)) | ((endpoint_context_index as u32) << 27));
+    write_context_u32(controller, &mut XHCI_INPUT_CONTEXTS[device_index], 1, 3, 0);
     write_context_u32(
         controller,
         &mut XHCI_INPUT_CONTEXTS[device_index],
@@ -2474,7 +2476,8 @@ unsafe fn configure_interrupt_in_endpoint_context(
         dma_address(core::ptr::addr_of_mut!(XHCI_INTERRUPT_IN_RINGS[device_index].0) as u64)?;
     XHCI_INTERRUPT_IN_RINGS[device_index].0[62] = ring_dma;
     XHCI_INTERRUPT_IN_RINGS[device_index].0[63] = ((6u64) << 42) | (1u64 << 33) | (1u64 << 32);
-    let interval = hid.interval.max(1) as u32;
+    let speed = (slot_word >> 20) & 15;
+    let interval = if speed >= 3 { hid.interval.clamp(1, 16) as u32 - 1 } else { (31 - (hid.interval.max(1) as u32).leading_zeros()) + 3 };
     let ep_type_interrupt_in = 7u32 << 3;
     write_context_u32(
         controller,
@@ -2548,7 +2551,7 @@ unsafe fn prime_interrupt_in_transfer(
     Ok(())
 }
 
-fn poll_configured_hid_keyboards() {
+pub fn poll_configured_hid_keyboards() {
     let mut stack = USB_DRIVER_STACK.lock();
     let Some(mut controller) = stack.xhci else {
         return;

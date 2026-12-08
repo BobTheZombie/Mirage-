@@ -123,9 +123,8 @@ pub extern "Rust" fn kernel_main(boot_info: BootInfo) -> ! {
             loop { core::hint::spin_loop(); }
         }
 
-        if cpu::MAX_CORES > 1 {
-            kernel.bring_up_secondary_cores(cpu::MAX_CORES - 1);
-        }
+        // Until AP startup has real per-CPU trap stacks and scheduler return
+        // frames, run the bootstrap processor only.
 
         #[cfg(any(feature = "bootdiag-serial", feature = "bootdiag-verbose"))]
         mirage::kprintln!("[bootdiag] supervisor creation starting");
@@ -196,6 +195,10 @@ pub extern "Rust" fn kernel_main(boot_info: BootInfo) -> ! {
             );
             mirage::kprintln!("[BOOTDIAG] ERROR BOOT RUNTIME: /spider-rt/sbin/spider-rs missing");
             mirage::kprintln!("[spider-rt] RuntimeVfs Failed: Spider-rs-required image missing");
+        }
+
+        if let Some(runtime) = boot_runtime.as_ref() {
+            kernel.install_boot_runtime_image(*runtime);
         }
 
         static SPIDER_BOOTRT_IMAGE: mirage::kernel::sync::SpinLock<[u8; 1024 * 1024]> =
@@ -419,7 +422,9 @@ pub extern "Rust" fn kernel_main(boot_info: BootInfo) -> ! {
         bootflow(21, "scheduler_idleloop", "ok");
         mirage::kprintln!("IDLELOOP [RUNNING]");
         boot_phase_validate_no_unresolved();
+        drop(spider_image);
         let mut observed_timer_ticks = x86_64::timer_ticks();
+        if boot_deps.pid1_runnable { kernel.tick(); }
         loop {
             if x86_64::poll_debug_shell_hotkey() {
                 debug_shell::enter_early_debug_shell(kernel);
