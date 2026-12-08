@@ -289,6 +289,13 @@ mod tests {
     }
 
     #[test]
+    fn elf_header_validation_rejects_kernel_link_address() {
+        let mut image = minimal_elf();
+        image[24..32].copy_from_slice(&0xffffffff80201000u64.to_le_bytes());
+        assert_eq!(validate_elf64(&image), Err(LoadError::EntryNotMapped));
+    }
+
+    #[test]
     fn elf_header_validation_rejects_bad_magic() {
         assert_eq!(validate_elf64(&[0; 128]), Err(LoadError::BadMagic));
     }

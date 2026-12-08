@@ -9,6 +9,13 @@ rustflags = [
     "-C", "link-arg=--no-eh-frame-hdr",
 ]
 
+[target.x86_64-mirage-user]
+rustflags = [
+    "-C", "link-arg=-Tlinker/x86_64-user.ld",
+    "-C", "link-arg=--gc-sections",
+    "-C", "link-arg=--no-eh-frame-hdr",
+]
+
 [alias]
 kernel = "build --bin mirage-kernel --target targets/x86_64-mirage.json"
 kernel-release = "build --release --bin mirage-kernel --target targets/x86_64-mirage.json"

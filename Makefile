@@ -15,13 +15,15 @@ CONFIG_BUILD_ENV := $(CONFIG_OUT_DIR)/build_flags.env
 MIRAGECONFIG := $(CARGO) run -q -p mirageconfig --
 TARGET_JSON_SOURCE := targets/x86_64-mirage.json
 TARGET_JSON = $(BUILD_DIR)/targets/x86_64-mirage.json
+USER_TARGET_JSON := $(BUILD_DIR)/targets/x86_64-mirage-user.json
+USER_TARGET_JSON_SOURCE := targets/x86_64-mirage-user.json
 CARGO_JSON_TARGET_SPEC_FLAG := $(shell RUSTC_BOOTSTRAP=$(RUSTC_BOOTSTRAP) $(CARGO) -Z help 2>/dev/null | sed -n "s/.*-Z json-target-spec.*/-Z json-target-spec/p")
 UNSTABLE_OPTIONS_FLAG := -Z unstable-options
 KERNEL_ELF := target/x86_64-mirage/release/mirage-kernel
-SPIDER_RS_ELF := target/x86_64-mirage/release/spider-rs
-SPIDER_RSD_ELF := target/x86_64-mirage/release/spider-rsd
-M1_TERMINAL_ELF := target/x86_64-mirage/release/m1-terminal
-TERMINATOR_RS_ELF := target/x86_64-mirage/release/terminator-rs
+SPIDER_RS_ELF := target/x86_64-mirage-user/release/spider-rs
+SPIDER_RSD_ELF := target/x86_64-mirage-user/release/spider-rsd
+M1_TERMINAL_ELF := target/x86_64-mirage-user/release/m1-terminal
+TERMINATOR_RS_ELF := target/x86_64-mirage-user/release/terminator-rs
 # Backward-compatible manual feature variables. Leave empty to use mirage.conf.
 KERNEL_FEATURES ?=
 QEMU_FEATURES ?=
@@ -48,21 +50,22 @@ spider-rs-clean:
 	rm -f $(BUILD_DIR)/userspace/spider-rs
 	rm -rf $(BUILD_DIR)/spider-rt $(BUILD_DIR)/spider-rt.img
 
-spider-rs-check: rust-src check-rust-src $(TARGET_JSON)
+spider-rs-check: rust-src check-rust-src $(USER_TARGET_JSON)
 	RUSTC=$(RUSTC) RUSTC_BOOTSTRAP=$(RUSTC_BOOTSTRAP) $(CARGO) check --release -p spider-rs --bins --no-default-features \
-		--target $(TARGET_JSON) \
+		--target $(USER_TARGET_JSON) \
 		$(CARGO_JSON_TARGET_SPEC_FLAG) \
 		$(UNSTABLE_OPTIONS_FLAG) \
 		-Z build-std=core,alloc,compiler_builtins \
 		-Z build-std-features=compiler-builtins-mem
 
-userspace-spider-rs: rust-src check-rust-src $(TARGET_JSON)
+userspace-spider-rs: rust-src check-rust-src $(USER_TARGET_JSON)
 	RUSTC=$(RUSTC) RUSTC_BOOTSTRAP=$(RUSTC_BOOTSTRAP) $(CARGO) build --release -p spider-rs --bins --no-default-features \
-		--target $(TARGET_JSON) \
+		--target $(USER_TARGET_JSON) \
 		$(CARGO_JSON_TARGET_SPEC_FLAG) \
 		$(UNSTABLE_OPTIONS_FLAG) \
 		-Z build-std=core,alloc,compiler_builtins \
 		-Z build-std-features=compiler-builtins-mem
+	python3 tools/check-user-elf.py $(SPIDER_RS_ELF) $(SPIDER_RSD_ELF) $(M1_TERMINAL_ELF) $(TERMINATOR_RS_ELF)
 
 install-spider-rs: spider-rs
 	rm -rf $(BUILD_DIR)/rootfs/spider-rt
@@ -176,11 +179,13 @@ check-rust-src:
 		exit 1; \
 	fi
 
-target-json: $(TARGET_JSON)
+target-json: $(TARGET_JSON) $(USER_TARGET_JSON)
 
 FORCE:
 
 $(TARGET_JSON): $(TARGET_JSON_SOURCE) FORCE
+$(USER_TARGET_JSON): $(USER_TARGET_JSON_SOURCE) FORCE
+$(TARGET_JSON) $(USER_TARGET_JSON):
 	@set -eu; \
 	mkdir -p "$(@D)"; \
 	cp "$<" "$@.tmp.json"; \
