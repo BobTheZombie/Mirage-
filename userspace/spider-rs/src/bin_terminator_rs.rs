@@ -218,8 +218,11 @@ mod terminal {
     }
 }
 #[cfg(target_os = "none")]
+core::arch::global_asm!(include_str!("entry.S"));
+
+#[cfg(target_os = "none")]
 #[no_mangle]
-pub extern "C" fn _start() -> ! { terminal::run() }
+pub extern "C" fn __mirage_rust_start() -> ! { terminal::run() }
 #[cfg(target_os = "none")]
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo<'_>) -> ! { spider_rs::syscall::exit(1) }

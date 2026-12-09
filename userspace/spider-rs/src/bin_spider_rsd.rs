@@ -477,8 +477,11 @@ mod mirage_dispatcher {
 }
 
 #[cfg(target_os = "none")]
+core::arch::global_asm!(include_str!("entry.S"));
+
+#[cfg(target_os = "none")]
 #[no_mangle]
-pub extern "C" fn _start() -> ! {
+pub extern "C" fn __mirage_rust_start() -> ! {
     mirage_dispatcher::run()
 }
 
