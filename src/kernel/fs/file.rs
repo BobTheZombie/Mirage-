@@ -310,6 +310,7 @@ pub enum DescriptorObject {
 pub struct OpenFileDescription {
     object: DescriptorObject,
     ref_count: u16,
+    nonblock: bool,
 }
 
 impl OpenFileDescription {
@@ -321,6 +322,7 @@ impl OpenFileDescription {
         Self {
             object,
             ref_count: 1,
+            nonblock: false,
         }
     }
 
@@ -417,6 +419,30 @@ impl<const MAX: usize> FileTable<MAX> {
                 _ => None,
             })
             .ok_or(FileTableError::InvalidDescriptor)
+    }
+
+    pub fn status_flags(&self,id:FileDescriptionId)->Result<u32,FileTableError>{
+        let d=self.descriptions.get(id.raw()).and_then(|x|*x).ok_or(FileTableError::InvalidDescriptor)?;
+        let raw=match d.object {
+            DescriptorObject::Regular(file)=>{
+                let mut n=match file.mode(){FileMode::ReadOnly=>0,FileMode::WriteOnly=>1,FileMode::ReadWrite=>2};
+                if file.is_append(){n|=0o2000;} if file.flags().contains(OpenFlags::DIRECTORY){n|=0o200000;} if file.flags().contains(OpenFlags::NOFOLLOW){n|=0o400000;} n
+            },
+            DescriptorObject::Pipe(e)=>if e.direction()==PipeDirection::Read{0}else{1},
+            DescriptorObject::Console(ConsoleDescriptor::Stdin)=>0,
+            DescriptorObject::Console(_)=>1,
+            _=>2,
+        };
+        Ok(raw|if d.nonblock{0o4000}else{0})
+    }
+
+    pub fn set_status_flags(&mut self,id:FileDescriptionId,raw:u32)->Result<(),FileTableError>{
+        let d=self.descriptions.get_mut(id.raw()).and_then(Option::as_mut).ok_or(FileTableError::InvalidDescriptor)?;
+        d.nonblock=raw&0o4000!=0;
+        if let DescriptorObject::Regular(file)=&mut d.object {
+            file.flags=OpenFlags::from_bits((file.flags.bits()& !OpenFlags::APPEND.bits())|if raw&0o2000!=0{OpenFlags::APPEND.bits()}else{0});
+        }
+        Ok(())
     }
 
     pub fn ref_count(&self, id: FileDescriptionId) -> Result<u16, FileTableError> {

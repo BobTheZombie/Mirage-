@@ -38,7 +38,7 @@ static long call(unsigned long n,unsigned long a,unsigned long b,unsigned long c
 #define C4(n,a,b,c,d) call(MIRAGE_SYS_##n,U(a),U(b),U(c),U(d),0,0)
 #define C5(n,a,b,c,d,e) call(MIRAGE_SYS_##n,U(a),U(b),U(c),U(d),U(e),0)
 static int do_open(int fd,const char *p,int flags,mode_t mode) {
-    const int supported=O_ACCMODE|O_CREAT|O_EXCL|O_TRUNC|O_APPEND|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC;
+    const int supported=O_ACCMODE|O_CREAT|O_EXCL|O_TRUNC|O_APPEND|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK;
     if ((flags & ~supported) || (flags&O_ACCMODE)==O_ACCMODE) { errno=EINVAL; return -1; }
     /* Kernel currently does not consume openat mode; avoid falsely promising it. */
     return (int)C4(OPENAT,fd,p,flags,mode);
@@ -46,19 +46,19 @@ static int do_open(int fd,const char *p,int flags,mode_t mode) {
 int open(const char *p,int flags,...) { mode_t m=0; if(flags&O_CREAT){va_list a;va_start(a,flags);m=va_arg(a,mode_t);va_end(a);} return do_open(AT_FDCWD,p,flags,m); }
 int openat(int fd,const char *p,int flags,...) { mode_t m=0; if(flags&O_CREAT){va_list a;va_start(a,flags);m=va_arg(a,mode_t);va_end(a);} return do_open(fd,p,flags,m); }
 int close(int fd){return (int)C1(CLOSE,fd);}
-/* Cooperative blocking. Native READ arg 3 requests EAGAIN for empty console
-   input, preserving real EOF and legacy raw-polling callers. */
+/* Blocking pipe/event/console operations park in MTSS before returning
+   EAGAIN; retry after the wake, with a fresh user-buffer validation. */
+static int retry_io(int fd){
+    int flags=fcntl(fd,F_GETFL);
+    if(flags<0)return 0;
+    if(flags&O_NONBLOCK){errno=EAGAIN;return 0;}
+    return 1;
+}
 ssize_t read(int fd,void *p,size_t n){
-    int saved=errno;
-    for(;;){long r=C4(READ,fd,p,n,1);if(r>=0||errno!=EAGAIN)return r;
-        if(C0(YIELD)<0)return -1;
-        errno=saved;}
+    for(;;){long r=C4(READ,fd,p,n,1);if(r>=0||errno!=EAGAIN||!retry_io(fd))return r;}
 }
 ssize_t write(int fd,const void *p,size_t n){
-    int saved=errno;
-    for(;;){long r=C3(WRITE,fd,p,n);if(r>=0||errno!=EAGAIN)return r;
-        if(C0(YIELD)<0)return -1;
-        errno=saved;}
+    for(;;){long r=C4(WRITE,fd,p,n,1);if(r>=0||errno!=EAGAIN||!retry_io(fd))return r;}
 }
 ssize_t pread(int fd,void *p,size_t n,off_t o){if(o<0){errno=EINVAL;return -1;}return C4(PREAD64,fd,p,n,o);}
 ssize_t pwrite(int fd,const void *p,size_t n,off_t o){if(o<0){errno=EINVAL;return -1;}return C4(PWRITE64,fd,p,n,o);}
@@ -87,17 +87,10 @@ int fcntl(int fd,int cmd,...){
     int arg=0;
     switch(cmd){
     case F_GETFD:case F_GETFL:break;
-    case F_DUPFD:case F_DUPFD_CLOEXEC:case F_SETFD:{va_list a;va_start(a,cmd);arg=va_arg(a,int);va_end(a);break;}
+    case F_DUPFD:case F_DUPFD_CLOEXEC:case F_SETFD:case F_SETFL:{va_list a;va_start(a,cmd);arg=va_arg(a,int);va_end(a);break;}
     default:errno=ENOTSUP;return -1;
     }
-    long r=C3(FCNTL,fd,cmd,arg);
-    if(r<0||cmd!=F_GETFL)return (int)r;
-    /* Kernel OpenFlags are not the libc O_* bit layout. */
-    int flags=(r&4)?O_RDWR:(r&2)?O_WRONLY:O_RDONLY;
-    if(r&64)flags|=O_APPEND;
-    if(r&128)flags|=O_DIRECTORY;
-    if(r&256)flags|=O_NOFOLLOW;
-    return flags;
+    return (int)C3(FCNTL,fd,cmd,arg);
 }
 int remove(const char *p){if(unlink(p)==0)return 0; if(errno==EISDIR)return rmdir(p);return -1;}
 int chdir(const char *p){return (int)C1(CHDIR,p);}
@@ -106,7 +99,8 @@ char *getcwd(char *p,size_t n){if(!p||!n){errno=EINVAL;return 0;}long r=C2(GETCW
 int access(const char *p,int m){return (int)C4(FACCESSAT,AT_FDCWD,p,m,0);}
 int dup(int fd){return (int)C1(DUP,fd);}
 int dup2(int a,int b){return (int)C2(DUP2,a,b);}
-int pipe(int p[2]){return (int)C2(PIPE2,p,0);}
+int pipe2(int p[2],int flags){if(flags&~(O_CLOEXEC|O_NONBLOCK)){errno=EINVAL;return -1;}return (int)C2(PIPE2,p,flags);}
+int pipe(int p[2]){return pipe2(p,0);}
 pid_t getpid(void){return (pid_t)C0(GETPID);}
 pid_t getppid(void){return (pid_t)C0(GETPPID);}
 uid_t getuid(void){return (uid_t)C0(GETUID);}

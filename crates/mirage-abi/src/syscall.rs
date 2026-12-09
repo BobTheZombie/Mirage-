@@ -59,6 +59,8 @@ pub enum SyscallErrorCode {
     UnsupportedFilesystem = 26,
     NameTooLong = 27,
     TimedOut = 28,
+    BrokenPipe = 29,
+    Interrupted = 30,
 }
 
 impl SyscallErrorCode {
@@ -92,6 +94,8 @@ impl SyscallErrorCode {
             Self::UnsupportedFilesystem => MIRAGE_ENOTSUP,
             Self::NameTooLong => MIRAGE_ENAMETOOLONG,
             Self::TimedOut => MIRAGE_ETIMEDOUT,
+            Self::BrokenPipe => MIRAGE_EPIPE,
+            Self::Interrupted => MIRAGE_EINTR,
         }
     }
 }
@@ -118,6 +122,7 @@ pub const MIRAGE_EINVAL: i32 = 22;
 pub const MIRAGE_ENOSPC: i32 = 28;
 pub const MIRAGE_EROFS: i32 = 30;
 pub const MIRAGE_EMLINK: i32 = 31;
+pub const MIRAGE_EPIPE: i32 = 32;
 pub const MIRAGE_ENAMETOOLONG: i32 = 36;
 pub const MIRAGE_ENOSYS: i32 = 38;
 pub const MIRAGE_ENOTSUP: i32 = 95;

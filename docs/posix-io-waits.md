@@ -1,0 +1,13 @@
+# POSIX I/O increment
+Open-file status flags are shared by dup/fork. F_GETFL now returns libc O_*
+bits, F_SETFL updates append/nonblocking, pipe2 and open accept O_NONBLOCK.
+Broken pipe writes queue SIGPIPE and return EPIPE if execution continues.
+The native C READ/WRITE wait flag registers a bounded per-thread record and
+blocks in MTSS; readiness or an unmasked signal wakes the waiter. Wait records
+retain descriptor numbers and byte counts, never user pointers. libc retries
+after EAGAIN, and returns EINTR after interrupted waits.
+Pipe/event readiness is checked at dispatch; hardware console waiters currently
+retry on timer ticks because keyboard and UART do not yet have a common wake
+notification. Device/socket blocking, eventfd write overflow, simultaneous
+descriptor close/reuse in multithreaded processes, and complete poll/select
+semantics are not covered. Native tests and full boot acceptance pending.

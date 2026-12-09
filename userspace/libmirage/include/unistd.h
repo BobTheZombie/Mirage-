@@ -40,6 +40,7 @@ int access(const char *, int);
 int dup(int);
 int dup2(int,int);
 int pipe(int [2]);
+int pipe2(int [2],int);
 pid_t getpid(void);
 pid_t fork(void);
 int execve(const char *,char *const [],char *const []);

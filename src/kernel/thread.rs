@@ -243,6 +243,8 @@ pub struct ThreadControlBlock {
     pub shares_address_space: bool,
     pub shares_descriptor_table: bool,
     pub child_wait: Option<ChildWaitSelector>,
+    // fd, write direction, requested byte count; no user pointers retained.
+    pub io_wait: Option<(usize,bool,usize)>,
 }
 
 impl ThreadControlBlock {
@@ -274,6 +276,7 @@ impl ThreadControlBlock {
             shares_address_space: false,
             shares_descriptor_table: false,
             child_wait: None,
+            io_wait: None,
         }
     }
 
@@ -322,6 +325,7 @@ impl ThreadControlBlock {
         self.state = ThreadState::Ready;
         self.active_signal = None;
         self.saved_signal_context = None;
+        self.io_wait=None;
     }
 
     pub fn configure_clone_semantics(

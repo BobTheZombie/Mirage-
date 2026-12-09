@@ -53,6 +53,16 @@ int main(int argc,char **argv){
     /* Exit may race the continued report; a second child held in a pipe
        is needed for deterministic WCONTINUED runtime acceptance. */
     assert(waitpid(child,&status,0)==child && WIFEXITED(status)&&WEXITSTATUS(status)==41);
+    int pp[2];assert(pipe2(pp,O_NONBLOCK)==0);
+    int other=dup(pp[0]);assert(other>=0);
+    assert(fcntl(other,F_GETFL)&O_NONBLOCK);
+    char b;
+    assert(read(pp[0],&b,1)==-1&&errno==EAGAIN);
+    assert(fcntl(other,F_SETFL,0)==0 && !(fcntl(pp[0],F_GETFL)&O_NONBLOCK));
+    assert(close(other)==0 && close(pp[0])==0);
+    assert(signal(SIGPIPE,SIG_IGN)!=SIG_ERR);
+    assert(write(pp[1],"x",1)==-1 && errno==EPIPE);
+    assert(close(pp[1])==0);
     assert(waitpid(child,&status,WNOHANG)==-1 && errno==ECHILD);
     puts("Mirage POSIX process smoke passed");return 0;
 }

@@ -121,6 +121,7 @@ const F_DUPFD: u64 = 0;
 const F_GETFD: u64 = 1;
 const F_SETFD: u64 = 2;
 const F_GETFL: u64 = 3;
+const F_SETFL: u64 = 4;
 const F_DUPFD_CLOEXEC: u64 = 1030;
 const FD_CLOEXEC: u64 = 1;
 const O_CLOEXEC_RAW: u64 = 0o02000000;
@@ -709,6 +710,8 @@ pub enum KernelError {
     FileTableFull,
     Filesystem(VfsError),
     TimedOut,
+    BrokenPipe,
+    Interrupted,
     Loader(crate::kernel::userspace::LoadError),
 }
 
@@ -2615,12 +2618,15 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             }
             F_GETFL => {
                 let description = self.fd_description(context.caller, fd)?;
-                Ok(self
-                    .open_files
-                    .get(description)
-                    .map_err(map_file_table_error)?
-                    .flags()
-                    .bits() as u64)
+                Ok(self.open_files.status_flags(description).map_err(map_file_table_error)? as u64)
+            }
+            F_SETFL => {
+                let description=self.fd_description(context.caller,fd)?;
+                let raw=context.arg(2);
+                // Only mutable O_APPEND and O_NONBLOCK; tolerate immutable F_GETFL bits.
+                if raw & !(0o400000|0o200000|0o4000|0o2000|3) != 0 {return Err(KernelError::InvalidArgument);}
+                self.open_files.set_status_flags(description,raw as u32).map_err(map_file_table_error)?;
+                Ok(0)
             }
             _ => Err(KernelError::InvalidArgument),
         }
@@ -2780,6 +2786,8 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                     return Err(map_file_table_error(error));
                 }
             };
+        self.open_files.set_status_flags(read_description,flags as u32).map_err(map_file_table_error)?;
+        self.open_files.set_status_flags(write_description,flags as u32).map_err(map_file_table_error)?;
         let read_fd = match self
             .process_files_mut(context.caller)?
             .open(read_description, descriptor_flags)
@@ -3546,6 +3554,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             .open(path, raw_flags.without_descriptor_flags(), credentials)
             .map_err(KernelError::Filesystem)?;
         let description = self.open_files.insert(file).map_err(map_file_table_error)?;
+        self.open_files.set_status_flags(description,context.arg(2) as u32).map_err(map_file_table_error)?;
         match self
             .process_files_mut(context.caller)?
             .open(description, descriptor_flags)
@@ -3609,7 +3618,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                     .and_then(Option::as_mut)
                     .ok_or(KernelError::InvalidArgument)?;
                 if eventfd.counter == 0 {
-                    return Ok(0);
+                    return Err(KernelError::MessageQueueEmpty);
                 }
                 let value = if eventfd.semaphore {
                     eventfd.counter -= 1;
@@ -3656,7 +3665,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                     }
                     if n!=0 || self.terminal_line.settings.cc[tty_line::VMIN]==0 {return Ok(n as u64);}
                 }
-                if waitable {Err(KernelError::MessageQueueEmpty)} else {Ok(0)}
+                if waitable || self.open_files.status_flags(description).map_err(map_file_table_error)? as u64 & O_NONBLOCK_RAW !=0 {Err(KernelError::MessageQueueEmpty)} else {Ok(0)}
             }
             DescriptorObject::Socket(_) | DescriptorObject::Console(_) => {
                 Err(KernelError::InvalidArgument)
@@ -3691,8 +3700,10 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                     .get_mut(endpoint.id().raw())
                     .and_then(Option::as_mut)
                     .ok_or(KernelError::InvalidArgument)?;
+                if data.is_empty(){return Ok(0);}
                 if pipe.readers == 0 {
-                    return Err(KernelError::InvalidArgument);
+                    let _=self.queue_signal(context.caller,13);
+                    return Err(KernelError::BrokenPipe);
                 }
                 if !data.is_empty() && (pipe.len == PIPE_BUFFER_BYTES ||
                     (data.len() <= PIPE_BUFFER_BYTES && data.len() > PIPE_BUFFER_BYTES - pipe.len)) {
@@ -4491,6 +4502,17 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         if pcb.signal_actions[signal as usize].handler==1{return Ok(());}
         self.process_table[index].as_mut().ok_or(KernelError::UnknownProcess)?
             .queue_signal(signal).map_err(|_| KernelError::InvalidArgument)?;
+        if !pcb.job_stopped && !(pcb.signal_actions[signal as usize].handler==0 && matches!(signal,SIGCHLD|18|23|28)) {
+            for i in 0..Self::THREAD_CAPACITY {
+                if let Some(t)=self.thread_table[i] {
+                    if t.process==pid && t.io_wait.is_some() && (signal==SIGKILL||!t.signal_mask.contains(signal)) {
+                        if let Some(tcb)=self.thread_table[i].as_mut(){tcb.io_wait=None;}
+                        self.write_thread_syscall_result(t.id,encode_syscall_error(KernelError::Interrupted));
+                        self.wake_thread(t.id)?;
+                    }
+                }
+            }
+        }
         if matches!(signal,20..=22) && !pcb.job_stopped && pcb.state==ProcessState::Blocked &&
             self.thread_table.iter().flatten().any(|t| t.process==pid && !t.signal_mask.contains(signal)) {
             self.set_process_ready_via_mtss(pid,index)?;
@@ -5047,6 +5069,52 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         Ok(ready)
     }
 
+    // Wait records are owned by TCBs. A blocked syscall returns EAGAIN only
+    // after readiness changes, at which point libc revalidates the user buffer.
+    fn register_io_wait(&mut self,ctx:SyscallContext,write:bool)->KernelResult<()> {
+        if ctx.arg(3)!=1{return Ok(());} // legacy raw API
+        let Some(thread)=ctx.thread else{return Ok(());};
+        let id=self.fd_description(ctx.caller,ctx.arg(0) as usize)?;
+        if self.open_files.status_flags(id).map_err(map_file_table_error)? as u64 & O_NONBLOCK_RAW!=0{return Ok(());}
+        let object=self.open_files.get_object(id).map_err(map_file_table_error)?;
+        if !matches!(object,DescriptorObject::Pipe(_)|DescriptorObject::EventFd(_)|DescriptorObject::Console(ConsoleDescriptor::Stdin)){return Ok(());}
+        let i=self.locate_thread(thread)?;
+        let t=self.thread_table[i].ok_or(KernelError::UnknownThread)?;
+        let p=self.process_table[self.locate_process(ctx.caller)?].ok_or(KernelError::UnknownProcess)?;
+        if t.saved_signal_context.is_none() && p.pending_signals.any_unmasked(t.signal_mask,|s|{
+            let h=p.signal_actions[s as usize].handler;
+            h!=1 && !(h==0 && matches!(s,SIGCHLD|18|23|28))
+        }) {return Err(KernelError::Interrupted);}
+        self.block_thread(thread)?;
+        if let Some(t)=self.thread_table[i].as_mut(){t.io_wait=Some((ctx.arg(0) as usize,write,ctx.arg(2) as usize));}
+        Ok(())
+    }
+
+    fn service_io_waiters(&mut self,console_tick:bool) {
+        for i in 0..Self::THREAD_CAPACITY {
+            let Some(t)=self.thread_table[i] else{continue;};
+            let Some((fd,write,n))=t.io_wait else{continue;};
+            if self.locate_process(t.process).ok().and_then(|i|self.process_table[i]).is_some_and(|p|p.job_stopped){continue;}
+            let ready=if t.state!=ThreadState::Blocked {true} else {
+                match self.fd_object(t.process,fd){
+                    Ok(DescriptorObject::Pipe(e))=>self.pipes.get(e.id().raw()).and_then(|p|*p).map(|p|{
+                        if write {p.readers==0 || (PIPE_BUFFER_BYTES-p.len)>=core::cmp::min(n,PIPE_BUFFER_BYTES) || (n>PIPE_BUFFER_BYTES && p.len<PIPE_BUFFER_BYTES)}
+                        else {p.is_readable()}
+                    }).unwrap_or(true),
+                    Ok(DescriptorObject::EventFd(e))=>self.eventfds.get(e.raw()).and_then(|p|*p).map(|p|if write{p.is_writable()}else{p.is_readable()}).unwrap_or(true),
+                    // Hardware input is still polled; only the timer path
+                    // retries console waiters, not each cooperative dispatch.
+                    Ok(DescriptorObject::Console(_))=>console_tick,
+                    _=>true,
+                }
+            };
+            if ready {
+                if let Some(tcb)=self.thread_table[i].as_mut(){tcb.io_wait=None;}
+                if self.wake_thread(t.id).is_err(){if let Some(tcb)=self.thread_table[i].as_mut(){tcb.io_wait=Some((fd,write,n));}}
+            }
+        }
+    }
+
     /// Dispatch a real MTSS selection without advancing the hardware clock.
     /// Only the BSP is supported during early cooperative bring-up.
     pub fn dispatch_cooperative(&mut self) -> bool {
@@ -5066,6 +5134,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         let now_ns = timestamp.as_nanos();
         self.wake_expired_timeouts(now_ns);
         self.wake_expired_futexes(now_ns);
+        self.service_io_waiters(true);
         let mut core_index = 0usize;
         while core_index < cpu::MAX_CORES {
             if self.core_states[core_index].online {
@@ -5111,6 +5180,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
     }
 
     fn run_core(&mut self, core_index: usize) {
+        self.service_io_waiters(false);
         if let Some(scheduled) = self.kernel_schedule_next() {
             let thread_index = match self.locate_thread(scheduled.thread) {
                 Ok(idx) => idx,
@@ -5212,7 +5282,10 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                     }
                     let context =
                         SyscallContext::new(scheduled.process, Some(trap.thread), trap.args);
-                    let outcome = self.handle_syscall(trap.number, context);
+                    let mut outcome = self.handle_syscall(trap.number, context);
+                    if matches!(outcome,Err(KernelError::MessageQueueEmpty)) && matches!(SyscallNumber::from_raw(trap.number),Some(SyscallNumber::Read|SyscallNumber::Write)) {
+                        if let Err(e)=self.register_io_wait(SyscallContext::new(scheduled.process,Some(trap.thread),trap.args),trap.number==SyscallNumber::Write.raw()){outcome=Err(e);}
+                    }
                     let replaced_context = outcome.is_ok() && matches!(SyscallNumber::from_raw(trap.number), Some(SyscallNumber::Execve | SyscallNumber::RtSigreturn));
                     let exec_replaced = outcome.is_ok() && trap.number == SyscallNumber::Execve.raw();
                     let result = outcome.unwrap_or_else(encode_syscall_error);
@@ -6106,6 +6179,8 @@ fn syscall_error_code(error: KernelError) -> SyscallErrorCode {
         KernelError::FileTableFull => SyscallErrorCode::OutOfMemory,
         KernelError::Filesystem(error) => vfs_syscall_error_code(error),
         KernelError::TimedOut => SyscallErrorCode::TimedOut,
+        KernelError::BrokenPipe => SyscallErrorCode::BrokenPipe,
+        KernelError::Interrupted => SyscallErrorCode::Interrupted,
         KernelError::Loader(_) => SyscallErrorCode::InvalidArgument,
     }
 }

@@ -619,6 +619,10 @@ impl PendingSignalQueue {
         Err(SignalQueueError::Full)
     }
 
+    pub fn any_unmasked(&self,mask:SignalMask,mut accept:impl FnMut(u8)->bool)->bool {
+        self.signals.iter().flatten().copied().any(|s|(s==SIGKILL||!mask.contains(s))&&accept(s))
+    }
+
     pub fn discard(&mut self, signals: &[u8]) {
         for slot in &mut self.signals {
             if slot.is_some_and(|s| signals.contains(&s)) { *slot=None; }
