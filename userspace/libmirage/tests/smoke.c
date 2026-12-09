@@ -27,6 +27,7 @@
 #include <strings.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <sys/socket.h>
 #include <mntent.h>
 #include <sys/types.h>
 #include <time.h>
@@ -34,6 +35,10 @@
 #include <mirage/syscall.h>
 _Static_assert(sizeof(struct stat)==120,"CStat size");
 _Static_assert(sizeof(struct statvfs)==88,"native statvfs size");
+_Static_assert(sizeof(socklen_t)==4,"native socket length");
+_Static_assert(sizeof(struct sockaddr)==16,"socket address layout");
+_Static_assert(sizeof(struct sockaddr_storage)==128,"socket storage layout");
+_Static_assert(_Alignof(struct sockaddr_storage)>=8,"socket storage alignment");
 _Static_assert(offsetof(struct stat,st_mode)==16,"CStat mode");
 _Static_assert(offsetof(struct stat,st_nlink)==24,"CStat links");
 _Static_assert(offsetof(struct stat,st_atim)==72,"CStat timestamps");

@@ -19,4 +19,7 @@ typedef long blksize_t;
 typedef long blkcnt_t;
 typedef long time_t;
 typedef int clockid_t;
+/* Native network request lengths are u32. */
+typedef uint32_t socklen_t;
+typedef uint16_t sa_family_t;
 #endif /* _MIRAGE_SYS_TYPES_H */

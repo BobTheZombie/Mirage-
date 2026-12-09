@@ -46,3 +46,11 @@ terminal APIs still require implementation and runtime validation. Do not
 interpret the new targets as a successful upstream build. Inspect the first
 configure error in build/ports/<package>/config.log or first compiler/linker
 failure. Do not substitute a Linux binary for a native port.
+
+### Socket type configure compatibility
+The next Coreutils configure pass found statvfs/getmntent, then failed to find
+socklen_t. The SDK exposes uint32_t socklen_t (matching native network IPC
+lengths), sa_family_t, and the generic sockaddr/storage layouts. These are
+source compatibility definitions only; socket operations are deliberately
+not supplied as successful stubs, and networking remains subject to actual
+function probes and native service completion. No host headers are used.
