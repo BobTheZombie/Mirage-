@@ -3,7 +3,7 @@
 
 use crate::kernel::thread::ThreadId;
 
-pub const MAX_CORES: usize = 4;
+pub const MAX_CORES: usize = 8;
 
 #[derive(Clone, Copy, Debug)]
 pub struct CpuCoreState {

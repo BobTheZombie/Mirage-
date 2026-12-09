@@ -362,6 +362,8 @@ unsafe fn set_gate(vector: u8, handler: usize, ist: u8, options: u8) {
     IDT[vector as usize].set(handler, gdt::KERNEL_CODE_SELECTOR, ist, options);
 }
 
+#[cfg(all(feature="hw-smp-probe",target_os="none",not(feature="emergency-boot"),not(test)))]
+pub(super) fn load_on_ap(){unsafe{load();}}
 unsafe fn load() {
     #[cfg(not(any(test, feature = "qfs-std")))]
     {

@@ -77,6 +77,8 @@ hw-laptop-hotkeys = ["hw-acpi-ec", "hw-keyboard"]
 hw-keyboard = []
 hw-framebuffer = ["dep:mirage-fb", "mirage-fb/hw-framebuffer"]
 full-boot = []
+# Experimental hardware AP handshake; no concurrent scheduler dispatch.
+hw-smp-probe = []
 emergency-boot = []
 seed-rs-qemu-emergency = ["emergency-boot"]
 hw-amdgpu = ["hw-pci", "hw-framebuffer"]

@@ -25,3 +25,14 @@ validation requires actual concurrent AP dispatch and is not established.
 Native posix-process now exercises nested alternate-stack signals and a
 CPU-bound child. The latter needs an external watchdog and is only meaningful
 if the child actually enters its busy loop before the parent kills it.
+
+Experimental hardware AP probe: make inspiron5505-smp-probe-iso or
+make qemu-smp-probe. A Limine MP request releases up to seven physical APs
+onto private stacks, installs their GDT/TSS/IST, verifies APIC identity, and
+runs a shared atomic counter across BSP and APs. The log reports actual
+acknowledgements and completions, then APs remain parked with interrupts
+disabled. This is NOT parallel user execution. CPU slots increased to eight
+for the six-core Renoir profile. The opt-in request changes bootloader APIC
+setup; do not use it as the default image until validated on QEMU, VBox and
+real hardware. The explicit user-timer trap counter now counts vector 32
+returns, not unrelated global timer epochs.

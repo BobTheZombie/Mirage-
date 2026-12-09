@@ -60,6 +60,8 @@ pub mod pic;
 pub mod ps2_keyboard;
 #[cfg(all(not(test), not(feature = "qfs-std"), target_os = "none"))]
 pub mod seed_rs;
+#[cfg(all(feature="hw-smp-probe",target_os="none",not(feature="emergency-boot"),not(test)))]
+mod smp_probe;
 pub mod uart16550;
 #[cfg(feature = "hw-usb-hid")]
 pub mod xhci_keyboard;
@@ -131,6 +133,8 @@ pub static __mirage_current_core: AtomicUsize = AtomicUsize::new(usize::MAX);
 pub static __mirage_current_thread: AtomicU64 = AtomicU64::new(0);
 static CURRENT_CONTEXT: [AtomicUsize;MAX_CORES] = [const {AtomicUsize::new(0)};MAX_CORES];
 static CURRENT_THREAD: [AtomicU64;MAX_CORES] = [const {AtomicU64::new(0)};MAX_CORES];
+static USER_TIMER_TRAPS:AtomicU64=AtomicU64::new(0);
+pub fn user_timer_traps()->u64{USER_TIMER_TRAPS.load(Ordering::Acquire)}
 static DISPATCH_CLAIMS:mirage_mtss::dispatch_claim::DispatchClaims<MAX_CORES,{crate::kernel::thread::MAX_THREADS}>=mirage_mtss::dispatch_claim::DispatchClaims::new();
 const _:()={assert!(core::mem::offset_of!(PerCpuState,scheduler_rsp)==16);assert!(core::mem::offset_of!(PerCpuState,core_index)==24);assert!(core::mem::offset_of!(PerCpuState,thread_raw)==32);};
 static mut PER_CPU: [PerCpuState; MAX_CORES] = [PerCpuState::new(); MAX_CORES];
@@ -167,6 +171,8 @@ pub fn init_architecture(boot_info: &BootInfo) {
         setup_memory_layout(boot_info);
         initialize_framebuffer_console(boot_info);
         configure_interrupts(boot_info);
+        #[cfg(all(feature="hw-smp-probe",target_os="none",not(test)))]
+        smp_probe::run();
         let mut platform_registry = initialize_platform_probes(boot_info);
         initialize_storage_hardware(boot_info, &platform_registry);
         initialize_input_hardware(boot_info, &mut platform_registry);
@@ -222,8 +228,6 @@ fn initialize_framebuffer_console(_boot_info: &BootInfo) {
 /// frame in the same context. Unit tests use the same register ABI by staging a
 /// trap frame in the thread context before invoking the scheduler.
 pub fn run_thread_slice(mut run_context: ThreadSliceRunContext<'_>) -> ThreadRunOutcome {
-    let timer_epoch = idt::timer_ticks();
-
     #[cfg(not(test))]
     if run_context.context.privilege_mode == crate::kernel::thread::PrivilegeMode::User
         && run_context.context.sanitize_user_return_frame().is_none()
@@ -243,10 +247,10 @@ pub fn run_thread_slice(mut run_context: ThreadSliceRunContext<'_>) -> ThreadRun
         }),
         14 => ThreadRunOutcome::UserEntryInvalid,
         TIMER_INTERRUPT_VECTOR => {
+            USER_TIMER_TRAPS.fetch_add(1,Ordering::Release);
             run_context.context.clear_trap();
             ThreadRunOutcome::TimerPreempted
         }
-        _ if idt::timer_ticks() != timer_epoch => ThreadRunOutcome::TimerPreempted,
         _ => ThreadRunOutcome::TimeSliceComplete,
     }
 }

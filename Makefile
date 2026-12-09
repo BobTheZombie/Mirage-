@@ -558,3 +558,9 @@ posix-host-check: gnu-sysroot-check
 	$(CARGO) test -p mirage-mtss
 	$(CARGO) test -p mirage --lib
 	python3 -m unittest discover -s tools/tests -p 'test_gnu_fetch.py'
+
+.PHONY: inspiron5505-smp-probe-iso qemu-smp-probe
+inspiron5505-smp-probe-iso:
+	MIRAGE_FEATURES="full-boot hw-dell-inspiron-5505 bootdiag-serial hw-smp-probe" $(MAKE) iso
+qemu-smp-probe:
+	MIRAGE_REUSE_IMAGE=0 MIRAGE_FEATURES="full-boot hw-framebuffer hw-ps2-keyboard bootdiag-serial hw-smp-probe" MIRAGE_QEMU_EXTRA_ARGS="-smp 6" tools/run-qemu.sh
