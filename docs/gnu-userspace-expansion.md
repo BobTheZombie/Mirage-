@@ -23,3 +23,26 @@ signals/job control; real clocks, poll, mmap, scalable allocator; pthread/TLS,
 setjmp, floating point/SSE context, libm and CPython platform integration.
 Do not enable -msse or remove -mgeneral-regs-only until MTSS saves extended
 register state. Do not claim full GNU support until built and tested on Mirage.
+
+## Full configured Coreutils and experimental Bash profile
+
+Run `make gnu-full-coreutils` then `make gnu-bash` separately to isolate
+configure/build errors. `make qemu-gnu-full` rebuilds the working SMP-next
+ISO with both actual upstream packages and fails if any selected executable
+is missing or invalid. The installer queries Coreutils' configured
+`bin_PROGRAMS`, requires the baseline inventory and optional arch/hostname/
+kill/uptime, and stages every listed executable (ginstall becomes install).
+stdbuf is explicitly excluded because Mirage has no dynamic loader.
+Package manifests track owned files so switching back to the bootstrap ISO
+does not retain stale full-port programs. Bash is installed as /usr/bin/bash,
+/bin/bash, /usr/bin/sh and /bin/sh, with Readline, programmable completion,
+and job control disabled for the initial native shell probe.
+
+The full-port compiler now permits x87/SSE2 (no AVX), using only the SDK,
+compiler-supplied headers and libgcc. The bootstrap SDK retains its original
+general-register-only flags. This assumes the validated FXSAVE scheduler.
+Floating-point libc formatting/conversion, libm, credentials, filesystem and
+terminal APIs still require implementation and runtime validation. Do not
+interpret the new targets as a successful upstream build. Inspect the first
+configure error in build/ports/<package>/config.log or first compiler/linker
+failure. Do not substitute a Linux binary for a native port.

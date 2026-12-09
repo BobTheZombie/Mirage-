@@ -537,6 +537,7 @@ GNU_FULL_PORTS ?=
 gnu-programs: gnu-sysroot-check gnu-sources
 	$(MAKE) -C userspace/gnu ROOT=$(CURDIR) BUILD=$(abspath $(BUILD_DIR)) SOURCE_DIR=$(abspath $(GNU_SOURCE_DIR)) all
 install-gnu-programs: gnu-programs
+	python3 tools/gnu-port-stage.py --clean "$(abspath $(BUILD_DIR))"
 	mkdir -p $(BUILD_DIR)/rootfs/usr/bin
 	install -m755 $(BUILD_DIR)/libmirage/gnu-smoke $(BUILD_DIR)/libmirage/posix-process $(BUILD_DIR)/gnu/bin/hello $(BUILD_DIR)/gnu/bin/true $(BUILD_DIR)/gnu/bin/false $(addprefix $(BUILD_DIR)/gnu/bin/,echo printenv basename dirname) $(BUILD_DIR)/rootfs/usr/bin/
 	@set -e; for p in $(GNU_FULL_PORTS); do $(MAKE) gnu-port-install GNU_PORT=$p; done
@@ -583,3 +584,16 @@ qemu-smp-avx:
 	MIRAGE_REUSE_IMAGE=0 MIRAGE_FEATURES="full-boot hw-framebuffer hw-ps2-keyboard bootdiag-serial hw-smp-avx" MIRAGE_QEMU_EXTRA_ARGS="-smp 6" tools/run-qemu.sh
 inspiron5505-smp-avx-iso:
 	MIRAGE_FEATURES="full-boot hw-dell-inspiron-5505 bootdiag-serial hw-smp-avx" $(MAKE) iso
+
+# Real upstream ports. Fail on missing ABI or missing configured executables;
+# no host ELF substitution, no partial-package success.
+.PHONY: gnu-full-coreutils gnu-bash gnu-full-userspace qemu-gnu-full
+gnu-full-coreutils:
+	$(MAKE) gnu-port-install GNU_PORT=coreutils
+gnu-bash:
+	$(MAKE) gnu-port-install GNU_PORT=bash
+gnu-full-userspace:
+	$(MAKE) gnu-full-coreutils
+	$(MAKE) gnu-bash
+qemu-gnu-full:
+	$(MAKE) qemu-smp-next GNU_FULL_PORTS="coreutils bash"
