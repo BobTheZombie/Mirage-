@@ -24,6 +24,7 @@ SPIDER_RS_ELF := target/x86_64-mirage-user/release/spider-rs
 SPIDER_RSD_ELF := target/x86_64-mirage-user/release/spider-rsd
 M1_TERMINAL_ELF := target/x86_64-mirage-user/release/m1-terminal
 TERMINATOR_RS_ELF := target/x86_64-mirage-user/release/terminator-rs
+SMP_TEST_ELF := target/x86_64-mirage-user/release/smp-test
 # Backward-compatible manual feature variables. Leave empty to use mirage.conf.
 KERNEL_FEATURES ?=
 QEMU_FEATURES ?=
@@ -45,6 +46,7 @@ spider-rs: userspace-spider-rs
 	cp $(SPIDER_RSD_ELF) $(BUILD_DIR)/userspace/spider-rsd
 	cp $(M1_TERMINAL_ELF) $(BUILD_DIR)/userspace/m1-terminal
 	cp $(TERMINATOR_RS_ELF) $(BUILD_DIR)/userspace/terminator-rs
+	cp $(SMP_TEST_ELF) $(BUILD_DIR)/userspace/smp-test
 
 spider-rs-clean:
 	rm -f $(BUILD_DIR)/userspace/spider-rs
@@ -65,14 +67,15 @@ userspace-spider-rs: rust-src check-rust-src $(USER_TARGET_JSON)
 		$(UNSTABLE_OPTIONS_FLAG) \
 		-Z build-std=core,alloc,compiler_builtins \
 		-Z build-std-features=compiler-builtins-mem
-	python3 tools/check-user-elf.py $(SPIDER_RS_ELF) $(SPIDER_RSD_ELF) $(M1_TERMINAL_ELF) $(TERMINATOR_RS_ELF)
+	python3 tools/check-user-elf.py $(SPIDER_RS_ELF) $(SPIDER_RSD_ELF) $(M1_TERMINAL_ELF) $(TERMINATOR_RS_ELF) $(SMP_TEST_ELF)
 
 install-spider-rs: spider-rs
 	rm -rf $(BUILD_DIR)/rootfs/spider-rt
 	mkdir -p $(BUILD_DIR)/rootfs/usr/bin $(BUILD_DIR)/rootfs/etc/spider/units $(BUILD_DIR)/rootfs/usr/lib/spider/units
 	cp $(BUILD_DIR)/userspace/m1-terminal $(BUILD_DIR)/rootfs/usr/bin/m1-terminal
 	cp $(BUILD_DIR)/userspace/terminator-rs $(BUILD_DIR)/rootfs/usr/bin/terminator-rs
-	chmod 0755 $(BUILD_DIR)/rootfs/usr/bin/m1-terminal $(BUILD_DIR)/rootfs/usr/bin/terminator-rs
+	cp $(BUILD_DIR)/userspace/smp-test $(BUILD_DIR)/rootfs/usr/bin/smp-test
+	chmod 0755 $(BUILD_DIR)/rootfs/usr/bin/m1-terminal $(BUILD_DIR)/rootfs/usr/bin/terminator-rs $(BUILD_DIR)/rootfs/usr/bin/smp-test
 	cp userspace/spider-rs/units/default.target userspace/spider-rs/units/basic.target userspace/spider-rs/units/m1-terminal.service userspace/spider-rs/units/terminator-rs.service $(BUILD_DIR)/rootfs/etc/spider/units/
 
 .PHONY: boot-rootfs-image

@@ -5617,9 +5617,10 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                 self.handle_isolation_fault(scheduled.process,reason);continue;
             }
             let _=self.deliver_signal_checkpoint(scheduled.process,scheduled.thread);
-            let Some(p)=self.process_table[pi] else{continue;};
-            if p.pid!=scheduled.process || p.job_stopped || p.state==ProcessState::Zombie
-                || self.locate_thread(scheduled.thread).is_err(){continue;}
+            let Some(p)=self.process_table[pi] else{let _=self.mtss_scheduler.exit_thread(tid);continue;};
+            if p.pid!=scheduled.process || p.state==ProcessState::Zombie
+                || self.locate_thread(scheduled.thread).is_err(){let _=self.mtss_scheduler.exit_thread(tid);continue;}
+            if p.job_stopped{let _=self.mtss_scheduler.block_thread(tid);continue;}
             let root=p.address_space_root;
             if root==0 {self.handle_isolation_fault(scheduled.process,IsolationError::PolicyViolation);continue;}
             // At most one slice per process and per user CR3 in this first
@@ -5645,8 +5646,11 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                 && self.mtss_scheduler.reserved_on(core)==Some(tid);
             if !valid {
                 if self.mtss_scheduler.resume_reserved_on(core,tid).is_ok(){
-                    if ti.is_some() && pi.is_some(){
-                        let _=self.mtss_scheduler.block_thread(tid);
+                    if let (Some(ti),Some(pi))=(ti,pi){
+                        let runnable=self.thread_table[ti].as_ref().is_some_and(|t|matches!(t.state,ThreadState::Ready|ThreadState::Running))
+                            && self.process_table[pi].is_some_and(|p|!p.job_stopped && p.state!=ProcessState::Zombie);
+                        if runnable{let _=self.mtss_scheduler.requeue_current();}
+                        else{let _=self.mtss_scheduler.block_thread(tid);}
                     }else{let _=self.mtss_scheduler.exit_thread(tid);}
                 }
                 selected[core]=None;continue;
@@ -5686,8 +5690,14 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             let (Ok(ti),Ok(pi))=(self.locate_thread(s.thread),self.locate_process(s.process)) else{
                 self.core_states[core].finish_cycle();continue;
             };
-            if !self.process_table[pi].is_some_and(|p|!p.job_stopped && p.state!=ProcessState::Zombie && p.address_space_root==root)
-                || self.mtss_scheduler.resume_reserved_on(core,tid).is_err(){
+            if self.mtss_scheduler.resume_reserved_on(core,tid).is_err(){
+                self.core_states[core].finish_cycle();continue;
+            }
+            if !self.process_table[pi].is_some_and(|p|!p.job_stopped && p.state!=ProcessState::Zombie && p.address_space_root==root){
+                if self.process_table[pi].is_some_and(|p|!p.job_stopped && p.state!=ProcessState::Zombie){
+                    if let Some(t)=self.thread_table[ti].as_mut(){t.mark_ready();}
+                    let _=self.mtss_scheduler.requeue_current();
+                }else{let _=self.mtss_scheduler.block_thread(tid);}
                 self.core_states[core].finish_cycle();continue;
             }
             if outcome!=ThreadRunOutcome::UserEntryInvalid{let _=self.mtss_scheduler.charge_current_slice();}
@@ -5699,7 +5709,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                 let state=self.locate_thread(s.thread).ok().and_then(|i|self.thread_table[i].as_ref()).map(|t|t.state);
                 match state{
                     Some(ThreadState::Ready|ThreadState::Running)=>{let _=self.mtss_scheduler.requeue_current();}
-                    Some(ThreadState::Blocked|ThreadState::Sleeping)=>{let _=self.mtss_scheduler.block_thread(tid);}
+                    Some(ThreadState::Blocked)=>{let _=self.mtss_scheduler.block_thread(tid);}
                     _=>{let _=self.mtss_scheduler.exit_thread(tid);}
                 }
             }

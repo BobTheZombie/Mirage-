@@ -39,3 +39,9 @@ bench = false
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("mirage"))'] }
+
+[[bin]]
+name = "smp-test"
+path = "src/bin_smp_test.rs"
+test = false
+bench = false

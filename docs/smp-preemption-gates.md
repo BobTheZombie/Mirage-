@@ -94,3 +94,13 @@ Verify fork/exec/wait, terminal input, and repeated map/unmap/exit. Existing
 MTSS boot readiness remains degraded until the full production gate is met.
 Host tests cover reservation independence, cancellation and FPU reset
 image. No runtime success is inferred merely from a GitHub commit.
+
+### In-guest stress workload
+At the Terminator-rs prompt execute `smp-test`. The program starts six real
+independent processes, each of which repeatedly performs a long CPU-bound
+loop while keeping a PID-specific value in XMM15, yields by SYSCALL, and
+checks that the value survived. The parent waits for every exit status.
+`SMP-TEST PASS (6/6 workers)` validates workload completion and XMM15
+preservation, not by itself simultaneous execution; also require kernel
+telemetry for per-CPU hardware user timer preemption, migration, and an
+overlapping_dispatch_windows value above 1 (ideally 6 with six busy CPUs).

@@ -375,6 +375,12 @@ static DISPATCH_READY:[AtomicBool;MAX_CORES]=[const{AtomicBool::new(false)};MAX_
 static DISPATCH_CURSOR:AtomicU64=AtomicU64::new(0);
 #[cfg(feature="hw-smp-mtss")]
 static DISPATCH_COUNTS:[AtomicU64;MAX_CORES]=[const{AtomicU64::new(0)};MAX_CORES];
+#[cfg(feature="hw-smp-mtss")]
+static PREEMPT_COUNTS:[AtomicU64;MAX_CORES]=[const{AtomicU64::new(0)};MAX_CORES];
+#[cfg(feature="hw-smp-mtss")]
+static LAST_EXECUTOR:[AtomicU64;crate::kernel::thread::MAX_THREADS]=[const{AtomicU64::new(0)};crate::kernel::thread::MAX_THREADS];
+#[cfg(feature="hw-smp-mtss")]
+static MIGRATIONS:AtomicU64=AtomicU64::new(0);
 
 // Owned per-CPU mailboxes: no borrowed TCB or mutable Kernel crosses CPUs.
 // Stage on BSP, publish, arm, start together, join, then collect.
@@ -485,8 +491,22 @@ pub(super) fn collect_dispatch(cpu:usize)->(CpuContext,FpuState,ThreadRunOutcome
     let work=unsafe{(*slot.work.get()).assume_init_read()};
     let outcome=unsafe{(*slot.result.get()).assume_init_read()};
     slot.state.store(0,Ordering::Release);
-    if outcome!=ThreadRunOutcome::UserEntryInvalid && DISPATCH_COUNTS[cpu].fetch_add(1,Ordering::Relaxed)==0{
-        crate::kprintln!("[MTSS-SMP] cpu={} first real ring3 slice thread={} pid={} outcome={:?}",cpu,work.thread,work.process,outcome);
+    if outcome!=ThreadRunOutcome::UserEntryInvalid{
+        if DISPATCH_COUNTS[cpu].fetch_add(1,Ordering::Relaxed)==0{
+            crate::kprintln!("[MTSS-SMP] cpu={} first real ring3 slice thread={} pid={} outcome={:?}",cpu,work.thread,work.process,outcome);
+        }
+        if outcome==ThreadRunOutcome::TimerPreempted && PREEMPT_COUNTS[cpu].fetch_add(1,Ordering::Relaxed)==0{
+            crate::kprintln!("[MTSS-SMP] cpu={} first hardware user timer preemption",cpu);
+        }
+        // Tagged telemetry (collisions replace old samples, never admit work).
+        if work.thread<=u64::MAX>>8{
+            let tag=(work.thread<<8)|(cpu as u64+1);
+            let old=LAST_EXECUTOR[work.thread as usize%LAST_EXECUTOR.len()].swap(tag,Ordering::Relaxed);
+            if old>>8==work.thread && old&255!=0 && old&255!=cpu as u64+1{
+                let n=MIGRATIONS.fetch_add(1,Ordering::Relaxed)+1;
+                if n==1 || n%1024==0{crate::kprintln!("[MTSS-SMP] migrations={} thread={} from={} to={}",n,work.thread,(old&255)-1,cpu);}
+            }
+        }
     }
     (work.context,work.fpu,outcome)
 }
