@@ -188,7 +188,12 @@ impl<const NPROC: usize, const MSG_DEPTH: usize> Kernel<NPROC, MSG_DEPTH> {
                 if let Some(tcb) = self.thread_table[i].as_mut() {
                     tcb.signal_mask = src.signal_mask;
                     tcb.active_signal = src.active_signal;
-                    tcb.saved_signal_context = src.saved_signal_context;
+                    // fork inherits the calling thread's signal frames and alternate
+                    // stack registration in its cloned address space.
+                    tcb.signal_frames = src.signal_frames;
+                    tcb.signal_depth = src.signal_depth;
+                    tcb.signal_alt_base = src.signal_alt_base;
+                    tcb.signal_alt_size = src.signal_alt_size;
                 }
             }
         }

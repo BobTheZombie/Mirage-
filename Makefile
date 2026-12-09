@@ -51,7 +51,7 @@ spider-rs-clean:
 	rm -rf $(BUILD_DIR)/spider-rt $(BUILD_DIR)/spider-rt.img
 
 spider-rs-check: rust-src check-rust-src $(USER_TARGET_JSON)
-	RUSTC=$(RUSTC) RUSTC_BOOTSTRAP=$(RUSTC_BOOTSTRAP) $(CARGO) check --release -p spider-rs --bins --no-default-features \
+	+RUSTC=$(RUSTC) RUSTC_BOOTSTRAP=$(RUSTC_BOOTSTRAP) $(CARGO) check --release -p spider-rs --bins --no-default-features \
 		--target $(USER_TARGET_JSON) \
 		$(CARGO_JSON_TARGET_SPEC_FLAG) \
 		$(UNSTABLE_OPTIONS_FLAG) \
@@ -59,7 +59,7 @@ spider-rs-check: rust-src check-rust-src $(USER_TARGET_JSON)
 		-Z build-std-features=compiler-builtins-mem
 
 userspace-spider-rs: rust-src check-rust-src $(USER_TARGET_JSON)
-	RUSTC=$(RUSTC) RUSTC_BOOTSTRAP=$(RUSTC_BOOTSTRAP) $(CARGO) build --release -p spider-rs --bins --no-default-features \
+	+RUSTC=$(RUSTC) RUSTC_BOOTSTRAP=$(RUSTC_BOOTSTRAP) $(CARGO) build --release -p spider-rs --bins --no-default-features \
 		--target $(USER_TARGET_JSON) \
 		$(CARGO_JSON_TARGET_SPEC_FLAG) \
 		$(UNSTABLE_OPTIONS_FLAG) \
@@ -94,7 +94,7 @@ spider-rt-tree: spider-rs
 	printf 'name=spider-rt\nentry=/spider-rt/sbin/spider-rs\n' > $(BUILD_DIR)/spider-rt/manifest
 
 spider-rt-image: spider-rt-tree
-	$(CARGO) run -q -p mk-runtime-image -- $(BUILD_DIR)/spider-rt $(BUILD_DIR)/spider-rt.img --name spider-rt --entry /spider-rt/sbin/spider-rs
+	+$(CARGO) run -q -p mk-runtime-image -- $(BUILD_DIR)/spider-rt $(BUILD_DIR)/spider-rt.img --name spider-rt --entry /spider-rt/sbin/spider-rs
 
 validate-boot-runtime: spider-rt-image install-spider-rs
 	tools/validate-boot-runtime.sh
@@ -203,7 +203,7 @@ $(TARGET_JSON) $(USER_TARGET_JSON):
 	fi
 
 kernel: config-generate rust-src check-rust-src $(TARGET_JSON)
-	@set -eu; \
+	+@set -eu; \
 	if [ -n "$${MIRAGE_FEATURES:-}" ]; then \
 		echo "Using manual MIRAGE_FEATURES override instead of mirage.conf"; \
 		features="$$MIRAGE_FEATURES"; \
@@ -216,7 +216,7 @@ kernel: config-generate rust-src check-rust-src $(TARGET_JSON)
 	else \
 		features=""; \
 	fi; \
-	RUSTC=$(RUSTC) RUSTC_BOOTSTRAP=$(RUSTC_BOOTSTRAP) $(CARGO) build --release --no-default-features --features "$$features" --bin mirage-kernel \
+	+RUSTC=$(RUSTC) RUSTC_BOOTSTRAP=$(RUSTC_BOOTSTRAP) $(CARGO) build --release --no-default-features --features "$$features" --bin mirage-kernel \
 		--target $(TARGET_JSON) \
 		$(CARGO_JSON_TARGET_SPEC_FLAG) \
 		$(UNSTABLE_OPTIONS_FLAG) \
@@ -224,7 +224,7 @@ kernel: config-generate rust-src check-rust-src $(TARGET_JSON)
 		-Z build-std-features=compiler-builtins-mem
 
 qemu-kernel: config-generate rust-src check-rust-src $(TARGET_JSON)
-	@set -eu; \
+	+@set -eu; \
 	if [ "$${MIRAGE_FULL_BOOT:-0}" = "1" ]; then \
 		features="$${MIRAGE_FEATURES:-full-boot hw-framebuffer hw-ahci hw-i8042 hw-ps2-keyboard bootdiag-serial}"; \
 		echo "Using explicit full-boot QEMU feature mode: $$features"; \
@@ -240,7 +240,7 @@ qemu-kernel: config-generate rust-src check-rust-src $(TARGET_JSON)
 	else \
 		features=""; \
 	fi; \
-	RUSTC=$(RUSTC) RUSTC_BOOTSTRAP=$(RUSTC_BOOTSTRAP) $(CARGO) build --release --no-default-features --features "$$features" --bin mirage-kernel \
+	+RUSTC=$(RUSTC) RUSTC_BOOTSTRAP=$(RUSTC_BOOTSTRAP) $(CARGO) build --release --no-default-features --features "$$features" --bin mirage-kernel \
 		--target $(TARGET_JSON) \
 		$(CARGO_JSON_TARGET_SPEC_FLAG) \
 		$(UNSTABLE_OPTIONS_FLAG) \
@@ -413,16 +413,16 @@ distclean: clean
 
 qfs-image:
 	mkdir -p $(BUILD_DIR)
-	$(CARGO) run --features qfs-std --bin qfsprogs -- mkfs $(BUILD_DIR)/qfs.img
-	$(CARGO) run --features qfs-std --bin qfsprogs -- fsck $(BUILD_DIR)/qfs.img
+	+$(CARGO) run --features qfs-std --bin qfsprogs -- mkfs $(BUILD_DIR)/qfs.img
+	+$(CARGO) run --features qfs-std --bin qfsprogs -- fsck $(BUILD_DIR)/qfs.img
 
 $(BUILD_DIR)/sata-qfs.img:
 	mkdir -p $(BUILD_DIR)
-	$(CARGO) run --features qfs-std --bin qfsprogs -- mkfs $@
+	+$(CARGO) run --features qfs-std --bin qfsprogs -- mkfs $@
 
 $(BUILD_DIR)/nvme-qfs.img:
 	mkdir -p $(BUILD_DIR)
-	$(CARGO) run --features qfs-std --bin qfsprogs -- mkfs $@
+	+$(CARGO) run --features qfs-std --bin qfsprogs -- mkfs $@
 
 
 $(BUILD_DIR)/sata.img:
@@ -555,8 +555,8 @@ gnu-port-install: gnu-port-build
 
 .PHONY: posix-host-check
 posix-host-check: gnu-sysroot-check
-	$(CARGO) test -p mirage-mtss
-	$(CARGO) test -p mirage --lib
+	+$(CARGO) test -p mirage-mtss
+	+$(CARGO) test -p mirage --lib
 	python3 -m unittest discover -s tools/tests -p 'test_gnu_fetch.py'
 
 .PHONY: inspiron5505-smp-probe-iso qemu-smp-probe
