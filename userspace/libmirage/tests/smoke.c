@@ -36,6 +36,7 @@ _Static_assert(sizeof(struct dirent)==56,"CDirEntry size");
 _Static_assert(offsetof(struct dirent,d_name)==19,"CDirEntry name");
 _Static_assert(sizeof(struct timespec)==16,"MirageTimespec");
 _Static_assert(MIRAGE_SYS_WRITE==19,"Mirage ABI, not Linux");
+_Static_assert(CHARCLASS_NAME_MAX >= 14,"POSIX character class name limit");
 int main(int argc,char **argv) {
     char msg[64];
     unsigned char *large=calloc(1,192*1024);assert(large && large[0]==0 && large[192*1024-1]==0);
@@ -54,6 +55,15 @@ int main(int argc,char **argv) {
     assert(regexec(&re,"abab",3,match,0)==0 && match[1].rm_so==0 && match[1].rm_eo==2);
     assert(regexec(&re,"abac",0,0,0)==REG_NOMATCH);regfree(&re);
     assert(regcomp(&re,"[",REG_EXTENDED)!=0);
+    assert(regcomp(&re,"^[[:alpha:][:digit:]_]+$",REG_EXTENDED)==0);
+    assert(regexec(&re,"Ab_7",0,0,0)==0);
+    assert(regexec(&re,"Ab-7",0,0,0)==REG_NOMATCH);regfree(&re);
+    assert(regcomp(&re,"^[a-z]+$",REG_EXTENDED|REG_ICASE)==0);
+    assert(regexec(&re,"AbZ",0,0,0)==0);
+    assert(regexec(&re,"Ab7",0,0,0)==REG_NOMATCH);regfree(&re);
+    assert(regcomp(&re,"[[:notaclass:]]",REG_EXTENDED)==REG_ECTYPE);
+    assert(regcomp(&re,"[[:abcdefghijklmn:]]",REG_EXTENDED)==REG_ECTYPE);
+    assert(regcomp(&re,"[[:abcdefghijklmno:]]",REG_EXTENDED)==REG_ECTYPE);
     assert(setenv("MIRAGE_SMOKE","MiXeD",1)==0);
     assert(!strcmp(getenv("MIRAGE_SMOKE"),"MiXeD"));
     assert(setenv("MIRAGE_SMOKE","wrong",0)==0);
