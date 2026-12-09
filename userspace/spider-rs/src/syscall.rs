@@ -120,7 +120,17 @@ pub fn exit(status: i32) -> ! {
 }
 
 pub fn spawn(path: &str, argv: &[&str], env: &[(&str, &str)]) -> Result<isize, isize> {
-    if argv.len() > 16 || !env.is_empty() { return Err(-22); }
+    if argv.len() > 16 || env.len() > 16 { return Err(-22); }
+    let mut env_strings = [[0u8; 129]; 16];
+    let mut env_ptrs = [0usize; 16];
+    for (i, (key, value)) in env.iter().enumerate() {
+        if key.is_empty() || key.as_bytes().contains(&b'=') || key.as_bytes().contains(&0) || value.as_bytes().contains(&0) || key.len() + value.len() + 1 >= 129 { return Err(-22); }
+        let n = key.len();
+        env_strings[i][..n].copy_from_slice(key.as_bytes());
+        env_strings[i][n] = b'=';
+        env_strings[i][n+1..n+1+value.len()].copy_from_slice(value.as_bytes());
+        env_ptrs[i] = env_strings[i].as_ptr() as usize;
+    }
     let mut strings = [[0u8; 129]; 16];
     let mut pointers = [0usize; 16];
     for (i, arg) in argv.iter().enumerate() {
@@ -135,7 +145,7 @@ pub fn spawn(path: &str, argv: &[&str], env: &[(&str, &str)]) -> Result<isize, i
             inlateout("rax") SYS_SPAWN as isize => result,
             in("rdi") path.as_ptr() as usize, in("rsi") path.len(),
             in("rdx") pointers.as_ptr() as usize, in("r10") argv.len(),
-            in("r8") 0usize, in("r9") 0usize,
+            in("r8") env_ptrs.as_ptr() as usize, in("r9") env.len(),
             lateout("rcx") _, lateout("r11") _, options(nostack));
         result
     };

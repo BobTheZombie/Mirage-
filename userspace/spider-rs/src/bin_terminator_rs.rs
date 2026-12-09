@@ -34,6 +34,34 @@ impl Line {
     fn reset(&mut self) { self.len = 0; }
 }
 
+// A bounded argument lexer: whitespace, single/double quotes, and escaped
+// characters outside single quotes. No expansion or pipeline semantics yet.
+fn split_args(input: &str, buf: &mut [u8; 128], spans: &mut [(usize,usize); 15]) -> Result<usize, ()> {
+    let mut bytes = input.bytes().peekable();
+    let (mut pos, mut count) = (0usize, 0usize);
+    while let Some(b) = bytes.peek().copied() {
+        if b.is_ascii_whitespace() { bytes.next(); continue; }
+        if count == spans.len() { return Err(()); }
+        let start = pos;
+        let mut quote = 0u8;
+        while let Some(b) = bytes.next() {
+            if quote == 0 && b.is_ascii_whitespace() { break; }
+            if b == b'\\' && quote == 0 {
+                let c = bytes.next().ok_or(())?;
+                *buf.get_mut(pos).ok_or(())? = c; pos += 1;
+            } else if b == b'\'' || b == b'"' {
+                if quote == 0 { quote = b; continue; }
+                if quote == b { quote = 0; continue; }
+                *buf.get_mut(pos).ok_or(())? = b; pos += 1;
+            } else {
+                *buf.get_mut(pos).ok_or(())? = b; pos += 1;
+            }
+        }
+        if quote != 0 { return Err(()); }
+        spans[count] = (start, pos); count += 1;
+    }
+    Ok(count)
+}
 #[cfg(target_os = "none")]
 mod terminal {
     use super::{Edit, Line};
@@ -119,11 +147,19 @@ mod terminal {
         let mut args = [""; 16];
         args[0] = path;
         let mut n = 1;
-        for arg in tail.split_ascii_whitespace() {
-            if n == args.len() { out("exec: too many arguments\n"); return; }
-            args[n] = arg; n += 1;
+        let mut buf = [0u8; 128];
+        let mut spans = [(0usize, 0usize); 15];
+        let count = match super::split_args(tail, &mut buf, &mut spans) {
+            Ok(count) => count,
+            Err(()) => { out("exec: invalid quoting or too many arguments\n"); return; }
+        };
+        for &(start, end) in &spans[..count] {
+            args[n] = core::str::from_utf8(&buf[start..end]).unwrap_or("");
+            n += 1;
         }
-        match syscall::spawn(path, &args[..n], &[]) {
+        let dir = cwd();
+        let env = [("PATH", "/usr/bin"), ("HOME", "/"), ("PWD", cstr(&dir)), ("LANG", "C"), ("TERM", "dumb"), ("SHELL", "/usr/bin/terminator-rs")];
+        match syscall::spawn(path, &args[..n], &env) {
             Ok(pid) => match syscall::wait(pid) {
                 Ok(status) => { let _ = writeln!(Output, "[exit {}]", if status & 127 == 0 { (status >> 8) & 255 } else { 128 + (status & 127) }); },
                 Err(e) => { let _ = writeln!(Output, "wait: error {:#x}", e as usize); }
@@ -138,9 +174,9 @@ mod terminal {
         let arg = tail.trim();
         match cmd {
             "" => {},
-            "help" => out("help  clear  echo  pwd  cd  ls  cat  uname  id  pid  exit\nExternal commands: /usr/bin/NAME or NAME; whitespace-separated arguments.\nCtrl-C cancels input; Ctrl-L clears the console.\n"),
+            "help" => out("help  clear  echo  pwd  cd  ls  cat  uname  id  pid  exit\nExternal commands: /usr/bin/NAME or NAME; quoted arguments supported.\nCtrl-C cancels input; Ctrl-L clears the console.\n"),
             "clear" => clear(),
-            "echo" => { out(arg); out("\n"); },
+            "echo" => external(cmd, arg),
             "pwd" => { out(cstr(&cwd())); out("\n"); },
             "cd" => cd(if arg.is_empty() { "/" } else { arg }),
             "ls" => ls(if arg.is_empty() { "." } else { arg }),
@@ -218,4 +254,15 @@ mod tests {
         assert_eq!(line.feed(b'x'), Edit::Echo(b'x'));
         assert_eq!(line.text(), "x");
     }
+}
+
+#[cfg(test)]
+#[test]
+fn quoted_argument_lexer_preserves_case() {
+    let mut buf = [0;128]; let mut spans = [(0,0);15];
+    assert_eq!(split_args("Foo 'Hello World' \"\"", &mut buf, &mut spans), Ok(3));
+    assert_eq!(&buf[spans[0].0..spans[0].1], b"Foo");
+    assert_eq!(&buf[spans[1].0..spans[1].1], b"Hello World");
+    assert_eq!(spans[2].0, spans[2].1);
+    assert!(split_args("'unterminated", &mut buf, &mut spans).is_err());
 }

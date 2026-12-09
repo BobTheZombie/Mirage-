@@ -34,6 +34,7 @@ int dup(int);
 int dup2(int,int);
 int pipe(int [2]);
 pid_t getpid(void);
+pid_t fork(void);
 pid_t getppid(void);
 uid_t getuid(void);
 uid_t geteuid(void);

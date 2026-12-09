@@ -524,4 +524,10 @@ gnu-programs: gnu-sysroot-check
 	$(MAKE) -C userspace/gnu ROOT=$(CURDIR) BUILD=$(abspath $(BUILD_DIR)) SOURCE_DIR=$(abspath $(GNU_SOURCE_DIR)) all
 install-gnu-programs: gnu-programs
 	mkdir -p $(BUILD_DIR)/rootfs/usr/bin
-	install -m755 $(BUILD_DIR)/libmirage/gnu-smoke $(BUILD_DIR)/gnu/bin/hello $(BUILD_DIR)/gnu/bin/true $(BUILD_DIR)/gnu/bin/false $(BUILD_DIR)/rootfs/usr/bin/
+	install -m755 $(BUILD_DIR)/libmirage/gnu-smoke $(BUILD_DIR)/gnu/bin/hello $(BUILD_DIR)/gnu/bin/true $(BUILD_DIR)/gnu/bin/false $(addprefix $(BUILD_DIR)/gnu/bin/,echo printenv basename dirname) $(BUILD_DIR)/rootfs/usr/bin/
+
+# Experimental cross-configure probe for upstream packages (not an ISO dependency).
+GNU_PORT ?= coreutils
+.PHONY: gnu-port-probe
+gnu-port-probe: gnu-sysroot
+	python3 tools/gnu-port-probe.py "$(GNU_PORT)" "$(abspath $(GNU_SOURCE_DIR))" "$(abspath $(BUILD_DIR))"

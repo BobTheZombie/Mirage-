@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <time.h>
 #include <stdarg.h>
+#include <sys/wait.h>
 static int error_number;
 int *__errno_location(void) { return &error_number; }
 unsigned long mirage_syscall6(unsigned long n,unsigned long a,unsigned long b,unsigned long c,unsigned long d,unsigned long e,unsigned long f) {
@@ -77,3 +78,15 @@ int setgid(gid_t g){return (int)C1(SETGID,g);}
 int clock_gettime(clockid_t id,struct timespec *t){if(id!=CLOCK_MONOTONIC){errno=ENOTSUP;return -1;}return (int)C2(CLOCK_GETTIME,id,t);}
 void _exit(int status){(void)C1(EXIT,status);for(;;)(void)C0(YIELD);}
 
+
+pid_t fork(void){return (pid_t)C0(FORK);}
+pid_t waitpid(pid_t pid,int *status,int options){
+    if(options & ~WNOHANG){errno=EINVAL;return -1;}
+    for(;;){
+        long r=C3(WAIT4,pid,status,WNOHANG);
+        if(r<0){if(errno==ESRCH)errno=ECHILD;return -1;}
+        if(r || (options&WNOHANG))return (pid_t)r;
+        (void)C0(YIELD);
+    }
+}
+pid_t wait(int *status){return waitpid(-1,status,0);}

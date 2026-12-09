@@ -27,6 +27,8 @@ int fputc(int,FILE *);
 int getchar(void);
 int putchar(int);
 char *fgets(char *,int,FILE *);
+ssize_t getline(char **,size_t *,FILE *);
+ssize_t getdelim(char **,size_t *,int,FILE *);
 int fputs(const char *,FILE *);
 int puts(const char *);
 int fseek(FILE *,long,int);

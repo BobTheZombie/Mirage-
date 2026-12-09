@@ -36,6 +36,11 @@ _Static_assert(sizeof(struct timespec)==16,"MirageTimespec");
 _Static_assert(MIRAGE_SYS_WRITE==19,"Mirage ABI, not Linux");
 int main(int argc,char **argv) {
     char msg[64];
+    assert(setenv("MIRAGE_SMOKE","MiXeD",1)==0);
+    assert(!strcmp(getenv("MIRAGE_SMOKE"),"MiXeD"));
+    assert(setenv("MIRAGE_SMOKE","wrong",0)==0);
+    assert(!strcmp(getenv("MIRAGE_SMOKE"),"MiXeD"));
+    assert(unsetenv("MIRAGE_SMOKE")==0 && !getenv("MIRAGE_SMOKE"));
     char *args[]={"test","-ab","--output=file","rest",0};
     const struct option options[]={{"output",required_argument,0,'o'},{0,0,0,0}};
     optind=0;opterr=0;

@@ -58,7 +58,43 @@ int atoi(const char *s){return (int)strtol(s,0,10);}
 long atol(const char *s){return strtol(s,0,10);}
 int abs(int n){return n<0?-n:n;}
 long labs(long n){return n<0?-n:n;}
-void exit(int n){(void)fflush(0);_exit(n);}
+static void (*exit_handlers[32])(void);
+static size_t exit_count;
+int atexit(void (*fn)(void)){if(!fn||exit_count==32){errno=ENOMEM;return -1;}exit_handlers[exit_count++]=fn;return 0;}
+void exit(int n){while(exit_count)exit_handlers[--exit_count]();(void)fflush(0);_exit(n);}
 void abort(void){_exit(134);}
 void __mirage_assert_fail(const char *e,const char *f,int line){fprintf(stderr,"%s:%d: assertion failed: %s\n",f,line,e);abort();}
 
+
+/* Single-threaded environment mutation. Only strings allocated by this
+ * implementation are freed; initial strings live on the ELF stack. */
+static char *env_vector[65];
+static unsigned char env_owned[64];
+static int env_prepare(void){
+    if(environ==env_vector)return 0;
+    size_t n=0; if(environ){while(environ[n]){if(n==64){errno=ENOMEM;return -1;}env_vector[n]=environ[n];++n;}}
+    env_vector[n]=0;environ=env_vector;return 0;
+}
+int setenv(const char *key,const char *value,int overwrite){
+    if(!key||!*key||strchr(key,'=')||!value){errno=EINVAL;return -1;}
+    if(env_prepare())return -1;
+    size_t k=strlen(key),v=strlen(value),i=0;
+    while(env_vector[i]&&(strncmp(env_vector[i],key,k)||env_vector[i][k]!='='))++i;
+    if(env_vector[i]&&!overwrite)return 0;
+    if(i==64||k>SIZE_MAX-v-2){errno=ENOMEM;return -1;}
+    char *entry=malloc(k+v+2);if(!entry)return -1;
+    memcpy(entry,key,k);entry[k]='=';memcpy(entry+k+1,value,v+1);
+    if(env_owned[i])free(env_vector[i]);
+    env_vector[i]=entry;env_owned[i]=1;return 0;
+}
+int unsetenv(const char *key){
+    if(!key||!*key||strchr(key,'=')){errno=EINVAL;return -1;}
+    if(env_prepare())return -1;
+    size_t n=strlen(key),i=0;
+    while(env_vector[i]){
+        if(strncmp(env_vector[i],key,n)||env_vector[i][n]!='='){++i;continue;}
+        if(env_owned[i])free(env_vector[i]);
+        size_t j=i;while(env_vector[j+1]){env_vector[j]=env_vector[j+1];env_owned[j]=env_owned[j+1];++j;}
+        env_vector[j]=0;env_owned[j]=0;
+    }return 0;
+}

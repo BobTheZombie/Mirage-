@@ -4,6 +4,10 @@
 #include <string.h>
 #include <getopt.h>
 #include <errno.h>
+#include <stdbool.h>
+#include <ctype.h>
+#include <assert.h>
+#include <unistd.h>
 #define ENABLE_NLS 0
 #define _(s) (s)
 #define N_(s) (s)
@@ -40,5 +44,46 @@ static inline void error(int status,int err,const char *fmt,...) {
 static inline void emit_ancillary_info(const char *name) { (void)name; }
 static inline void version_etc(FILE *f,const char *name,const char *package,const char *version,...) {
     fprintf(f,"%s (%s) %s\n",name,package,version);
+}
+#endif
+
+#ifdef MIRAGE_GNU_COREUTILS
+#define FALLTHROUGH __attribute__((fallthrough))
+#define GETOPT_HELP_OPTION_DECL "help", no_argument, NULL, 256
+#define GETOPT_VERSION_OPTION_DECL "version", no_argument, NULL, 257
+#define case_GETOPT_HELP_CHAR case 256: usage(EXIT_SUCCESS); break
+#define case_GETOPT_VERSION_CHAR(name,...) case 257: version_etc(stdout,name,PACKAGE_NAME,Version,__VA_ARGS__); return EXIT_SUCCESS
+#define initialize_exit_failure(n) ((void)(n))
+#define IS_RELATIVE_FILE_NAME(s) (*(s)!='/')
+#define FILE_SYSTEM_PREFIX_LEN(s) (0)
+static inline void emit_try_help(void) { fprintf(stderr,"Try '%s --help' for more information.\n",program_name); }
+static inline void emit_mandatory_arg_note(void) { fputs("Mandatory arguments to long options are mandatory for short options too.\n",stdout); }
+static inline const char *quote(const char *s) { return s; }
+static inline void error(int status,int err,const char *fmt,...) {
+    va_list a; va_start(a,fmt); fprintf(stderr,"%s: ",program_name);
+    vfprintf(stderr,fmt,a); va_end(a);
+    if(err) fprintf(stderr,": %s",strerror(err));
+    fputc('\n',stderr); if(status)exit(status);
+}
+/* POSIX slash-only pathname helpers; no drive prefixes or special // root. */
+static inline size_t dir_len(const char *s) {
+    size_t n=strlen(s);
+    while(n>0 && s[n-1]=='/') --n;
+    if(!n) return *s=='/' ? 1 : 0;
+    while(n>0 && s[n-1]!='/') --n;
+    while(n>1 && s[n-1]=='/') --n;
+    return n;
+}
+static inline char *base_name(const char *s) {
+    size_t n=strlen(s), start;
+    while(n>0 && s[n-1]=='/') --n;
+    if(!n && *s=='/') return strdup("/");
+    start=n; while(start && s[start-1]!='/') --start;
+    char *p=malloc(n-start+1);
+    if(!p)error(EXIT_FAILURE,errno,"memory exhausted");
+    memcpy(p,s+start,n-start);p[n-start]=0;return p;
+}
+static inline bool strip_trailing_slashes(char *s) {
+    size_t n=strlen(s), old=n; while(n>1 && s[n-1]=='/') --n; s[n]=0; return n!=old;
 }
 #endif

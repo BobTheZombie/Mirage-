@@ -58,3 +58,16 @@ int fprintf(FILE *f,const char *fmt,...){va_list a;va_start(a,fmt);int r=vfprint
 int printf(const char *fmt,...){va_list a;va_start(a,fmt);int r=vprintf(fmt,a);va_end(a);return r;}
 int snprintf(char *p,size_t n,const char *fmt,...){va_list a;va_start(a,fmt);int r=vsnprintf(p,n,fmt,a);va_end(a);return r;}
 
+
+ssize_t getdelim(char **line,size_t *cap,int delimiter,FILE *f){
+    if(!line||!cap||!f){errno=EINVAL;return -1;}
+    if(!*line||!*cap){char *p=realloc(*line,128);if(!p)return -1;*line=p;*cap=128;}
+    size_t n=0;
+    for(;;){
+        if(n>=*cap-1){if(*cap>(size_t)SSIZE_MAX/2){errno=EOVERFLOW;return -1;}size_t next=*cap*2;char *p=realloc(*line,next);if(!p)return -1;*line=p;*cap=next;}
+        int c=fgetc(f);if(c==EOF){if(ferror(f)||!n)return -1;break;}
+        (*line)[n++]=(char)c;if(c==(unsigned char)delimiter)break;
+    }
+    (*line)[n]=0;return (ssize_t)n;
+}
+ssize_t getline(char **line,size_t *cap,FILE *f){return getdelim(line,cap,'\n',f);}
