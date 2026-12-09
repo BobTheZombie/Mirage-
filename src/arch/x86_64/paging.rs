@@ -1,6 +1,15 @@
 //! Early x86_64 page table construction from bootloader memory information.
 
 use core::sync::atomic::{AtomicBool, Ordering};
+#[cfg(feature="hw-smp-next")]
+static MAPPING_EPOCH:core::sync::atomic::AtomicU64=core::sync::atomic::AtomicU64::new(0);
+#[cfg(feature="hw-smp-next")]
+pub(super) fn mapping_epoch()->u64{MAPPING_EPOCH.load(Ordering::Acquire)}
+#[inline]
+fn note_mapping_change(){
+    #[cfg(feature="hw-smp-next")]
+    MAPPING_EPOCH.fetch_add(1,Ordering::Release);
+}
 
 use super::boot::{BootInfo, MemoryRegionKind};
 use crate::kernel::memory::MemoryProtection;
@@ -602,6 +611,7 @@ pub fn map_kernel_page(
 }
 
 pub fn map_page(virt: u64, phys: u64, flags: PageFlags) -> Result<(), PagingError> {
+    note_mapping_change();
     validate_page_alignment(virt, phys)?;
     if flags.bits() & !SUPPORTED_PAGE_FLAGS != 0 {
         return Err(PagingError::UnsupportedFlags);
@@ -623,6 +633,7 @@ pub fn map_page(virt: u64, phys: u64, flags: PageFlags) -> Result<(), PagingErro
 }
 
 pub fn unmap_page(virt: u64) -> Result<u64, PagingError> {
+    note_mapping_change();
     validate_page_alignment(virt, 0)?;
     unsafe {
         if ACTIVE_PML4.is_null() {
@@ -838,6 +849,7 @@ pub fn create_user_address_space() -> Option<u64> {
 }
 
 pub fn destroy_user_address_space(root: u64) {
+    note_mapping_change();
     if root == 0 || root == unsafe { KERNEL_PML4_PHYSICAL } {
         return;
     }
@@ -897,6 +909,7 @@ pub fn map_user_page(
     physical: u64,
     protection: MemoryProtection,
 ) -> Option<()> {
+    note_mapping_change();
     if root == 0
         || virtual_address >= 0x0000_8000_0000_0000
         || virtual_address & (PAGE_SIZE - 1) != 0
@@ -915,6 +928,7 @@ pub fn map_user_page(
 }
 
 pub fn unmap_user_page(root: u64, virtual_address: u64) -> Option<u64> {
+    note_mapping_change();
     let pt = user_leaf_table(root, virtual_address)?;
     unsafe {
         let slot = index(virtual_address, 12);

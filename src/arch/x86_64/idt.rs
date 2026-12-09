@@ -362,6 +362,8 @@ pub fn initialize() {
             set_gate(workers::WORKER_IPI_VECTOR,workers::__mirage_ap_worker_ipi as usize,0,kernel_gate);
             #[cfg(all(feature="hw-smp-mtss",target_os="none",not(feature="emergency-boot"),not(test)))]
             set_gate(0xe2,__mirage_isr_ap_dispatch_timer as usize,gdt::INTERRUPT_IST_INDEX,kernel_gate);
+            #[cfg(all(feature="hw-smp-next",target_os="none",not(feature="emergency-boot"),not(test)))]
+            set_gate(0xe3,workers::__mirage_ap_tlb_ipi as usize,0,kernel_gate);
         }
         load();
         msr::enable_syscall_entry(

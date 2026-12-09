@@ -152,9 +152,22 @@ __mirage_interrupt_entry:
         /* Save FP state before any compiled Rust runs. Keep CpuContext
            at its original address and align the call stack explicitly. */
         mov rbx, rsp
-        and rsp, -16
-        sub rsp, 512
+        and rsp, -64
+        sub rsp, 832
+        cmp qword ptr [rip+__mirage_xstate_mask], 0
+        je .Ltrap_fxsave
+        /* XSAVE does not initialize all reserved header bytes. */
+        mov rdi, rsp
+        xor eax, eax
+        mov ecx, 104
+        rep stosq
+        mov eax, 7
+        xor edx, edx
+        xsave64 [rsp]
+        jmp .Ltrap_fp_saved
+.Ltrap_fxsave:
         fxsave64 [rsp]
+.Ltrap_fp_saved:
         /* Do not execute kernel Rust with user-controlled FP exception masks. */
         fninit
         sub rsp, 16
@@ -196,9 +209,22 @@ __mirage_interrupt_entry:
         jz 7f
         mov rsi, rsp
         mov ecx, 64
+        cmp qword ptr [rip+__mirage_xstate_mask],0
+        je .Lcopy_fx
+        mov ecx,104
+.Lcopy_fx:
         rep movsq
-        mov rdx, gs:[48]
-        fxrstor64 [rdx]
+        mov r9, gs:[48]
+        cmp qword ptr [rip+__mirage_xstate_mask],0
+        je .Lkernel_fxrestore
+        mov r8,rax
+        mov eax,7
+        xor edx,edx
+        xrstor64 [r9]
+        mov rax,r8
+        jmp 7f
+.Lkernel_fxrestore:
+        fxrstor64 [r9]
 7:
         mov rsp, rax
         pop r15
@@ -211,7 +237,15 @@ __mirage_interrupt_entry:
         ret
 
 4:
+        cmp qword ptr [rip+__mirage_xstate_mask],0
+        je .Ltrap_fxrestore
+        mov eax,7
+        xor edx,edx
+        xrstor64 [rsp]
+        jmp .Ltrap_fp_restored
+.Ltrap_fxrestore:
         fxrstor64 [rsp]
+.Ltrap_fp_restored:
         mov rsp, rbx
         cmp qword ptr [rsp + 208], 3
         jne 5f
@@ -307,10 +341,17 @@ __mirage_context_restore:
         push r15
         mov gs:[16], rsp
 
-        mov rax, gs:[48]
-        test rax, rax
+        mov r9, gs:[48]
+        test r9, r9
         jz 6f
-        fxsave64 [rax]
+        cmp qword ptr [rip+__mirage_xstate_mask],0
+        je .Ldispatch_fxsave
+        mov eax,7
+        xor edx,edx
+        xsave64 [r9]
+        jmp 6f
+.Ldispatch_fxsave:
+        fxsave64 [r9]
 6:
         mov rax, [rdi + 176]
         mov rdx, rax
@@ -354,10 +395,17 @@ __mirage_context_restore:
         push rax
         mov rax, [rdi + 120]
         push rax
-        mov rax, gs:[40]
-        test rax, rax
+        mov r9, gs:[40]
+        test r9, r9
         jz 6f
-        fxrstor64 [rax]
+        cmp qword ptr [rip+__mirage_xstate_mask],0
+        je .Luser_fxrestore
+        mov eax,7
+        xor edx,edx
+        xrstor64 [r9]
+        jmp 6f
+.Luser_fxrestore:
+        fxrstor64 [r9]
 6:
         swapgs
 4:

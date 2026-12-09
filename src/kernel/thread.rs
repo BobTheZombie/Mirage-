@@ -226,20 +226,28 @@ impl CpuContext {
 #[derive(Clone,Copy,Debug)]
 pub struct IoWait {pub fd:usize,pub write:bool,pub bytes:usize,pub description:usize,pub generation:u64,pub event_increment:u64}
 
-/// FXSAVE64 image: x87, MMX, XMM0-15 and MXCSR (no AVX/XSAVE).
-#[repr(C, align(16))]
+/// Standard-format x87/SSE image; opt-in AVX adds the XSAVE header
+/// and YMM upper halves. CPUID layout is validated before enabling AVX.
+#[cfg(feature="hw-smp-next")]
+pub const FPU_BYTES:usize=832;
+#[cfg(not(feature="hw-smp-next"))]
+pub const FPU_BYTES:usize=512;
+#[repr(C)]
+#[cfg_attr(feature="hw-smp-next",repr(align(64)))]
+#[cfg_attr(not(feature="hw-smp-next"),repr(align(16)))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FpuState(pub [u8; 512]);
+pub struct FpuState(pub [u8; FPU_BYTES]);
 impl FpuState {
     pub const fn new() -> Self {
-        let mut image = [0; 512];
+        let mut image = [0; FPU_BYTES];
         image[0] = 0x7f; image[1] = 0x03; // x87 control word
         image[24] = 0x80; image[25] = 0x1f; // MXCSR
         Self(image)
     }
 }
-const _: () = assert!(core::mem::size_of::<FpuState>() == 512);
-const _: () = assert!(core::mem::align_of::<FpuState>() == 16);
+const _: () = assert!(core::mem::size_of::<FpuState>() == FPU_BYTES);
+#[cfg(feature="hw-smp-next")]
+const _: () = assert!(core::mem::align_of::<FpuState>() == 64);
 
 #[derive(Clone, Copy, Debug)]
 pub struct ThreadControlBlock {

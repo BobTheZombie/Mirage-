@@ -60,6 +60,8 @@ extern "C" fn __mirage_ap_probe_main(info:*const MpInfo)->!{
     if cpu==0||cpu>=MAX_CORES{park();}
     gdt::initialize_core(cpu);
     super::prepare_core_entry_state(cpu,gdt::kernel_stack_top(cpu));
+    #[cfg(feature="hw-smp-next")]
+    if !super::init_ap_xstate(){park();}
     idt::load_on_ap();
     let lapic=unsafe{core::arch::x86_64::__cpuid(1)}.ebx>>24;
     if EXPECTED[cpu].load(Ordering::Acquire)!=lapic as u64{park();}
@@ -75,6 +77,8 @@ fn wait(flag:&AtomicBool)->bool{
     flag.load(Ordering::Acquire)
 }
 pub(super) fn run(){
+    #[cfg(feature="hw-smp-next")]
+    super::init_bsp_xstate();
     let Some(mp)=boot::mp_response() else{crate::kprintln!("[SMP-PROBE] Limine MP response unavailable");return;};
     if mp.flags&1!=0 || mp.cpus.is_null() || mp.cpu_count==0 || mp.cpu_count>4096{
         crate::kprintln!("[SMP-PROBE] unsupported MP response");return;
@@ -443,11 +447,25 @@ fn execute_slot(cpu:usize){
     let bit=1u64<<cpu;
     let active=ACTIVE_MASK.fetch_or(bit,Ordering::AcqRel)|bit;
     PEAK_ACTIVE.fetch_max(active.count_ones() as u64,Ordering::AcqRel);
-    let outcome=super::run_local_thread_slice(ThreadSliceRunContext{
+    #[allow(unused_mut)]
+    let mut outcome=super::run_local_thread_slice(ThreadSliceRunContext{
         core_index:cpu,thread:ThreadId::new(work.thread),process:ProcessId::new(work.process),
         address_space_root:work.root,kernel_stack_top:gdt::kernel_stack_top(cpu),
         context:&mut work.context,
     },&mut work.fpu);
+    // Only immutable identity lookup is safe without the BSP Kernel owner.
+    // PID is taken from the already-authorized dispatch packet, not user args.
+    #[cfg(feature="hw-smp-next")]
+    if let ThreadRunOutcome::Syscall(trap)=outcome{
+        if work.process!=1 && trap.number==crate::kernel::syscall::SyscallNumber::GetPid.raw(){
+            work.context.rax=work.process;
+            work.context.clear_trap();
+            outcome=ThreadRunOutcome::TimeSliceComplete;
+            if LOCAL_SYSCALLS[cpu].fetch_add(1,Ordering::Relaxed)==0{
+                // BSP prints telemetry after joining, never from AP here.
+            }
+        }
+    }
     ACTIVE_MASK.fetch_and(!bit,Ordering::AcqRel);
     // Return to the shared kernel root before acknowledging quiescence.
     assert!(paging::switch_address_space(0).is_some());
@@ -459,6 +477,8 @@ fn execute_slot(cpu:usize){
 pub(super) fn execute_dispatch_batch(mask:u64){
     assert!(mask!=0 && mask&!executor_mask()==0);
     assert!(paging::switch_address_space(0).is_some());
+    #[cfg(feature="hw-smp-next")]
+    shootdown_before_batch();
     BATCH_GO.store(false,Ordering::Relaxed);
     for cpu in 0..MAX_CORES {
         if mask&(1u64<<cpu)!=0{
@@ -477,6 +497,12 @@ pub(super) fn execute_dispatch_batch(mask:u64){
         while DISPATCH[cpu].state.load(Ordering::Acquire)!=3{core::hint::spin_loop();}
     }}
     assert_eq!(ACTIVE_MASK.load(Ordering::Acquire),0);
+    #[cfg(feature="hw-smp-next")]
+    for cpu in 0..MAX_CORES{
+        if LOCAL_SYSCALLS[cpu].load(Ordering::Acquire)>0 && !LOCAL_SYSCALL_REPORTED[cpu].swap(true,Ordering::Relaxed){
+            crate::kprintln!("[MTSS-SMP] cpu={} local getpid syscall completed",cpu);
+        }
+    }
     let peak=PEAK_ACTIVE.load(Ordering::Acquire);
     if peak>REPORTED_PEAK.load(Ordering::Relaxed){
         REPORTED_PEAK.store(peak,Ordering::Relaxed);
@@ -544,7 +570,8 @@ fn run_ap_workers(cpu:usize)->! {
     unsafe {
         let mut cr4:u64;
         core::arch::asm!("mov {}, cr4",out(reg) cr4,options(nomem,nostack));
-        cr4 &= !((1<<7)|(1<<17)|(1<<18));
+        cr4 &= !((1<<7)|(1<<17));
+        if super::__mirage_xstate_mask.load(Ordering::Acquire)==0{cr4 &= !(1<<18);}
         core::arch::asm!("mov cr4, {}",in(reg) cr4,options(nostack));
     }
     if paging::switch_address_space(0).is_none(){park();}
@@ -564,3 +591,80 @@ fn run_ap_workers(cpu:usize)->! {
         execute_slot(cpu);
     }
 }
+
+#[cfg(feature="hw-smp-next")]
+static LOCAL_SYSCALLS:[AtomicU64;MAX_CORES]=[const{AtomicU64::new(0)};MAX_CORES];
+#[cfg(feature="hw-smp-next")]
+static LOCAL_SYSCALL_REPORTED:[AtomicBool;MAX_CORES]=[const{AtomicBool::new(false)};MAX_CORES];
+#[cfg(feature="hw-smp-next")]
+#[no_mangle]
+static MTSS_TLB_REQUEST:AtomicU64=AtomicU64::new(0);
+#[cfg(feature="hw-smp-next")]
+#[no_mangle]
+static MTSS_TLB_ACK:[AtomicU64;MAX_CORES]=[const{AtomicU64::new(0)};MAX_CORES];
+#[cfg(feature="hw-smp-next")]
+static TLB_LAST:AtomicU64=AtomicU64::new(u64::MAX);
+
+#[cfg(feature="hw-smp-next")]
+extern "C" {pub(super) fn __mirage_ap_tlb_ipi();}
+
+// Only called with every executor quiescent on the kernel root. No page-table
+// or frame lifetime edits overlap user slices. This is a synchronous IPI flush
+// at the existing barrier, not asynchronous invalidation of running users.
+#[cfg(feature="hw-smp-next")]
+fn shootdown_before_batch(){
+    let epoch=paging::mapping_epoch();
+    if TLB_LAST.load(Ordering::Acquire)==epoch{return;}
+    let mask=executor_mask();
+    let base=AP_WORKER_LAPIC.load(Ordering::Acquire);
+    let generation=MTSS_TLB_REQUEST.fetch_add(1,Ordering::AcqRel)+1;
+    for cpu in 1..MAX_CORES{
+        if mask&(1<<cpu)==0{continue;}
+        assert!(base!=0);
+        assert!(wait_until(||lapic_read(base,0x300)&(1<<12)==0));
+        lapic_write(base,0x310,(EXPECTED[cpu].load(Ordering::Acquire) as u32)<<24);
+        lapic_write(base,0x300,0x4000|0xe3);
+        assert!(wait_until(||lapic_read(base,0x300)&(1<<12)==0));
+    }
+    for cpu in 1..MAX_CORES{
+        if mask&(1<<cpu)!=0{
+            assert!(wait_until(||MTSS_TLB_ACK[cpu].load(Ordering::Acquire)==generation),"TLB IPI acknowledgement missing");
+        }
+    }
+    // Flush BSP global translations as well, preserving the original CR4.
+    super::interrupts::without_interrupts(||unsafe{
+        let cr4:u64;let cr3:u64;
+        core::arch::asm!("mov {}, cr4",out(reg) cr4,options(nostack));
+        core::arch::asm!("mov {}, cr3",out(reg) cr3,options(nostack));
+        if cr4&(1<<7)!=0{core::arch::asm!("mov cr4, {}",in(reg) cr4&!(1<<7),options(nostack));}
+        core::arch::asm!("mov cr3, {}",in(reg) cr3,options(nostack));
+        if cr4&(1<<7)!=0{core::arch::asm!("mov cr4, {}",in(reg) cr4,options(nostack));}
+    });
+    TLB_LAST.store(epoch,Ordering::Release);
+    if generation==1{crate::kprintln!("[MTSS-TLB] generation={} acknowledged_mask={:#x}",generation,mask);}
+}
+
+// APs have PCID/PGE disabled and are idle on kernel CR3. No Rust, SIMD or
+// shared scheduler locks in this interrupt. ACK follows invalidation + EOI.
+#[cfg(feature="hw-smp-next")]
+core::arch::global_asm!(r#"
+.section .text
+.global __mirage_ap_tlb_ipi
+.type __mirage_ap_tlb_ipi,@function
+__mirage_ap_tlb_ipi:
+    push rax
+    push rcx
+    push rdx
+    mov rax,cr3
+    mov cr3,rax
+    mov rax,[rip+AP_WORKER_LAPIC]
+    mov dword ptr [rax+0xb0],0
+    mov rcx,gs:[24]
+    lea rdx,[rip+MTSS_TLB_ACK]
+    mov rax,[rip+MTSS_TLB_REQUEST]
+    mov [rdx+rcx*8],rax
+    pop rdx
+    pop rcx
+    pop rax
+    iretq
+"#);

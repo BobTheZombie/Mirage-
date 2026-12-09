@@ -120,6 +120,39 @@ impl PerCpuState {
     }
 }
 
+// Assembly reads this mask on trap entry. Publish only after the BSP
+// has enabled the exact layout; APs must configure it before loading IDT.
+#[no_mangle]
+static __mirage_xstate_mask:AtomicU64=AtomicU64::new(0);
+#[cfg(all(feature="hw-smp-next",target_os="none",not(test)))]
+fn configure_avx_xstate()->bool {
+    use core::arch::x86_64::{__cpuid,__cpuid_count};
+    let leaf=unsafe{__cpuid(1)};
+    if unsafe{__cpuid(0)}.eax<0xd || leaf.ecx&((1<<26)|(1<<28))!=((1<<26)|(1<<28)){return false;}
+    let d=unsafe{__cpuid_count(0xd,0)};
+    let ymm=unsafe{__cpuid_count(0xd,2)};
+    if d.eax&7!=7 || ymm.eax!=256 || ymm.ebx!=576{return false;}
+    unsafe{
+        let mut cr4:u64;
+        core::arch::asm!("mov {}, cr4",out(reg) cr4,options(nostack));
+        cr4|=1<<18;
+        core::arch::asm!("mov cr4, {}",in(reg) cr4,options(nostack));
+        core::arch::asm!("xsetbv",in("ecx") 0u32,in("eax") 7u32,in("edx") 0u32,options(nostack));
+    }
+    // Only x87/SSE/YMM enabled, standard (not compacted) layout.
+    unsafe{__cpuid_count(0xd,0)}.ebx==832
+}
+#[cfg(all(feature="hw-smp-next",target_os="none",not(test)))]
+fn init_bsp_xstate(){
+    interrupts::without_interrupts(||{
+        if configure_avx_xstate(){__mirage_xstate_mask.store(7,Ordering::Release);}
+    });
+    crate::kprintln!("[MTSS-XSTATE] mask={:#x} (0=FXSAVE, 7=XSAVE AVX)",__mirage_xstate_mask.load(Ordering::Acquire));
+}
+#[cfg(all(feature="hw-smp-next",target_os="none",not(test)))]
+fn init_ap_xstate()->bool {
+    __mirage_xstate_mask.load(Ordering::Acquire)==0 || configure_avx_xstate()
+}
 static INITIALISED: AtomicBool = AtomicBool::new(false);
 
 /// Version of the internal assembly/Rust CpuContext frame contract.
