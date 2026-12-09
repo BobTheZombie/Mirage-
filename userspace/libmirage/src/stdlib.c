@@ -98,3 +98,17 @@ int unsetenv(const char *key){
         env_vector[j]=0;env_owned[j]=0;
     }return 0;
 }
+
+/* In-place heapsort: no auxiliary memory or recursion. */
+static void sort_swap(unsigned char *a,unsigned char *b,size_t n){while(n--){unsigned char t=*a;*a++=*b;*b++=t;}}
+static void sort_sift(unsigned char *p,size_t root,size_t count,size_t width,int (*cmp)(const void *,const void *)){
+    while(root<count/2){size_t child=root*2+1;if(child+1<count&&cmp(p+child*width,p+(child+1)*width)<0)++child;
+        if(cmp(p+root*width,p+child*width)>=0)break;
+        sort_swap(p+root*width,p+child*width,width);root=child;}
+}
+void qsort(void *base,size_t n,size_t width,int (*cmp)(const void *,const void *)){
+    if(!width||n<2||n>SIZE_MAX/width)return;
+    unsigned char *p=base;
+    for(size_t i=n/2;i>0;--i)sort_sift(p,i-1,n,width,cmp);
+    for(size_t i=n-1;i>0;--i){sort_swap(p,p+i*width,width);sort_sift(p,0,i,width,cmp);}
+}

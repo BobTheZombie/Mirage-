@@ -17,6 +17,7 @@ char *getenv(const char *);
 int setenv(const char *,const char *,int);
 int unsetenv(const char *);
 int atexit(void (*)(void));
+void qsort(void *,size_t,size_t,int (*)(const void *,const void *));
 long strtol(const char *,char **,int);
 unsigned long strtoul(const char *,char **,int);
 int atoi(const char *);

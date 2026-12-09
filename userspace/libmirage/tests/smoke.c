@@ -1,5 +1,6 @@
 #define _GNU_SOURCE 1
 #include <assert.h>
+#include <regex.h>
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
@@ -36,6 +37,14 @@ _Static_assert(sizeof(struct timespec)==16,"MirageTimespec");
 _Static_assert(MIRAGE_SYS_WRITE==19,"Mirage ABI, not Linux");
 int main(int argc,char **argv) {
     char msg[64];
+    regex_t re;regmatch_t match[3];
+    assert(regcomp(&re,"(ab|a)+[[:digit:]]",REG_EXTENDED|REG_ICASE)==0);
+    assert(regexec(&re,"xxABa7z",3,match,0)==0 && match[0].rm_so==2 && match[0].rm_eo==6);
+    regfree(&re);
+    assert(regcomp(&re,"^\\(ab\\)\\1$",0)==0);
+    assert(regexec(&re,"abab",3,match,0)==0 && match[1].rm_so==0 && match[1].rm_eo==2);
+    assert(regexec(&re,"abac",0,0,0)==REG_NOMATCH);regfree(&re);
+    assert(regcomp(&re,"[",REG_EXTENDED)!=0);
     assert(setenv("MIRAGE_SMOKE","MiXeD",1)==0);
     assert(!strcmp(getenv("MIRAGE_SMOKE"),"MiXeD"));
     assert(setenv("MIRAGE_SMOKE","wrong",0)==0);
