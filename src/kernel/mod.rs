@@ -2157,7 +2157,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             ProcessPath::from_path(path),
             argv,
             envp,
-            decode_credentials(context.arg(5))?,
+            self.current_credentials(context.caller)?,
             image,
         );
 
@@ -2221,6 +2221,9 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             .as_ref()
             .ok_or(KernelError::UnknownProcess)?
             .session;
+        if pgid.raw() != target.raw() && !self.process_table.iter().flatten().any(|p| p.session == caller_session && p.process_group == pgid && p.state != ProcessState::Zombie) {
+            return Err(KernelError::InvalidArgument);
+        }
         let target_index = self.locate_process(target)?;
         let target_pcb = self.process_table[target_index]
             .as_mut()
@@ -2228,7 +2231,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         if target != context.caller && target_pcb.parent != Some(context.caller) {
             return Err(KernelError::InvalidArgument);
         }
-        if target_pcb.session != caller_session {
+        if target_pcb.session != caller_session || target_pcb.session.raw() == target.raw() {
             return Err(KernelError::InvalidArgument);
         }
         target_pcb.set_process_group(pgid);
@@ -2324,60 +2327,66 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
 
     fn syscall_rt_sigaction(&mut self, context: SyscallContext) -> KernelResult<u64> {
         let signal = context.arg(0) as usize;
-        if signal == 0 || signal > crate::kernel::process::MAX_SIGNAL_NUMBER {
-            return Err(KernelError::InvalidArgument);
-        }
-        let new_action = context.arg(1) as *const SignalAction;
-        let old_action = context.arg(2) as *mut SignalAction;
+        if signal == 0 || signal > crate::kernel::process::MAX_SIGNAL_NUMBER { return Err(KernelError::InvalidArgument); }
         let index = self.locate_process(context.caller)?;
-        let pcb = self.process_table[index]
-            .as_mut()
-            .ok_or(KernelError::UnknownProcess)?;
-        if !old_action.is_null() {
-            unsafe { old_action.write(pcb.signal_actions[signal]) };
-        }
-        if !new_action.is_null() {
-            pcb.signal_actions[signal] = unsafe { new_action.read() };
+        let pcb = self.process_table[index].as_ref().ok_or(KernelError::UnknownProcess)?;
+        let root = pcb.address_space_root;
+        let old = pcb.signal_actions[signal];
+        let new = if context.arg(1) != 0 {
+            if matches!(signal,9|19) { return Err(KernelError::InvalidArgument); }
+            let action = read_user_value::<SignalAction>(context.arg(1))?;
+            if action.flags != 0 { return Err(KernelError::InvalidArgument); }
+            if action.handler > 1 && (!memory::find_user_mapping_protection(root, action.handler, 1).is_some_and(|p| p.execute)
+                || !memory::find_user_mapping_protection(root, context.arg(3), 1).is_some_and(|p| p.execute)) {
+                return Err(KernelError::InvalidPointer);
+            }
+            Some(action)
+        } else { None };
+        if context.arg(2) != 0 { write_user_value(context.arg(2), old)?; }
+        if let Some(action) = new {
+            let pcb = self.process_table[index].as_mut().ok_or(KernelError::UnknownProcess)?;
+            pcb.signal_actions[signal] = action;
+            pcb.signal_restorers[signal] = if action.handler > 1 { context.arg(3) } else { 0 };
         }
         Ok(0)
     }
 
     fn syscall_rt_sigprocmask(&mut self, context: SyscallContext) -> KernelResult<u64> {
-        let how = context.arg(0);
-        let new_mask = context.arg(1) as *const SignalMask;
-        let old_mask = context.arg(2) as *mut SignalMask;
         let thread = context.thread.ok_or(KernelError::UnknownThread)?;
         let index = self.locate_thread(thread)?;
-        let tcb = self.thread_table[index]
-            .as_mut()
-            .ok_or(KernelError::UnknownThread)?;
-        if !old_mask.is_null() {
-            unsafe { old_mask.write(tcb.signal_mask) };
-        }
-        if !new_mask.is_null() {
-            let requested = unsafe { new_mask.read() };
-            let mask = match how {
-                0 => SignalMask::from_bits(tcb.signal_mask.bits() | requested.bits()),
-                1 => SignalMask::from_bits(tcb.signal_mask.bits() & !requested.bits()),
+        let tcb = self.thread_table[index].as_mut().ok_or(KernelError::UnknownThread)?;
+        if tcb.process != context.caller { return Err(KernelError::InvalidArgument); }
+        let old = tcb.signal_mask;
+        let requested = if context.arg(1) != 0 {
+            let requested = read_user_value::<SignalMask>(context.arg(1))?;
+            let mut mask = match context.arg(0) {
+                0 => SignalMask::from_bits(old.bits() | requested.bits()),
+                1 => SignalMask::from_bits(old.bits() & !requested.bits()),
                 2 => requested,
                 _ => return Err(KernelError::InvalidArgument),
             };
-            tcb.set_signal_mask(mask);
-        }
+            mask.remove(9); mask.remove(19);
+            Some(mask)
+        } else { None };
+        if context.arg(2) != 0 { write_user_value(context.arg(2), old)?; }
+        if let Some(mask) = requested { tcb.set_signal_mask(mask); }
         Ok(0)
     }
 
     fn syscall_kill(&mut self, context: SyscallContext) -> KernelResult<u64> {
-        self.send_signal(context.arg(0) as i64, context.arg(1) as u8)
+        if context.arg(1) > crate::kernel::process::MAX_SIGNAL_NUMBER as u64 { return Err(KernelError::InvalidArgument); }
+        self.send_signal(context.caller, context.arg(0) as i64, context.arg(1) as u8)
     }
 
     fn syscall_rt_sigreturn(&mut self, context: SyscallContext) -> KernelResult<u64> {
         let thread = context.thread.ok_or(KernelError::UnknownThread)?;
         let index = self.locate_thread(thread)?;
-        self.thread_table[index]
-            .as_mut()
-            .ok_or(KernelError::UnknownThread)?
-            .finish_signal();
+        let tcb = self.thread_table[index].as_mut().ok_or(KernelError::UnknownThread)?;
+        if tcb.process != context.caller { return Err(KernelError::InvalidArgument); }
+        let (saved, mask) = tcb.saved_signal_context.take().ok_or(KernelError::InvalidArgument)?;
+        tcb.context = saved;
+        tcb.signal_mask = mask;
+        tcb.finish_signal();
         Ok(0)
     }
 
@@ -2582,6 +2591,31 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         let arg = context.arg(2);
         let object = self.fd_object(context.caller, fd)?;
         match request {
+            // Console descriptor identity, independent of framebuffer presence.
+            0x6d01 => if matches!(object, DescriptorObject::Console(_)) { Ok(0) } else { Err(KernelError::InvalidArgument) },
+            // TIOCGPGRP/TIOCSPGRP: restricted single-console foreground owner.
+            0x540f | 0x5410 => {
+                if !matches!(object, DescriptorObject::Console(_)) { return Err(KernelError::InvalidArgument); }
+                let owner = self.terminal_owner.ok_or(KernelError::InvalidArgument)?;
+                let active = self.terminal_foreground.unwrap_or(owner);
+                let caller = self.process_table[self.locate_process(context.caller)?].ok_or(KernelError::UnknownProcess)?;
+                let foreground = self.process_table[self.locate_process(active)?].ok_or(KernelError::UnknownProcess)?;
+                let terminal_owner = self.process_table[self.locate_process(owner)?].ok_or(KernelError::UnknownProcess)?;
+                if caller.session != terminal_owner.session { return Err(KernelError::InvalidArgument); }
+                if request == 0x540f {
+                    write_user_value(arg, foreground.process_group.raw() as i32)?;
+                } else {
+                    if context.caller != owner && context.caller != active { return Err(KernelError::InvalidArgument); }
+                    let pgid = read_user_value::<i32>(arg)?;
+                    if pgid <= 0 { return Err(KernelError::InvalidArgument); }
+                    let target = self.process_table.iter().flatten().find(|p| p.session == caller.session &&
+                        p.process_group.raw() == pgid as u64 && p.state != ProcessState::Zombie &&
+                        (p.pid == caller.pid || p.parent == Some(caller.pid) || p.pid == owner))
+                        .map(|p| p.pid).ok_or(KernelError::UnknownProcess)?;
+                    self.terminal_foreground = if target == owner { None } else { Some(target) };
+                }
+                Ok(0)
+            }
             FIONREAD => {
                 let out = user_out_ptr::<u32>(arg)?;
                 let available = match object {
@@ -4295,71 +4329,70 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             .map_err(|_| KernelError::InvalidArgument)
     }
 
-    fn send_signal(&mut self, selector: i64, signal: u8) -> KernelResult<u64> {
-        if signal == 0 {
-            self.ensure_process_exists(ProcessId::new(selector as u64))?;
-            return Ok(0);
+    fn send_signal(&mut self, caller: ProcessId, selector: i64, signal: u8) -> KernelResult<u64> {
+        // Stop/continue scheduling is not implemented yet; do not fake it.
+        if matches!(signal,18..=22) { return Err(KernelError::InvalidArgument); }
+        let from = self.process_table[self.locate_process(caller)?].ok_or(KernelError::UnknownProcess)?;
+        let mut found = false;
+        let mut permitted = false;
+        let mut delivered = false;
+        for idx in 0..MAX_PROC {
+            let Some(pcb) = self.process_table[idx] else { continue; };
+            let matches = match selector {
+                n if n > 0 => pcb.pid.raw() == n as u64,
+                0 => pcb.process_group == from.process_group,
+                -1 => pcb.pid.raw() != 1 && pcb.pid != caller,
+                n => pcb.process_group.raw() == n.unsigned_abs(),
+            };
+            if !matches || pcb.state == ProcessState::Zombie { continue; }
+            found = true;
+            if pcb.pid != caller && (pcb.pid.raw() == 1 || pcb.session != from.session ||
+                (from.credentials.euid != pcb.credentials.uid && from.credentials.euid != pcb.credentials.euid)) { continue; }
+            permitted = true;
+            if signal == 0 || self.queue_signal(pcb.pid, signal).is_ok() { delivered = true; }
         }
-        let mut delivered = 0u64;
-        if selector > 0 {
-            self.queue_signal(ProcessId::new(selector as u64), signal)?;
-            return Ok(0);
-        }
-        let target_group = if selector == 0 {
-            None
-        } else {
-            Some(ProcessGroupId::new((-selector) as u64))
-        };
-        let mut idx = 0usize;
-        while idx < MAX_PROC {
-            if let Some(pcb) = self.process_table[idx] {
-                let matches = target_group
-                    .map(|pgid| pcb.process_group == pgid)
-                    .unwrap_or(true);
-                if matches && pcb.state != ProcessState::Zombie {
-                    if self.queue_signal(pcb.pid, signal).is_ok() {
-                        delivered += 1;
-                    }
-                }
-            }
-            idx += 1;
-        }
-        if delivered == 0 {
-            Err(KernelError::UnknownProcess)
-        } else {
-            Ok(0)
-        }
+        if delivered { Ok(0) }
+        else if permitted { Err(KernelError::MessageQueueFull) }
+        else if found { Err(KernelError::SecurityViolation(IsolationError::PolicyViolation)) }
+        else { Err(KernelError::UnknownProcess) }
     }
 
     fn deliver_signal_checkpoint(&mut self, pid: ProcessId, thread: ThreadId) -> KernelResult<()> {
         let thread_index = self.locate_thread(thread)?;
-        let mask = self.thread_table[thread_index]
-            .as_ref()
-            .ok_or(KernelError::UnknownThread)?
-            .signal_mask;
+        let tcb = self.thread_table[thread_index].ok_or(KernelError::UnknownThread)?;
         let process_index = self.locate_process(pid)?;
-        let Some(signal) = self.process_table[process_index]
-            .as_mut()
-            .ok_or(KernelError::UnknownProcess)?
-            .take_deliverable_signal(mask)
-        else {
-            return Ok(());
-        };
-        let action = self.process_table[process_index]
-            .as_ref()
-            .ok_or(KernelError::UnknownProcess)?
-            .signal_actions[signal as usize];
-        // Default SIGCHLD is a notification, not a userspace handler call.
-        // Keep the zombie waitable and preserve every saved register. In
-        // particular RDI may hold the PID across the cooperative wait loop.
-        if signal == SIGCHLD && action.handler == 0 {
-            return Ok(());
+        // Defer nested catchable signals; SIGKILL remains unmaskable.
+        let mask = if tcb.saved_signal_context.is_some() { SignalMask::from_bits(u64::MAX) } else { tcb.signal_mask };
+        let Some(signal) = self.process_table[process_index].as_mut()
+            .ok_or(KernelError::UnknownProcess)?.take_deliverable_signal(mask) else { return Ok(()); };
+        let pcb = self.process_table[process_index].ok_or(KernelError::UnknownProcess)?;
+        let action = pcb.signal_actions[signal as usize];
+        if signal == SIGKILL {
+            self.exit_process(pid, ExitStatus::signaled(signal)); return Ok(());
         }
-        if action.handler == 0 && matches!(signal, SIGKILL | SIGTERM) {
-            self.exit_process(pid, ExitStatus::signaled(signal));
-            return Ok(());
+        if action.handler == 1 || (action.handler == 0 && matches!(signal, SIGCHLD | 23 | 28)) { return Ok(()); }
+        if action.handler == 0 {
+            self.exit_process(pid, ExitStatus::signaled(signal)); return Ok(());
+        }
+        let restorer = pcb.signal_restorers[signal as usize];
+        let root = pcb.address_space_root;
+        // Preserve the SysV red zone and enter a one-argument handler with
+        // RSP % 16 == 8. Restorer returns through a privileged saved context.
+        let Some(sp) = tcb.context.rsp.checked_sub(136).map(|s| (s & !15).saturating_sub(8)) else {
+            self.exit_process(pid, ExitStatus::signaled(11)); return Ok(());
+        };
+        if !memory::find_user_mapping_protection(root, action.handler, 1).is_some_and(|p| p.execute)
+            || !memory::find_user_mapping_protection(root, restorer, 1).is_some_and(|p| p.execute)
+            || !memory::copy_to_user(root, sp, &restorer.to_le_bytes()) {
+            self.exit_process(pid, ExitStatus::signaled(11)); return Ok(());
         }
         if let Some(tcb) = self.thread_table[thread_index].as_mut() {
+            tcb.saved_signal_context = Some((tcb.context, tcb.signal_mask));
+            let mut mask = SignalMask::from_bits(tcb.signal_mask.bits() | action.mask.bits());
+            mask.insert(signal); mask.remove(SIGKILL);
+            tcb.signal_mask = mask;
+            tcb.context.rsp = sp;
+            tcb.context.clear_trap();
             tcb.deliver_signal(signal, action.handler);
         }
         Ok(())
@@ -4990,9 +5023,9 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                     }
                     let context =
                         SyscallContext::new(scheduled.process, Some(trap.thread), trap.args);
-                    let result = self
-                        .handle_syscall(trap.number, context)
-                        .unwrap_or_else(encode_syscall_error);
+                    let outcome = self.handle_syscall(trap.number, context);
+                    let replaced_context = outcome.is_ok() && matches!(SyscallNumber::from_raw(trap.number), Some(SyscallNumber::Execve | SyscallNumber::RtSigreturn));
+                    let result = outcome.unwrap_or_else(encode_syscall_error);
                     if !self.syscall_trap_target_can_resume(scheduled.process, trap.thread) {
                         self.core_states[core_index].finish_cycle();
                         if let Some(next) = self.kernel_schedule_next() {
@@ -5002,7 +5035,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                         }
                         return;
                     }
-                    self.write_thread_syscall_result(trap.thread, result);
+                    if !replaced_context { self.write_thread_syscall_result(trap.thread, result); }
                     let _ = self.deliver_signal_checkpoint(scheduled.process, trap.thread);
                     if !self.syscall_trap_target_can_resume(scheduled.process, trap.thread) {
                         self.core_states[core_index].finish_cycle();

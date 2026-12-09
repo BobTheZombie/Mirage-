@@ -1,0 +1,37 @@
+/* Native ring-3 acceptance program. Run manually in Terminator-rs. */
+#include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
+#include <unistd.h>
+static volatile sig_atomic_t seen;
+static void caught(int sig){seen=sig;}
+int main(int argc,char **argv){
+    if(argc==2 && !strcmp(argv[1],"--exec-child")){
+        assert(getenv("MIRAGE_EXEC") && !strcmp(getenv("MIRAGE_EXEC"),"ok"));
+        assert(getppid()>0);return 23;
+    }
+    assert(isatty(1));
+    assert(signal(SIGINT,caught)!=SIG_ERR);
+    assert(raise(SIGINT)==0 && seen==SIGINT);
+    assert(signal(SIGINT,SIG_IGN)!=SIG_ERR);
+    seen=0;assert(raise(SIGINT)==0 && seen==0);
+    unsigned char *p=malloc(192*1024);assert(p);p[0]=17;
+    pid_t child=fork();assert(child>=0);
+    if(!child){
+        p[0]=99;
+        char *args[]={"/usr/bin/posix-process","--exec-child",0};
+        char *env[]={"MIRAGE_EXEC=ok",0};
+        execve(args[0],args,env);perror("execve");_exit(99);
+    }
+    int status=-1;assert(waitpid(child,&status,0)==child);
+    assert(WIFEXITED(status)&&WEXITSTATUS(status)==23 && p[0]==17);
+    free(p);
+    assert(waitpid(child,&status,WNOHANG)==-1 && errno==ECHILD);
+    puts("Mirage POSIX process smoke passed");return 0;
+}

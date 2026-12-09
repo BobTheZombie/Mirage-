@@ -535,6 +535,7 @@ impl ExitStatus {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(transparent)]
 pub struct SignalMask {
     bits: u64,
 }
@@ -570,6 +571,7 @@ impl SignalMask {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
 pub struct SignalAction {
     pub handler: u64,
     pub mask: SignalMask,
@@ -657,6 +659,7 @@ pub struct ProcessControlBlock<const MAX_FD: usize> {
     pub exit_status: Option<ExitStatus>,
     pub files: ProcessFileTable<MAX_FD>,
     pub signal_actions: [SignalAction; MAX_SIGNAL_NUMBER + 1],
+    pub signal_restorers: [u64; MAX_SIGNAL_NUMBER + 1],
     pub pending_signals: PendingSignalQueue,
     pub child_wait: Option<ChildWaitSelector>,
 }
@@ -687,6 +690,7 @@ impl<const MAX_FD: usize> ProcessControlBlock<MAX_FD> {
             exit_status: None,
             files: ProcessFileTable::new(),
             signal_actions: [SignalAction::DEFAULT; MAX_SIGNAL_NUMBER + 1],
+            signal_restorers: [0; MAX_SIGNAL_NUMBER + 1],
             pending_signals: PendingSignalQueue::new(),
             child_wait: None,
         }
@@ -713,7 +717,11 @@ impl<const MAX_FD: usize> ProcessControlBlock<MAX_FD> {
     pub fn set_exec_image(&mut self, entry_point: u64, address_space_root: u64) {
         self.entry_point = entry_point;
         self.address_space_root = address_space_root;
-        self.pending_signals.clear();
+        // Exec resets caught dispositions, retains explicit ignore and pending signals.
+        for (i, action) in self.signal_actions.iter_mut().enumerate() {
+            if action.handler != 1 { *action = SignalAction::DEFAULT; }
+            self.signal_restorers[i] = 0;
+        }
     }
 
     pub fn set_process_group(&mut self, pgid: ProcessGroupId) {

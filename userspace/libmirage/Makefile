@@ -35,7 +35,9 @@ $(LIB)/crt0.o: src/crt0.S
 	$(CC) -m64 -fno-pie -c $< -o $@
 $(OBJDIR)/gnu-smoke: tests/smoke.c $(LIB)/libc.a $(LIB)/crt0.o
 	$(CC) $(CFLAGS) -nostdlib -static -no-pie -Wl,-e,_start -Wl,-z,noexecstack -Wl,--build-id=none -Wl,-T,$(ROOT)/linker/x86_64-user.ld $(LIB)/crt0.o $< $(LIB)/libc.a -o $@
-check: all $(OBJDIR)/gnu-smoke
+$(OBJDIR)/posix-process: tests/posix-process.c $(LIB)/libc.a $(LIB)/crt0.o
+	$(CC) $(CFLAGS) -nostdlib -static -no-pie -Wl,-e,_start -Wl,-z,noexecstack -Wl,--build-id=none -Wl,-T,$(ROOT)/linker/x86_64-user.ld $(LIB)/crt0.o $< $(LIB)/libc.a -o $@
+check: all $(OBJDIR)/gnu-smoke $(OBJDIR)/posix-process
 	$(READELF) -h $(OBJDIR)/gnu-smoke | grep -E 'Type:.*EXEC'
 	! $(READELF) -l $(OBJDIR)/gnu-smoke | grep -q INTERP
 	test -z "$$($(NM) -u $(OBJDIR)/gnu-smoke)"

@@ -173,6 +173,8 @@ impl<const NPROC: usize, const MSG_DEPTH: usize> Kernel<NPROC, MSG_DEPTH> {
             .as_ref()
             .ok_or(KernelError::UnknownProcess)?;
         let template = self.fork_context(parent, current_thread)?;
+        let source_thread = current_thread.or_else(|| self.first_thread_for_process(parent));
+        let source = source_thread.and_then(|id| self.locate_thread(id).ok()).and_then(|i| self.thread_table[i]);
         let child = self.create_process_task(
             template.rip,
             parent_pcb.priority,
@@ -182,6 +184,13 @@ impl<const NPROC: usize, const MSG_DEPTH: usize> Kernel<NPROC, MSG_DEPTH> {
         )?;
         if let Some(child_thread) = self.first_thread_for_process(child) {
             self.write_thread_syscall_result(child_thread, 0);
+            if let (Some(src), Ok(i)) = (source, self.locate_thread(child_thread)) {
+                if let Some(tcb) = self.thread_table[i].as_mut() {
+                    tcb.signal_mask = src.signal_mask;
+                    tcb.active_signal = src.active_signal;
+                    tcb.saved_signal_context = src.saved_signal_context;
+                }
+            }
         }
         Ok(child)
     }
@@ -192,7 +201,10 @@ impl<const NPROC: usize, const MSG_DEPTH: usize> Kernel<NPROC, MSG_DEPTH> {
         request: ExecRequest,
         current_thread: Option<ThreadId>,
     ) -> KernelResult<()> {
-        self.supervisor_authorize_exec(&request)?;
+        if let Err(error) = self.supervisor_authorize_exec(&request) {
+            memory::destroy_user_address_space(request.image.address_space_root);
+            return Err(error);
+        }
         let closed = self.process_files_mut(request.caller)?.close_on_exec();
         self.release_description_ids(&closed);
         let old_root = self.process_table[self.locate_process(request.caller)?]
@@ -211,12 +223,8 @@ impl<const NPROC: usize, const MSG_DEPTH: usize> Kernel<NPROC, MSG_DEPTH> {
                 crate::arch::x86_64::paging::switch_address_space(request.image.address_space_root);
             memory::destroy_user_address_space(old_root);
         }
-        self.security
-            .register_task(request.caller, request.requested_credentials)
-            .map_err(KernelError::SecurityViolation)?;
-        if let Some(pcb) = self.process_table[self.locate_process(request.caller)?].as_mut() {
-            pcb.update_credentials(request.requested_credentials);
-        }
+        // POSIX exec retains the domain's current credentials/capabilities.
+        // Supervisor authorization above remains the gate for the new image.
         Ok(())
     }
 
@@ -358,6 +366,7 @@ impl<const NPROC: usize, const MSG_DEPTH: usize> Kernel<NPROC, MSG_DEPTH> {
                 pcb.process_group = parent_pcb.process_group;
                 pcb.session = parent_pcb.session;
                 pcb.signal_actions = parent_pcb.signal_actions;
+                pcb.signal_restorers = parent_pcb.signal_restorers;
                 if pcb.address_space_root == 0 && parent_pcb.address_space_root != 0 {
                     pcb.address_space_root =
                         memory::clone_user_address_space(pid, parent_pcb.address_space_root)
@@ -448,6 +457,7 @@ impl<const NPROC: usize, const MSG_DEPTH: usize> Kernel<NPROC, MSG_DEPTH> {
         let parent_process_group = parent_pcb.process_group;
         let parent_session = parent_pcb.session;
         let parent_signal_actions = parent_pcb.signal_actions;
+        let parent_signal_restorers = parent_pcb.signal_restorers;
         let parent_address_space_root = parent_pcb.address_space_root;
         let mut pcb =
             ProcessControlBlock::new(pid, context.rip, request.priority, Some(request.caller));
@@ -461,6 +471,7 @@ impl<const NPROC: usize, const MSG_DEPTH: usize> Kernel<NPROC, MSG_DEPTH> {
         pcb.session = parent_session;
         if request.shares_signal_handlers() {
             pcb.signal_actions = parent_signal_actions;
+            pcb.signal_restorers = parent_signal_restorers;
         }
         if request.shares_address_space() {
             pcb.address_space_root = memory::share_user_address_space(parent_address_space_root)

@@ -235,6 +235,7 @@ pub struct ThreadControlBlock {
     pub cpu_time: u128,
     pub signal_mask: SignalMask,
     pub active_signal: Option<u8>,
+    pub saved_signal_context: Option<(CpuContext, SignalMask)>,
     pub thread_group: ProcessId,
     pub tls_base: u64,
     pub fs_base: u64,
@@ -265,6 +266,7 @@ impl ThreadControlBlock {
             cpu_time: 0,
             signal_mask: SignalMask::EMPTY,
             active_signal: None,
+            saved_signal_context: None,
             thread_group: process,
             tls_base: 0,
             fs_base: 0,
@@ -319,6 +321,7 @@ impl ThreadControlBlock {
         self.gs_base = 0;
         self.state = ThreadState::Ready;
         self.active_signal = None;
+        self.saved_signal_context = None;
     }
 
     pub fn configure_clone_semantics(
