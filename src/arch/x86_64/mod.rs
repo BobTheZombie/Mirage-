@@ -160,8 +160,11 @@ fn disable_avx_xstate(){
 #[cfg(all(feature="hw-smp-next",target_os="none",not(test)))]
 fn init_bsp_xstate(){
     interrupts::without_interrupts(||{
+        #[cfg(feature="hw-smp-avx")]
         if configure_avx_xstate(){__mirage_xstate_mask.store(7,Ordering::Release);}
         else{disable_avx_xstate();}
+        #[cfg(not(feature="hw-smp-avx"))]
+        disable_avx_xstate();
     });
     crate::kprintln!("[MTSS-XSTATE] mask={:#x} (0=FXSAVE, 7=XSAVE AVX)",__mirage_xstate_mask.load(Ordering::Acquire));
 }

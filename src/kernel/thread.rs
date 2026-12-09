@@ -228,13 +228,13 @@ pub struct IoWait {pub fd:usize,pub write:bool,pub bytes:usize,pub description:u
 
 /// Standard-format x87/SSE image; opt-in AVX adds the XSAVE header
 /// and YMM upper halves. CPUID layout is validated before enabling AVX.
-#[cfg(feature="hw-smp-next")]
+#[cfg(feature="hw-smp-avx")]
 pub const FPU_BYTES:usize=832;
-#[cfg(not(feature="hw-smp-next"))]
+#[cfg(not(feature="hw-smp-avx"))]
 pub const FPU_BYTES:usize=512;
 #[repr(C)]
-#[cfg_attr(feature="hw-smp-next",repr(align(64)))]
-#[cfg_attr(not(feature="hw-smp-next"),repr(align(16)))]
+#[cfg_attr(feature="hw-smp-avx",repr(align(64)))]
+#[cfg_attr(not(feature="hw-smp-avx"),repr(align(16)))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FpuState(pub [u8; FPU_BYTES]);
 impl FpuState {
@@ -246,7 +246,7 @@ impl FpuState {
     }
 }
 const _: () = assert!(core::mem::size_of::<FpuState>() == FPU_BYTES);
-#[cfg(feature="hw-smp-next")]
+#[cfg(feature="hw-smp-avx")]
 const _: () = assert!(core::mem::align_of::<FpuState>() == 64);
 
 #[derive(Clone, Copy, Debug)]

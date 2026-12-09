@@ -577,3 +577,9 @@ qemu-smp-next:
 	MIRAGE_REUSE_IMAGE=0 MIRAGE_FEATURES="full-boot hw-framebuffer hw-ps2-keyboard bootdiag-serial hw-smp-next" MIRAGE_QEMU_EXTRA_ARGS="-smp 6" tools/run-qemu.sh
 inspiron5505-smp-mtss-iso:
 	MIRAGE_FEATURES="full-boot hw-dell-inspiron-5505 bootdiag-serial hw-smp-next" $(MAKE) iso
+
+.PHONY: qemu-smp-avx inspiron5505-smp-avx-iso
+qemu-smp-avx:
+	MIRAGE_REUSE_IMAGE=0 MIRAGE_FEATURES="full-boot hw-framebuffer hw-ps2-keyboard bootdiag-serial hw-smp-avx" MIRAGE_QEMU_EXTRA_ARGS="-smp 6" tools/run-qemu.sh
+inspiron5505-smp-avx-iso:
+	MIRAGE_FEATURES="full-boot hw-dell-inspiron-5505 bootdiag-serial hw-smp-avx" $(MAKE) iso

@@ -154,3 +154,14 @@ Record the boot image revision and serial output where available. Require:
 A PASS from these tests is not proof of asynchronous shootdowns, independent
 kernel scheduler ownership or concurrent state-mutating syscalls. Native
 Ryzen testing requires an actual physical boot and captured evidence.
+
+### Reset regression isolation
+The first AVX-enabled build reset the BSP during early boot under KVM; the
+exact exception is not established. The `hw-smp-next` profile now keeps the
+FXSAVE layout and disables OSXSAVE, while `hw-smp-avx` separately enables
+832-byte XSAVE/XRSTOR. Use `make qemu-smp-next` first, then
+`MIRAGE_QEMU_ACCEL=tcg make qemu-smp-avx` with serial and exception logging.
+A successful FXSAVE boot would isolate the failure to the AVX-enabled
+configuration, not prove the precise failing instruction. Native AVX ISO:
+`make inspiron5505-smp-avx-iso`. The next non-AVX ISO intentionally skips
+YMM tests. Trap entry records its actual save format using CPU-local CR4.

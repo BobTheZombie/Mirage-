@@ -82,6 +82,8 @@ hw-smp-probe = []
 # Real MTSS-selected ring-3 slices on APs, single kernel owner.
 hw-smp-mtss = ["hw-smp-probe"]
 hw-smp-next = ["hw-smp-mtss"]
+# Isolate the experimental extended-state path from scheduler/VM changes.
+hw-smp-avx = ["hw-smp-next"]
 emergency-boot = []
 seed-rs-qemu-emergency = ["emergency-boot"]
 hw-amdgpu = ["hw-pci", "hw-framebuffer"]

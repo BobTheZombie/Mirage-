@@ -152,10 +152,18 @@ __mirage_interrupt_entry:
         /* Save FP state before any compiled Rust runs. Keep CpuContext
            at its original address and align the call stack explicitly. */
         mov rbx, rsp
-        and rsp, -64
-        sub rsp, 832
-        cmp qword ptr [rip+__mirage_xstate_mask], 0
+        /* Choose the format from the current CPU's state, not just the
+           BSP policy. R12 is already saved in CpuContext and callee-saved
+           across the Rust callback. Preserve the exact old FXSAVE path. */
+        xor r12d,r12d
+        cmp qword ptr [rip+__mirage_xstate_mask],0
         je .Ltrap_fxsave
+        mov rax,cr4
+        test rax,0x40000
+        jz .Ltrap_fxsave
+        mov r12d,1
+        and rsp,-64
+        sub rsp,832
         /* XSAVE does not initialize all reserved header bytes. */
         mov rdi, rsp
         xor eax, eax
@@ -166,6 +174,8 @@ __mirage_interrupt_entry:
         xsave64 [rsp]
         jmp .Ltrap_fp_saved
 .Ltrap_fxsave:
+        and rsp,-16
+        sub rsp,512
         fxsave64 [rsp]
 .Ltrap_fp_saved:
         /* Do not execute kernel Rust with user-controlled FP exception masks. */
@@ -209,14 +219,14 @@ __mirage_interrupt_entry:
         jz 7f
         mov rsi, rsp
         mov ecx, 64
-        cmp qword ptr [rip+__mirage_xstate_mask],0
-        je .Lcopy_fx
+        test r12d,r12d
+        jz .Lcopy_fx
         mov ecx,104
 .Lcopy_fx:
         rep movsq
         mov r9, gs:[48]
-        cmp qword ptr [rip+__mirage_xstate_mask],0
-        je .Lkernel_fxrestore
+        test r12d,r12d
+        jz .Lkernel_fxrestore
         mov r8,rax
         mov eax,7
         xor edx,edx
@@ -237,8 +247,8 @@ __mirage_interrupt_entry:
         ret
 
 4:
-        cmp qword ptr [rip+__mirage_xstate_mask],0
-        je .Ltrap_fxrestore
+        test r12d,r12d
+        jz .Ltrap_fxrestore
         mov eax,7
         xor edx,edx
         xrstor64 [rsp]
