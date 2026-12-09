@@ -200,7 +200,18 @@ mod terminal {
             match syscall::read(0, &mut input) {
                 Ok(0) => { syscall::yield_now(); continue; }
                 Ok(1) => {},
-                _ => { out("\nterminator-rs: stdin unavailable\n"); syscall::exit(1); }
+                Err(error) if syscall::read_retryable(error) => {
+                    syscall::yield_now();
+                    continue;
+                }
+                Err(error) => {
+                    let _ = writeln!(Output, "\nterminator-rs: stdin read failed (raw={:#x})", error as u64);
+                    syscall::exit(1);
+                }
+                Ok(count) => {
+                    let _ = writeln!(Output, "\nterminator-rs: invalid stdin byte count {}", count);
+                    syscall::exit(1);
+                }
             }
             match line.feed(input[0]) {
                 Edit::None => {},

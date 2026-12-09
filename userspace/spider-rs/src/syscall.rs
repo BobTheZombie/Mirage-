@@ -62,6 +62,11 @@ pub unsafe fn syscall3(number: usize, arg0: usize, arg1: usize, arg2: usize) -> 
             in("rdi") arg0,
             in("rsi") arg1,
             in("rdx") arg2,
+            // Mirage's read/write ABI inspects argument 3 even for
+            // legacy three-argument callers. Never pass stale R10.
+            in("r10") 0usize,
+            in("r8") 0usize,
+            in("r9") 0usize,
             lateout("rcx") _,
             lateout("r11") _,
             options(nostack)
@@ -87,6 +92,8 @@ pub unsafe fn syscall4(number: usize, arg0: usize, arg1: usize, arg2: usize, arg
             in("rsi") arg1,
             in("rdx") arg2,
             in("r10") arg3,
+            in("r8") 0usize,
+            in("r9") 0usize,
             lateout("rcx") _,
             lateout("r11") _,
             options(nostack)
@@ -189,6 +196,18 @@ pub fn open(path: &str) -> Result<isize, isize> {
     }
 }
 
+/// True for retryable I/O errors in either Mirage's raw trap encoding
+/// or a translated negative errno. Do not mistake a transient empty
+/// input queue for a closed or invalid descriptor.
+pub fn read_retryable(error: isize) -> bool {
+    use mirage_abi::syscall::{SyscallErrorCode, MIRAGE_SYSCALL_ERROR_BIT, MIRAGE_EAGAIN, MIRAGE_EINTR};
+    let raw = error as u64;
+    raw == (MIRAGE_SYSCALL_ERROR_BIT | SyscallErrorCode::QueueEmpty.raw())
+        || raw == (MIRAGE_SYSCALL_ERROR_BIT | SyscallErrorCode::Interrupted.raw())
+        || error == -(MIRAGE_EAGAIN as isize)
+        || error == -(MIRAGE_EINTR as isize)
+}
+
 pub fn read(fd: usize, buffer: &mut [u8]) -> Result<usize, isize> {
     let ret = unsafe { syscall3(SYS_READ, fd, buffer.as_mut_ptr() as usize, buffer.len()) };
     if ret >= 0 {
@@ -255,5 +274,24 @@ mod tests {
         assert_eq!(SYS_EXIT as u64, abi::MIRAGE_SYSCALL_EXIT);
         assert_eq!(SYS_WAIT as u64, abi::MIRAGE_SYSCALL_WAIT4);
         assert_eq!(SYS_YIELD as u64, abi::MIRAGE_SYSCALL_YIELD);
+    }
+}
+
+#[cfg(test)]
+mod read_retry_tests {
+    use super::*;
+    use mirage_abi::syscall::{SyscallErrorCode, MIRAGE_SYSCALL_ERROR_BIT};
+
+    #[test]
+    fn retries_only_transient_input_errors() {
+        for code in [SyscallErrorCode::QueueEmpty, SyscallErrorCode::Interrupted] {
+            assert!(read_retryable((MIRAGE_SYSCALL_ERROR_BIT | code.raw()) as isize));
+        }
+        assert!(read_retryable(-11));
+        assert!(read_retryable(-4));
+        assert!(!read_retryable((MIRAGE_SYSCALL_ERROR_BIT | SyscallErrorCode::BadFileDescriptor.raw()) as isize));
+        assert!(!read_retryable((MIRAGE_SYSCALL_ERROR_BIT | SyscallErrorCode::BadAddress.raw()) as isize));
+        assert!(!read_retryable(-9));
+        assert!(!read_retryable(0));
     }
 }

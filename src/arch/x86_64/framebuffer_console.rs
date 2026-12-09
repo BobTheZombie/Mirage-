@@ -532,7 +532,9 @@ impl FramebufferConsole {
     }
 
     fn scale(&self) -> usize {
-        if render_mode() == BootRenderMode::Terminal && self.mode.width() >= 800 && self.mode.height() >= 480 { 2 } else { 1 }
+        // Native 8x8 glyphs keep the interactive console compact.
+        // The geometry reported to userspace uses the same cell dimensions.
+        1
     }
     fn cell_width(&self) -> usize { CELL_WIDTH * self.scale() }
     fn cell_height(&self) -> usize { CELL_HEIGHT * self.scale() }
