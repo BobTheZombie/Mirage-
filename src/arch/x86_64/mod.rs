@@ -101,6 +101,9 @@ pub struct ThreadSliceRunContext<'a> {
 pub struct PerCpuState {
     pub kernel_stack_top: u64,
     pub user_rsp: u64,
+    pub scheduler_rsp:u64,
+    pub core_index:u64,
+    pub thread_raw:u64,
 }
 
 impl PerCpuState {
@@ -108,6 +111,7 @@ impl PerCpuState {
         Self {
             kernel_stack_top: 0,
             user_rsp: 0,
+            scheduler_rsp:0,core_index:u64::MAX,thread_raw:0,
         }
     }
 }
@@ -125,7 +129,9 @@ pub const CPU_CONTEXT_ABI_VERSION: u64 = 1;
 pub static __mirage_current_core: AtomicUsize = AtomicUsize::new(usize::MAX);
 #[no_mangle]
 pub static __mirage_current_thread: AtomicU64 = AtomicU64::new(0);
-static CURRENT_CONTEXT: AtomicUsize = AtomicUsize::new(0);
+static CURRENT_CONTEXT: [AtomicUsize;MAX_CORES] = [const {AtomicUsize::new(0)};MAX_CORES];
+static CURRENT_THREAD: [AtomicU64;MAX_CORES] = [const {AtomicU64::new(0)};MAX_CORES];
+const _:()={assert!(core::mem::offset_of!(PerCpuState,scheduler_rsp)==16);assert!(core::mem::offset_of!(PerCpuState,core_index)==24);assert!(core::mem::offset_of!(PerCpuState,thread_raw)==32);};
 static mut PER_CPU: [PerCpuState; MAX_CORES] = [PerCpuState::new(); MAX_CORES];
 
 /// Perform one-time CPU and memory initialisation.
@@ -271,14 +277,16 @@ pub fn enter_thread_slice(run_context: &mut ThreadSliceRunContext<'_>) {
 fn enter_thread_slice_checked(run_context: &mut ThreadSliceRunContext<'_>) -> bool {
     // Do not allow a kernel-mode IRQ to race publication of a user context.
     interrupts::without_interrupts(|| {
-    prepare_core_entry_state(run_context.core_index, run_context.kernel_stack_top);
+    if run_context.core_index>=MAX_CORES{return false;}
+    let core=run_context.core_index;
+    prepare_core_entry_state(core, run_context.kernel_stack_top);
 
     __mirage_current_core.store(run_context.core_index, Ordering::SeqCst);
     __mirage_current_thread.store(run_context.thread.raw(), Ordering::SeqCst);
-    CURRENT_CONTEXT.store(
-        run_context.context as *mut CpuContext as usize,
-        Ordering::SeqCst,
-    );
+    CURRENT_THREAD[core].store(run_context.thread.raw(),Ordering::Release);
+    CURRENT_CONTEXT[core].store(run_context.context as *mut CpuContext as usize,Ordering::Release);
+    #[cfg(not(test))]
+    unsafe{PER_CPU[core].thread_raw=run_context.thread.raw();}
 
     #[cfg(not(test))]
     let entered = if paging::switch_address_space(run_context.address_space_root).is_some() {
@@ -294,7 +302,10 @@ fn enter_thread_slice_checked(run_context: &mut ThreadSliceRunContext<'_>) -> bo
         true
     };
 
-    CURRENT_CONTEXT.store(0, Ordering::SeqCst);
+    CURRENT_CONTEXT[core].store(0,Ordering::Release);
+    CURRENT_THREAD[core].store(0,Ordering::Release);
+    #[cfg(not(test))]
+    unsafe{PER_CPU[core].thread_raw=0;}
     __mirage_current_thread.store(0, Ordering::SeqCst);
     __mirage_current_core.store(usize::MAX, Ordering::SeqCst);
     entered
@@ -308,7 +319,7 @@ pub extern "C" fn __mirage_arch_save_trap_frame(
     core_index: usize,
     thread_raw: u64,
 ) {
-    let context_ptr = CURRENT_CONTEXT.load(Ordering::SeqCst) as *mut CpuContext;
+    let context_ptr=if core_index<MAX_CORES && thread_raw!=0 && CURRENT_THREAD[core_index].load(Ordering::Acquire)==thread_raw {CURRENT_CONTEXT[core_index].load(Ordering::Acquire) as *mut CpuContext}else{core::ptr::null_mut()};
     if !frame.is_null() && !context_ptr.is_null() && unsafe { (*frame).privilege_mode == crate::kernel::thread::PrivilegeMode::User } {
         unsafe {
             *context_ptr = *frame;
@@ -344,6 +355,9 @@ fn initialize_per_cpu_state() {
         unsafe {
             PER_CPU[idx].kernel_stack_top = gdt::kernel_stack_top(idx);
             PER_CPU[idx].user_rsp = 0;
+            PER_CPU[idx].core_index=idx as u64;
+            PER_CPU[idx].scheduler_rsp=0;
+            PER_CPU[idx].thread_raw=0;
         }
         idx += 1;
     }
@@ -363,6 +377,7 @@ fn prepare_core_entry_state(core_index: usize, kernel_stack_top: u64) {
     };
     unsafe {
         PER_CPU[index].kernel_stack_top = stack_top;
+        PER_CPU[index].core_index=index as u64;
     }
     gdt::set_tss_rsp0(stack_top);
     msr::write_gs_base(per_cpu_state_ptr(index));
@@ -1698,6 +1713,7 @@ mod tests {
         );
         assert_eq!(__mirage_current_core.load(Ordering::SeqCst), usize::MAX);
         assert_eq!(__mirage_current_thread.load(Ordering::SeqCst), 0);
-        assert_eq!(CURRENT_CONTEXT.load(Ordering::SeqCst), 0);
+        assert_eq!(CURRENT_CONTEXT[1].load(Ordering::SeqCst), 0);
+        assert_eq!(CURRENT_THREAD[1].load(Ordering::SeqCst), 0);
     }
 }

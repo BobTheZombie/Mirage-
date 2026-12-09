@@ -552,3 +552,9 @@ gnu-port-build: gnu-port-probe
 .PHONY: gnu-port-install
 gnu-port-install: gnu-port-build
 	python3 tools/gnu-port-stage.py "$(GNU_PORT)" "$(abspath $(BUILD_DIR))"
+
+.PHONY: posix-host-check
+posix-host-check: gnu-sysroot-check
+	$(CARGO) test -p mirage-mtss
+	$(CARGO) test -p mirage --lib
+	python3 -m unittest discover -s tools/tests -p 'test_gnu_fetch.py'

@@ -76,11 +76,6 @@
     ISR_NOERR __mirage_isr_irq15, 47
     ISR_NOERR __mirage_isr_syscall_trap, 128
 
-    .section .bss
-    .align 8
-__mirage_scheduler_rsp:
-    .quad 0
-
     .section .text
     .global __mirage_interrupt_entry
     .type __mirage_interrupt_entry,@function
@@ -154,8 +149,14 @@ __mirage_interrupt_entry:
         mov [rsp + 184], rax
 
         mov rdi, rsp
-        mov rsi, [rip + __mirage_current_core]
-        mov rdx, [rip + __mirage_current_thread]
+        /* Kernel-mode traps may precede per-CPU GS initialization. */
+        mov rsi, -1
+        xor edx, edx
+        cmp qword ptr [rsp + 208], 3
+        jne 9f
+        mov rsi, gs:[24]
+        mov rdx, gs:[32]
+9:
         call __mirage_arch_save_trap_frame
 
         /* Only a user-mode trap may unwind a dispatched user slice. */
@@ -171,10 +172,10 @@ __mirage_interrupt_entry:
         cmp qword ptr [rsp + 208], 3
         jne 4f
 3:
-        mov rax, [rip + __mirage_scheduler_rsp]
+        mov rax, gs:[16]
         test rax, rax
         je 4f
-        mov qword ptr [rip + __mirage_scheduler_rsp], 0
+        mov qword ptr gs:[16], 0
         mov rsp, rax
         pop r15
         pop r14
@@ -278,8 +279,7 @@ __mirage_context_restore:
         push r13
         push r14
         push r15
-        lea rax, [rip + __mirage_scheduler_rsp]
-        mov [rax], rsp
+        mov gs:[16], rsp
 
         mov rax, [rdi + 176]
         mov rdx, rax

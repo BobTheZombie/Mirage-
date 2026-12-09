@@ -1247,12 +1247,17 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
     }
 
     pub fn bring_up_secondary_cores(&mut self, count: usize) {
-        let mut brought_online = 0usize;
-        let mut idx = 1usize;
-        while idx < cpu::MAX_CORES && brought_online < count {
-            self.core_states[idx].online();
-            brought_online += 1;
-            idx += 1;
+        #[cfg(test)]
+        {
+            let mut idx=1usize;
+            while idx<cpu::MAX_CORES && idx<=count{self.core_states[idx].online();idx+=1;}
+        }
+        #[cfg(not(test))]
+        {
+            // Until AP startup, private GDT/TSS, TLB shootdowns, and SMP
+            // MTSS dispatch ownership are available, never mark logical
+            // slots as actual hardware CPUs or dispatch on the BSP as APs.
+            let _=count;
         }
     }
 
@@ -3712,7 +3717,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             }
             DescriptorObject::Device(handle) => self
                 .device_read(context.caller, handle.id(), buffer)
-                .map(|read| read as u64),
+                .map(|read| read as u64).map_err(|e|match e{KernelError::DeviceFault(DriverError::Busy)=>KernelError::MessageQueueEmpty,other=>other}),
             DescriptorObject::Console(ConsoleDescriptor::Stdin)
                 if self.terminal_can_read(context.caller) =>
             {
@@ -3816,7 +3821,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             }
             DescriptorObject::Device(handle) => self
                 .device_write(context.caller, handle.id(), data)
-                .map(|written| written as u64),
+                .map(|written| written as u64).map_err(|e|match e{KernelError::DeviceFault(DriverError::Busy)=>KernelError::MessageQueueEmpty,other=>other}),
             DescriptorObject::Console(ConsoleDescriptor::Stdin) => Err(KernelError::InvalidArgument),
             DescriptorObject::Console(console) => {
                 if !data.is_empty() && self.terminal_line.settings.lflag & tty_line::TOSTOP!=0 &&
@@ -5189,16 +5194,16 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                     None => revents |= POLLNVAL,
                 }
             }
-            DescriptorObject::Device(_)
-            | DescriptorObject::Socket(_)
-            | DescriptorObject::Console(_) => {
-                if events & (POLLIN | POLLPRI) != 0 {
-                    revents |= events & (POLLIN | POLLPRI);
-                }
-                if events & POLLOUT != 0 {
-                    revents |= POLLOUT;
+            DescriptorObject::Console(ConsoleDescriptor::Stdin) => {
+                if self.terminal_line.canonical() && self.terminal_line.ready() ||
+                   !self.terminal_line.canonical() && self.terminal_line.raw_ready(1,KERNEL_TIME.now().as_nanos()) {
+                    revents|=events&(POLLIN|POLLPRI);
                 }
             }
+            DescriptorObject::Console(_) => {revents|=events&POLLOUT;}
+            // No device/socket readiness contract yet. Do not report readiness
+            // just because an asynchronous service handle exists.
+            DescriptorObject::Device(_) | DescriptorObject::Socket(_) => {revents|=POLLERR;}
         }
         revents
     }
@@ -5251,7 +5256,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         let id=self.fd_description(ctx.caller,ctx.arg(0) as usize)?;
         if self.open_files.status_flags(id).map_err(map_file_table_error)? as u64 & O_NONBLOCK_RAW!=0{return Ok(());}
         let object=self.open_files.get_object(id).map_err(map_file_table_error)?;
-        if !matches!(object,DescriptorObject::Pipe(_)|DescriptorObject::EventFd(_)|DescriptorObject::Console(ConsoleDescriptor::Stdin)){return Ok(());}
+        if !matches!(object,DescriptorObject::Pipe(_)|DescriptorObject::EventFd(_)|DescriptorObject::Device(_)|DescriptorObject::Console(ConsoleDescriptor::Stdin)){return Ok(());}
         let i=self.locate_thread(thread)?;
         let t=self.thread_table[i].ok_or(KernelError::UnknownThread)?;
         let p=self.process_table[self.locate_process(ctx.caller)?].ok_or(KernelError::UnknownProcess)?;
@@ -5279,6 +5284,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                     // Input is buffered on the tick; no runnable console
                     // waiter until data, EOF, timeout or foreground change.
                     Ok(DescriptorObject::Console(_))=>!self.terminal_can_read(t.process) || (console_tick && if self.terminal_line.canonical(){self.terminal_line.ready()}else{self.terminal_line.raw_ready(n,KERNEL_TIME.now().as_nanos())}),
+                    Ok(DescriptorObject::Device(_))=>console_tick, // explicit Busy; bounded retry on tick
                     _=>true,
                 }
             };
