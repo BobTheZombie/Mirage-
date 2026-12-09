@@ -85,6 +85,8 @@ install-intel-firmware:
 	python3 tools/stage-intel-firmware.py "$(FIRMWARE_DIR)" "$(BUILD_DIR)/rootfs/usr/lib/firmware"
 
 boot-rootfs-image: install-spider-rs install-gnu-programs
+	mkdir -p $(BUILD_DIR)/rootfs/etc
+	printf '%s\n' '# Mirage ISO: single read-only ext4 boot module' 'rootfs / ext4 ro 0 0' > $(BUILD_DIR)/rootfs/etc/mtab
 	rm -f $(BUILD_DIR)/rootfs.img
 	truncate -s $(GNU_ROOTFS_SIZE) $(BUILD_DIR)/rootfs.img
 	mkfs.ext4 -q -F -b 4096 -O none,filetype,extent,sparse_super,large_file -d $(BUILD_DIR)/rootfs $(BUILD_DIR)/rootfs.img

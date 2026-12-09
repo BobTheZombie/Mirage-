@@ -26,11 +26,14 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <mntent.h>
 #include <sys/types.h>
 #include <time.h>
 #include <unistd.h>
 #include <mirage/syscall.h>
 _Static_assert(sizeof(struct stat)==120,"CStat size");
+_Static_assert(sizeof(struct statvfs)==88,"native statvfs size");
 _Static_assert(offsetof(struct stat,st_mode)==16,"CStat mode");
 _Static_assert(offsetof(struct stat,st_nlink)==24,"CStat links");
 _Static_assert(offsetof(struct stat,st_atim)==72,"CStat timestamps");
@@ -41,6 +44,17 @@ _Static_assert(MIRAGE_SYS_WRITE==19,"Mirage ABI, not Linux");
 _Static_assert(CHARCLASS_NAME_MAX >= 14,"POSIX character class name limit");
 int main(int argc,char **argv) {
     char msg[64];
+    FILE *mounts=setmntent(MOUNTED,"r");
+    if(mounts){
+        struct mntent *m=getmntent(mounts);
+        assert(m && !strcmp(m->mnt_dir,"/") && !strcmp(m->mnt_type,"ext4"));
+        assert(hasmntopt(m,"ro") && !hasmntopt(m,"rw"));
+        assert(!getmntent(mounts));endmntent(mounts);
+        struct statvfs usage;
+        assert(statvfs("/",&usage)==0);
+        assert(usage.f_bsize>0 && usage.f_blocks>=usage.f_bfree &&
+               usage.f_bfree>=usage.f_bavail && (usage.f_flag&ST_RDONLY));
+    }
     sigjmp_buf sj;
     switch(sigsetjmp(sj,1)){case 0:siglongjmp(sj,17);case 17:break;default:assert(0);}
     jmp_buf jb;

@@ -3,6 +3,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <stdio.h>
 #include <time.h>
 #include <stdarg.h>
@@ -72,6 +73,14 @@ int ftruncate(int fd,off_t o){if(o<0){errno=EINVAL;return -1;}return (int)C2(FTR
 int fstat(int fd,struct stat *s){return (int)C4(NEWFSTATAT,fd,0,s,0);}
 int fstatat(int fd,const char *p,struct stat *s,int flags){if(flags||!p){errno=EINVAL;return -1;}return (int)C4(NEWFSTATAT,fd,p,s,0);}
 int stat(const char *p,struct stat *s){return fstatat(AT_FDCWD,p,s,0);}
+int statvfs(const char *p,struct statvfs *s){
+    if(!p||!s){errno=EFAULT;return -1;}
+    return (int)C3(STATVFS,AT_FDCWD,p,s);
+}
+int fstatvfs(int fd,struct statvfs *s){
+    if(!s){errno=EFAULT;return -1;}
+    return (int)C3(STATVFS,fd,0,s);
+}
 int mkdirat(int fd,const char *p,mode_t m){return (int)C3(MKDIRAT,fd,p,m);}
 int mkdir(const char *p,mode_t m){return mkdirat(AT_FDCWD,p,m);}
 int fchmodat(int fd,const char *p,mode_t m,int flags){

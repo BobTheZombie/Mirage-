@@ -235,6 +235,15 @@ pub struct MiragePollFd {
     pub revents: i16,
 }
 
+/// Native LP64 statvfs ABI, mirrored by libmirage/sys/statvfs.h.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MirageStatvfs {
+    bsize: u64, frsize: u64, blocks: u64, bfree: u64, bavail: u64,
+    files: u64, ffree: u64, favail: u64, fsid: u64, flag: u64, namemax: u64,
+}
+const _: () = assert!(core::mem::size_of::<MirageStatvfs>() == 88);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RootMountSource {
     BuiltInBlockQfs,
@@ -2147,6 +2156,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             SyscallNumber::Yield => self.syscall_yield(context),
             SyscallNumber::UserMap => self.syscall_user_map(context),
             SyscallNumber::UserUnmap => self.syscall_user_unmap(context),
+            SyscallNumber::Statvfs => self.syscall_statvfs(context),
         }
     }
 
@@ -3926,6 +3936,38 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
 
     fn syscall_statx(&self, context: SyscallContext) -> KernelResult<u64> {
         self.syscall_newfstatat(context)
+    }
+
+    fn syscall_statvfs(&self, context: SyscallContext) -> KernelResult<u64> {
+        // All currently mounted paths refer to the single root filesystem.
+        // Validate the requested path or descriptor before reporting usage.
+        self.ensure_process_exists(context.caller)?;
+        if context.arg(1) == 0 {
+            let description = self.fd_description(context.caller, context.arg(0) as usize)?;
+            let file = self.open_files.get(description).map_err(map_file_table_error)?;
+            self.root_fs.fstat(&file).map_err(KernelError::Filesystem)?;
+        } else {
+            let path = self.resolve_user_path(context.caller, context.arg(0), context.arg(1))?;
+            self.root_fs.stat(path.as_path()?).map_err(KernelError::Filesystem)?;
+        }
+        let RootFileSystem::Ext4(fs) = &self.root_fs else {
+            // QFS does not yet expose complete inode/reservation counters.
+            return Err(KernelError::Filesystem(VfsError::Unsupported));
+        };
+        let sb = &fs.superblock;
+        let size = sb.block_size().map_err(|_| KernelError::Filesystem(VfsError::InvalidSuperblock))? as u64;
+        let free = sb.free_blocks_count;
+        let info = MirageStatvfs {
+            bsize: size, frsize: size, blocks: sb.blocks_count, bfree: free,
+            bavail: free.saturating_sub(sb.reserved_blocks_count),
+            files: sb.inodes_count as u64, ffree: sb.free_inodes_count as u64,
+            favail: sb.free_inodes_count as u64,
+            fsid: self.root_fs.super_block().device,
+            flag: if fs.is_read_only() { 1 } else { 0 },
+            namemax: 32, // native VFS component limit, not ext4's disk limit
+        };
+        write_user_value(context.arg(2), info)?;
+        Ok(0)
     }
 
     fn syscall_newfstatat(&self, context: SyscallContext) -> KernelResult<u64> {
