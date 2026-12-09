@@ -10,6 +10,7 @@
 #include <sys/mman.h>
 #include <signal.h>
 #include <sys/ioctl.h>
+#include <termios.h>
 static int error_number;
 int *__errno_location(void) { return &error_number; }
 unsigned long mirage_syscall6(unsigned long n,unsigned long a,unsigned long b,unsigned long c,unsigned long d,unsigned long e,unsigned long f) {
@@ -45,13 +46,11 @@ static int do_open(int fd,const char *p,int flags,mode_t mode) {
 int open(const char *p,int flags,...) { mode_t m=0; if(flags&O_CREAT){va_list a;va_start(a,flags);m=va_arg(a,mode_t);va_end(a);} return do_open(AT_FDCWD,p,flags,m); }
 int openat(int fd,const char *p,int flags,...) { mode_t m=0; if(flags&O_CREAT){va_list a;va_start(a,flags);m=va_arg(a,mode_t);va_end(a);} return do_open(fd,p,flags,m); }
 int close(int fd){return (int)C1(CLOSE,fd);}
-/* Cooperative blocking for the current SDK (O_NONBLOCK is rejected by open). 
-   The raw console still returns zero for an empty input queue. */
+/* Cooperative blocking. Native READ arg 3 requests EAGAIN for empty console
+   input, preserving real EOF and legacy raw-polling callers. */
 ssize_t read(int fd,void *p,size_t n){
-    if(!n)return C3(READ,fd,p,n);
     int saved=errno;
-    int tty=isatty(fd);errno=saved;
-    for(;;){long r=C3(READ,fd,p,n);if(r>0||(!r&&!tty)||(r<0&&errno!=EAGAIN))return r;
+    for(;;){long r=C4(READ,fd,p,n,1);if(r>=0||errno!=EAGAIN)return r;
         if(C0(YIELD)<0)return -1;
         errno=saved;}
 }
@@ -169,3 +168,15 @@ int ioctl(int fd,unsigned long request,...){
     va_list a;va_start(a,request);void *p=va_arg(a,void *);va_end(a);
     return (int)C3(IOCTL,fd,request,p);
 }
+
+_Static_assert(sizeof(struct termios)==56,"Mirage termios ABI");
+int tcgetattr(int fd,struct termios *t){return ioctl(fd,TCGETS,t);}
+int tcsetattr(int fd,int action,const struct termios *t){
+    if(action!=TCSANOW && action!=TCSADRAIN){errno=ENOTSUP;return -1;}
+    return (int)C3(IOCTL,fd,TCSETS,t);
+}
+void cfmakeraw(struct termios *t){t->c_iflag=0;t->c_oflag=0;t->c_lflag=0;t->c_cflag=CS8|CREAD;t->c_cc[VMIN]=1;t->c_cc[VTIME]=0;}
+speed_t cfgetispeed(const struct termios *t){return t->c_ispeed;}
+speed_t cfgetospeed(const struct termios *t){return t->c_ospeed;}
+int cfsetispeed(struct termios *t,speed_t speed){if(speed!=B38400 && speed!=B0){errno=EINVAL;return -1;}t->c_ispeed=speed==B0?t->c_ospeed:speed;return 0;}
+int cfsetospeed(struct termios *t,speed_t speed){if(speed!=B38400){errno=EINVAL;return -1;}t->c_ospeed=speed;return 0;}

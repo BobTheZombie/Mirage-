@@ -24,9 +24,9 @@ are not complete. Filesystem wrappers depend on underlying filesystem
 support; symlink resolution, ownership, temporary-file safety, open mode,
 and metadata preservation need independent acceptance. F_SETFL/O_NONBLOCK,
 SIGPIPE, interruptible waits, canonical terminal line discipline, termios,
-terminal EOF, and stopped/continued child reporting are not complete.
+and stopped/continued child reporting are not complete. The native console now supports a bounded opt-in canonical line discipline, echo/edit, VEOF, CR translation, immediate termios get/set, and foreground SIGINT/SIGQUIT. Unsupported settings (including VSUSP and timed reads) fail rather than pretending to work.
 The libc read/write retries yield rather than registering scheduler waiters.
-Raw console read remains a polling API. Nonlocal jumps do not unwind a
+READ argument 3 = 1 selects waitable console input (EAGAIN when empty, zero on actual EOF); legacy raw console read remains a polling API. Nonlocal jumps do not unwind a
 kernel signal frame; sigsetjmp/siglongjmp remain pending. No SSE/TLS claim.
 Full Coreutils/Grep/Sed/Bash are not considered ported until actual build
 and native ring-3 acceptance pass.

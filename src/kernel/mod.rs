@@ -31,6 +31,7 @@ pub mod syscall;
 pub mod thread;
 pub mod time;
 pub mod timer;
+mod tty_line;
 pub mod userspace;
 
 use crate::arch::x86_64::{
@@ -859,6 +860,7 @@ pub struct Kernel<const MAX_PROC: usize, const MSG_DEPTH: usize> {
     terminal_foreground: Option<ProcessId>,
     terminal_job_group: Option<ProcessGroupId>,
     terminal_controller: Option<ProcessId>,
+    terminal_line: tty_line::TerminalLine,
     boot_dispatcher_pid: Option<ProcessId>,
     boot_m1_pid: Option<ProcessId>,
     pid1_syscall_seen: bool,
@@ -1029,6 +1031,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             terminal_foreground: None,
             terminal_job_group: None,
             terminal_controller: None,
+            terminal_line: tty_line::TerminalLine::new(),
             boot_dispatcher_pid: None,
             boot_m1_pid: None,
             pid1_syscall_seen: false,
@@ -1743,6 +1746,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             if self.terminal_owner == Some(pid) {
                 self.terminal_foreground = None;
                 self.terminal_owner = None;
+                self.terminal_line = tty_line::TerminalLine::new();
                 self.terminal_job_group = None;
                 self.terminal_controller = None;
                 #[cfg(feature = "hw-framebuffer")]
@@ -2628,6 +2632,21 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         match request {
             // Console descriptor identity, independent of framebuffer presence.
             0x6d01 => if matches!(object, DescriptorObject::Console(_)) { Ok(0) } else { Err(KernelError::InvalidArgument) },
+            // Native fixed-layout termios, not Linux's kernel struct.
+            0x5401 | 0x5402 => {
+                if !matches!(object, DescriptorObject::Console(_)) { return Err(KernelError::InvalidArgument); }
+                let owner=self.terminal_owner.ok_or(KernelError::InvalidArgument)?;
+                let terminal=self.process_table[self.locate_process(owner)?].ok_or(KernelError::UnknownProcess)?;
+                let caller=self.process_table[self.locate_process(context.caller)?].ok_or(KernelError::UnknownProcess)?;
+                if terminal.session != caller.session { return Err(KernelError::InvalidArgument); }
+                if request==0x5401 {write_user_value(arg,self.terminal_line.settings)?;}
+                else {
+                    if context.caller!=owner && !self.terminal_can_read(context.caller) {return Err(KernelError::InvalidArgument);}
+                    let settings=read_user_value::<tty_line::Termios>(arg)?;
+                    if !self.terminal_line.configure(settings){return Err(KernelError::InvalidArgument);}
+                }
+                Ok(0)
+            }
             // TIOCGPGRP/TIOCSPGRP: same-session foreground process group.
             0x540f | 0x5410 => {
                 if !matches!(object, DescriptorObject::Console(_)) { return Err(KernelError::InvalidArgument); }
@@ -3607,7 +3626,35 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             DescriptorObject::Console(ConsoleDescriptor::Stdin)
                 if self.terminal_can_read(context.caller) =>
             {
-                Ok(crate::kernel::input::read_terminal_input(buffer) as u64)
+                if buffer.is_empty() {return Ok(0);}
+                // Argument 3 selects waitable POSIX input; the original raw
+                // Terminator polling API continues to return zero on no input.
+                let waitable=context.arg(3)==1;
+                if self.terminal_line.canonical() {
+                    while !self.terminal_line.ready() {
+                        let mut byte=[0u8;1];
+                        if input::read_terminal_input(&mut byte)==0 {break;}
+                        match self.terminal_line.push(byte[0]) {
+                            tty_line::InputAction::Echo(c)=>self.echo_terminal(&[c]),
+                            tty_line::InputAction::Erase(n)=>{for _ in 0..n{self.echo_terminal(b"\x08 \x08");}},
+                            tty_line::InputAction::Signal(sig)=>{self.signal_terminal_group(context.caller,sig);break;},
+                            tty_line::InputAction::None=>{}
+                        }
+                    }
+                    if let Some(n)=self.terminal_line.read(buffer){return Ok(n as u64);}
+                } else {
+                    let mut n=0;
+                    while n<buffer.len(){
+                        let mut byte=[0u8;1];
+                        if input::read_terminal_input(&mut byte)==0{break;}
+                        let byte=self.terminal_line.translate(byte[0]);
+                        if let Some(sig)=self.terminal_line.signal_for(byte){self.signal_terminal_group(context.caller,sig);break;}
+                        if self.terminal_line.echo(){self.echo_terminal(&[byte]);}
+                        buffer[n]=byte;n+=1;
+                    }
+                    if n!=0 || self.terminal_line.settings.cc[tty_line::VMIN]==0 {return Ok(n as u64);}
+                }
+                if waitable {Err(KernelError::MessageQueueEmpty)} else {Ok(0)}
             }
             DescriptorObject::Socket(_) | DescriptorObject::Console(_) => {
                 Err(KernelError::InvalidArgument)
@@ -4572,6 +4619,26 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
     }
 
     pub fn terminal_active(&self) -> bool { self.terminal_owner.is_some() }
+
+    fn echo_terminal(&self, bytes:&[u8]) {
+        #[cfg(feature="hw-framebuffer")]
+        crate::arch::x86_64::framebuffer_console::write_terminal(bytes);
+        if let Ok(text)=core::str::from_utf8(bytes){x86_64::uart16550::early_print(format_args!("{}",text));}
+    }
+
+    fn signal_terminal_group(&mut self, caller:ProcessId, signal:u8) {
+        // Only reached through authorized foreground input. Kernel-generated
+        // terminal signals target the foreground job, not the reader alone.
+        if let Some(group)=self.terminal_job_group {
+            for i in 0..MAX_PROC {
+                if let Some(p)=self.process_table[i] {
+                    if p.process_group==group && p.state!=ProcessState::Zombie {
+                        let _=self.queue_signal(p.pid,signal);
+                    }
+                }
+            }
+        } else {let _=self.queue_signal(caller,signal);}
+    }
 
     fn ensure_process_console_descriptors(
         &mut self,

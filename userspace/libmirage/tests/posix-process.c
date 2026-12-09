@@ -8,6 +8,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/ioctl.h>
+#include <termios.h>
 #include <sys/wait.h>
 #include <unistd.h>
 static volatile sig_atomic_t seen;
@@ -20,6 +21,12 @@ int main(int argc,char **argv){
     assert(isatty(1));
     assert(getpgrp()>0 && getpgid(0)==getpgrp());
     assert(tcgetpgrp(1)>0);
+    struct termios saved,mode,actual;
+    assert(tcgetattr(0,&saved)==0);mode=saved;
+    cfmakeraw(&mode);mode.c_lflag=ICANON|ECHO;mode.c_iflag=ICRNL;
+    assert(tcsetattr(0,TCSANOW,&mode)==0);
+    assert(tcgetattr(0,&actual)==0 && actual.c_lflag==mode.c_lflag);
+    assert(tcsetattr(0,TCSANOW,&saved)==0);
     struct winsize w;
     if(ioctl(1,TIOCGWINSZ,&w)==0)assert(w.ws_row>0 && w.ws_col>0);
     assert(signal(SIGINT,caught)!=SIG_ERR);
