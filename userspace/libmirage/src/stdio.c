@@ -5,11 +5,11 @@
 #include <fcntl.h>
 #include <errno.h>
 #include <limits.h>
-struct __mirage_FILE { int fd, eof, error, dynamic; };
-static FILE streams[3]={{0,0,0,0},{1,0,0,0},{2,0,0,0}};
+struct __mirage_FILE { int fd, eof, error, dynamic, pushback; };
+static FILE streams[3]={{0,0,0,0,EOF},{1,0,0,0,EOF},{2,0,0,0,EOF}};
 FILE *stdin=&streams[0],*stdout=&streams[1],*stderr=&streams[2];
 static int mode_flags(const char *m){if(!m||!*m)return -1;int f=*m=='r'?O_RDONLY:*m=='w'?O_WRONLY|O_CREAT|O_TRUNC:*m=='a'?O_WRONLY|O_CREAT|O_APPEND:-1;if(f<0)return -1;for(m++;*m;m++){if(*m=='+')f=(f&~O_ACCMODE)|O_RDWR;else if(*m!='b')return -1;}return f;}
-FILE *fdopen(int fd,const char *m){if(fd<0||mode_flags(m)<0){errno=EINVAL;return 0;}FILE *f=malloc(sizeof *f);if(f)*f=(FILE){fd,0,0,1};return f;}
+FILE *fdopen(int fd,const char *m){if(fd<0||mode_flags(m)<0){errno=EINVAL;return 0;}FILE *f=malloc(sizeof *f);if(f)*f=(FILE){fd,0,0,1,EOF};return f;}
 FILE *fopen(const char *p,const char *m){int flags=mode_flags(m);if(flags<0){errno=EINVAL;return 0;}int fd=open(p,flags,0666);if(fd<0)return 0;FILE *f=fdopen(fd,m);if(!f){int e=errno;close(fd);errno=e;}return f;}
 int fclose(FILE *f){if(!f||f->fd<0){errno=EBADF;return EOF;}int r=close(f->fd);f->fd=-1;if(f->dynamic)free(f);return r;}
 int fflush(FILE *f){(void)f;return 0;} /* no stdio buffering */
@@ -17,17 +17,32 @@ int fileno(FILE *f){return f->fd;}
 int feof(FILE *f){return f->eof;}
 int ferror(FILE *f){return f->error;}
 void clearerr(FILE *f){f->eof=f->error=0;}
-size_t fread(void *p,size_t s,size_t n,FILE *f){if(!s||!n)return 0;if(n>SIZE_MAX/s){errno=EOVERFLOW;f->error=1;return 0;}size_t k=0,total=s*n;while(k<total){ssize_t r=read(f->fd,(char*)p+k,total-k);if(r<0){f->error=1;break;}if(!r){f->eof=1;break;}k+=(size_t)r;}return k/s;}
+size_t fread(void *p,size_t s,size_t n,FILE *f){if(!s||!n)return 0;if(n>SIZE_MAX/s){errno=EOVERFLOW;f->error=1;return 0;}size_t k=0,total=s*n;if(f->pushback!=EOF){((unsigned char*)p)[k++]=(unsigned char)f->pushback;f->pushback=EOF;}while(k<total){ssize_t r=read(f->fd,(char*)p+k,total-k);if(r<0){f->error=1;break;}if(!r){f->eof=1;break;}k+=(size_t)r;}return k/s;}
 size_t fwrite(const void *p,size_t s,size_t n,FILE *f){if(!s||!n)return 0;if(n>SIZE_MAX/s){errno=EOVERFLOW;f->error=1;return 0;}size_t k=0,total=s*n;while(k<total){ssize_t r=write(f->fd,(const char*)p+k,total-k);if(r<=0){if(!r)errno=EIO;f->error=1;break;}k+=(size_t)r;}return k/s;}
 int fgetc(FILE *f){unsigned char c;return fread(&c,1,1,f)==1?c:EOF;}
+int ungetc(int c,FILE *f){
+    if(c==EOF||f->pushback!=EOF)return EOF;
+    f->pushback=(unsigned char)c;f->eof=0;return f->pushback;
+}
 int fputc(int c,FILE *f){unsigned char b=(unsigned char)c;return fwrite(&b,1,1,f)==1?b:EOF;}
 int getchar(void){return fgetc(stdin);}
 int putchar(int c){return fputc(c,stdout);}
 char *fgets(char *p,int n,FILE *f){if(n<=0){errno=EINVAL;return 0;}int i=0;while(i<n-1){int c=fgetc(f);if(c==EOF)break;p[i++]=(char)c;if(c=='\n')break;}p[i]=0;return i||n==1?p:0;}
 int fputs(const char *s,FILE *f){size_t n=strlen(s);return fwrite(s,1,n,f)==n?0:EOF;}
 int puts(const char *s){return fputs(s,stdout)==EOF||fputc('\n',stdout)==EOF?EOF:0;}
-int fseek(FILE *f,long o,int w){if(lseek(f->fd,o,w)<0)return -1;f->eof=0;return 0;}
-long ftell(FILE *f){return lseek(f->fd,0,SEEK_CUR);}
+int fseeko(FILE *f,off_t o,int w){
+    if(w==SEEK_CUR&&f->pushback!=EOF){if(o==LONG_MIN){errno=EOVERFLOW;return -1;}--o;}
+    if(lseek(f->fd,o,w)<0)return -1;
+    f->pushback=EOF;f->eof=0;return 0;
+}
+off_t ftello(FILE *f){
+    off_t o=lseek(f->fd,0,SEEK_CUR);
+    if(o<0)return -1;
+    if(f->pushback!=EOF){if(!o){errno=EINVAL;return -1;}--o;}
+    return o;
+}
+int fseek(FILE *f,long o,int w){return fseeko(f,o,w);}
+long ftell(FILE *f){return ftello(f);}
 void rewind(FILE *f){(void)fseek(f,0,SEEK_SET);clearerr(f);}
 void perror(const char *s){int e=errno;if(s&&*s){fputs(s,stderr);fputs(": ",stderr);}fputs(strerror(e),stderr);fputc('\n',stderr);errno=e;}
 /* Bootstrap formatter: strings, chars, integer bases, pointers, %% and l/ll/z.

@@ -1,6 +1,11 @@
 #ifndef _MIRAGE_INTTYPES_H
 #define _MIRAGE_INTTYPES_H
 #include <stdint.h>
+#include <features.h>
+__BEGIN_DECLS
+intmax_t strtoimax(const char *,char **,int);
+uintmax_t strtoumax(const char *,char **,int);
+__END_DECLS
 #define PRId8 "d"
 #define PRIu8 "u"
 #define PRIx8 "x"

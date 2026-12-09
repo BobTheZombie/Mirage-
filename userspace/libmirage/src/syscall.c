@@ -13,6 +13,8 @@
 #include <termios.h>
 #include <setjmp.h>
 #include <stdlib.h>
+#include <string.h>
+#include <limits.h>
 static int error_number;
 int *__errno_location(void) { return &error_number; }
 unsigned long mirage_syscall6(unsigned long n,unsigned long a,unsigned long b,unsigned long c,unsigned long d,unsigned long e,unsigned long f) {
@@ -72,7 +74,11 @@ int fstatat(int fd,const char *p,struct stat *s,int flags){if(flags||!p){errno=E
 int stat(const char *p,struct stat *s){return fstatat(AT_FDCWD,p,s,0);}
 int mkdirat(int fd,const char *p,mode_t m){return (int)C3(MKDIRAT,fd,p,m);}
 int mkdir(const char *p,mode_t m){return mkdirat(AT_FDCWD,p,m);}
-int chmod(const char *p,mode_t m){return (int)C4(FCHMODAT,AT_FDCWD,p,m,0);}
+int fchmodat(int fd,const char *p,mode_t m,int flags){
+    if(flags){errno=ENOTSUP;return -1;}
+    return (int)C4(FCHMODAT,fd,p,m,0);
+}
+int chmod(const char *p,mode_t m){return fchmodat(AT_FDCWD,p,m,0);}
 int unlinkat(int fd,const char *p,int flags){if(flags&~AT_REMOVEDIR){errno=EINVAL;return -1;}return (int)C3(UNLINKAT,fd,p,flags);}
 int unlink(const char *p){return unlinkat(AT_FDCWD,p,0);}
 int rmdir(const char *p){return unlinkat(AT_FDCWD,p,AT_REMOVEDIR);}
@@ -97,7 +103,15 @@ int fcntl(int fd,int cmd,...){
 int remove(const char *p){if(unlink(p)==0)return 0; if(errno==EISDIR)return rmdir(p);return -1;}
 int chdir(const char *p){return (int)C1(CHDIR,p);}
 int fchdir(int fd){return (int)C1(FCHDIR,fd);}
-char *getcwd(char *p,size_t n){if(!p||!n){errno=EINVAL;return 0;}long r=C2(GETCWD,p,n);return r<0?0:p;}
+char *getcwd(char *p,size_t n){
+    int allocated=0;
+    if(!p){if(!n)n=PATH_MAX;p=malloc(n);if(!p)return 0;allocated=1;}
+    else if(!n){errno=EINVAL;return 0;}
+    if(C2(GETCWD,p,n)>=0)return p;
+    int e=errno;if(e==EINVAL)e=ERANGE;
+    if(allocated)free(p);
+    errno=e;return 0;
+}
 int access(const char *p,int m){return (int)C4(FACCESSAT,AT_FDCWD,p,m,0);}
 int dup(int fd){return (int)C1(DUP,fd);}
 int dup2(int a,int b){return (int)C2(DUP2,a,b);}
@@ -109,6 +123,10 @@ uid_t getuid(void){return (uid_t)C0(GETUID);}
 uid_t geteuid(void){return (uid_t)C0(GETEUID);}
 gid_t getgid(void){return (gid_t)C0(GETGID);}
 gid_t getegid(void){return getgid();}
+int getgroups(int n,gid_t groups[]){
+    if(n<0||(!groups&&n)){errno=EINVAL;return -1;}
+    return (int)C2(GETGROUPS,n,groups);
+}
 int setuid(uid_t u){return (int)C1(SETUID,u);}
 int setgid(gid_t g){return (int)C1(SETGID,g);}
 int clock_gettime(clockid_t id,struct timespec *t){if(id!=CLOCK_MONOTONIC){errno=ENOTSUP;return -1;}return (int)C2(CLOCK_GETTIME,id,t);}
@@ -136,6 +154,43 @@ void *mmap(void *address,size_t length,int prot,int flags,int fd,off_t offset){
 int munmap(void *address,size_t length){return (int)C2(USER_UNMAP,address,length);}
 
 int execve(const char *path,char *const argv[],char *const envp[]){return (int)call(MIRAGE_SYS_EXECVE,U(path),U(argv),U(envp),0,0,0);}
+int execv(const char *path,char *const argv[]){return execve(path,argv,environ);}
+/* POSIX execvp search: explicit paths are never searched, empty PATH
+ * components mean cwd, and EACCES wins over ordinary missing entries. */
+static int exec_candidate(const char *path,char *const argv[]){
+    execv(path,argv);
+    if(errno!=ENOEXEC)return -1;
+    /* POSIX text-file fallback, using the installed native shell. */
+    char *args[65];size_t i=1,n=2;
+    args[0]=(char *)"/bin/sh";args[1]=(char *)path;
+    if(argv && argv[0])while(argv[i]){
+        if(n>=64){errno=E2BIG;return -1;}
+        args[n++]=argv[i++];
+    }
+    args[n]=0;
+    return execv(args[0],args);
+}
+int execvp(const char *file,char *const argv[]){
+    if(!file||!*file){errno=ENOENT;return -1;}
+    if(strchr(file,'/'))return exec_candidate(file,argv);
+    const char *p=getenv("PATH");if(!p)p="/usr/bin:/bin";
+    size_t flen=strlen(file);int denied=0,too_long=0;
+    do{
+        const char *end=strchr(p,':');size_t len=end?(size_t)(end-p):strlen(p);
+        if(flen>=PATH_MAX||len>=PATH_MAX||len+(len?1:0)+flen>=PATH_MAX)too_long=1;
+        else{
+            char candidate[PATH_MAX];size_t pos=0;
+            if(len){memcpy(candidate,p,len);pos=len;candidate[pos++]='/';}
+            memcpy(candidate+pos,file,flen+1);
+            exec_candidate(candidate,argv);
+            if(errno==EACCES)denied=1;
+            else if(errno!=ENOENT&&errno!=ENOTDIR)return -1;
+        }
+        if(!end)break;
+        p=end+1;
+    }while(1);
+    errno=denied?EACCES:too_long?ENAMETOOLONG:ENOENT;return -1;
+}
 int setpgid(pid_t pid,pid_t group){return (int)C2(SETPGID,pid,group);}
 pid_t setsid(void){return (pid_t)C0(SETSID);}
 int kill(pid_t pid,int sig){return (int)C2(KILL,pid,sig);}

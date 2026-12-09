@@ -31,6 +31,11 @@ int main(int argc,char **argv){
         assert(getenv("MIRAGE_EXEC") && !strcmp(getenv("MIRAGE_EXEC"),"ok"));
         assert(getppid()>0);return 23;
     }
+    char *cwd=getcwd(0,0);assert(cwd&&cwd[0]=='/');free(cwd);
+    assert(getgroups(0,0)>=0);
+    FILE *input=fopen("/usr/bin/true","r");assert(input);
+    int first=fgetc(input);assert(first!=EOF&&ungetc(first,input)==first);
+    assert(fgetc(input)==first);assert(fclose(input)==0);
     assert(isatty(1));
     assert(getpgrp()>0 && getpgid(0)==getpgrp());
     assert(tcgetpgrp(1)>0);
@@ -64,7 +69,8 @@ int main(int argc,char **argv){
         p[0]=99;
         char *args[]={"/usr/bin/posix-process","--exec-child",0};
         char *env[]={"MIRAGE_EXEC=ok",0};
-        execve(args[0],args,env);perror("execve");_exit(99);
+        environ=env;assert(setenv("PATH","/nonexistent:/usr/bin",1)==0);
+        execvp("posix-process",args);perror("execvp");_exit(99);
     }
     int status=-1;assert(waitpid(child,&status,0)==child);
     assert(WIFEXITED(status)&&WEXITSTATUS(status)==23 && p[0]==17);

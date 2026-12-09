@@ -6,6 +6,7 @@
 #include <unistd.h>
 #include <stdio.h>
 #include <sys/mman.h>
+#include <inttypes.h>
 /* Bounded, process-private arena: never expose the kernel's backing pointers.
  * Single-threaded bootstrap allocator until user VM/TLS semantics are complete. */
 #define HEAP_BYTES (128UL*1024)
@@ -71,6 +72,8 @@ static unsigned long parse(const char *s,char **end,int base,int *neg,int *overf
 }
 unsigned long strtoul(const char *s,char **end,int base){int neg=0,ov=0;unsigned long u=parse(s,end,base,&neg,&ov,ULONG_MAX,ULONG_MAX);return neg&&!ov?0UL-u:u;}
 long strtol(const char *s,char **end,int base){int neg=0,ov=0;unsigned long u=parse(s,end,base,&neg,&ov,LONG_MAX,(unsigned long)LONG_MAX+1);return neg?(u==(unsigned long)LONG_MAX+1?LONG_MIN:-(long)u):(long)u;}
+intmax_t strtoimax(const char *s,char **e,int b){return (intmax_t)strtol(s,e,b);}
+uintmax_t strtoumax(const char *s,char **e,int b){return (uintmax_t)strtoul(s,e,b);}
 int atoi(const char *s){return (int)strtol(s,0,10);}
 long atol(const char *s){return strtol(s,0,10);}
 int abs(int n){return n<0?-n:n;}

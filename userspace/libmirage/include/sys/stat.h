@@ -50,6 +50,7 @@ int fstatat(int, const char *, struct stat *, int);
 int mkdir(const char *, mode_t);
 int mkdirat(int, const char *, mode_t);
 int chmod(const char *, mode_t);
+int fchmodat(int,const char *,mode_t,int);
 #define stat64 stat
 #define fstat64 fstat
 __END_DECLS

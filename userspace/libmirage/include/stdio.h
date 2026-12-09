@@ -23,6 +23,7 @@ void clearerr(FILE *);
 size_t fread(void *,size_t,size_t,FILE *);
 size_t fwrite(const void *,size_t,size_t,FILE *);
 int fgetc(FILE *);
+int ungetc(int,FILE *);
 int fputc(int,FILE *);
 int getchar(void);
 int putchar(int);
@@ -33,6 +34,10 @@ int fputs(const char *,FILE *);
 int puts(const char *);
 int fseek(FILE *,long,int);
 long ftell(FILE *);
+int fseeko(FILE *,off_t,int);
+off_t ftello(FILE *);
+#define fseeko64 fseeko
+#define ftello64 ftello
 void rewind(FILE *);
 int rename(const char *,const char *);
 int renameat(int,const char *,int,const char *);
