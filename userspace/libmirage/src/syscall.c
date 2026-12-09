@@ -9,6 +9,7 @@
 #include <sys/wait.h>
 #include <sys/mman.h>
 #include <signal.h>
+#include <sys/ioctl.h>
 static int error_number;
 int *__errno_location(void) { return &error_number; }
 unsigned long mirage_syscall6(unsigned long n,unsigned long a,unsigned long b,unsigned long c,unsigned long d,unsigned long e,unsigned long f) {
@@ -106,11 +107,11 @@ int setpgid(pid_t pid,pid_t group){return (int)C2(SETPGID,pid,group);}
 pid_t setsid(void){return (pid_t)C0(SETSID);}
 int kill(pid_t pid,int sig){return (int)C2(KILL,pid,sig);}
 int raise(int sig){return kill(getpid(),sig);}
-static __attribute__((noreturn)) void signal_restorer(void){
-    (void)C0(RT_SIGRETURN);_exit(127);
-}
+/* The handler RET enters the trampoline at a non-C-call stack alignment. */
+extern void __mirage_signal_restorer(void) __attribute__((noreturn));
+_Static_assert(MIRAGE_SYS_RT_SIGRETURN==143,"signal restorer ABI");
 int sigaction(int sig,const struct sigaction *act,struct sigaction *old){
-    return (int)C4(RT_SIGACTION,sig,act,old,signal_restorer);
+    return (int)C4(RT_SIGACTION,sig,act,old,__mirage_signal_restorer);
 }
 int sigprocmask(int how,const sigset_t *set,sigset_t *old){return (int)C3(RT_SIGPROCMASK,how,set,old);}
 int sigemptyset(sigset_t *set){if(!set){errno=EINVAL;return -1;}*set=0;return 0;}
@@ -122,3 +123,11 @@ sighandler_t signal(int sig,sighandler_t handler){struct sigaction a={handler,0,
 int isatty(int fd){if(C3(IOCTL,fd,0x6d01,0)==0)return 1;if(errno==EINVAL)errno=ENOTTY;return 0;}
 pid_t tcgetpgrp(int fd){int p=0;return C3(IOCTL,fd,0x540f,&p)<0?-1:p;}
 int tcsetpgrp(int fd,pid_t p){return (int)C3(IOCTL,fd,0x5410,&p);}
+
+pid_t getpgid(pid_t pid){return (pid_t)C1(GETPGID,pid);}
+pid_t getpgrp(void){return getpgid(0);}
+int ioctl(int fd,unsigned long request,...){
+    /* Only pointer-argument ioctl requests are supported by this C ABI. */
+    va_list a;va_start(a,request);void *p=va_arg(a,void *);va_end(a);
+    return (int)C3(IOCTL,fd,request,p);
+}

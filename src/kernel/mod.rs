@@ -857,6 +857,8 @@ pub struct Kernel<const MAX_PROC: usize, const MSG_DEPTH: usize> {
     boot_runtime_image: Option<crate::kernel::boot_runtime::BootRuntimeRamFs>,
     terminal_owner: Option<ProcessId>,
     terminal_foreground: Option<ProcessId>,
+    terminal_job_group: Option<ProcessGroupId>,
+    terminal_controller: Option<ProcessId>,
     boot_dispatcher_pid: Option<ProcessId>,
     boot_m1_pid: Option<ProcessId>,
     pid1_syscall_seen: bool,
@@ -1025,6 +1027,8 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             boot_runtime_image: None,
             terminal_owner: None,
             terminal_foreground: None,
+            terminal_job_group: None,
+            terminal_controller: None,
             boot_dispatcher_pid: None,
             boot_m1_pid: None,
             pid1_syscall_seen: false,
@@ -1722,10 +1726,25 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         status: ExitStatus,
     ) -> Option<ProcessExitReport> {
         if let Ok(index) = self.locate_process(pid) {
-            if self.terminal_foreground == Some(pid) { self.terminal_foreground = None; }
+            if self.terminal_controller == Some(pid) {
+                self.terminal_controller = None;
+                self.terminal_job_group = None;
+                self.terminal_foreground = None;
+            } else if self.terminal_foreground == Some(pid) {
+                self.terminal_foreground = self.terminal_job_group.and_then(|group|
+                    self.process_table.iter().flatten()
+                    .find(|p| p.pid != pid && p.process_group == group && p.state != ProcessState::Zombie)
+                    .map(|p| p.pid));
+                if self.terminal_foreground.is_none() {
+                    self.terminal_job_group = None;
+                    self.terminal_foreground = self.terminal_controller;
+                }
+            }
             if self.terminal_owner == Some(pid) {
                 self.terminal_foreground = None;
                 self.terminal_owner = None;
+                self.terminal_job_group = None;
+                self.terminal_controller = None;
                 #[cfg(feature = "hw-framebuffer")]
                 crate::arch::x86_64::framebuffer_console::release_terminal();
             }
@@ -2063,6 +2082,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             SyscallNumber::GetPpid => self.syscall_getppid(context),
             SyscallNumber::SetPgid => self.syscall_setpgid(context),
             SyscallNumber::Setsid => self.syscall_setsid(context),
+            SyscallNumber::GetPgid => self.syscall_getpgid(context),
             SyscallNumber::GetUid => self.syscall_getuid(context),
             SyscallNumber::GetEuid => self.syscall_geteuid(context),
             SyscallNumber::SetUid => self.syscall_setuid(context),
@@ -2203,6 +2223,21 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             .and_then(|pcb| pcb.parent)
             .map(|pid| pid.raw())
             .unwrap_or(0))
+    }
+
+    fn syscall_getpgid(&self, context: SyscallContext) -> KernelResult<u64> {
+        let pid = if context.arg(0) == 0 { context.caller } else { ProcessId::new(context.arg(0)) };
+        let pcb = self.process_table[self.locate_process(pid)?].ok_or(KernelError::UnknownProcess)?;
+        Ok(pcb.process_group.raw())
+    }
+
+    fn terminal_can_read(&self, pid: ProcessId) -> bool {
+        let Some(owner) = self.terminal_owner else { return false; };
+        if let Some(group) = self.terminal_job_group {
+            let Some(pcb) = self.locate_process(pid).ok().and_then(|i| self.process_table[i]) else { return false; };
+            let Some(terminal) = self.locate_process(owner).ok().and_then(|i| self.process_table[i]) else { return false; };
+            pcb.session == terminal.session && pcb.process_group == group
+        } else { self.terminal_foreground.unwrap_or(owner) == pid }
     }
 
     fn syscall_setpgid(&mut self, context: SyscallContext) -> KernelResult<u64> {
@@ -2593,7 +2628,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         match request {
             // Console descriptor identity, independent of framebuffer presence.
             0x6d01 => if matches!(object, DescriptorObject::Console(_)) { Ok(0) } else { Err(KernelError::InvalidArgument) },
-            // TIOCGPGRP/TIOCSPGRP: restricted single-console foreground owner.
+            // TIOCGPGRP/TIOCSPGRP: same-session foreground process group.
             0x540f | 0x5410 => {
                 if !matches!(object, DescriptorObject::Console(_)) { return Err(KernelError::InvalidArgument); }
                 let owner = self.terminal_owner.ok_or(KernelError::InvalidArgument)?;
@@ -2603,17 +2638,26 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                 let terminal_owner = self.process_table[self.locate_process(owner)?].ok_or(KernelError::UnknownProcess)?;
                 if caller.session != terminal_owner.session { return Err(KernelError::InvalidArgument); }
                 if request == 0x540f {
-                    write_user_value(arg, foreground.process_group.raw() as i32)?;
+                    write_user_value(arg, self.terminal_job_group.unwrap_or(foreground.process_group).raw() as i32)?;
                 } else {
-                    if context.caller != owner && context.caller != active { return Err(KernelError::InvalidArgument); }
+                    if context.caller != owner && context.caller != active && self.terminal_controller != Some(context.caller) { return Err(KernelError::InvalidArgument); }
                     let pgid = read_user_value::<i32>(arg)?;
                     if pgid <= 0 { return Err(KernelError::InvalidArgument); }
                     let target = self.process_table.iter().flatten().find(|p| p.session == caller.session &&
                         p.process_group.raw() == pgid as u64 && p.state != ProcessState::Zombie &&
                         (p.pid == caller.pid || p.parent == Some(caller.pid) || p.pid == owner))
                         .map(|p| p.pid).ok_or(KernelError::UnknownProcess)?;
+                    self.terminal_controller = if context.caller == owner { None } else { Some(context.caller) };
+                    self.terminal_job_group = Some(ProcessGroupId::new(pgid as u64));
                     self.terminal_foreground = if target == owner { None } else { Some(target) };
                 }
+                Ok(0)
+            }
+            #[cfg(feature = "hw-framebuffer")]
+            0x5413 => {
+                if !matches!(object, DescriptorObject::Console(_)) { return Err(KernelError::InvalidArgument); }
+                let size = crate::arch::x86_64::framebuffer_console::terminal_geometry().ok_or(KernelError::InvalidArgument)?;
+                write_user_value(arg, size)?;
                 Ok(0)
             }
             FIONREAD => {
@@ -3142,7 +3186,11 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             context.caller, &resolved, stat, argv, envp, ProcessPriority::Normal,
             self.current_credentials(context.caller)?,
         )?;
-        if foreground { self.terminal_foreground = Some(child); }
+        if foreground {
+            self.terminal_job_group = None;
+            self.terminal_controller = None;
+            self.terminal_foreground = Some(child);
+        }
         if self.boot_dispatcher_pid == Some(context.caller)
             && resolved.as_str() == "/usr/bin/m1-terminal" {
             self.boot_m1_pid = Some(child);
@@ -3554,7 +3602,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                 .device_read(context.caller, handle.id(), buffer)
                 .map(|read| read as u64),
             DescriptorObject::Console(ConsoleDescriptor::Stdin)
-                if self.terminal_foreground.or(self.terminal_owner) == Some(context.caller) =>
+                if self.terminal_can_read(context.caller) =>
             {
                 Ok(crate::kernel::input::read_terminal_input(buffer) as u64)
             }
@@ -3622,7 +3670,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                 .map(|written| written as u64),
             DescriptorObject::Console(ConsoleDescriptor::Stdin) => Err(KernelError::InvalidArgument),
             DescriptorObject::Console(console) => {
-                if (self.terminal_owner == Some(context.caller) || self.terminal_foreground == Some(context.caller)) && !data.is_empty() {
+                if (self.terminal_owner == Some(context.caller) || self.terminal_can_read(context.caller)) && !data.is_empty() {
                     #[cfg(feature = "hw-framebuffer")]
                     crate::arch::x86_64::framebuffer_console::write_terminal(data);
                     // Keep serial as a usable terminal; form-feed clears it with ANSI.
@@ -5025,6 +5073,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                         SyscallContext::new(scheduled.process, Some(trap.thread), trap.args);
                     let outcome = self.handle_syscall(trap.number, context);
                     let replaced_context = outcome.is_ok() && matches!(SyscallNumber::from_raw(trap.number), Some(SyscallNumber::Execve | SyscallNumber::RtSigreturn));
+                    let exec_replaced = outcome.is_ok() && trap.number == SyscallNumber::Execve.raw();
                     let result = outcome.unwrap_or_else(encode_syscall_error);
                     if !self.syscall_trap_target_can_resume(scheduled.process, trap.thread) {
                         self.core_states[core_index].finish_cycle();
@@ -5033,6 +5082,13 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                         } else {
                             self.core_states[core_index].idle_cycle();
                         }
+                        return;
+                    }
+                    if exec_replaced {
+                        // exec rebuilt and enqueued the MTSS task; the old
+                        // running scheduler record must not be yielded again.
+                        self.core_states[core_index].finish_cycle();
+                        self.pending_mtss_decision = self.kernel_schedule_next();
                         return;
                     }
                     if !replaced_context { self.write_thread_syscall_result(trap.thread, result); }
@@ -5543,13 +5599,11 @@ fn exec_vector_metadata(ptr: u64, max_entries: usize) -> KernelResult<ExecVector
         return Ok(ExecVectorMetadata::empty());
     }
 
-    let entries = user_slice_typed::<u64>(ptr, max_entries + 1)?;
-    let mut count = 0usize;
-    while count < entries.len() {
-        if entries[count] == 0 {
+    for count in 0..=max_entries {
+        let address = ptr.checked_add((count * 8) as u64).ok_or(KernelError::InvalidPointer)?;
+        if read_user_value::<u64>(address)? == 0 {
             return Ok(ExecVectorMetadata::new(ptr, count, false));
         }
-        count += 1;
     }
 
     Ok(ExecVectorMetadata::new(ptr, max_entries, true))

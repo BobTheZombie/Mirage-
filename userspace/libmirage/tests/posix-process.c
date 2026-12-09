@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/ioctl.h>
 #include <sys/wait.h>
 #include <unistd.h>
 static volatile sig_atomic_t seen;
@@ -17,6 +18,10 @@ int main(int argc,char **argv){
         assert(getppid()>0);return 23;
     }
     assert(isatty(1));
+    assert(getpgrp()>0 && getpgid(0)==getpgrp());
+    assert(tcgetpgrp(1)>0);
+    struct winsize w;
+    if(ioctl(1,TIOCGWINSZ,&w)==0)assert(w.ws_row>0 && w.ws_col>0);
     assert(signal(SIGINT,caught)!=SIG_ERR);
     assert(raise(SIGINT)==0 && seen==SIGINT);
     assert(signal(SIGINT,SIG_IGN)!=SIG_ERR);

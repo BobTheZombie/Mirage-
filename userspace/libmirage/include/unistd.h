@@ -38,6 +38,8 @@ pid_t fork(void);
 int execve(const char *,char *const [],char *const []);
 int setpgid(pid_t,pid_t);
 pid_t setsid(void);
+pid_t getpgid(pid_t);
+pid_t getpgrp(void);
 int isatty(int);
 pid_t tcgetpgrp(int);
 int tcsetpgrp(int,pid_t);

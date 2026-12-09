@@ -13,7 +13,9 @@ use a kernel-saved context and executable user restorer; nested handlers,
 SA flags, stop/continue, job-control stop status, canonical line discipline,
 termios, PTYs and async preemption are not implemented. kill is constrained
 to same-session matching credentials (or self), PID1 protected. Terminal
-foreground transfer uses a single representative process, not group-wide I/O.
+foreground transfer supports same-session groups, a controller reclaim path,
+getpgid/getpgrp and framebuffer TIOCGWINSZ; automatic Terminator launch retains
+its single-child foreground policy.
 Run fresh ISO with MIRAGE_REUSE_IMAGE=0 and run gnu-smoke and posix-process.
 Expected: both exit 0, posix-process proves handler return, fork private data,
 exec environment and exit status. No runtime verification is claimed until

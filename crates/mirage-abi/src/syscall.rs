@@ -183,6 +183,7 @@ pub enum SyscallNumber {
     GetPpid = 104,
     SetPgid = 105,
     Setsid = 106,
+    GetPgid = 107,
 
     // Credential syscalls (120-139).
     GetUid = 120,
@@ -299,6 +300,7 @@ impl SyscallNumber {
             104 => Some(Self::GetPpid),
             105 => Some(Self::SetPgid),
             106 => Some(Self::Setsid),
+            107 => Some(Self::GetPgid),
             120 => Some(Self::GetUid),
             121 => Some(Self::GetEuid),
             122 => Some(Self::SetUid),
@@ -390,6 +392,7 @@ pub const MIRAGE_SYSCALL_WAIT4: u64 = SyscallNumber::Wait4.raw();
 pub const MIRAGE_SYSCALL_GETPPID: u64 = SyscallNumber::GetPpid.raw();
 pub const MIRAGE_SYSCALL_SETPGID: u64 = SyscallNumber::SetPgid.raw();
 pub const MIRAGE_SYSCALL_SETSID: u64 = SyscallNumber::Setsid.raw();
+pub const MIRAGE_SYSCALL_GETPGID: u64 = SyscallNumber::GetPgid.raw();
 pub const MIRAGE_SYSCALL_GETUID: u64 = SyscallNumber::GetUid.raw();
 pub const MIRAGE_SYSCALL_GETEUID: u64 = SyscallNumber::GetEuid.raw();
 pub const MIRAGE_SYSCALL_SETUID: u64 = SyscallNumber::SetUid.raw();

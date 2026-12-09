@@ -201,16 +201,17 @@ impl<const NPROC: usize, const MSG_DEPTH: usize> Kernel<NPROC, MSG_DEPTH> {
         request: ExecRequest,
         current_thread: Option<ThreadId>,
     ) -> KernelResult<()> {
+        let old_root = self.process_table[self.locate_process(request.caller)?]
+            .as_ref().ok_or(KernelError::UnknownProcess)?.address_space_root;
+        let old_credentials = self.current_credentials(request.caller)?;
         if let Err(error) = self.supervisor_authorize_exec(&request) {
-            memory::destroy_user_address_space(request.image.address_space_root);
+            if request.image.address_space_root != old_root {
+                memory::destroy_user_address_space(request.image.address_space_root);
+            }
             return Err(error);
         }
         let closed = self.process_files_mut(request.caller)?.close_on_exec();
         self.release_description_ids(&closed);
-        let old_root = self.process_table[self.locate_process(request.caller)?]
-            .as_ref()
-            .ok_or(KernelError::UnknownProcess)?
-            .address_space_root;
         self.replace_process_image(
             request.caller,
             current_thread,
@@ -223,8 +224,15 @@ impl<const NPROC: usize, const MSG_DEPTH: usize> Kernel<NPROC, MSG_DEPTH> {
                 crate::arch::x86_64::paging::switch_address_space(request.image.address_space_root);
             memory::destroy_user_address_space(old_root);
         }
-        // POSIX exec retains the domain's current credentials/capabilities.
-        // Supervisor authorization above remains the gate for the new image.
+        // Normal exec retains its existing domain; explicitly authorized
+        // internal supervisor requests may still change credentials.
+        if old_credentials != request.requested_credentials {
+            self.security.register_task(request.caller, request.requested_credentials)
+                .map_err(KernelError::SecurityViolation)?;
+            if let Some(pcb) = self.process_table[self.locate_process(request.caller)?].as_mut() {
+                pcb.update_credentials(request.requested_credentials);
+            }
+        }
         Ok(())
     }
 

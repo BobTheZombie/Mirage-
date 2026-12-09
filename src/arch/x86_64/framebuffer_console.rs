@@ -228,6 +228,16 @@ pub fn write_terminal(data: &[u8]) {
     }
 }
 
+/// TIOCGWINSZ wire layout: rows, columns, x pixels, y pixels (u16).
+pub fn terminal_geometry() -> Option<[u16; 4]> {
+    CONSOLE.lock().as_ref().map(|c| [
+        c.rows().min(u16::MAX as usize) as u16,
+        c.columns().min(u16::MAX as usize) as u16,
+        c.mode.width().min(u16::MAX as usize) as u16,
+        c.mode.height().min(u16::MAX as usize) as u16,
+    ])
+}
+
 pub fn release_terminal() {
     if render_mode() == BootRenderMode::Terminal {
         set_render_mode(BootRenderMode::FramebufferConsole);
