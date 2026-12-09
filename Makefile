@@ -83,7 +83,7 @@ install-intel-firmware:
 
 boot-rootfs-image: install-spider-rs install-gnu-programs
 	rm -f $(BUILD_DIR)/rootfs.img
-	truncate -s 32M $(BUILD_DIR)/rootfs.img
+	truncate -s $(GNU_ROOTFS_SIZE) $(BUILD_DIR)/rootfs.img
 	mkfs.ext4 -q -F -b 4096 -O none,filetype,extent,sparse_super,large_file -d $(BUILD_DIR)/rootfs $(BUILD_DIR)/rootfs.img
 
 spider-rt-tree: spider-rs
@@ -519,12 +519,17 @@ inspiron5505-iso:
 
 # Native GNU bootstrap ports; sources are pinned local release archives.
 GNU_SOURCE_DIR ?= $(CURDIR)/sources
+GNU_ROOTFS_SIZE ?= 128M
+# Optional full upstream ports; failed configure/build/ELF validation aborts ISO creation.
+GNU_FULL_PORTS ?=
 .PHONY: gnu-programs install-gnu-programs
 gnu-programs: gnu-sysroot-check
 	$(MAKE) -C userspace/gnu ROOT=$(CURDIR) BUILD=$(abspath $(BUILD_DIR)) SOURCE_DIR=$(abspath $(GNU_SOURCE_DIR)) all
 install-gnu-programs: gnu-programs
+	@set -e; for p in $(GNU_FULL_PORTS); do $(MAKE) gnu-port-install GNU_PORT=$p; done
 	mkdir -p $(BUILD_DIR)/rootfs/usr/bin
 	install -m755 $(BUILD_DIR)/libmirage/gnu-smoke $(BUILD_DIR)/libmirage/posix-process $(BUILD_DIR)/gnu/bin/hello $(BUILD_DIR)/gnu/bin/true $(BUILD_DIR)/gnu/bin/false $(addprefix $(BUILD_DIR)/gnu/bin/,echo printenv basename dirname) $(BUILD_DIR)/rootfs/usr/bin/
+	@set -e; for p in $(GNU_FULL_PORTS); do $(MAKE) gnu-port-install GNU_PORT=$p; done
 
 # Experimental cross-configure probe for upstream packages (not an ISO dependency).
 GNU_PORT ?= coreutils
@@ -536,3 +541,7 @@ gnu-port-probe: gnu-sysroot
 .PHONY: gnu-port-build
 gnu-port-build: gnu-port-probe
 	$(MAKE) -C "$(BUILD_DIR)/ports/$(GNU_PORT)" all
+
+.PHONY: gnu-port-install
+gnu-port-install: gnu-port-build
+	python3 tools/gnu-port-stage.py "$(GNU_PORT)" "$(abspath $(BUILD_DIR))"

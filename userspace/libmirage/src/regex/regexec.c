@@ -31,6 +31,7 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include "locale-c.h"
 #include <limits.h>
 #include <stdint.h>
@@ -781,8 +782,11 @@ tre_tnfa_run_backtrack(const tre_tnfa_t *tnfa, const void *string,
 	  eo = pmatch[bt].rm_eo;
 	  bt_len = eo - so;
 
-	  result = strncmp((const char*)string + so, str_byte - 1,
-				 (size_t)bt_len);
+	  if (so < 0 || eo < so)
+        goto backtrack;
+      result = (tnfa->cflags & REG_ICASE)
+        ? strncasecmp((const char*)string + so, str_byte - 1, (size_t)bt_len)
+        : strncmp((const char*)string + so, str_byte - 1, (size_t)bt_len);
 
 	  if (result == 0)
 	    {

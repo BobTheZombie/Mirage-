@@ -45,8 +45,22 @@ static int do_open(int fd,const char *p,int flags,mode_t mode) {
 int open(const char *p,int flags,...) { mode_t m=0; if(flags&O_CREAT){va_list a;va_start(a,flags);m=va_arg(a,mode_t);va_end(a);} return do_open(AT_FDCWD,p,flags,m); }
 int openat(int fd,const char *p,int flags,...) { mode_t m=0; if(flags&O_CREAT){va_list a;va_start(a,flags);m=va_arg(a,mode_t);va_end(a);} return do_open(fd,p,flags,m); }
 int close(int fd){return (int)C1(CLOSE,fd);}
-ssize_t read(int fd,void *p,size_t n){return C3(READ,fd,p,n);}
-ssize_t write(int fd,const void *p,size_t n){return C3(WRITE,fd,p,n);}
+/* Cooperative blocking for the current SDK (O_NONBLOCK is rejected by open). 
+   The raw console still returns zero for an empty input queue. */
+ssize_t read(int fd,void *p,size_t n){
+    if(!n)return C3(READ,fd,p,n);
+    int saved=errno;
+    int tty=isatty(fd);errno=saved;
+    for(;;){long r=C3(READ,fd,p,n);if(r>0||(!r&&!tty)||(r<0&&errno!=EAGAIN))return r;
+        if(C0(YIELD)<0)return -1;
+        errno=saved;}
+}
+ssize_t write(int fd,const void *p,size_t n){
+    int saved=errno;
+    for(;;){long r=C3(WRITE,fd,p,n);if(r>=0||errno!=EAGAIN)return r;
+        if(C0(YIELD)<0)return -1;
+        errno=saved;}
+}
 ssize_t pread(int fd,void *p,size_t n,off_t o){if(o<0){errno=EINVAL;return -1;}return C4(PREAD64,fd,p,n,o);}
 ssize_t pwrite(int fd,const void *p,size_t n,off_t o){if(o<0){errno=EINVAL;return -1;}return C4(PWRITE64,fd,p,n,o);}
 off_t lseek(int fd,off_t o,int w){return C3(LSEEK,fd,o,w);}
@@ -61,7 +75,31 @@ int chmod(const char *p,mode_t m){return (int)C4(FCHMODAT,AT_FDCWD,p,m,0);}
 int unlinkat(int fd,const char *p,int flags){if(flags&~AT_REMOVEDIR){errno=EINVAL;return -1;}return (int)C3(UNLINKAT,fd,p,flags);}
 int unlink(const char *p){return unlinkat(AT_FDCWD,p,0);}
 int rmdir(const char *p){return unlinkat(AT_FDCWD,p,AT_REMOVEDIR);}
-int rename(const char *a,const char *b){return (int)C5(RENAMEAT2,AT_FDCWD,a,AT_FDCWD,b,0);}
+int renameat(int afd,const char *a,int bfd,const char *b){return (int)C5(RENAMEAT2,afd,a,bfd,b,0);}
+int rename(const char *a,const char *b){return renameat(AT_FDCWD,a,AT_FDCWD,b);}
+int linkat(int afd,const char *a,int bfd,const char *b,int flags){if(flags&~AT_SYMLINK_FOLLOW){errno=EINVAL;return -1;}return (int)C5(LINKAT,afd,a,bfd,b,flags);}
+int link(const char *a,const char *b){return linkat(AT_FDCWD,a,AT_FDCWD,b,0);}
+int symlinkat(const char *a,int fd,const char *b){return (int)C3(SYMLINKAT,a,fd,b);}
+int symlink(const char *a,const char *b){return symlinkat(a,AT_FDCWD,b);}
+ssize_t readlinkat(int fd,const char *p,char *b,size_t n){return C4(READLINKAT,fd,p,b,n);}
+ssize_t readlink(const char *p,char *b,size_t n){return readlinkat(AT_FDCWD,p,b,n);}
+int truncate(const char *p,off_t n){if(n<0){errno=EINVAL;return -1;}int fd=open(p,O_WRONLY);if(fd<0)return -1;int r=ftruncate(fd,n),saved=errno;int c=close(fd);if(r<0){errno=saved;return -1;}return c;}
+int fcntl(int fd,int cmd,...){
+    int arg=0;
+    switch(cmd){
+    case F_GETFD:case F_GETFL:break;
+    case F_DUPFD:case F_DUPFD_CLOEXEC:case F_SETFD:{va_list a;va_start(a,cmd);arg=va_arg(a,int);va_end(a);break;}
+    default:errno=ENOTSUP;return -1;
+    }
+    long r=C3(FCNTL,fd,cmd,arg);
+    if(r<0||cmd!=F_GETFL)return (int)r;
+    /* Kernel OpenFlags are not the libc O_* bit layout. */
+    int flags=(r&4)?O_RDWR:(r&2)?O_WRONLY:O_RDONLY;
+    if(r&64)flags|=O_APPEND;
+    if(r&128)flags|=O_DIRECTORY;
+    if(r&256)flags|=O_NOFOLLOW;
+    return flags;
+}
 int remove(const char *p){if(unlink(p)==0)return 0; if(errno==EISDIR)return rmdir(p);return -1;}
 int chdir(const char *p){return (int)C1(CHDIR,p);}
 int fchdir(int fd){return (int)C1(FCHDIR,fd);}

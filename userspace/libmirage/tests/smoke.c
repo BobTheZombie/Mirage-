@@ -1,6 +1,8 @@
 #define _GNU_SOURCE 1
 #include <assert.h>
 #include <regex.h>
+#include <setjmp.h>
+#include <locale.h>
 #include <sys/mman.h>
 #include <ctype.h>
 #include <dirent.h>
@@ -39,6 +41,17 @@ _Static_assert(MIRAGE_SYS_WRITE==19,"Mirage ABI, not Linux");
 _Static_assert(CHARCLASS_NAME_MAX >= 14,"POSIX character class name limit");
 int main(int argc,char **argv) {
     char msg[64];
+    jmp_buf jb;
+    switch(setjmp(jb)){case 0:longjmp(jb,0);case 1:break;default:assert(0);}
+    switch(_setjmp(jb)){case 0:_longjmp(jb,37);case 37:break;default:assert(0);}
+    assert(setlocale(LC_ALL,"C") && !setlocale(LC_ALL,"unsupported"));
+    assert(!strcmp(localeconv()->decimal_point,"."));
+    char words[]="a:b::c";char *save=0;
+    assert(!strcmp(strtok_r(words,":",&save),"a"));
+    assert(!strcmp(strtok_r(0,":",&save),"b"));
+    assert(!strcmp(strtok_r(0,":",&save),"c")&&!strtok_r(0,":",&save));
+    char endbuf[8];assert(stpcpy(endbuf,"xyz")==endbuf+3);
+    assert(memrchr(endbuf,'y',3)==endbuf+1);
     unsigned char *large=calloc(1,192*1024);assert(large && large[0]==0 && large[192*1024-1]==0);
     large[192*1024-1]=123;large=realloc(large,256*1024);
     assert(large && large[192*1024-1]==123);free(large);
@@ -55,6 +68,12 @@ int main(int argc,char **argv) {
     assert(regexec(&re,"abab",3,match,0)==0 && match[1].rm_so==0 && match[1].rm_eo==2);
     assert(regexec(&re,"abac",0,0,0)==REG_NOMATCH);regfree(&re);
     assert(regcomp(&re,"[",REG_EXTENDED)!=0);
+    assert(regcomp(&re,"^(ab)\\1$",REG_EXTENDED|REG_ICASE)==0);
+    assert(regexec(&re,"abAB",0,0,0)==0);regfree(&re);
+    assert(regcomp(&re,"\\<\\w+\\>",REG_EXTENDED)==0);
+    assert(regexec(&re,"!abc!",1,match,0)==0 && match[0].rm_so==1 && match[0].rm_eo==4);regfree(&re);
+    assert(regcomp(&re,".",REG_EXTENDED)==0);
+    assert(regexec(&re,"\377",1,match,0)==0 && match[0].rm_eo==1);regfree(&re);
     assert(regcomp(&re,"^[[:alpha:][:digit:]_]+$",REG_EXTENDED)==0);
     assert(regexec(&re,"Ab_7",0,0,0)==0);
     assert(regexec(&re,"Ab-7",0,0,0)==REG_NOMATCH);regfree(&re);

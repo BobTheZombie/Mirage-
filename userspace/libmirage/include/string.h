@@ -22,5 +22,16 @@ char *strstr(const char *, const char *);
 char *strdup(const char *);
 char *strndup(const char *, size_t);
 char *strerror(int);
+void *memrchr(const void *,int,size_t);
+void *mempcpy(void *,const void *,size_t);
+char *stpcpy(char *,const char *);
+char *stpncpy(char *,const char *,size_t);
+char *strchrnul(const char *,int);
+size_t strspn(const char *,const char *);
+size_t strcspn(const char *,const char *);
+char *strpbrk(const char *,const char *);
+char *strtok_r(char *,const char *,char **);
+int strcoll(const char *,const char *);
+size_t strxfrm(char *,const char *,size_t);
 __END_DECLS
 #endif /* _MIRAGE_STRING_H */

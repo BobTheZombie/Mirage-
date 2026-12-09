@@ -12,7 +12,7 @@ LIB := $(SYSROOT)/usr/lib
 ABI := $(ROOT)/crates/mirage-abi/src/syscall.rs
 HEADERS := $(shell find include -type f)
 CFLAGS := -std=gnu11 -O2 -Wall -Wextra -Werror -m64 -mgeneral-regs-only -mno-red-zone -ffreestanding -fno-builtin -fno-pie -fno-stack-protector -fno-asynchronous-unwind-tables -nostdinc -I$(INC)
-OBJECTS := $(addprefix $(OBJDIR)/,syscall.o string.o stdlib.o stdio.o dirent.o getopt.o regex/regcomp.o regex/regexec.o regex/regerror.o regex/tre-mem.o)
+OBJECTS := $(addprefix $(OBJDIR)/,syscall.o setjmp.o locale.o string.o stdlib.o stdio.o dirent.o getopt.o regex/regcomp.o regex/regexec.o regex/regerror.o regex/tre-mem.o)
 .PHONY: all headers check
 all: $(LIB)/libc.a $(LIB)/crt0.o
 headers: $(INC)/mirage/abi-numbers.h $(addprefix $(INC)/,$(patsubst include/%,%,$(HEADERS)))
@@ -24,6 +24,9 @@ $(INC)/mirage/abi-numbers.h: gen-abi.py $(ABI)
 $(OBJDIR)/%.o: src/%.c $(addprefix $(INC)/,$(patsubst include/%,%,$(HEADERS))) $(INC)/mirage/abi-numbers.h
 	mkdir -p $(OBJDIR)
 	$(CC) $(CFLAGS) -c $< -o $@
+$(OBJDIR)/setjmp.o: src/setjmp.S
+	mkdir -p $(OBJDIR)
+	$(CC) -m64 -fno-pie -c $< -o $@
 $(OBJDIR)/regex/%.o: src/regex/%.c src/regex/tre.h src/regex/locale-c.h $(addprefix $(INC)/,$(patsubst include/%,%,$(HEADERS))) $(INC)/mirage/abi-numbers.h
 	mkdir -p $(dir $@)
 	$(CC) $(filter-out -Werror,$(CFLAGS)) -c $< -o $@

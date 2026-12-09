@@ -3573,6 +3573,9 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                     .get_mut(endpoint.id().raw())
                     .and_then(Option::as_mut)
                     .ok_or(KernelError::InvalidArgument)?;
+                if !buffer.is_empty() && pipe.len == 0 && pipe.writers != 0 {
+                    return Err(KernelError::MessageQueueEmpty);
+                }
                 Ok(pipe.read(buffer) as u64)
             }
             DescriptorObject::EventFd(id) => {
@@ -3641,6 +3644,10 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                     .ok_or(KernelError::InvalidArgument)?;
                 if pipe.readers == 0 {
                     return Err(KernelError::InvalidArgument);
+                }
+                if !data.is_empty() && (pipe.len == PIPE_BUFFER_BYTES ||
+                    (data.len() <= PIPE_BUFFER_BYTES && data.len() > PIPE_BUFFER_BYTES - pipe.len)) {
+                    return Err(KernelError::MessageQueueEmpty);
                 }
                 Ok(pipe.write(data) as u64)
             }

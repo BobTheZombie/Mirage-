@@ -14,7 +14,6 @@ static inline int mbtowc(wchar_t *out,const char *s,size_t n){
     if(!s)return 0;
     if(!n)return -1;
     unsigned char c=(unsigned char)*s;
-    if(c>=128)return -1;
     if(out)*out=c;
     return c?1:0;
 }

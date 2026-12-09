@@ -43,3 +43,15 @@ int strncasecmp(const char *a,const char *b,size_t n){while(n--){int x=tolower((
 int strcasecmp(const char *a,const char *b){return strncasecmp(a,b,SIZE_MAX);}
 char *strerror(int e){switch(e){case 0:return "Success";case ENOENT:return "No such file or directory";case EACCES:return "Permission denied";case EINVAL:return "Invalid argument";case ENOMEM:return "Out of memory";case EBADF:return "Bad file descriptor";case EIO:return "I/O error";case EAGAIN:return "Try again";case EROFS:return "Read-only filesystem";case ENOSYS:return "Not implemented";case ENOTSUP:return "Not supported";case EEXIST:return "File exists";case ENOTDIR:return "Not a directory";case EISDIR:return "Is a directory";case ENOSPC:return "No space left";case ERANGE:return "Result out of range";default:return "Unknown error";}}
 
+
+void *memrchr(const void *p,int c,size_t n){const unsigned char *s=p;while(n){--n;if(s[n]==(unsigned char)c)return (void *)(s+n);}return 0;}
+void *mempcpy(void *d,const void *s,size_t n){memcpy(d,s,n);return (char *)d+n;}
+char *stpcpy(char *d,const char *s){size_t n=strlen(s);memcpy(d,s,n+1);return d+n;}
+char *stpncpy(char *d,const char *s,size_t n){size_t k=strnlen(s,n);memcpy(d,s,k);memset(d+k,0,n-k);return d+k;}
+char *strchrnul(const char *s,int c){while(*s && (unsigned char)*s!=(unsigned char)c)++s;return (char *)s;}
+size_t strspn(const char *s,const char *set){size_t n=0;while(s[n]&&strchr(set,s[n]))++n;return n;}
+size_t strcspn(const char *s,const char *set){size_t n=0;while(s[n]&&!strchr(set,s[n]))++n;return n;}
+char *strpbrk(const char *s,const char *set){s+=strcspn(s,set);return *s?(char *)s:0;}
+char *strtok_r(char *s,const char *sep,char **save){if(!s)s=*save;s+=strspn(s,sep);if(!*s){*save=s;return 0;}char *end=s+strcspn(s,sep);if(*end)*end++=0;*save=end;return s;}
+int strcoll(const char *a,const char *b){return strcmp(a,b);}
+size_t strxfrm(char *d,const char *s,size_t n){size_t len=strlen(s);if(n){size_t k=len<n?len+1:n;memcpy(d,s,k);}return len;}

@@ -35,6 +35,7 @@ int fseek(FILE *,long,int);
 long ftell(FILE *);
 void rewind(FILE *);
 int rename(const char *,const char *);
+int renameat(int,const char *,int,const char *);
 int remove(const char *);
 void perror(const char *);
 int printf(const char *,...) __MIRAGE_PRINTF(1,2);
