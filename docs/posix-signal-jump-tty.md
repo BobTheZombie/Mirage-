@@ -11,7 +11,10 @@ and monotonic decisecond deadlines. Nonblocking reads override those thresholds.
 TCSAFLUSH discards pending input and drains up to 256 hardware bytes; output
 is synchronous, so TCSADRAIN is currently immediate. VSUSP queues SIGTSTP.
 Timing depends on hardware polling and the kernel tick, not IRQ-driven wakeups.
-Input-generated signals currently require a foreground read; background
-SIGTTIN/SIGTTOU and orphaned process-group semantics remain incomplete.
+The timer pumps input in signal/canonical modes even without a foreground
+read. Background terminal reads queue SIGTTIN; TOSTOP writes and background
+attribute changes queue SIGTTOU, with blocked/ignored handling. Canonical
+completed lines and full raw buffers currently stop hardware draining;
+orphaned process-group semantics and complete terminal flags remain incomplete.
 Tests added for raw timing and signal-aware nonlocal jumps; target execution
 has not been verified.

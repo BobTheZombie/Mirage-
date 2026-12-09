@@ -53,14 +53,17 @@ int main(int argc,char **argv){
     int status=-1;assert(waitpid(child,&status,0)==child);
     assert(WIFEXITED(status)&&WEXITSTATUS(status)==23 && p[0]==17);
     free(p);
+    int gate[2];assert(pipe(gate)==0);
     child=fork();assert(child>=0);
-    if(!child){raise(SIGSTOP);_exit(41);}
+    if(!child){char token;close(gate[1]);raise(SIGSTOP);assert(read(gate[0],&token,1)==1&&token=='x');close(gate[0]);_exit(41);}
+    assert(close(gate[0])==0);
     assert(waitpid(child,&status,WUNTRACED)==child);
     assert(WIFSTOPPED(status)&&WSTOPSIG(status)==SIGSTOP);
     assert(waitpid(child,&status,WUNTRACED|WNOHANG)==0);
     assert(kill(child,SIGCONT)==0);
-    /* Exit may race the continued report; a second child held in a pipe
-       is needed for deterministic WCONTINUED runtime acceptance. */
+    assert(waitpid(child,&status,WCONTINUED)==child&&WIFCONTINUED(status));
+    assert(waitpid(child,&status,WCONTINUED|WNOHANG)==0);
+    assert(write(gate[1],"x",1)==1&&close(gate[1])==0);
     assert(waitpid(child,&status,0)==child && WIFEXITED(status)&&WEXITSTATUS(status)==41);
     int pp[2];assert(pipe2(pp,O_NONBLOCK)==0);
     int other=dup(pp[0]);assert(other>=0);

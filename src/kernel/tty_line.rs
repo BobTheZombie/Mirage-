@@ -3,6 +3,7 @@ pub const ICRNL: u32 = 0x100;
 pub const ICANON: u32 = 2;
 pub const ECHO: u32 = 8;
 pub const ISIG: u32 = 1;
+pub const TOSTOP: u32 = 0x100;
 const CS8_CREAD: u32 = 0xb0;
 pub const VINTR: usize = 0;
 pub const VQUIT: usize = 1;
@@ -34,7 +35,7 @@ impl Termios {
     }
     pub fn supported(&self) -> bool {
         self.iflag & !ICRNL == 0 && self.oflag == 0 && self.cflag == CS8_CREAD
-            && self.lflag & !(ICANON|ECHO|ISIG) == 0
+            && self.lflag & !(ICANON|ECHO|ISIG|TOSTOP) == 0
             && self.ispeed == B38400 && self.ospeed == B38400
     }
 }
@@ -114,6 +115,12 @@ impl TerminalLine {
         let time=self.settings.cc[VTIME] as u128*100_000_000;
         if time!=0 && self.settings.cc[VMIN]!=0 {self.raw_deadline=Some(now.saturating_add(time));}
         if self.echo(){InputAction::Echo(byte)}else{InputAction::None}
+    }
+    pub fn raw_ready(&self,n:usize,now:u128)->bool {
+        let min=core::cmp::min(n,self.settings.cc[VMIN] as usize);
+        let time=self.settings.cc[VTIME];
+        let expired=self.raw_deadline.is_some_and(|d|now>=d);
+        if min==0 {self.len>0||time==0||expired} else {self.len>=min||(time!=0&&self.len>0&&expired)}
     }
     pub fn raw_read(&mut self,out:&mut [u8],now:u128,nonblock:bool,legacy:bool)->Option<usize>{
         if out.is_empty(){return Some(0);}

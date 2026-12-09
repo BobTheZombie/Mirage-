@@ -2684,7 +2684,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                 if terminal.session != caller.session { return Err(KernelError::InvalidArgument); }
                 if request==0x5401 {write_user_value(arg,self.terminal_line.settings)?;}
                 else {
-                    if context.caller!=owner && !self.terminal_can_read(context.caller) {return Err(KernelError::InvalidArgument);}
+                    if context.caller!=owner && !self.terminal_can_read(context.caller) {self.background_terminal_signal(context,22)?;}
                     let settings=read_user_value::<tty_line::Termios>(arg)?;
                     if !settings.supported(){return Err(KernelError::InvalidArgument);}
                     if request==0x5404 {
@@ -2897,6 +2897,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                 return Err(map_file_table_error(error));
             }
         };
+        self.open_files.set_status_flags(description,flags as u32).map_err(map_file_table_error)?;
         match self
             .process_files_mut(context.caller)?
             .open(description, descriptor_flags_from_raw(flags))
@@ -3710,6 +3711,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                 }
                 if waitable || self.open_files.status_flags(description).map_err(map_file_table_error)? as u64 & O_NONBLOCK_RAW !=0 {Err(KernelError::MessageQueueEmpty)} else {Ok(0)}
             }
+            DescriptorObject::Console(ConsoleDescriptor::Stdin)=>self.background_terminal_signal(context,21),
             DescriptorObject::Socket(_) | DescriptorObject::Console(_) => {
                 Err(KernelError::InvalidArgument)
             }
@@ -3780,6 +3782,10 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                 .map(|written| written as u64),
             DescriptorObject::Console(ConsoleDescriptor::Stdin) => Err(KernelError::InvalidArgument),
             DescriptorObject::Console(console) => {
+                if !data.is_empty() && self.terminal_line.settings.lflag & tty_line::TOSTOP!=0 &&
+                    self.terminal_owner!=Some(context.caller) && !self.terminal_can_read(context.caller) {
+                    self.background_terminal_signal(context,22)?;
+                }
                 if (self.terminal_owner == Some(context.caller) || self.terminal_can_read(context.caller)) && !data.is_empty() {
                     #[cfg(feature = "hw-framebuffer")]
                     crate::arch::x86_64::framebuffer_console::write_terminal(data);
@@ -4501,6 +4507,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             if let Some(t)=self.thread_table[i] {
                 if t.process==pid && matches!(t.state,ThreadState::Ready|ThreadState::Running) {
                     self.block_thread(t.id)?;
+                    if let Some(t)=self.thread_table[i].as_mut(){t.job_resume_ready=true;}
                 }
             }
         }
@@ -4519,8 +4526,15 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         let p=self.process_table[index].as_mut().ok_or(KernelError::UnknownProcess)?;
         if !p.job_stopped{return Ok(());}
         p.job_stopped=false;p.continue_report=true;p.stop_report=None;
-        self.set_process_ready_via_mtss(pid,index)?;
-        self.make_threads_ready(pid)?;
+        // Restore only threads runnable when stopped or subsequently woken.
+        for i in 0..Self::THREAD_CAPACITY {
+            if let Some(t)=self.thread_table[i] {
+                if t.process==pid && t.job_resume_ready {
+                    self.wake_thread(t.id)?;
+                    if let Some(t)=self.thread_table[i].as_mut(){t.job_resume_ready=false;}
+                }
+            }
+        }
         let _=self.wake_parent_child_waiters(pid);
         let _=self.queue_signal_to_parent(pid,SIGCHLD);
         Ok(())
@@ -4539,10 +4553,17 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             if let Some(p)=self.process_table[index].as_mut(){p.pending_signals.discard(&[18]);}
             if signal==19{return self.stop_job(pid,signal);}
         }
-        if signal==SIGKILL && pcb.job_stopped {
+        if signal==SIGKILL {
             self.exit_process(pid,ExitStatus::signaled(signal));return Ok(());
         }
-        if pcb.signal_actions[signal as usize].handler==1{return Ok(());}
+        if pcb.signal_actions[signal as usize].handler==1 || (pcb.signal_actions[signal as usize].handler==0 && matches!(signal,SIGCHLD|18|23|28)){return Ok(());}
+        // Default stop of an entirely blocked process need not first awaken
+        // its unrelated futex, child-wait, or timer operation.
+        if matches!(signal,20..=22) && pcb.signal_actions[signal as usize].handler==0 &&
+            pcb.state==ProcessState::Blocked && !pcb.job_stopped &&
+            self.thread_table.iter().flatten().any(|t|t.process==pid && !t.signal_mask.contains(signal) && t.saved_signal_context.is_none()) {
+            return self.stop_job(pid,signal);
+        }
         self.process_table[index].as_mut().ok_or(KernelError::UnknownProcess)?
             .queue_signal(signal).map_err(|_| KernelError::InvalidArgument)?;
         if !pcb.job_stopped && !(pcb.signal_actions[signal as usize].handler==0 && matches!(signal,SIGCHLD|18|23|28)) {
@@ -4555,11 +4576,6 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                     }
                 }
             }
-        }
-        if matches!(signal,20..=22) && !pcb.job_stopped && pcb.state==ProcessState::Blocked &&
-            self.thread_table.iter().flatten().any(|t| t.process==pid && !t.signal_mask.contains(signal)) {
-            self.set_process_ready_via_mtss(pid,index)?;
-            self.make_threads_ready(pid)?;
         }
         Ok(())
     }
@@ -4751,6 +4767,47 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
     }
 
     pub fn terminal_active(&self) -> bool { self.terminal_owner.is_some() }
+
+    fn pump_terminal_input(&mut self,now:u128) {
+        let Some(pid)=self.terminal_foreground.or(self.terminal_owner) else{return;};
+        // Never steal input from the original raw Terminator polling mode.
+        if self.terminal_line.settings.lflag & (tty_line::ISIG|tty_line::ICANON)==0 &&
+            !self.thread_table.iter().flatten().any(|t| t.io_wait.is_some() && self.terminal_can_read(t.process) &&
+                t.io_wait.is_some_and(|(fd,w,_)|!w && matches!(self.fd_object(t.process,fd),Ok(DescriptorObject::Console(ConsoleDescriptor::Stdin))))) {return;}
+        for _ in 0..256 {
+            if self.terminal_line.canonical() && self.terminal_line.ready(){break;}
+            if !self.terminal_line.canonical() && self.terminal_line.raw_full(){break;}
+            let mut b=[0;1];if input::read_terminal_input(&mut b)==0{break;}
+            let action=if self.terminal_line.canonical(){self.terminal_line.push(b[0])}else{self.terminal_line.raw_push(b[0],now)};
+            match action {
+                tty_line::InputAction::Echo(c)=>self.echo_terminal(&[c]),
+                tty_line::InputAction::Erase(n)=>{for _ in 0..n{self.echo_terminal(b"\x08 \x08");}},
+                tty_line::InputAction::Signal(s)=>{self.signal_terminal_group(pid,s);break;},
+                _=>{}
+            }
+        }
+    }
+
+    // Signal the caller's group only if it belongs to the terminal session.
+    fn background_terminal_signal(&mut self,ctx:SyscallContext,sig:u8)->KernelResult<u64>{
+        let owner=self.terminal_owner.ok_or(KernelError::InvalidArgument)?;
+        let terminal=self.process_table[self.locate_process(owner)?].ok_or(KernelError::UnknownProcess)?;
+        let caller=self.process_table[self.locate_process(ctx.caller)?].ok_or(KernelError::UnknownProcess)?;
+        if caller.session!=terminal.session{return Err(KernelError::Filesystem(VfsError::Io));}
+        let blocked=ctx.thread.and_then(|id|self.locate_thread(id).ok()).and_then(|i|self.thread_table[i]).is_some_and(|t|t.signal_mask.contains(sig));
+        if blocked || caller.signal_actions[sig as usize].handler==1 {
+            // SIGTTOU may be blocked/ignored by the shell when reclaiming tty.
+            return if sig==22{Ok(0)}else{Err(KernelError::Filesystem(VfsError::Io))};
+        }
+        for i in 0..MAX_PROC {
+            if let Some(p)=self.process_table[i] {
+                if p.session==caller.session && p.process_group==caller.process_group && p.state!=ProcessState::Zombie {
+                    let _=self.queue_signal(p.pid,sig);
+                }
+            }
+        }
+        Err(KernelError::Interrupted)
+    }
 
     fn echo_terminal(&self, bytes:&[u8]) {
         #[cfg(feature="hw-framebuffer")]
@@ -5145,9 +5202,9 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                         else {p.is_readable()}
                     }).unwrap_or(true),
                     Ok(DescriptorObject::EventFd(e))=>self.eventfds.get(e.raw()).and_then(|p|*p).map(|p|if write{p.is_writable()}else{p.is_readable()}).unwrap_or(true),
-                    // Hardware input is still polled; only the timer path
-                    // retries console waiters, not each cooperative dispatch.
-                    Ok(DescriptorObject::Console(_))=>console_tick,
+                    // Input is buffered on the tick; no runnable console
+                    // waiter until data, EOF, timeout or foreground change.
+                    Ok(DescriptorObject::Console(_))=>!self.terminal_can_read(t.process) || (console_tick && if self.terminal_line.canonical(){self.terminal_line.ready()}else{self.terminal_line.raw_ready(n,KERNEL_TIME.now().as_nanos())}),
                     _=>true,
                 }
             };
@@ -5164,6 +5221,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         if !self.mtss_initialized || !self.core_states[0].online {
             return false;
         }
+        self.service_io_waiters(false);
         let Some(next) = self.kernel_schedule_next() else { return false; };
         self.pending_mtss_decision = Some(next);
         self.run_core(0);
@@ -5177,6 +5235,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         let now_ns = timestamp.as_nanos();
         self.wake_expired_timeouts(now_ns);
         self.wake_expired_futexes(now_ns);
+        self.pump_terminal_input(now_ns);
         self.service_io_waiters(true);
         let mut core_index = 0usize;
         while core_index < cpu::MAX_CORES {
@@ -5518,7 +5577,10 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
     fn wake_thread(&mut self, thread: ThreadId) -> KernelResult<()> {
         let index = self.locate_thread(thread)?;
         let owner=self.thread_table[index].ok_or(KernelError::UnknownThread)?.process;
-        if self.process_table[self.locate_process(owner)?].is_some_and(|p| p.job_stopped) {return Ok(());}
+        if self.process_table[self.locate_process(owner)?].is_some_and(|p| p.job_stopped) {
+            if let Some(t)=self.thread_table[index].as_mut(){t.job_resume_ready=true;}
+            return Ok(());
+        }
         let mut process = None;
         if let Some(tcb) = self.thread_table[index].as_mut() {
             if tcb.state == ThreadState::Blocked {
@@ -5597,7 +5659,10 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
     }
 
     fn make_threads_ready(&mut self, pid: ProcessId) -> KernelResult<()> {
-        if self.process_table[self.locate_process(pid)?].is_some_and(|p| p.job_stopped) {return Ok(());}
+        if self.process_table[self.locate_process(pid)?].is_some_and(|p| p.job_stopped) {
+            for t in self.thread_table.iter_mut().flatten(){if t.process==pid && t.state==ThreadState::Blocked{t.job_resume_ready=true;}}
+            return Ok(());
+        }
         let mut idx = 0usize;
         while idx < Self::THREAD_CAPACITY {
             if let Some(entry) = self.thread_table.get_mut(idx) {

@@ -6,8 +6,9 @@ The native C READ/WRITE wait flag registers a bounded per-thread record and
 blocks in MTSS; readiness or an unmasked signal wakes the waiter. Wait records
 retain descriptor numbers and byte counts, never user pointers. libc retries
 after EAGAIN, and returns EINTR after interrupted waits.
-Pipe/event readiness is checked at dispatch; hardware console waiters currently
-retry on timer ticks because keyboard and UART do not yet have a common wake
-notification. Device/socket blocking, eventfd write overflow, simultaneous
+Pipe/event readiness is checked at dispatch; hardware console input is
+buffered at timer ticks, and waiters are woken only for input, EOF, a read
+deadline, or a foreground-group change. Keyboard and UART do not yet have a
+common IRQ wake notification. Device/socket blocking, eventfd write overflow, simultaneous
 descriptor close/reuse in multithreaded processes, and complete poll/select
 semantics are not covered. Native tests and full boot acceptance pending.

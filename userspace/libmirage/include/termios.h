@@ -20,6 +20,7 @@ struct termios {tcflag_t c_iflag,c_oflag,c_cflag,c_lflag;cc_t c_cc[NCCS];speed_t
 #define ISIG 1
 #define ICANON 2
 #define ECHO 8
+#define TOSTOP 0x100
 #define CS8 0x30
 #define CREAD 0x80
 #define B0 0

@@ -245,6 +245,7 @@ pub struct ThreadControlBlock {
     pub child_wait: Option<ChildWaitSelector>,
     // fd, write direction, requested byte count; no user pointers retained.
     pub io_wait: Option<(usize,bool,usize)>,
+    pub job_resume_ready: bool,
 }
 
 impl ThreadControlBlock {
@@ -277,6 +278,7 @@ impl ThreadControlBlock {
             shares_descriptor_table: false,
             child_wait: None,
             io_wait: None,
+            job_resume_ready:false,
         }
     }
 
@@ -326,6 +328,7 @@ impl ThreadControlBlock {
         self.active_signal = None;
         self.saved_signal_context = None;
         self.io_wait=None;
+        self.job_resume_ready=false;
     }
 
     pub fn configure_clone_semantics(
