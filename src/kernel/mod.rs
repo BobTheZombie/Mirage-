@@ -2103,6 +2103,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             SyscallNumber::RtSigprocmask => self.syscall_rt_sigprocmask(context),
             SyscallNumber::Kill => self.syscall_kill(context),
             SyscallNumber::RtSigreturn => self.syscall_rt_sigreturn(context),
+            SyscallNumber::Siglongjmp => self.syscall_siglongjmp(context),
             SyscallNumber::ClockGettime => self.syscall_clock_gettime(context),
             SyscallNumber::Nanosleep => self.syscall_nanosleep(context),
             SyscallNumber::TimerCreate => self.syscall_timer_create(context),
@@ -2434,6 +2435,40 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         Ok(0)
     }
 
+    // Restore only the userspace integer ABI registers, never selectors,
+    // flags, CR3 or other privileged state from an untrusted jump buffer.
+    fn syscall_siglongjmp(&mut self,ctx:SyscallContext)->KernelResult<u64>{
+        let thread=ctx.thread.ok_or(KernelError::UnknownThread)?;
+        let i=self.locate_thread(thread)?;
+        let current=self.thread_table[i].ok_or(KernelError::UnknownThread)?;
+        if current.process!=ctx.caller || current.context.privilege_mode!=PrivilegeMode::User{return Err(KernelError::InvalidArgument);}
+        let root=self.process_table[self.locate_process(ctx.caller)?].ok_or(KernelError::UnknownProcess)?.address_space_root;
+        let ptr=ctx.arg(0);
+        let mut bytes=[0u8;80];
+        if !memory::find_user_mapping_protection(root,ptr,80).is_some_and(|p|p.read)
+            || !memory::copy_from_user(root,ptr,&mut bytes){return Err(KernelError::InvalidPointer);}
+        let mut j=[0u64;10];
+        for (i,chunk) in bytes.chunks_exact(8).enumerate(){j[i]=u64::from_le_bytes(chunk.try_into().map_err(|_|KernelError::InvalidArgument)?);}
+        let sp=j[6];let ip=j[7];
+        if j[8]>1 || sp&7!=0 || !memory::find_user_mapping_protection(root,ip,1).is_some_and(|p|p.execute)
+            || !sp.checked_sub(8).and_then(|p|memory::find_user_mapping_protection(root,p,8)).is_some_and(|p|p.read&&p.write) {
+            return Err(KernelError::InvalidPointer);
+        }
+        let t=self.thread_table[i].as_mut().ok_or(KernelError::UnknownThread)?;
+        // Mirage delivers one signal frame on the normal downward-growing
+        // stack. A jump above the interrupted RSP abandons that frame.
+        if let Some((saved,mask))=t.saved_signal_context {
+            if sp>=saved.rsp {t.saved_signal_context=None;t.finish_signal();t.signal_mask=mask;}
+        }
+        if j[8]!=0 {let mut mask=SignalMask::from_bits(j[9]);mask.remove(9);mask.remove(19);t.signal_mask=mask;}
+        t.context.rbx=j[0];t.context.rbp=j[1];t.context.r12=j[2];t.context.r13=j[3];
+        t.context.r14=j[4];t.context.r15=j[5];t.context.rsp=sp;t.context.rip=ip;
+        let value=ctx.arg(1) as u32;
+        t.context.rax=if value==0{1}else{value as u64};
+        t.context.clear_trap();
+        Ok(0)
+    }
+
     fn syscall_clock_gettime(&self, context: SyscallContext) -> KernelResult<u64> {
         let out = user_out_ptr::<MirageTimespec>(context.arg(1))?;
         let nanos = KERNEL_TIME.now().as_nanos();
@@ -2641,7 +2676,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             // Console descriptor identity, independent of framebuffer presence.
             0x6d01 => if matches!(object, DescriptorObject::Console(_)) { Ok(0) } else { Err(KernelError::InvalidArgument) },
             // Native fixed-layout termios, not Linux's kernel struct.
-            0x5401 | 0x5402 => {
+            0x5401 | 0x5402 | 0x5403 | 0x5404 => {
                 if !matches!(object, DescriptorObject::Console(_)) { return Err(KernelError::InvalidArgument); }
                 let owner=self.terminal_owner.ok_or(KernelError::InvalidArgument)?;
                 let terminal=self.process_table[self.locate_process(owner)?].ok_or(KernelError::UnknownProcess)?;
@@ -2651,6 +2686,12 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                 else {
                     if context.caller!=owner && !self.terminal_can_read(context.caller) {return Err(KernelError::InvalidArgument);}
                     let settings=read_user_value::<tty_line::Termios>(arg)?;
+                    if !settings.supported(){return Err(KernelError::InvalidArgument);}
+                    if request==0x5404 {
+                        self.terminal_line.flush();
+                        let mut byte=[0u8;1];
+                        for _ in 0..256 {if input::read_terminal_input(&mut byte)==0{break;}}
+                    }
                     if !self.terminal_line.configure(settings){return Err(KernelError::InvalidArgument);}
                 }
                 Ok(0)
@@ -3648,22 +3689,24 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                         match self.terminal_line.push(byte[0]) {
                             tty_line::InputAction::Echo(c)=>self.echo_terminal(&[c]),
                             tty_line::InputAction::Erase(n)=>{for _ in 0..n{self.echo_terminal(b"\x08 \x08");}},
-                            tty_line::InputAction::Signal(sig)=>{self.signal_terminal_group(context.caller,sig);break;},
+                            tty_line::InputAction::Signal(sig)=>{self.signal_terminal_group(context.caller,sig);return Err(KernelError::Interrupted);},
                             tty_line::InputAction::None=>{}
                         }
                     }
                     if let Some(n)=self.terminal_line.read(buffer){return Ok(n as u64);}
                 } else {
-                    let mut n=0;
-                    while n<buffer.len(){
+                    let now=KERNEL_TIME.now().as_nanos();
+                    let nonblock=self.open_files.status_flags(description).map_err(map_file_table_error)? as u64 & O_NONBLOCK_RAW!=0;
+                    while !self.terminal_line.raw_full(){
                         let mut byte=[0u8;1];
                         if input::read_terminal_input(&mut byte)==0{break;}
-                        let byte=self.terminal_line.translate(byte[0]);
-                        if let Some(sig)=self.terminal_line.signal_for(byte){self.signal_terminal_group(context.caller,sig);break;}
-                        if self.terminal_line.echo(){self.echo_terminal(&[byte]);}
-                        buffer[n]=byte;n+=1;
+                        match self.terminal_line.raw_push(byte[0],now){
+                            tty_line::InputAction::Echo(c)=>self.echo_terminal(&[c]),
+                            tty_line::InputAction::Signal(sig)=>{self.signal_terminal_group(context.caller,sig);return Err(KernelError::Interrupted);},
+                            _=>{}
+                        }
                     }
-                    if n!=0 || self.terminal_line.settings.cc[tty_line::VMIN]==0 {return Ok(n as u64);}
+                    if let Some(n)=self.terminal_line.raw_read(buffer,now,nonblock,!waitable){return Ok(n as u64);}
                 }
                 if waitable || self.open_files.status_flags(description).map_err(map_file_table_error)? as u64 & O_NONBLOCK_RAW !=0 {Err(KernelError::MessageQueueEmpty)} else {Ok(0)}
             }
@@ -5286,7 +5329,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                     if matches!(outcome,Err(KernelError::MessageQueueEmpty)) && matches!(SyscallNumber::from_raw(trap.number),Some(SyscallNumber::Read|SyscallNumber::Write)) {
                         if let Err(e)=self.register_io_wait(SyscallContext::new(scheduled.process,Some(trap.thread),trap.args),trap.number==SyscallNumber::Write.raw()){outcome=Err(e);}
                     }
-                    let replaced_context = outcome.is_ok() && matches!(SyscallNumber::from_raw(trap.number), Some(SyscallNumber::Execve | SyscallNumber::RtSigreturn));
+                    let replaced_context = outcome.is_ok() && matches!(SyscallNumber::from_raw(trap.number), Some(SyscallNumber::Execve | SyscallNumber::RtSigreturn | SyscallNumber::Siglongjmp));
                     let exec_replaced = outcome.is_ok() && trap.number == SyscallNumber::Execve.raw();
                     let result = outcome.unwrap_or_else(encode_syscall_error);
                     if self.process_table[process_index].is_some_and(|p|p.job_stopped) && !replaced_context {self.write_thread_syscall_result(trap.thread,result);}

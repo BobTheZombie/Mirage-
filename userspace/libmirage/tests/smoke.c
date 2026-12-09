@@ -41,6 +41,8 @@ _Static_assert(MIRAGE_SYS_WRITE==19,"Mirage ABI, not Linux");
 _Static_assert(CHARCLASS_NAME_MAX >= 14,"POSIX character class name limit");
 int main(int argc,char **argv) {
     char msg[64];
+    sigjmp_buf sj;
+    switch(sigsetjmp(sj,1)){case 0:siglongjmp(sj,17);case 17:break;default:assert(0);}
     jmp_buf jb;
     switch(setjmp(jb)){case 0:longjmp(jb,0);case 1:break;default:assert(0);}
     switch(_setjmp(jb)){case 0:_longjmp(jb,37);case 37:break;default:assert(0);}

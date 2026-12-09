@@ -9,5 +9,9 @@ int setjmp(jmp_buf) __attribute__((returns_twice));
 int _setjmp(jmp_buf) __attribute__((returns_twice));
 void longjmp(jmp_buf,int) __MIRAGE_NORETURN;
 void _longjmp(jmp_buf,int) __MIRAGE_NORETURN;
+/* First eight words use the setjmp ABI; then save-mask flag and mask. */
+typedef unsigned long sigjmp_buf[10];
+int sigsetjmp(sigjmp_buf,int) __attribute__((returns_twice));
+void siglongjmp(sigjmp_buf,int) __MIRAGE_NORETURN;
 __END_DECLS
 #endif

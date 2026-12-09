@@ -11,6 +11,8 @@
 #include <signal.h>
 #include <sys/ioctl.h>
 #include <termios.h>
+#include <setjmp.h>
+#include <stdlib.h>
 static int error_number;
 int *__errno_location(void) { return &error_number; }
 unsigned long mirage_syscall6(unsigned long n,unsigned long a,unsigned long b,unsigned long c,unsigned long d,unsigned long e,unsigned long f) {
@@ -166,11 +168,21 @@ int ioctl(int fd,unsigned long request,...){
 _Static_assert(sizeof(struct termios)==56,"Mirage termios ABI");
 int tcgetattr(int fd,struct termios *t){return ioctl(fd,TCGETS,t);}
 int tcsetattr(int fd,int action,const struct termios *t){
-    if(action!=TCSANOW && action!=TCSADRAIN){errno=ENOTSUP;return -1;}
-    return (int)C3(IOCTL,fd,TCSETS,t);
+    if(action!=TCSANOW && action!=TCSADRAIN && action!=TCSAFLUSH){errno=EINVAL;return -1;}
+    return (int)C3(IOCTL,fd,TCSETS+action,t);
 }
 void cfmakeraw(struct termios *t){t->c_iflag=0;t->c_oflag=0;t->c_lflag=0;t->c_cflag=CS8|CREAD;t->c_cc[VMIN]=1;t->c_cc[VTIME]=0;}
 speed_t cfgetispeed(const struct termios *t){return t->c_ispeed;}
 speed_t cfgetospeed(const struct termios *t){return t->c_ospeed;}
 int cfsetispeed(struct termios *t,speed_t speed){if(speed!=B38400 && speed!=B0){errno=EINVAL;return -1;}t->c_ispeed=speed==B0?t->c_ospeed:speed;return 0;}
 int cfsetospeed(struct termios *t,speed_t speed){if(speed!=B38400){errno=EINVAL;return -1;}t->c_ospeed=speed;return 0;}
+
+void __mirage_sigsetjmp_mask(sigjmp_buf env,int save){
+    env[8]=!!save;env[9]=0;
+    if(save && sigprocmask(SIG_SETMASK,0,&env[9])<0)abort();
+}
+void siglongjmp(sigjmp_buf env,int value){
+    (void)C2(SIGLONGJMP,env,value);
+    /* The successful syscall replaces the saved ring-3 return context. */
+    abort();
+}

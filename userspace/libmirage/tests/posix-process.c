@@ -9,10 +9,13 @@
 #include <sys/mman.h>
 #include <sys/ioctl.h>
 #include <termios.h>
+#include <setjmp.h>
 #include <sys/wait.h>
 #include <unistd.h>
 static volatile sig_atomic_t seen;
 static void caught(int sig){seen=sig;}
+static sigjmp_buf escape;
+static void jump_handler(int sig){siglongjmp(escape,sig);}
 int main(int argc,char **argv){
     if(argc==2 && !strcmp(argv[1],"--exec-child")){
         assert(getenv("MIRAGE_EXEC") && !strcmp(getenv("MIRAGE_EXEC"),"ok"));
@@ -29,6 +32,12 @@ int main(int argc,char **argv){
     assert(tcsetattr(0,TCSANOW,&saved)==0);
     struct winsize w;
     if(ioctl(1,TIOCGWINSZ,&w)==0)assert(w.ws_row>0 && w.ws_col>0);
+    assert(signal(SIGINT,jump_handler)!=SIG_ERR);
+    int jumped=sigsetjmp(escape,1);
+    if(!jumped){raise(SIGINT);assert(0);}
+    assert(jumped==SIGINT);
+    sigset_t mask;assert(sigprocmask(SIG_SETMASK,0,&mask)==0);
+    assert(sigismember(&mask,SIGINT)==0);
     assert(signal(SIGINT,caught)!=SIG_ERR);
     assert(raise(SIGINT)==0 && seen==SIGINT);
     assert(signal(SIGINT,SIG_IGN)!=SIG_ERR);

@@ -39,4 +39,12 @@ _longjmp:
     jmp *56(%rdi)
 .size longjmp,.-longjmp
 .size _longjmp,.-_longjmp
+.globl sigsetjmp
+.type sigsetjmp,@function
+sigsetjmp:
+    pushq %rdi
+    call __mirage_sigsetjmp_mask
+    popq %rdi
+    jmp setjmp
+.size sigsetjmp,.-sigsetjmp
 .section .note.GNU-stack,"",@progbits
