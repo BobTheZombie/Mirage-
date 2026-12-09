@@ -427,6 +427,7 @@ pub extern "Rust" fn kernel_main(boot_info: BootInfo) -> ! {
         // A cooperative task must be dispatched again after every syscall or
         // yield, even when no hardware timer is delivering interrupts.
         loop {
+            kernel.service_terminal_irq();
             if !kernel.terminal_active() && x86_64::poll_debug_shell_hotkey() {
                 debug_shell::enter_early_debug_shell(kernel);
             }

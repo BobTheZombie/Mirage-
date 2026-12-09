@@ -228,10 +228,13 @@ impl InputRegistry {
 
 static INPUT_QUEUE: SpinLock<InputQueue> = SpinLock::new(InputQueue::new());
 static INPUT_QUEUE_BUSY_DROPS: AtomicU64 = AtomicU64::new(0);
+static TERMINAL_INPUT_EPOCH: AtomicU64=AtomicU64::new(0);
+pub fn terminal_input_epoch()->u64{TERMINAL_INPUT_EPOCH.load(Ordering::Acquire)}
 static INPUT_REGISTRY: SpinLock<InputRegistry> = SpinLock::new(InputRegistry::new());
 
 pub fn publish_keyboard_event(event: KeyboardEvent) {
     INPUT_QUEUE.lock().push(event);
+    TERMINAL_INPUT_EPOCH.fetch_add(1,Ordering::Release);
 }
 
 /// IRQ-safe producer path.  It never spins on the queue lock; if a normal
@@ -240,6 +243,7 @@ pub fn publish_keyboard_event(event: KeyboardEvent) {
 pub fn try_publish_keyboard_event(event: KeyboardEvent) -> bool {
     if let Some(mut queue) = INPUT_QUEUE.try_lock() {
         queue.push(event);
+        TERMINAL_INPUT_EPOCH.fetch_add(1,Ordering::Release);
         true
     } else {
         INPUT_QUEUE_BUSY_DROPS.fetch_add(1, Ordering::Relaxed);

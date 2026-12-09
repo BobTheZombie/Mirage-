@@ -864,6 +864,7 @@ pub struct Kernel<const MAX_PROC: usize, const MSG_DEPTH: usize> {
     terminal_job_group: Option<ProcessGroupId>,
     terminal_controller: Option<ProcessId>,
     terminal_line: tty_line::TerminalLine,
+    terminal_input_epoch:u64,
     boot_dispatcher_pid: Option<ProcessId>,
     boot_m1_pid: Option<ProcessId>,
     pid1_syscall_seen: bool,
@@ -1037,6 +1038,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             terminal_job_group: None,
             terminal_controller: None,
             terminal_line: tty_line::TerminalLine::new(),
+            terminal_input_epoch:0,
             boot_dispatcher_pid: None,
             boot_m1_pid: None,
             pid1_syscall_seen: false,
@@ -1733,6 +1735,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         pid: ProcessId,
         status: ExitStatus,
     ) -> Option<ProcessExitReport> {
+        let before=self.nonorphan_groups();
         if let Ok(index) = self.locate_process(pid) {
             if self.terminal_controller == Some(pid) {
                 self.terminal_controller = None;
@@ -1786,6 +1789,10 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             self.security.revoke_task(pid);
             self.timers.release_process(pid);
             self.futexes.remove_owner(self.futex_owner_for_process(pid));
+            let init=ProcessId::new(1);
+            let adopt=if pid!=init && self.locate_process(init).ok().and_then(|i|self.process_table[i]).is_some_and(|p|p.state!=ProcessState::Zombie){Some(init)}else{None};
+            for child in self.process_table.iter_mut().flatten(){if child.parent==Some(pid){child.parent=adopt;}}
+            self.notify_new_orphans(&before);
             let _ = self.queue_signal_to_parent(pid, SIGCHLD);
             let _ = self.wake_parent_child_waiters(pid);
             return Some(ProcessExitReport { pid, status });
@@ -2253,6 +2260,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
     }
 
     fn syscall_setpgid(&mut self, context: SyscallContext) -> KernelResult<u64> {
+        let before=self.nonorphan_groups();
         let target = if context.arg(0) == 0 {
             context.caller
         } else {
@@ -2282,10 +2290,12 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             return Err(KernelError::InvalidArgument);
         }
         target_pcb.set_process_group(pgid);
+        self.notify_new_orphans(&before);
         Ok(0)
     }
 
     fn syscall_setsid(&mut self, context: SyscallContext) -> KernelResult<u64> {
+        let before=self.nonorphan_groups();
         let index = self.locate_process(context.caller)?;
         let sid = SessionId::new(context.caller.raw());
         let pgid = ProcessGroupId::new(context.caller.raw());
@@ -2297,6 +2307,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         }
         pcb.set_session(sid);
         pcb.set_process_group(pgid);
+        self.notify_new_orphans(&before);
         Ok(sid.raw())
     }
 
@@ -4525,6 +4536,34 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         Ok(())
     }
 
+    fn group_orphaned(&self,session:SessionId,group:ProcessGroupId)->bool {
+        !self.process_table.iter().flatten().any(|p|{
+            if p.session!=session || p.process_group!=group || p.state==ProcessState::Zombie{return false;}
+            p.parent.and_then(|id|self.locate_process(id).ok()).and_then(|i|self.process_table[i])
+                .is_some_and(|parent|parent.state!=ProcessState::Zombie && parent.session==session && parent.process_group!=group)
+        })
+    }
+    fn nonorphan_groups(&self)->[Option<(SessionId,ProcessGroupId)>;MAX_PROC] {
+        let mut out=[None;MAX_PROC];let mut n=0;
+        for p in self.process_table.iter().flatten(){
+            let key=(p.session,p.process_group);
+            if p.state!=ProcessState::Zombie && !out[..n].contains(&Some(key)) && !self.group_orphaned(key.0,key.1){out[n]=Some(key);n+=1;}
+        }
+        out
+    }
+    fn notify_new_orphans(&mut self,before:&[Option<(SessionId,ProcessGroupId)>;MAX_PROC]){
+        for (session,group) in before.iter().flatten().copied(){
+            if !self.group_orphaned(session,group) || !self.process_table.iter().flatten().any(|p|p.session==session&&p.process_group==group&&p.job_stopped){continue;}
+            for sig in [1,18]{
+                for i in 0..MAX_PROC {
+                    if let Some(p)=self.process_table[i]{
+                        if p.session==session&&p.process_group==group&&p.state!=ProcessState::Zombie{let _=self.queue_signal(p.pid,sig);}
+                    }
+                }
+            }
+        }
+    }
+
     fn stop_job(&mut self, pid: ProcessId, signal:u8) -> KernelResult<()> {
         let index=self.locate_process(pid)?;
         let pcb=self.process_table[index].ok_or(KernelError::UnknownProcess)?;
@@ -4583,6 +4622,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             self.exit_process(pid,ExitStatus::signaled(signal));return Ok(());
         }
         if pcb.signal_actions[signal as usize].handler==1 || (pcb.signal_actions[signal as usize].handler==0 && matches!(signal,SIGCHLD|18|23|28)){return Ok(());}
+        if matches!(signal,20..=22) && pcb.signal_actions[signal as usize].handler==0 && self.group_orphaned(pcb.session,pcb.process_group){return Ok(());}
         // Default stop of an entirely blocked process need not first awaken
         // its unrelated futex, child-wait, or timer operation.
         if matches!(signal,20..=22) && pcb.signal_actions[signal as usize].handler==0 &&
@@ -4646,7 +4686,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             self.exit_process(pid, ExitStatus::signaled(signal)); return Ok(());
         }
         if action.handler == 1 || (action.handler == 0 && matches!(signal, SIGCHLD | 18 | 23 | 28)) { return Ok(()); }
-        if action.handler==0 && matches!(signal,19..=22){return self.stop_job(pid,signal);}
+        if action.handler==0 && matches!(signal,19..=22){if signal!=19 && self.group_orphaned(pcb.session,pcb.process_group){return Ok(());}return self.stop_job(pid,signal);}
         if action.handler == 0 {
             self.exit_process(pid, ExitStatus::signaled(signal)); return Ok(());
         }
@@ -4832,6 +4872,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             // SIGTTOU may be blocked/ignored by the shell when reclaiming tty.
             return if sig==22{Ok(0)}else{Err(KernelError::Filesystem(VfsError::Io))};
         }
+        if self.group_orphaned(caller.session,caller.process_group){return Err(KernelError::Filesystem(VfsError::Io));}
         for i in 0..MAX_PROC {
             if let Some(p)=self.process_table[i] {
                 if p.session==caller.session && p.process_group==caller.process_group && p.state!=ProcessState::Zombie {
@@ -5248,6 +5289,17 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         }
     }
 
+    // IRQ producer publishes only an epoch; scheduler drains input and wakes
+    // waiters outside interrupt context, without borrowing the kernel in IRQ.
+    pub fn service_terminal_irq(&mut self){
+        let epoch=input::terminal_input_epoch();
+        if epoch!=self.terminal_input_epoch {
+            self.terminal_input_epoch=epoch;
+            self.pump_terminal_input(KERNEL_TIME.now().as_nanos());
+            self.service_io_waiters(true);
+        }
+    }
+
     /// Dispatch a real MTSS selection without advancing the hardware clock.
     /// Only the BSP is supported during early cooperative bring-up.
     pub fn dispatch_cooperative(&mut self) -> bool {
@@ -5315,6 +5367,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
     }
 
     fn run_core(&mut self, core_index: usize) {
+        self.service_terminal_irq();
         self.service_io_waiters(false);
         if let Some(scheduled) = self.kernel_schedule_next() {
             let thread_index = match self.locate_thread(scheduled.thread) {
