@@ -75,6 +75,7 @@
     ISR_NOERR __mirage_isr_irq14, 46
     ISR_NOERR __mirage_isr_irq15, 47
     ISR_NOERR __mirage_isr_syscall_trap, 128
+    ISR_NOERR __mirage_isr_ap_dispatch_timer, 226
 
     .section .text
     .global __mirage_interrupt_entry
@@ -154,6 +155,12 @@ __mirage_interrupt_entry:
         and rsp, -16
         sub rsp, 512
         fxsave64 [rsp]
+        /* Do not execute kernel Rust with user-controlled FP exception masks. */
+        fninit
+        sub rsp, 16
+        mov dword ptr [rsp], 0x1f80
+        ldmxcsr [rsp]
+        add rsp, 16
         mov rdi, rbx
         /* Kernel-mode traps may precede per-CPU GS initialization. */
         mov rsi, -1
@@ -172,6 +179,10 @@ __mirage_interrupt_entry:
         cmp rax, 32
         je 3f
         cmp rax, 128
+        je 3f
+        cmp rax, 226
+        je 3f
+        cmp rax, 13
         je 3f
         cmp rax, 14
         jne 4f

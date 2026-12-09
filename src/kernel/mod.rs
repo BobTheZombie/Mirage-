@@ -5331,12 +5331,17 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         self.wake_expired_futexes(now_ns);
         self.pump_terminal_input(now_ns);
         self.service_io_waiters(true);
-        let mut core_index = 0usize;
-        while core_index < cpu::MAX_CORES {
-            if self.core_states[core_index].online {
-                self.run_core(core_index);
+        // The current MTSS has one scheduling decision owner, the BSP.
+        // A physical AP can execute that decision, but cannot mutate Kernel.
+        #[cfg(all(feature="hw-smp-mtss",target_os="none",not(feature="emergency-boot"),not(test)))]
+        self.run_core(0);
+        #[cfg(not(all(feature="hw-smp-mtss",target_os="none",not(feature="emergency-boot"),not(test))))]
+        {
+            let mut core_index = 0usize;
+            while core_index < cpu::MAX_CORES {
+                if self.core_states[core_index].online { self.run_core(core_index); }
+                core_index += 1;
             }
-            core_index += 1;
         }
     }
 
@@ -5379,6 +5384,8 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         self.service_terminal_irq();
         self.service_io_waiters(false);
         if let Some(scheduled) = self.kernel_schedule_next() {
+            #[cfg(all(feature="hw-smp-mtss",target_os="none",not(feature="emergency-boot"),not(test)))]
+            let core_index = x86_64::next_dispatch_cpu();
             let thread_index = match self.locate_thread(scheduled.thread) {
                 Ok(idx) => idx,
                 Err(_) => {

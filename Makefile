@@ -564,3 +564,7 @@ inspiron5505-smp-probe-iso:
 	MIRAGE_FEATURES="full-boot hw-dell-inspiron-5505 bootdiag-serial hw-smp-probe" $(MAKE) iso
 qemu-smp-probe:
 	MIRAGE_REUSE_IMAGE=0 MIRAGE_FEATURES="full-boot hw-framebuffer hw-ps2-keyboard bootdiag-serial hw-smp-probe" MIRAGE_QEMU_EXTRA_ARGS="-smp 6" tools/run-qemu.sh
+
+.PHONY: qemu-smp-mtss
+qemu-smp-mtss:
+	MIRAGE_REUSE_IMAGE=0 MIRAGE_FEATURES="full-boot hw-framebuffer hw-ps2-keyboard bootdiag-serial hw-smp-mtss" MIRAGE_QEMU_EXTRA_ARGS="-smp 6" tools/run-qemu.sh

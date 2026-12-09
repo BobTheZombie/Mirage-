@@ -233,7 +233,18 @@ pub fn run_thread_slice(run_context: ThreadSliceRunContext<'_>) -> ThreadRunOutc
     run_thread_slice_with_fpu(run_context, &mut FpuState::new())
 }
 
-pub fn run_thread_slice_with_fpu(mut run_context: ThreadSliceRunContext<'_>, fpu: &mut FpuState) -> ThreadRunOutcome {
+pub fn run_thread_slice_with_fpu(run_context: ThreadSliceRunContext<'_>, fpu: &mut FpuState) -> ThreadRunOutcome {
+    #[cfg(all(feature="hw-smp-mtss",target_os="none",not(feature="emergency-boot"),not(test)))]
+    if run_context.core_index != 0 {
+        return smp_probe::dispatch_remote(run_context, fpu);
+    }
+    run_local_thread_slice(run_context, fpu)
+}
+
+#[cfg(all(feature="hw-smp-mtss",target_os="none",not(feature="emergency-boot"),not(test)))]
+pub fn next_dispatch_cpu() -> usize { smp_probe::next_dispatch_cpu() }
+
+fn run_local_thread_slice(mut run_context: ThreadSliceRunContext<'_>, fpu: &mut FpuState) -> ThreadRunOutcome {
     #[cfg(not(test))]
     if run_context.context.privilege_mode == crate::kernel::thread::PrivilegeMode::User
         && run_context.context.sanitize_user_return_frame().is_none()
@@ -251,8 +262,8 @@ pub fn run_thread_slice_with_fpu(mut run_context: ThreadSliceRunContext<'_>, fpu
             number: SyscallFrame::from_cpu_context(run_context.context).number,
             args: SyscallFrame::from_cpu_context(run_context.context).args,
         }),
-        14 => ThreadRunOutcome::UserEntryInvalid,
-        TIMER_INTERRUPT_VECTOR => {
+        13 | 14 => ThreadRunOutcome::UserEntryInvalid,
+        TIMER_INTERRUPT_VECTOR | 0xe2 => {
             USER_TIMER_TRAPS.fetch_add(1,Ordering::Release);
             run_context.context.clear_trap();
             ThreadRunOutcome::TimerPreempted

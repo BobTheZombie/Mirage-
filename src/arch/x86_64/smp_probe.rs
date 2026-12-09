@@ -93,7 +93,14 @@ pub(super) fn run(){
         if info.lapic_id==mp.bsp_lapic_id || info.lapic_id>255 || info.goto_address.load(Ordering::Acquire)!=0{continue;}
         let slot=requested+1;
         EXPECTED[slot].store(info.lapic_id as u64,Ordering::Relaxed);
+        #[cfg(not(feature="hw-smp-mtss"))]
         __mirage_ap_probe_stacks[slot].store(gdt::kernel_stack_top(slot),Ordering::Relaxed);
+        #[cfg(feature="hw-smp-mtss")]
+        {
+            // Scheduler stack must not overlap the syscall/TSS RSP0 stack.
+            let top=unsafe{core::ptr::addr_of_mut!(WORKER_STACKS[slot].0).cast::<u8>().add(WORKER_STACK_SIZE)} as u64;
+            __mirage_ap_probe_stacks[slot].store(top,Ordering::Relaxed);
+        }
         info.extra_argument.store(slot as u64,Ordering::Relaxed);
         info.goto_address.store(__mirage_ap_probe_entry as usize as u64,Ordering::Release);
         requested+=1;
@@ -107,6 +114,17 @@ pub(super) fn run(){
     let count=COUNTER.load(Ordering::Acquire);
     let ok=requested>0 && requested==acked && acked==completed && count==(completed as u64+1)*ITERATIONS;
     crate::kprintln!("[SMP-PROBE] detected={} requested={} acknowledged={} completed={} increments={} result={} (AP rendezvous only; general MTSS AP dispatch disabled)",mp.cpu_count,requested,acked,completed,count,if ok{"PASS"}else{"PENDING/FAIL"});
+    #[cfg(feature="hw-smp-mtss")]
+    {
+        let mut online=1;
+        for cpu in 1..=requested {
+            if wait(&DISPATCH_READY[cpu]) {online+=1;}
+        }
+        crate::kprintln!("[MTSS-SMP] executor CPUs={} requested={} (single-owner migration mode)",online,requested+1);
+        return;
+    }
+    #[cfg(not(feature="hw-smp-mtss"))]
+    {
     let mut preempted=0;
     let mut ipis=0;
     for cpu in 1..=requested {
@@ -130,6 +148,7 @@ pub(super) fn run(){
     AP_WORKER_IDLE.store(1,Ordering::Release);
     crate::kprintln!("[SMP-WORKER] requested={} preempted={} ipi_verified={} result={} (isolated ring-0 workers; general MTSS AP dispatch disabled)",
         requested,preempted,ipis,if ok&&preempted==requested&&ipis==requested{"PASS"}else{"PENDING/FAIL"});
+    }
 }
 
 
@@ -222,6 +241,7 @@ fn calibrate_period(base:u64)->Option<u32>{
     Some(elapsed/4)
 }
 
+#[cfg(not(feature="hw-smp-mtss"))]
 fn run_ap_workers(cpu:usize)->!{
     let base=AP_WORKER_LAPIC.load(Ordering::Acquire);
     if base==0 || xapic_physical().is_none(){park();}
@@ -343,3 +363,119 @@ __mirage_ap_worker_ipi:
     mov dword ptr [rax+0xb0],0
     AP_RESTORE
 "#);
+
+#[cfg(feature="hw-smp-mtss")]
+use super::{ThreadSliceRunContext,ThreadRunOutcome,paging};
+#[cfg(feature="hw-smp-mtss")]
+use crate::kernel::{thread::{CpuContext,FpuState,ThreadId},process::ProcessId};
+
+#[cfg(feature="hw-smp-mtss")]
+static DISPATCH_READY:[AtomicBool;MAX_CORES]=[const{AtomicBool::new(false)};MAX_CORES];
+#[cfg(feature="hw-smp-mtss")]
+static DISPATCH_CURSOR:AtomicU64=AtomicU64::new(0);
+#[cfg(feature="hw-smp-mtss")]
+static DISPATCH_COUNTS:[AtomicU64;MAX_CORES]=[const{AtomicU64::new(0)};MAX_CORES];
+
+// The BSP is the sole producer and owner of the MTSS scheduler and VM.
+// A slot is published with Release; the AP acquires it and owns the
+// borrowed context until it returns to the kernel CR3 and publishes DONE.
+// No timeout may release these borrows while the AP is executing.
+#[cfg(feature="hw-smp-mtss")]
+#[derive(Clone,Copy)]
+struct DispatchWork { thread:u64, process:u64, root:u64, context:usize, fpu:usize }
+#[cfg(feature="hw-smp-mtss")]
+struct DispatchMailbox {
+    state:AtomicU64,
+    work:core::cell::UnsafeCell<core::mem::MaybeUninit<DispatchWork>>,
+    result:core::cell::UnsafeCell<core::mem::MaybeUninit<ThreadRunOutcome>>,
+}
+#[cfg(feature="hw-smp-mtss")]
+unsafe impl Sync for DispatchMailbox {}
+#[cfg(feature="hw-smp-mtss")]
+impl DispatchMailbox {
+    const fn new()->Self {Self{state:AtomicU64::new(0),work:core::cell::UnsafeCell::new(core::mem::MaybeUninit::uninit()),result:core::cell::UnsafeCell::new(core::mem::MaybeUninit::uninit())}}
+}
+#[cfg(feature="hw-smp-mtss")]
+static DISPATCH:[DispatchMailbox;MAX_CORES]=[const{DispatchMailbox::new()};MAX_CORES];
+
+#[cfg(feature="hw-smp-mtss")]
+pub(super) fn next_dispatch_cpu()->usize {
+    for _ in 0..MAX_CORES {
+        let n=(DISPATCH_CURSOR.fetch_add(1,Ordering::Relaxed) as usize)%MAX_CORES;
+        if n==0 || DISPATCH_READY[n].load(Ordering::Acquire){return n;}
+    }
+    0
+}
+
+#[cfg(feature="hw-smp-mtss")]
+pub(super) fn dispatch_remote(run:ThreadSliceRunContext<'_>,fpu:&mut FpuState)->ThreadRunOutcome {
+    let cpu=run.core_index;
+    if cpu==0 || cpu>=MAX_CORES || !DISPATCH_READY[cpu].load(Ordering::Acquire){return ThreadRunOutcome::UserEntryInvalid;}
+    let slot=&DISPATCH[cpu];
+    assert_eq!(slot.state.load(Ordering::Acquire),0);
+    // BSP cannot retain an active user root while the AP executes a slice.
+    if paging::switch_address_space(0).is_none(){return ThreadRunOutcome::UserEntryInvalid;}
+    let work=DispatchWork{thread:run.thread.raw(),process:run.process.raw(),root:run.address_space_root,context:run.context as *mut CpuContext as usize,fpu:fpu as *mut FpuState as usize};
+    unsafe{(*slot.work.get()).write(work);}
+    slot.state.store(1,Ordering::Release);
+    while slot.state.load(Ordering::Acquire)!=2{core::hint::spin_loop();}
+    let outcome=unsafe{(*slot.result.get()).assume_init_read()};
+    slot.state.store(0,Ordering::Release);
+    // The existing syscall implementations dereference user virtual addresses
+    // on the BSP. Restore the dispatched process root before syscall handling.
+    if paging::switch_address_space(work.root).is_none(){return ThreadRunOutcome::UserEntryInvalid;}
+    if DISPATCH_COUNTS[cpu].fetch_add(1,Ordering::Relaxed)==0 {
+        crate::kprintln!("[MTSS-SMP] cpu={} first real ring3 slice thread={} pid={} outcome={:?}",cpu,work.thread,work.process,outcome);
+    }
+    outcome
+}
+
+#[cfg(feature="hw-smp-mtss")]
+pub(super) fn ack_dispatch_timer(){
+    let base=AP_WORKER_LAPIC.load(Ordering::Acquire);
+    if base!=0 {lapic_write(base,0xb0,0);}
+}
+
+#[cfg(feature="hw-smp-mtss")]
+fn run_ap_workers(cpu:usize)->! {
+    let base=AP_WORKER_LAPIC.load(Ordering::Acquire);
+    if base==0 || xapic_physical().is_none(){park();}
+    lapic_write(base,0x80,0);
+    lapic_write(base,0x350,MASKED);
+    lapic_write(base,0x360,MASKED);
+    lapic_write(base,0x370,MASKED);
+    lapic_write(base,0xf0,0x100|super::apic::SPURIOUS_VECTOR as u32);
+    let Some(period)=calibrate_period(base) else{park();};
+    // No PCID/global TLB translations in this serialized handoff mode.
+    unsafe {
+        let mut cr4:u64;
+        core::arch::asm!("mov {}, cr4",out(reg) cr4,options(nomem,nostack));
+        cr4 &= !((1<<7)|(1<<17)|(1<<18));
+        core::arch::asm!("mov cr4, {}",in(reg) cr4,options(nostack));
+    }
+    if paging::switch_address_space(0).is_none(){park();}
+    lapic_write(base,LAPIC_TIMER,(1<<17)|0xe2);
+    lapic_write(base,LAPIC_INITIAL,period);
+    DISPATCH_READY[cpu].store(true,Ordering::Release);
+    let slot=&DISPATCH[cpu];
+    loop {
+        // The periodic timer guarantees another wake even if publication
+        // happens between the mailbox test and HLT.
+        if slot.state.load(Ordering::Acquire)!=1 {
+            unsafe{core::arch::asm!("sti","hlt","cli",options(nostack));}
+            continue;
+        }
+        let work=unsafe{(*slot.work.get()).assume_init_read()};
+        let outcome=unsafe{
+            super::run_local_thread_slice(ThreadSliceRunContext{
+                core_index:cpu,thread:ThreadId::new(work.thread),process:ProcessId::new(work.process),
+                address_space_root:work.root,kernel_stack_top:gdt::kernel_stack_top(cpu),
+                context:&mut *(work.context as *mut CpuContext),
+            }, &mut *(work.fpu as *mut FpuState))
+        };
+        // CR3 reload and release occur BEFORE the BSP can edit/free the VM.
+        assert!(paging::switch_address_space(0).is_some());
+        unsafe{(*slot.result.get()).write(outcome);}
+        slot.state.store(2,Ordering::Release);
+    }
+}
