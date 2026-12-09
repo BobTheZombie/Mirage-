@@ -244,6 +244,17 @@ pub fn run_thread_slice_with_fpu(run_context: ThreadSliceRunContext<'_>, fpu: &m
 #[cfg(all(feature="hw-smp-mtss",target_os="none",not(feature="emergency-boot"),not(test)))]
 pub fn next_dispatch_cpu() -> usize { smp_probe::next_dispatch_cpu() }
 
+#[cfg(all(feature="hw-smp-mtss",target_os="none",not(feature="emergency-boot"),not(test)))]
+pub(crate) fn executor_mask()->u64 {smp_probe::executor_mask()}
+#[cfg(all(feature="hw-smp-mtss",target_os="none",not(feature="emergency-boot"),not(test)))]
+pub(crate) fn stage_dispatch(core:usize,thread:ThreadId,process:ProcessId,root:u64,context:CpuContext,fpu:FpuState){
+    smp_probe::stage_dispatch(core,thread,process,root,context,fpu);
+}
+#[cfg(all(feature="hw-smp-mtss",target_os="none",not(feature="emergency-boot"),not(test)))]
+pub(crate) fn execute_dispatch_batch(mask:u64){smp_probe::execute_dispatch_batch(mask);}
+#[cfg(all(feature="hw-smp-mtss",target_os="none",not(feature="emergency-boot"),not(test)))]
+pub(crate) fn collect_dispatch(core:usize)->(CpuContext,FpuState,ThreadRunOutcome){smp_probe::collect_dispatch(core)}
+
 fn run_local_thread_slice(mut run_context: ThreadSliceRunContext<'_>, fpu: &mut FpuState) -> ThreadRunOutcome {
     #[cfg(not(test))]
     if run_context.context.privilege_mode == crate::kernel::thread::PrivilegeMode::User
@@ -305,8 +316,11 @@ fn enter_thread_slice_checked(run_context: &mut ThreadSliceRunContext<'_>, fpu: 
     let Some(_claim)=DISPATCH_CLAIMS.try_claim(core,run_context.thread.raw()) else{return false;};
     prepare_core_entry_state(core, run_context.kernel_stack_top);
 
-    __mirage_current_core.store(run_context.core_index, Ordering::SeqCst);
-    __mirage_current_thread.store(run_context.thread.raw(), Ordering::SeqCst);
+    // Legacy telemetry describes BSP only, never another CPU's context.
+    if core==0 || cfg!(test){
+        __mirage_current_core.store(core, Ordering::SeqCst);
+        __mirage_current_thread.store(run_context.thread.raw(), Ordering::SeqCst);
+    }
     CURRENT_THREAD[core].store(run_context.thread.raw(),Ordering::Release);
     CURRENT_CONTEXT[core].store(run_context.context as *mut CpuContext as usize,Ordering::Release);
     #[cfg(not(test))]
@@ -335,8 +349,10 @@ fn enter_thread_slice_checked(run_context: &mut ThreadSliceRunContext<'_>, fpu: 
     CURRENT_THREAD[core].store(0,Ordering::Release);
     #[cfg(not(test))]
     unsafe{PER_CPU[core].thread_raw=0;PER_CPU[core].user_fx=0;PER_CPU[core].kernel_fx=0;}
-    __mirage_current_thread.store(0, Ordering::SeqCst);
-    __mirage_current_core.store(usize::MAX, Ordering::SeqCst);
+    if core==0 || cfg!(test){
+        __mirage_current_thread.store(0, Ordering::SeqCst);
+        __mirage_current_core.store(usize::MAX, Ordering::SeqCst);
+    }
     entered
     })
 }

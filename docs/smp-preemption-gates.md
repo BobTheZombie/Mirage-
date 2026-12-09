@@ -60,3 +60,37 @@ is not a worker PASS. These assembly-only workers do not use SIMD or userspace
 VMs. Full MTSS AP user dispatch, XSTATE save/restore, TLB shootdown, scheduler
 ownership and IRQ-safe shared kernel state remain separate gates. No general
 MTSS ONLINE claim is justified by this test.
+
+## Experimental parallel MTSS process execution (hw-smp-mtss)
+Use make qemu-smp-mtss; make qemu-smp-probe retains the isolated worker test.
+The BSP is the sole owner of scheduler state, run queue and Kernel. The MTSS
+facade reserves a selected Running thread on a physical CPU, then selects
+additional runnable threads without requeuing the already-reserved threads.
+One user address-space root and one process per batch prevent shared-VM
+siblings from executing simultaneously in this initial implementation.
+The BSP validates security, delivers signals, revalidates lifetimes, and
+copies GPR and FXSAVE images into owned per-CPU mailboxes. All selected APs
+arm, a release/acquire barrier starts their slices, and the BSP executes its
+own selected slice if present. Each AP returns on syscall or LAPIC preemption,
+reloads kernel CR3 and acknowledges completion. The BSP joins all slices
+before any VM mutation or syscall, copies every completed image back before
+servicing the first syscall, then attaches each MTSS reservation for existing
+lifecycle processing with the matching user root loaded. Round-robin starting
+CPU permits migration between slices. The single-owner run queue never has
+multiple mutators; the reservation/dispatch claim mechanisms prevent duplicate
+admission. No user CR3 is retained by an AP across batches. This is a
+quiescent-barrier VM protocol, not a general concurrent TLB shootdown
+implementation. Kernel syscall execution is serialized; shared-VM threads
+are not parallel yet; AP failure after release stalls the batch rather than
+risking use-after-free. x87/SSE FXSAVE64 is preserved; AVX/XSAVE and FP signal
+frames are not implemented.
+
+Runtime acceptance: [MTSS-SMP] executor CPUs=6 requested=6; first real ring3
+slice on CPUs 0 through 5; a workload of six independent CPU-bound processes
+must show overlapping_dispatch_windows approaching 6, actual per-core timer
+preemptions, and correct results while repeatedly migrating. The overlap
+counter measures dispatch windows, not individual instruction timing.
+Verify fork/exec/wait, terminal input, and repeated map/unmap/exit. Existing
+MTSS boot readiness remains degraded until the full production gate is met.
+Host tests cover reservation independence, cancellation and FPU reset
+image. No runtime success is inferred merely from a GitHub commit.

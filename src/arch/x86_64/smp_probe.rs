@@ -1,5 +1,5 @@
 //! Opt-in hardware AP rendezvous and isolated preemptive kernel-worker scheduler.
-//! General MTSS process dispatch remains BSP-only until VM and scheduler ownership are SMP-safe.
+//! Opt-in MTSS physical execution batches keep the BSP as the sole kernel state owner.
 use core::sync::atomic::{AtomicBool,AtomicU64,Ordering};
 use crate::kernel::cpu::MAX_CORES;
 use crate::boot::{self,MpInfo};
@@ -120,7 +120,7 @@ pub(super) fn run(){
         for cpu in 1..=requested {
             if wait(&DISPATCH_READY[cpu]) {online+=1;}
         }
-        crate::kprintln!("[MTSS-SMP] executor CPUs={} requested={} (single-owner migration mode)",online,requested+1);
+        crate::kprintln!("[MTSS-SMP] executor CPUs={} requested={} (single-owner parallel execution batches)",online,requested+1);
         return;
     }
     #[cfg(not(feature="hw-smp-mtss"))]
@@ -376,13 +376,11 @@ static DISPATCH_CURSOR:AtomicU64=AtomicU64::new(0);
 #[cfg(feature="hw-smp-mtss")]
 static DISPATCH_COUNTS:[AtomicU64;MAX_CORES]=[const{AtomicU64::new(0)};MAX_CORES];
 
-// The BSP is the sole producer and owner of the MTSS scheduler and VM.
-// A slot is published with Release; the AP acquires it and owns the
-// borrowed context until it returns to the kernel CR3 and publishes DONE.
-// No timeout may release these borrows while the AP is executing.
+// Owned per-CPU mailboxes: no borrowed TCB or mutable Kernel crosses CPUs.
+// Stage on BSP, publish, arm, start together, join, then collect.
 #[cfg(feature="hw-smp-mtss")]
 #[derive(Clone,Copy)]
-struct DispatchWork { thread:u64, process:u64, root:u64, context:usize, fpu:usize }
+struct DispatchWork { thread:u64, process:u64, root:u64, context:CpuContext, fpu:FpuState }
 #[cfg(feature="hw-smp-mtss")]
 struct DispatchMailbox {
     state:AtomicU64,
@@ -407,26 +405,101 @@ pub(super) fn next_dispatch_cpu()->usize {
     0
 }
 
+
 #[cfg(feature="hw-smp-mtss")]
-pub(super) fn dispatch_remote(run:ThreadSliceRunContext<'_>,fpu:&mut FpuState)->ThreadRunOutcome {
-    let cpu=run.core_index;
-    if cpu==0 || cpu>=MAX_CORES || !DISPATCH_READY[cpu].load(Ordering::Acquire){return ThreadRunOutcome::UserEntryInvalid;}
+static BATCH_GO:AtomicBool=AtomicBool::new(false);
+#[cfg(feature="hw-smp-mtss")]
+static ACTIVE_MASK:AtomicU64=AtomicU64::new(0);
+#[cfg(feature="hw-smp-mtss")]
+static PEAK_ACTIVE:AtomicU64=AtomicU64::new(0);
+#[cfg(feature="hw-smp-mtss")]
+static REPORTED_PEAK:AtomicU64=AtomicU64::new(0);
+
+#[cfg(feature="hw-smp-mtss")]
+pub(super) fn executor_mask()->u64 {
+    let mut mask=1;
+    for cpu in 1..MAX_CORES{if DISPATCH_READY[cpu].load(Ordering::Acquire){mask|=1u64<<cpu;}}
+    mask
+}
+
+#[cfg(feature="hw-smp-mtss")]
+pub(super) fn stage_dispatch(cpu:usize,thread:ThreadId,process:ProcessId,root:u64,context:CpuContext,fpu:FpuState){
+    assert!(cpu<MAX_CORES && executor_mask()&(1u64<<cpu)!=0);
     let slot=&DISPATCH[cpu];
     assert_eq!(slot.state.load(Ordering::Acquire),0);
-    // BSP cannot retain an active user root while the AP executes a slice.
-    if paging::switch_address_space(0).is_none(){return ThreadRunOutcome::UserEntryInvalid;}
-    let work=DispatchWork{thread:run.thread.raw(),process:run.process.raw(),root:run.address_space_root,context:run.context as *mut CpuContext as usize,fpu:fpu as *mut FpuState as usize};
-    unsafe{(*slot.work.get()).write(work);}
-    slot.state.store(1,Ordering::Release);
-    while slot.state.load(Ordering::Acquire)!=2{core::hint::spin_loop();}
+    unsafe{(*slot.work.get()).write(DispatchWork{thread:thread.raw(),process:process.raw(),root,context,fpu});}
+}
+
+#[cfg(feature="hw-smp-mtss")]
+fn execute_slot(cpu:usize){
+    let slot=&DISPATCH[cpu];
+    let mut work=unsafe{(*slot.work.get()).assume_init_read()};
+    let bit=1u64<<cpu;
+    let active=ACTIVE_MASK.fetch_or(bit,Ordering::AcqRel)|bit;
+    PEAK_ACTIVE.fetch_max(active.count_ones() as u64,Ordering::AcqRel);
+    let outcome=super::run_local_thread_slice(ThreadSliceRunContext{
+        core_index:cpu,thread:ThreadId::new(work.thread),process:ProcessId::new(work.process),
+        address_space_root:work.root,kernel_stack_top:gdt::kernel_stack_top(cpu),
+        context:&mut work.context,
+    },&mut work.fpu);
+    ACTIVE_MASK.fetch_and(!bit,Ordering::AcqRel);
+    // Return to the shared kernel root before acknowledging quiescence.
+    assert!(paging::switch_address_space(0).is_some());
+    unsafe{(*slot.work.get()).write(work);(*slot.result.get()).write(outcome);}
+    slot.state.store(3,Ordering::Release);
+}
+
+#[cfg(feature="hw-smp-mtss")]
+pub(super) fn execute_dispatch_batch(mask:u64){
+    assert!(mask!=0 && mask&!executor_mask()==0);
+    assert!(paging::switch_address_space(0).is_some());
+    BATCH_GO.store(false,Ordering::Relaxed);
+    for cpu in 0..MAX_CORES {
+        if mask&(1u64<<cpu)!=0{
+            assert_eq!(DISPATCH[cpu].state.load(Ordering::Acquire),0);
+            DISPATCH[cpu].state.store(if cpu==0{2}else{1},Ordering::Release);
+        }
+    }
+    // All participating APs must arm before any slice begins. Once released
+    // we must join every AP; a timeout cannot safely resume VM mutation.
+    for cpu in 1..MAX_CORES{if mask&(1u64<<cpu)!=0{
+        while DISPATCH[cpu].state.load(Ordering::Acquire)!=2{core::hint::spin_loop();}
+    }}
+    BATCH_GO.store(true,Ordering::Release);
+    if mask&1!=0{execute_slot(0);}
+    for cpu in 0..MAX_CORES{if mask&(1u64<<cpu)!=0{
+        while DISPATCH[cpu].state.load(Ordering::Acquire)!=3{core::hint::spin_loop();}
+    }}
+    assert_eq!(ACTIVE_MASK.load(Ordering::Acquire),0);
+    let peak=PEAK_ACTIVE.load(Ordering::Acquire);
+    if peak>REPORTED_PEAK.load(Ordering::Relaxed){
+        REPORTED_PEAK.store(peak,Ordering::Relaxed);
+        crate::kprintln!("[MTSS-SMP] batch_mask={:#x} overlapping_dispatch_windows={} (all executors joined)",mask,peak);
+    }
+}
+
+#[cfg(feature="hw-smp-mtss")]
+pub(super) fn collect_dispatch(cpu:usize)->(CpuContext,FpuState,ThreadRunOutcome){
+    let slot=&DISPATCH[cpu];
+    assert_eq!(slot.state.load(Ordering::Acquire),3);
+    let work=unsafe{(*slot.work.get()).assume_init_read()};
     let outcome=unsafe{(*slot.result.get()).assume_init_read()};
     slot.state.store(0,Ordering::Release);
-    // The existing syscall implementations dereference user virtual addresses
-    // on the BSP. Restore the dispatched process root before syscall handling.
-    if paging::switch_address_space(work.root).is_none(){return ThreadRunOutcome::UserEntryInvalid;}
-    if DISPATCH_COUNTS[cpu].fetch_add(1,Ordering::Relaxed)==0 {
+    if outcome!=ThreadRunOutcome::UserEntryInvalid && DISPATCH_COUNTS[cpu].fetch_add(1,Ordering::Relaxed)==0{
         crate::kprintln!("[MTSS-SMP] cpu={} first real ring3 slice thread={} pid={} outcome={:?}",cpu,work.thread,work.process,outcome);
     }
+    (work.context,work.fpu,outcome)
+}
+
+#[cfg(feature="hw-smp-mtss")]
+pub(super) fn dispatch_remote(run:ThreadSliceRunContext<'_>,fpu:&mut FpuState)->ThreadRunOutcome{
+    let cpu=run.core_index;
+    if cpu==0 || cpu>=MAX_CORES || !DISPATCH_READY[cpu].load(Ordering::Acquire){return ThreadRunOutcome::UserEntryInvalid;}
+    stage_dispatch(cpu,run.thread,run.process,run.address_space_root,*run.context,*fpu);
+    execute_dispatch_batch(1u64<<cpu);
+    let (context,fx,outcome)=collect_dispatch(cpu);
+    *run.context=context;*fpu=fx;
+    if paging::switch_address_space(run.address_space_root).is_none(){return ThreadRunOutcome::UserEntryInvalid;}
     outcome
 }
 
@@ -465,17 +538,8 @@ fn run_ap_workers(cpu:usize)->! {
             unsafe{core::arch::asm!("sti","hlt","cli",options(nostack));}
             continue;
         }
-        let work=unsafe{(*slot.work.get()).assume_init_read()};
-        let outcome=unsafe{
-            super::run_local_thread_slice(ThreadSliceRunContext{
-                core_index:cpu,thread:ThreadId::new(work.thread),process:ProcessId::new(work.process),
-                address_space_root:work.root,kernel_stack_top:gdt::kernel_stack_top(cpu),
-                context:&mut *(work.context as *mut CpuContext),
-            }, &mut *(work.fpu as *mut FpuState))
-        };
-        // CR3 reload and release occur BEFORE the BSP can edit/free the VM.
-        assert!(paging::switch_address_space(0).is_some());
-        unsafe{(*slot.result.get()).write(outcome);}
         slot.state.store(2,Ordering::Release);
+        while !BATCH_GO.load(Ordering::Acquire){core::hint::spin_loop();}
+        execute_slot(cpu);
     }
 }

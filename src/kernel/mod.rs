@@ -5315,11 +5315,16 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         if !self.mtss_initialized || !self.core_states[0].online {
             return false;
         }
-        self.service_io_waiters(false);
-        let Some(next) = self.kernel_schedule_next() else { return false; };
-        self.pending_mtss_decision = Some(next);
-        self.run_core(0);
-        true
+        #[cfg(all(feature="hw-smp-mtss",target_os="none",not(feature="emergency-boot"),not(test)))]
+        { self.run_batch() }
+        #[cfg(not(all(feature="hw-smp-mtss",target_os="none",not(feature="emergency-boot"),not(test))))]
+        {
+            self.service_io_waiters(false);
+            let Some(next) = self.kernel_schedule_next() else { return false; };
+            self.pending_mtss_decision = Some(next);
+            self.run_core(0);
+            true
+        }
     }
 
     pub fn tick(&mut self) {
@@ -5331,10 +5336,10 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         self.wake_expired_futexes(now_ns);
         self.pump_terminal_input(now_ns);
         self.service_io_waiters(true);
-        // The current MTSS has one scheduling decision owner, the BSP.
-        // A physical AP can execute that decision, but cannot mutate Kernel.
+        // The BSP owns selection, completion and all VM edits; APs execute
+        // independent user slices simultaneously between batch barriers.
         #[cfg(all(feature="hw-smp-mtss",target_os="none",not(feature="emergency-boot"),not(test)))]
-        self.run_core(0);
+        {self.run_batch();}
         #[cfg(not(all(feature="hw-smp-mtss",target_os="none",not(feature="emergency-boot"),not(test))))]
         {
             let mut core_index = 0usize;
@@ -5457,119 +5462,250 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                 return;
             }
 
-            if run_outcome == ThreadRunOutcome::UserEntryInvalid {
-                crate::kprintln!("[dispatch] user entry rejected pid={} thread={}", scheduled.process.raw(), scheduled.thread.raw());
-                if scheduled.process.raw() == 1 {
-                    crate::kernel::kso::kso_transition(crate::kernel::kso::KsoBootNode::Pid1,
-                        crate::kernel::kso::KsoState::Failed, "user entry rejected");
-                }
-                self.handle_isolation_fault(scheduled.process, IsolationError::PolicyViolation);
-                self.core_states[core_index].finish_cycle();
-                return;
-            }
-
-            self.set_process_running_via_mtss(scheduled.process, process_index)
-                .unwrap_or_else(|_| {
-                    self.handle_isolation_fault(scheduled.process, IsolationError::PolicyViolation)
-                });
-            if let Some(pcb) = self.process_table[process_index].as_mut() {
-                pcb.cpu_time = pcb.cpu_time.saturating_add(1);
-            }
-
-            match run_outcome {
-                ThreadRunOutcome::Syscall(trap) => {
-                    if scheduled.process.raw() == 1 && !self.pid1_syscall_seen {
-                        self.pid1_syscall_seen = true;
-                        crate::kprintln!("[pid1] first ring3 syscall number={}", trap.number);
-                        crate::kernel::kso::kso_transition(crate::kernel::kso::KsoBootNode::Pid1,
-                            crate::kernel::kso::KsoState::Online, "running");
-                    }
-                    let context =
-                        SyscallContext::new(scheduled.process, Some(trap.thread), trap.args);
-                    let mut outcome = self.handle_syscall(trap.number, context);
-                    if matches!(outcome,Err(KernelError::MessageQueueEmpty)) && matches!(SyscallNumber::from_raw(trap.number),Some(SyscallNumber::Read|SyscallNumber::Write)) {
-                        if let Err(e)=self.register_io_wait(SyscallContext::new(scheduled.process,Some(trap.thread),trap.args),trap.number==SyscallNumber::Write.raw()){outcome=Err(e);}
-                    }
-                    let replaced_context = outcome.is_ok() && matches!(SyscallNumber::from_raw(trap.number), Some(SyscallNumber::Execve | SyscallNumber::RtSigreturn | SyscallNumber::Siglongjmp));
-                    let exec_replaced = outcome.is_ok() && trap.number == SyscallNumber::Execve.raw();
-                    let result = outcome.unwrap_or_else(encode_syscall_error);
-                    if self.process_table[process_index].is_some_and(|p|p.job_stopped) && !replaced_context {self.write_thread_syscall_result(trap.thread,result);}
-                    if !self.syscall_trap_target_can_resume(scheduled.process, trap.thread) {
-                        self.core_states[core_index].finish_cycle();
-                        if let Some(next) = self.kernel_schedule_next() {
-                            self.pending_mtss_decision = Some(next);
-                        } else {
-                            self.core_states[core_index].idle_cycle();
-                        }
-                        return;
-                    }
-                    if exec_replaced {
-                        // exec rebuilt and enqueued the MTSS task; the old
-                        // running scheduler record must not be yielded again.
-                        self.core_states[core_index].finish_cycle();
-                        self.pending_mtss_decision = self.kernel_schedule_next();
-                        return;
-                    }
-                    if !replaced_context { self.write_thread_syscall_result(trap.thread, result); }
-                    let _ = self.deliver_signal_checkpoint(scheduled.process, trap.thread);
-                    if !self.syscall_trap_target_can_resume(scheduled.process, trap.thread) {
-                        self.core_states[core_index].finish_cycle();
-                        if let Some(next) = self.kernel_schedule_next() {
-                            self.pending_mtss_decision = Some(next);
-                        } else {
-                            self.core_states[core_index].idle_cycle();
-                        }
-                        return;
-                    }
-                }
-                ThreadRunOutcome::TimerPreempted | ThreadRunOutcome::TimeSliceComplete => {}
-                ThreadRunOutcome::UserEntryInvalid => {
-                    self.handle_isolation_fault(scheduled.process, IsolationError::PolicyViolation);
-                }
-            }
-
-            let mut requeue_thread = false;
-            if let Some(entry) = self.thread_table.get_mut(thread_index) {
-                if let Some(thread) = entry.as_mut() {
-                    if thread.state == ThreadState::Running {
-                        thread.mark_ready();
-                    }
-                    requeue_thread = thread.state == ThreadState::Ready;
-                }
-            }
-
-            let process_has_runnable_threads = self.has_runnable_thread(scheduled.process);
-            if let Some(pcb) = self.process_table[process_index].as_ref() {
-                if pcb.state == ProcessState::Running {
-                    if process_has_runnable_threads {
-                        let _ = self.set_process_ready_via_mtss(scheduled.process, process_index);
-                    } else {
-                        let _ = self.set_process_blocked_via_mtss(scheduled.process, process_index);
-                    }
-                }
-            }
-
-            self.core_states[core_index].finish_cycle();
-
-            if requeue_thread {
-                match self.kernel_yield_current(scheduled) {
-                    Ok(Some(next)) => {
-                        // MTSS has already selected the next runnable thread. The
-                        // single-slice core loop defers dispatching that exact MTSS
-                        // decision until the next scheduler tick, where
-                        // `kernel_schedule_next` will expose only MTSS-selected
-                        // threads to the architecture backend.
-                        self.pending_mtss_decision = Some(next);
-                    }
-                    Ok(None) => {}
-                    Err(_) => {
-                        self.core_states[core_index].idle_cycle();
-                    }
-                }
-            }
+            self.finish_core_slice(core_index, scheduled, thread_index, process_index, run_outcome, false);
         } else {
             self.core_states[core_index].idle_cycle();
         }
+    }
+
+    fn finish_core_slice(&mut self, core_index:usize, scheduled:KernelThreadScheduleRecord,
+        thread_index:usize, process_index:usize, run_outcome:ThreadRunOutcome, batch:bool) {
+        if run_outcome == ThreadRunOutcome::UserEntryInvalid {
+            crate::kprintln!("[dispatch] user entry rejected pid={} thread={}", scheduled.process.raw(), scheduled.thread.raw());
+            if scheduled.process.raw() == 1 {
+                crate::kernel::kso::kso_transition(crate::kernel::kso::KsoBootNode::Pid1,
+                    crate::kernel::kso::KsoState::Failed, "user entry rejected");
+            }
+            self.handle_isolation_fault(scheduled.process, IsolationError::PolicyViolation);
+            self.core_states[core_index].finish_cycle();
+            return;
+        }
+
+        self.set_process_running_via_mtss(scheduled.process, process_index)
+            .unwrap_or_else(|_| {
+                self.handle_isolation_fault(scheduled.process, IsolationError::PolicyViolation)
+            });
+        if let Some(pcb) = self.process_table[process_index].as_mut() {
+            pcb.cpu_time = pcb.cpu_time.saturating_add(1);
+        }
+
+        match run_outcome {
+            ThreadRunOutcome::Syscall(trap) => {
+                if scheduled.process.raw() == 1 && !self.pid1_syscall_seen {
+                    self.pid1_syscall_seen = true;
+                    crate::kprintln!("[pid1] first ring3 syscall number={}", trap.number);
+                    crate::kernel::kso::kso_transition(crate::kernel::kso::KsoBootNode::Pid1,
+                        crate::kernel::kso::KsoState::Online, "running");
+                }
+                let context =
+                    SyscallContext::new(scheduled.process, Some(trap.thread), trap.args);
+                let mut outcome = self.handle_syscall(trap.number, context);
+                if matches!(outcome,Err(KernelError::MessageQueueEmpty)) && matches!(SyscallNumber::from_raw(trap.number),Some(SyscallNumber::Read|SyscallNumber::Write)) {
+                    if let Err(e)=self.register_io_wait(SyscallContext::new(scheduled.process,Some(trap.thread),trap.args),trap.number==SyscallNumber::Write.raw()){outcome=Err(e);}
+                }
+                let replaced_context = outcome.is_ok() && matches!(SyscallNumber::from_raw(trap.number), Some(SyscallNumber::Execve | SyscallNumber::RtSigreturn | SyscallNumber::Siglongjmp));
+                let exec_replaced = outcome.is_ok() && trap.number == SyscallNumber::Execve.raw();
+                let result = outcome.unwrap_or_else(encode_syscall_error);
+                if self.process_table[process_index].is_some_and(|p|p.job_stopped) && !replaced_context {self.write_thread_syscall_result(trap.thread,result);}
+                if !self.syscall_trap_target_can_resume(scheduled.process, trap.thread) {
+                    self.core_states[core_index].finish_cycle();
+                    if !batch {
+                        if let Some(next) = self.kernel_schedule_next() {
+                            self.pending_mtss_decision = Some(next);
+                        } else {
+                            self.core_states[core_index].idle_cycle();
+                        }
+                    }
+                    return;
+                }
+                if exec_replaced {
+                    // exec rebuilt and enqueued the MTSS task; the old
+                    // running scheduler record must not be yielded again.
+                    self.core_states[core_index].finish_cycle();
+                    if !batch { self.pending_mtss_decision = self.kernel_schedule_next(); }
+                    return;
+                }
+                if !replaced_context { self.write_thread_syscall_result(trap.thread, result); }
+                let _ = self.deliver_signal_checkpoint(scheduled.process, trap.thread);
+                if !self.syscall_trap_target_can_resume(scheduled.process, trap.thread) {
+                    self.core_states[core_index].finish_cycle();
+                    if !batch {
+                        if let Some(next) = self.kernel_schedule_next() {
+                            self.pending_mtss_decision = Some(next);
+                        } else {
+                            self.core_states[core_index].idle_cycle();
+                        }
+                    }
+                    return;
+                }
+            }
+            ThreadRunOutcome::TimerPreempted | ThreadRunOutcome::TimeSliceComplete => {}
+            ThreadRunOutcome::UserEntryInvalid => {
+                self.handle_isolation_fault(scheduled.process, IsolationError::PolicyViolation);
+            }
+        }
+
+        let mut requeue_thread = false;
+        if let Some(entry) = self.thread_table.get_mut(thread_index) {
+            if let Some(thread) = entry.as_mut() {
+                if thread.state == ThreadState::Running {
+                    thread.mark_ready();
+                }
+                requeue_thread = thread.state == ThreadState::Ready;
+            }
+        }
+
+        let process_has_runnable_threads = self.has_runnable_thread(scheduled.process);
+        if let Some(pcb) = self.process_table[process_index].as_ref() {
+            if pcb.state == ProcessState::Running {
+                if process_has_runnable_threads {
+                    let _ = self.set_process_ready_via_mtss(scheduled.process, process_index);
+                } else {
+                    let _ = self.set_process_blocked_via_mtss(scheduled.process, process_index);
+                }
+            }
+        }
+
+        self.core_states[core_index].finish_cycle();
+
+        if requeue_thread {
+            if batch {
+                // No new decision may occupy current while other completed
+                // reservations still await lifecycle/syscall processing.
+                let _ = self.mtss_scheduler.requeue_current();
+                return;
+            }
+            match self.kernel_yield_current(scheduled) {
+                Ok(Some(next)) => {
+                    // MTSS has already selected the next runnable thread. The
+                    // single-slice core loop defers dispatching that exact MTSS
+                    // decision until the next scheduler tick, where
+                    // `kernel_schedule_next` will expose only MTSS-selected
+                    // threads to the architecture backend.
+                    self.pending_mtss_decision = Some(next);
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    self.core_states[core_index].idle_cycle();
+                }
+            }
+        }
+    }
+
+    #[cfg(all(feature="hw-smp-mtss",target_os="none",not(feature="emergency-boot"),not(test)))]
+    fn run_batch(&mut self)->bool {
+        use x86_64::paging;
+        self.service_terminal_irq();
+        self.service_io_waiters(false);
+        let available=x86_64::executor_mask();
+        let first=x86_64::next_dispatch_cpu();
+        let mut selected:[Option<(KernelThreadScheduleRecord,u64)>;cpu::MAX_CORES]=[None;cpu::MAX_CORES];
+        // Stage only metadata. No AP is permitted to execute yet; signal
+        // delivery and security checks may change other process lifetimes.
+        for offset in 0..cpu::MAX_CORES {
+            let core=(first+offset)%cpu::MAX_CORES;
+            if available&(1u64<<core)==0 {continue;}
+            let Some(scheduled)=self.kernel_schedule_next() else{break;};
+            let tid=Self::mtss_thread_id(scheduled.thread);
+            let Ok(pi)=self.locate_process(scheduled.process) else{
+                let _=self.mtss_scheduler.exit_thread(tid);continue;
+            };
+            if self.locate_thread(scheduled.thread).is_err(){
+                let _=self.mtss_scheduler.exit_thread(tid);continue;
+            }
+            if let Err(reason)=self.security.enforce_isolation(scheduled.process){
+                self.handle_isolation_fault(scheduled.process,reason);continue;
+            }
+            let _=self.deliver_signal_checkpoint(scheduled.process,scheduled.thread);
+            let Some(p)=self.process_table[pi] else{continue;};
+            if p.pid!=scheduled.process || p.job_stopped || p.state==ProcessState::Zombie
+                || self.locate_thread(scheduled.thread).is_err(){continue;}
+            let root=p.address_space_root;
+            if root==0 {self.handle_isolation_fault(scheduled.process,IsolationError::PolicyViolation);continue;}
+            // At most one slice per process and per user CR3 in this first
+            // parallel backend; shared-VM siblings retain serial semantics.
+            if selected.iter().flatten().any(|(s,r)|s.process==scheduled.process || *r==root){
+                let _=self.mtss_scheduler.requeue_current();continue;
+            }
+            if self.mtss_scheduler.reserve_current_on(core,tid).is_err(){
+                let _=self.mtss_scheduler.requeue_current();continue;
+            }
+            selected[core]=Some((scheduled,root));
+        }
+        // Revalidate after all signal delivery and copy complete register
+        // images into owned architecture mailboxes. No TCB borrow crosses CPUs.
+        let mut mask=0u64;
+        for core in 0..cpu::MAX_CORES {
+            let Some((s,root))=selected[core] else{continue;};
+            let tid=Self::mtss_thread_id(s.thread);
+            let pi=self.locate_process(s.process).ok();
+            let ti=self.locate_thread(s.thread).ok();
+            let valid=pi.and_then(|i|self.process_table[i]).is_some_and(|p|!p.job_stopped && p.state!=ProcessState::Zombie && p.address_space_root==root)
+                && ti.and_then(|i|self.thread_table[i].as_ref()).is_some_and(|t|t.process==s.process && matches!(t.state,ThreadState::Ready|ThreadState::Running))
+                && self.mtss_scheduler.reserved_on(core)==Some(tid);
+            if !valid {
+                if self.mtss_scheduler.resume_reserved_on(core,tid).is_ok(){
+                    if ti.is_some() && pi.is_some(){
+                        let _=self.mtss_scheduler.block_thread(tid);
+                    }else{let _=self.mtss_scheduler.exit_thread(tid);}
+                }
+                selected[core]=None;continue;
+            }
+            let t=self.thread_table[ti.unwrap()].as_ref().unwrap();
+            x86_64::stage_dispatch(core,s.thread,s.process,root,t.context,t.fpu);
+            self.core_states[core].set_kernel_stack_top(x86_64::kernel_stack_top(core));
+            self.core_states[core].start_thread(s.thread);
+            mask|=1u64<<core;
+        }
+        if mask==0 {return false;}
+        // All running address spaces are quiescent when this call returns.
+        // No syscalls, unmap/free, signal writes or process state changes
+        // occur between publication and joining all the selected executors.
+        x86_64::execute_dispatch_batch(mask);
+        let mut outcomes:[Option<ThreadRunOutcome>;cpu::MAX_CORES]=[None;cpu::MAX_CORES];
+        // First save ALL completed hardware images before any syscall may
+        // signal, exec, reap or otherwise modify another selected process.
+        for core in 0..cpu::MAX_CORES {
+            if mask&(1u64<<core)==0 {continue;}
+            let (s,_)=selected[core].unwrap();
+            let (context,fpu,outcome)=x86_64::collect_dispatch(core);
+            if let Ok(i)=self.locate_thread(s.thread) {
+                if let Some(t)=self.thread_table[i].as_mut(){
+                    t.context=context;t.fpu=fpu;
+                    if outcome!=ThreadRunOutcome::UserEntryInvalid{t.mark_running();t.accumulate_cpu_time(1);}
+                }
+            }
+            outcomes[core]=Some(outcome);
+        }
+        // Only the BSP services syscalls. Restore the matching user CR3
+        // before a handler that dereferences that process's virtual pointers.
+        for core in 0..cpu::MAX_CORES {
+            let Some(outcome)=outcomes[core] else{continue;};
+            let (s,root)=selected[core].unwrap();
+            let tid=Self::mtss_thread_id(s.thread);
+            let (Ok(ti),Ok(pi))=(self.locate_thread(s.thread),self.locate_process(s.process)) else{
+                self.core_states[core].finish_cycle();continue;
+            };
+            if !self.process_table[pi].is_some_and(|p|!p.job_stopped && p.state!=ProcessState::Zombie && p.address_space_root==root)
+                || self.mtss_scheduler.resume_reserved_on(core,tid).is_err(){
+                self.core_states[core].finish_cycle();continue;
+            }
+            if outcome!=ThreadRunOutcome::UserEntryInvalid{let _=self.mtss_scheduler.charge_current_slice();}
+            let outcome=if paging::switch_address_space(root).is_some(){outcome}else{ThreadRunOutcome::UserEntryInvalid};
+            self.finish_core_slice(core,s,ti,pi,outcome,true);
+            // Requeue or block/exit must release the single completion slot
+            // before the next physical completion may be attached.
+            if self.mtss_scheduler.current()==Some(tid){
+                let state=self.locate_thread(s.thread).ok().and_then(|i|self.thread_table[i].as_ref()).map(|t|t.state);
+                match state{
+                    Some(ThreadState::Ready|ThreadState::Running)=>{let _=self.mtss_scheduler.requeue_current();}
+                    Some(ThreadState::Blocked|ThreadState::Sleeping)=>{let _=self.mtss_scheduler.block_thread(tid);}
+                    _=>{let _=self.mtss_scheduler.exit_thread(tid);}
+                }
+            }
+            let _=paging::switch_address_space(0);
+        }
+        true
     }
 
     fn syscall_trap_target_can_resume(&self, pid: ProcessId, thread: ThreadId) -> bool {

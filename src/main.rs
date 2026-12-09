@@ -431,7 +431,7 @@ pub extern "Rust" fn kernel_main(boot_info: BootInfo) -> ! {
             kernel.service_terminal_irq();
             if !reported_user_timer && x86_64::user_timer_traps()!=0 {
                 reported_user_timer=true;
-                mirage::kprintln!("[MTSS] hardware ring-3 timer preemption observed (BSP)");
+                mirage::kprintln!("[MTSS] hardware ring-3 timer preemption observed");
             }
             if !kernel.terminal_active() && x86_64::poll_debug_shell_hotkey() {
                 debug_shell::enter_early_debug_shell(kernel);

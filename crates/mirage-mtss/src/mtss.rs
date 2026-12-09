@@ -97,6 +97,8 @@ pub struct Mtss<
     config: MtssConfig,
     now: Timestamp,
     current: Option<ThreadId>,
+    // BSP-owned reservations for physical execution; no concurrent mutation.
+    reserved: [Option<ThreadId>; 8],
     tasks: [Option<Task>; MAX_TASKS],
     threads: [Option<Thread>; MAX_THREADS],
     run_queue: RunQueue<MtssThreadScheduleRecord<ThreadId, TaskId, Priority>, RUN_QUEUE_DEPTH>,
@@ -121,6 +123,7 @@ impl<
             config,
             now: config.initial_time,
             current: None,
+            reserved: [None; 8],
             tasks: [None; MAX_TASKS],
             threads: [None; MAX_THREADS],
             run_queue: RunQueue::new(),
@@ -141,6 +144,42 @@ impl<
     /// Return the currently running thread, if any.
     pub const fn current(&self) -> Option<ThreadId> {
         self.current
+    }
+
+    /// Move a selected Running thread into a CPU reservation while the
+    /// sole scheduler owner selects other runnable threads. The reservation
+    /// is not an enqueue; only completion or cancellation may release it.
+    pub fn reserve_current_on(&mut self, cpu: usize, thread: ThreadId) -> Result<(), MtssError> {
+        if cpu >= self.reserved.len() || self.current != Some(thread)
+            || self.reserved[cpu].is_some() || self.reserved.contains(&Some(thread)) {
+            return Err(MtssError::AlreadyCurrent);
+        }
+        if self.thread(thread)?.state != ThreadState::Running {return Err(MtssError::InvalidThread);}
+        self.reserved[cpu] = self.current.take();
+        Ok(())
+    }
+
+    pub fn reserved_on(&self, cpu: usize) -> Option<ThreadId> {
+        self.reserved.get(cpu).copied().flatten()
+    }
+
+    /// Attach a completed physical slice to the legacy lifecycle API.
+    /// Caller must have joined all physical executors before calling this.
+    pub fn resume_reserved_on(&mut self, cpu: usize, thread: ThreadId) -> Result<(), MtssError> {
+        if self.current.is_some() || self.reserved_on(cpu) != Some(thread) {
+            return Err(MtssError::AlreadyCurrent);
+        }
+        if self.thread(thread)?.state != ThreadState::Running {return Err(MtssError::InvalidThread);}
+        self.reserved[cpu] = None;
+        self.current = Some(thread);
+        Ok(())
+    }
+
+    /// Charge one hardware execution slice without advancing global wall time.
+    pub fn charge_current_slice(&mut self) -> Result<(), MtssError> {
+        let thread = self.current.ok_or(MtssError::InvalidThread)?;
+        self.thread_mut(thread)?.accumulate_cpu_time(1);
+        self.with_task_mut_for_thread(thread, |task| task.accumulate_cpu_time(1))
     }
 
     /// Return whether the current CPU owes a reschedule after a deferred preemption.
@@ -704,6 +743,7 @@ impl<
         if self.current == Some(thread) {
             self.current = None;
         }
+        for slot in &mut self.reserved {if *slot == Some(thread) {*slot = None;}}
     }
 
     fn with_task_mut_for_thread(
@@ -802,5 +842,36 @@ const fn timeslice_budget_u8(timeslice: Timeslice) -> u8 {
         u8::MAX
     } else {
         timeslice.ticks() as u8
+    }
+}
+
+#[cfg(test)]
+mod physical_reservation_tests {
+    use super::*;
+    #[test]
+    fn two_running_reservations_complete_and_cancel_independently() {
+        let mut s=Mtss::<4,8,8,16>::new(MtssConfig::new(CpuId::new(0)));
+        for n in 1..=2 {
+            let p=TaskId::new(n);let t=ThreadId::new(n);
+            s.create_task(p,None,AddressSpaceId::new(n),Priority::NORMAL).unwrap();
+            s.create_thread(p,t,Priority::NORMAL).unwrap();
+            s.enqueue_thread(t).unwrap();
+        }
+        let a=s.pick_next().unwrap().unwrap().next;
+        s.reserve_current_on(0,a).unwrap();
+        let b=s.pick_next().unwrap().unwrap().next;
+        assert_ne!(a,b);
+        assert!(s.reserve_current_on(0,b).is_err());
+        s.reserve_current_on(1,b).unwrap();
+        assert_eq!(s.reserved_on(0),Some(a));
+        assert_eq!(s.reserved_on(1),Some(b));
+        assert!(s.pick_next().unwrap().is_none());
+        s.resume_reserved_on(1,b).unwrap();
+        s.charge_current_slice().unwrap();
+        s.requeue_current().unwrap();
+        s.exit_thread(a).unwrap();
+        assert_eq!(s.reserved_on(0),None);
+        assert!(s.resume_reserved_on(0,a).is_err());
+        assert_eq!(s.pick_next().unwrap().unwrap().next,b);
     }
 }
