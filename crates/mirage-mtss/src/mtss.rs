@@ -900,6 +900,37 @@ const fn timeslice_budget_u8(timeslice: Timeslice) -> u8 {
 mod physical_reservation_tests {
     use super::*;
     #[test]
+    fn local_queues_steal_and_reclaim_disabled_cpu_work() {
+        let mut s=Mtss::<4,8,8,16>::new(MtssConfig::new(CpuId::new(0)));
+        // Boot enqueues on CPU0 before physical APs come online.
+        for n in 1..=3 {
+            let p=TaskId::new(n);let t=ThreadId::new(n);
+            s.create_task(p,None,AddressSpaceId::new(n),Priority::NORMAL).unwrap();
+            s.create_thread(p,t,Priority::NORMAL).unwrap();
+            s.enqueue_thread(t).unwrap();
+        }
+        s.set_executor_mask(0b111);
+        let a=s.pick_next_on(1).unwrap().unwrap().next;
+        s.reserve_current_on(1,a).unwrap();
+        let b=s.pick_next_on(2).unwrap().unwrap().next;
+        s.reserve_current_on(2,b).unwrap();
+        assert_ne!(a,b);
+        assert_eq!(s.work_steals(),2);
+        s.resume_reserved_on(1,a).unwrap();
+        s.requeue_current().unwrap();
+        s.resume_reserved_on(2,b).unwrap();
+        s.requeue_current().unwrap();
+        s.set_executor_mask(1);
+        let mut seen=[false;4];
+        for _ in 0..3 {
+            let t=s.pick_next_on(0).unwrap().unwrap().next;
+            assert!(!seen[t.raw() as usize]);seen[t.raw() as usize]=true;
+            s.exit_thread(t).unwrap();
+        }
+        assert!(s.pick_next_on(0).unwrap().is_none());
+    }
+
+    #[test]
     fn two_running_reservations_complete_and_cancel_independently() {
         let mut s=Mtss::<4,8,8,16>::new(MtssConfig::new(CpuId::new(0)));
         for n in 1..=2 {

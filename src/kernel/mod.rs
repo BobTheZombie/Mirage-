@@ -5674,6 +5674,21 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             mask|=1u64<<core;
         }
         if mask==0 {return false;}
+        #[cfg(feature="hw-smp-next")]
+        {
+            use core::sync::atomic::{AtomicBool,Ordering};
+            static SHARED_REPORTED:AtomicBool=AtomicBool::new(false);
+            static STEAL_REPORTED:AtomicBool=AtomicBool::new(false);
+            let shared=(0..cpu::MAX_CORES).any(|a|selected[a].is_some_and(|(_,root)|
+                (a+1..cpu::MAX_CORES).any(|b|selected[b].is_some_and(|(_,other)|root==other))));
+            if shared && !SHARED_REPORTED.swap(true,Ordering::Relaxed){
+                crate::kprintln!("[MTSS-SMP] shared-root batch admitted mask={:#x}",mask);
+            }
+            let steals=self.mtss_scheduler.work_steals();
+            if steals!=0 && !STEAL_REPORTED.swap(true,Ordering::Relaxed){
+                crate::kprintln!("[MTSS-SMP] work stealing observed count={}",steals);
+            }
+        }
         // All running address spaces are quiescent when this call returns.
         // No syscalls, unmap/free, signal writes or process state changes
         // occur between publication and joining all the selected executors.

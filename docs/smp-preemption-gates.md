@@ -104,3 +104,53 @@ checks that the value survived. The parent waits for every exit status.
 preservation, not by itself simultaneous execution; also require kernel
 telemetry for per-CPU hardware user timer preemption, migration, and an
 overlapping_dispatch_windows value above 1 (ideally 6 with six busy CPUs).
+
+## Next experimental backend (hw-smp-next)
+
+Keep the known-good qemu-smp-mtss target as the recovery path. Build with
+`make qemu-smp-next` or `make inspiron5505-smp-mtss-iso` for the Dell
+Inspiron 5505/Ryzen 5 4500U. These targets are experimental, not native
+hardware certification.
+
+- Runnable records are partitioned into CPU-local FIFO queues. Admission
+  is round robin, requeue prefers the last CPU, and an empty CPU steals
+  from the busiest enabled queue. Queue transitions still have the single
+  BSP scheduler owner, not independent concurrent queue mutators.
+- Distinct threads of the same process/root may run in a single batch.
+  All are quiescent before kernel memory or lifecycle mutation. The existing
+  SYS_EXIT still exits the entire task, not only the calling thread.
+- Vector 0xe3 delivers acknowledged AP TLB invalidation after mapping changes
+  at the quiescent boundary, before the next user dispatch. APs reload
+  kernel CR3 with PCID/PGE off; BSP also flushes globals. This is not a
+  shootdown while CPUs continue executing a modified user address space.
+- Standard-format 832-byte XSAVE area with XCR0=7 when CPUID supports the
+  expected YMM layout; otherwise FXSAVE fallback. Incompatible APs do not
+  join. Full AVX-512, other xfeatures, and FP signal-frame semantics remain
+  unsupported.
+- GetPid is serviced on the executor from the immutable dispatch identity.
+  Other syscalls, including VM, I/O and process mutations, remain BSP-owned.
+  This is limited local syscall execution, not a general concurrent kernel.
+- `smp-test` validates XMM and (when OS AVX is enabled) upper YMM15 across
+  preemption/yield/migration. `smp-test shared` clones six same-process threads
+  with separate aligned stacks and checks 1,200,000 atomic increments.
+
+### Native acceptance checklist
+
+On the Linux host collect `lscpu` and `lscpu -e`, confirm six logical CPUs.
+Build the ISO and boot it on the physical machine from removable media;
+do not overwrite the installed OS or assume QEMU results prove native
+execution. The early xAPIC/PIT calibration still requires compatible
+firmware/interrupt routing (x2APIC-only MP responses are not supported).
+Record the boot image revision and serial output where available. Require:
+
+1. Executor count six; user timer preemption on all six CPUs.
+2. MTSS-XSTATE mask 0x7 and all six YMM15 worker PASS lines.
+3. MTSS-TLB acknowledgement mask 0x3f.
+4. Work stealing observed and overlapping dispatch windows above one;
+   shared-root batch admitted and SMP-SHARED PASS.
+5. Repeat both stress commands, then exercise interactive I/O and normal
+   process spawn/exit. No exceptions, hang or silent fallback.
+
+A PASS from these tests is not proof of asynchronous shootdowns, independent
+kernel scheduler ownership or concurrent state-mutating syscalls. Native
+Ryzen testing requires an actual physical boot and captured evidence.

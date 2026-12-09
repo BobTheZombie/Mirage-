@@ -140,18 +140,35 @@ fn configure_avx_xstate()->bool {
         core::arch::asm!("xsetbv",in("ecx") 0u32,in("eax") 7u32,in("edx") 0u32,options(nostack));
     }
     // Only x87/SSE/YMM enabled, standard (not compacted) layout.
-    unsafe{__cpuid_count(0xd,0)}.ebx==832
+    if unsafe{__cpuid_count(0xd,0)}.ebx==832{return true;}
+    disable_avx_xstate();
+    false
+}
+#[cfg(all(feature="hw-smp-next",target_os="none",not(test)))]
+fn disable_avx_xstate(){
+    unsafe{
+        let mut cr4:u64;
+        core::arch::asm!("mov {}, cr4",out(reg) cr4,options(nostack));
+        if cr4&(1<<18)!=0{
+            // Remove all nonlegacy enabled state before hiding OSXSAVE.
+            core::arch::asm!("xsetbv",in("ecx") 0u32,in("eax") 3u32,in("edx") 0u32,options(nostack));
+            cr4&=!(1<<18);
+            core::arch::asm!("mov cr4, {}",in(reg) cr4,options(nostack));
+        }
+    }
 }
 #[cfg(all(feature="hw-smp-next",target_os="none",not(test)))]
 fn init_bsp_xstate(){
     interrupts::without_interrupts(||{
         if configure_avx_xstate(){__mirage_xstate_mask.store(7,Ordering::Release);}
+        else{disable_avx_xstate();}
     });
     crate::kprintln!("[MTSS-XSTATE] mask={:#x} (0=FXSAVE, 7=XSAVE AVX)",__mirage_xstate_mask.load(Ordering::Acquire));
 }
 #[cfg(all(feature="hw-smp-next",target_os="none",not(test)))]
 fn init_ap_xstate()->bool {
-    __mirage_xstate_mask.load(Ordering::Acquire)==0 || configure_avx_xstate()
+    if __mirage_xstate_mask.load(Ordering::Acquire)==0{disable_avx_xstate();true}
+    else{configure_avx_xstate()}
 }
 static INITIALISED: AtomicBool = AtomicBool::new(false);
 
