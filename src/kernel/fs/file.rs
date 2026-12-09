@@ -358,12 +358,14 @@ impl OpenFileDescription {
 /// descriptions, allowing dup/fork-style sharing of cursor and status flags.
 pub struct FileTable<const MAX: usize> {
     descriptions: [Option<OpenFileDescription>; MAX],
+    generations:[u64;MAX],
 }
 
 impl<const MAX: usize> FileTable<MAX> {
     pub const fn new() -> Self {
         Self {
             descriptions: [None; MAX],
+            generations:[0;MAX],
         }
     }
 
@@ -386,6 +388,7 @@ impl<const MAX: usize> FileTable<MAX> {
         let mut idx = 0usize;
         while idx < MAX {
             if self.descriptions[idx].is_none() {
+                self.generations[idx]=self.generations[idx].checked_add(1).ok_or(FileTableError::Full)?;
                 self.descriptions[idx] = Some(OpenFileDescription::new_object(object));
                 return Ok(FileDescriptionId::new(idx));
             }
@@ -402,6 +405,10 @@ impl<const MAX: usize> FileTable<MAX> {
             .ok_or(FileTableError::InvalidDescriptor)
     }
 
+    pub fn generation(&self,id:FileDescriptionId)->Result<u64,FileTableError>{
+        self.descriptions.get(id.raw()).and_then(|x|*x).ok_or(FileTableError::InvalidDescriptor)?;
+        Ok(self.generations[id.raw()])
+    }
     pub fn get_object(&self, id: FileDescriptionId) -> Result<DescriptorObject, FileTableError> {
         self.descriptions
             .get(id.raw())

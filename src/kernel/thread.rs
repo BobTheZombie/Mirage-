@@ -223,6 +223,9 @@ impl CpuContext {
     }
 }
 
+#[derive(Clone,Copy,Debug)]
+pub struct IoWait {pub fd:usize,pub write:bool,pub bytes:usize,pub description:usize,pub generation:u64,pub event_increment:u64}
+
 #[derive(Clone, Copy, Debug)]
 pub struct ThreadControlBlock {
     pub id: ThreadId,
@@ -246,8 +249,8 @@ pub struct ThreadControlBlock {
     pub shares_address_space: bool,
     pub shares_descriptor_table: bool,
     pub child_wait: Option<ChildWaitSelector>,
-    // fd, write direction, requested byte count; no user pointers retained.
-    pub io_wait: Option<(usize,bool,usize)>,
+    // Stable description identity, direction and lengths; no user pointers retained.
+    pub io_wait: Option<IoWait>,
     pub job_resume_ready: bool,
 }
 

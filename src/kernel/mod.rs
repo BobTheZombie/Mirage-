@@ -3813,10 +3813,8 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                     .get_mut(id.raw())
                     .and_then(Option::as_mut)
                     .ok_or(KernelError::InvalidArgument)?;
-                eventfd.counter = eventfd
-                    .counter
-                    .checked_add(value)
-                    .ok_or(KernelError::InvalidArgument)?;
+                let next=eventfd.counter.checked_add(value).filter(|n|*n!=u64::MAX).ok_or(KernelError::MessageQueueEmpty)?;
+                eventfd.counter=next;
                 Ok(8)
             }
             DescriptorObject::Device(handle) => self
@@ -4851,7 +4849,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         // Never steal input from the original raw Terminator polling mode.
         if self.terminal_line.settings.lflag & (tty_line::ISIG|tty_line::ICANON)==0 &&
             !self.thread_table.iter().flatten().any(|t| t.io_wait.is_some() && self.terminal_can_read(t.process) &&
-                t.io_wait.is_some_and(|(fd,w,_)|!w && matches!(self.fd_object(t.process,fd),Ok(DescriptorObject::Console(ConsoleDescriptor::Stdin))))) {return;}
+                t.io_wait.is_some_and(|w|!w.write && matches!(self.fd_object(t.process,w.fd),Ok(DescriptorObject::Console(ConsoleDescriptor::Stdin))))) {return;}
         for _ in 0..256 {
             if self.terminal_line.canonical() && self.terminal_line.ready(){break;}
             if !self.terminal_line.canonical() && self.terminal_line.raw_full(){break;}
@@ -5264,23 +5262,27 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             let h=p.signal_actions[s as usize].handler;
             h!=1 && !(h==0 && matches!(s,SIGCHLD|18|23|28))
         }) {return Err(KernelError::Interrupted);}
+        let event_increment=if write && matches!(object,DescriptorObject::EventFd(_)){let data=user_slice(ctx.arg(1),8)?;u64::from_ne_bytes(data.try_into().map_err(|_|KernelError::InvalidArgument)?)}else{0};
+        let generation=self.open_files.generation(id).map_err(map_file_table_error)?;
         self.block_thread(thread)?;
-        if let Some(t)=self.thread_table[i].as_mut(){t.io_wait=Some((ctx.arg(0) as usize,write,ctx.arg(2) as usize));}
+        if let Some(t)=self.thread_table[i].as_mut(){t.io_wait=Some(crate::kernel::thread::IoWait{fd:ctx.arg(0) as usize,write,bytes:ctx.arg(2) as usize,description:id.raw(),generation,event_increment});}
         Ok(())
     }
 
     fn service_io_waiters(&mut self,console_tick:bool) {
         for i in 0..Self::THREAD_CAPACITY {
             let Some(t)=self.thread_table[i] else{continue;};
-            let Some((fd,write,n))=t.io_wait else{continue;};
+            let Some(wait)=t.io_wait else{continue;};
+            let (fd,write,n)=(wait.fd,wait.write,wait.bytes);
             if self.locate_process(t.process).ok().and_then(|i|self.process_table[i]).is_some_and(|p|p.job_stopped){continue;}
-            let ready=if t.state!=ThreadState::Blocked {true} else {
+            let valid=self.fd_description(t.process,fd).ok().is_some_and(|id|id.raw()==wait.description && self.open_files.generation(id).ok()==Some(wait.generation));
+            let ready=if !valid || t.state!=ThreadState::Blocked {true} else {
                 match self.fd_object(t.process,fd){
                     Ok(DescriptorObject::Pipe(e))=>self.pipes.get(e.id().raw()).and_then(|p|*p).map(|p|{
                         if write {p.readers==0 || (PIPE_BUFFER_BYTES-p.len)>=core::cmp::min(n,PIPE_BUFFER_BYTES) || (n>PIPE_BUFFER_BYTES && p.len<PIPE_BUFFER_BYTES)}
                         else {p.is_readable()}
                     }).unwrap_or(true),
-                    Ok(DescriptorObject::EventFd(e))=>self.eventfds.get(e.raw()).and_then(|p|*p).map(|p|if write{p.is_writable()}else{p.is_readable()}).unwrap_or(true),
+                    Ok(DescriptorObject::EventFd(e))=>self.eventfds.get(e.raw()).and_then(|p|*p).map(|p|if write{p.counter.checked_add(wait.event_increment).is_some_and(|v|v!=u64::MAX)}else{p.is_readable()}).unwrap_or(true),
                     // Input is buffered on the tick; no runnable console
                     // waiter until data, EOF, timeout or foreground change.
                     Ok(DescriptorObject::Console(_))=>!self.terminal_can_read(t.process) || (console_tick && if self.terminal_line.canonical(){self.terminal_line.ready()}else{self.terminal_line.raw_ready(n,KERNEL_TIME.now().as_nanos())}),
@@ -5290,7 +5292,8 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             };
             if ready {
                 if let Some(tcb)=self.thread_table[i].as_mut(){tcb.io_wait=None;}
-                if self.wake_thread(t.id).is_err(){if let Some(tcb)=self.thread_table[i].as_mut(){tcb.io_wait=Some((fd,write,n));}}
+                if !valid{self.write_thread_syscall_result(t.id,encode_syscall_error(KernelError::Filesystem(VfsError::InvalidHandle)));}
+                if self.wake_thread(t.id).is_err(){if let Some(tcb)=self.thread_table[i].as_mut(){tcb.io_wait=Some(wait);}}
             }
         }
     }

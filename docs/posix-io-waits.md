@@ -12,3 +12,9 @@ deadline, or a foreground-group change. Keyboard and UART do not yet have a
 common IRQ wake notification. Device/socket blocking, eventfd write overflow, simultaneous
 descriptor close/reuse in multithreaded processes, and complete poll/select
 semantics are not covered. Native tests and full boot acceptance pending.
+
+I/O wait records also capture open-description generation to reject a closed
+and recycled descriptor while parked. eventfd overflow now blocks or returns
+EAGAIN, with readiness based on the pending increment rather than generic
+write readiness. Full close/reuse ordering across the userspace retry boundary
+and multithreaded POSIX close semantics remain unverified.

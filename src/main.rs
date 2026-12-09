@@ -424,10 +424,15 @@ pub extern "Rust" fn kernel_main(boot_info: BootInfo) -> ! {
         boot_phase_validate_no_unresolved();
         drop(spider_image);
         let mut observed_timer_ticks = x86_64::timer_ticks();
+        let mut reported_user_timer=false;
         // A cooperative task must be dispatched again after every syscall or
         // yield, even when no hardware timer is delivering interrupts.
         loop {
             kernel.service_terminal_irq();
+            if !reported_user_timer && x86_64::user_timer_traps()!=0 {
+                reported_user_timer=true;
+                mirage::kprintln!("[MTSS] hardware ring-3 timer preemption observed (BSP)");
+            }
             if !kernel.terminal_active() && x86_64::poll_debug_shell_hotkey() {
                 debug_shell::enter_early_debug_shell(kernel);
             }

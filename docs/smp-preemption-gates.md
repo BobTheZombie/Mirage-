@@ -36,3 +36,6 @@ for the six-core Renoir profile. The opt-in request changes bootloader APIC
 setup; do not use it as the default image until validated on QEMU, VBox and
 real hardware. The explicit user-timer trap counter now counts vector 32
 returns, not unrelated global timer epochs.
+
+The main loop reports the first actual ring-3 timer trap, separately from
+SMP-probe success and MTSS ONLINE. It is evidence of BSP preemption only.
