@@ -5598,6 +5598,8 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         self.service_terminal_irq();
         self.service_io_waiters(false);
         let available=x86_64::executor_mask();
+        #[cfg(feature="hw-smp-next")]
+        self.mtss_scheduler.set_executor_mask(available as u8);
         let first=x86_64::next_dispatch_cpu();
         let mut selected:[Option<(KernelThreadScheduleRecord,u64)>;cpu::MAX_CORES]=[None;cpu::MAX_CORES];
         // Stage only metadata. No AP is permitted to execute yet; signal
@@ -5605,7 +5607,15 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         for offset in 0..cpu::MAX_CORES {
             let core=(first+offset)%cpu::MAX_CORES;
             if available&(1u64<<core)==0 {continue;}
-            let Some(scheduled)=self.kernel_schedule_next() else{break;};
+            #[cfg(feature="hw-smp-next")]
+            let next=self.pending_mtss_decision.take().or_else(||self.mtss_scheduler.pick_next_on(core).ok().flatten().and_then(|d|self.schedule_record_from_mtss(d)));
+            #[cfg(not(feature="hw-smp-next"))]
+            let next=self.kernel_schedule_next();
+            let Some(scheduled)=next else{
+                #[cfg(feature="hw-smp-next")]
+                if let Some(tid)=self.mtss_scheduler.current(){let _=self.mtss_scheduler.exit_thread(tid);continue;}
+                break;
+            };
             let tid=Self::mtss_thread_id(scheduled.thread);
             let Ok(pi)=self.locate_process(scheduled.process) else{
                 let _=self.mtss_scheduler.exit_thread(tid);continue;
@@ -5623,8 +5633,10 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             if p.job_stopped{let _=self.mtss_scheduler.block_thread(tid);continue;}
             let root=p.address_space_root;
             if root==0 {self.handle_isolation_fault(scheduled.process,IsolationError::PolicyViolation);continue;}
-            // At most one slice per process and per user CR3 in this first
-            // parallel backend; shared-VM siblings retain serial semantics.
+            // The next backend permits distinct threads on the same root:
+            // all executors are joined before any syscall or VM mutation.
+            // The original tested backend retains the single-root restriction.
+            #[cfg(not(feature="hw-smp-next"))]
             if selected.iter().flatten().any(|(s,r)|s.process==scheduled.process || *r==root){
                 let _=self.mtss_scheduler.requeue_current();continue;
             }

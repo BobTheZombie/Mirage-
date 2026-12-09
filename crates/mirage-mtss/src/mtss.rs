@@ -101,7 +101,11 @@ pub struct Mtss<
     reserved: [Option<ThreadId>; 8],
     tasks: [Option<Task>; MAX_TASKS],
     threads: [Option<Thread>; MAX_THREADS],
-    run_queue: RunQueue<MtssThreadScheduleRecord<ThreadId, TaskId, Priority>, RUN_QUEUE_DEPTH>,
+    run_queues: [RunQueue<MtssThreadScheduleRecord<ThreadId, TaskId, Priority>, RUN_QUEUE_DEPTH>;8],
+    cpu_mask: u8,
+    admission_cursor: usize,
+    current_cpu: usize,
+    steals: u64,
     stats: MtssStats,
     need_resched: bool,
     events: [Option<MtssEvent>; EVENT_QUEUE_DEPTH],
@@ -126,7 +130,11 @@ impl<
             reserved: [None; 8],
             tasks: [None; MAX_TASKS],
             threads: [None; MAX_THREADS],
-            run_queue: RunQueue::new(),
+            run_queues: [RunQueue::new();8],
+            cpu_mask: 1,
+            admission_cursor: 0,
+            current_cpu: 0,
+            steals: 0,
             stats: MtssStats::new(),
             need_resched: false,
             events: [None; EVENT_QUEUE_DEPTH],
@@ -172,6 +180,7 @@ impl<
         if self.thread(thread)?.state != ThreadState::Running {return Err(MtssError::InvalidThread);}
         self.reserved[cpu] = None;
         self.current = Some(thread);
+        self.current_cpu = cpu;
         Ok(())
     }
 
@@ -277,6 +286,9 @@ impl<
     /// Validate a thread transition into `Ready` and append it to the run queue.
     pub fn enqueue_thread(&mut self, thread: ThreadId) -> Result<(), MtssError> {
         self.ensure_run_queue_capacity()?;
+        if self.current==Some(thread) || self.reserved.contains(&Some(thread)) {return Err(MtssError::AlreadyCurrent);}
+        // An already queued Ready thread needs no duplicate admission.
+        if self.run_queues.iter().any(|q|q.contains_thread(thread)){return Ok(());}
         let (record, task) = {
             let thread = self.thread_mut(thread)?;
             let previous = thread.state;
@@ -285,7 +297,8 @@ impl<
             }
             (Self::schedule_record(*thread), thread.task)
         };
-        self.run_queue.enqueue(record)?;
+        let cpu=self.admission_cpu();
+        self.run_queues[cpu].enqueue(record)?;
         self.stats = self.stats.with_admission();
         self.emit(MtssEvent::thread(
             MtssEventKind::ThreadRunnable,
@@ -299,12 +312,49 @@ impl<
 
     /// Pick the next runnable thread and mark it running.
     pub fn pick_next(&mut self) -> Result<Option<ScheduleDecision>, MtssError> {
-        let record = match self.run_queue.next() {
-            Some(record) => record,
-            None => return Ok(None),
+        self.pick_next_on(0)
+    }
+
+    /// Enable physical queues without losing work on a disabled CPU.
+    /// Caller retains exclusive scheduler ownership across this operation.
+    pub fn set_executor_mask(&mut self, mask:u8) {
+        let mask=mask|1;
+        if self.cpu_mask==mask {return;}
+        self.cpu_mask=mask;
+        for cpu in 1..8 {
+            if mask&(1<<cpu)==0 {
+                while let Some(record)=self.run_queues[cpu].next(){
+                    self.run_queues[0].enqueue(record).expect("global run queue capacity");
+                }
+            }
+        }
+    }
+
+    fn admission_cpu(&mut self)->usize {
+        for _ in 0..8 {
+            let cpu=self.admission_cursor%8;
+            self.admission_cursor=self.admission_cursor.wrapping_add(1);
+            if self.cpu_mask&(1<<cpu)!=0 {return cpu;}
+        }
+        0
+    }
+
+    pub fn work_steals(&self)->u64 {self.steals}
+
+    /// Prefer the local queue; steal a runnable record from the busiest
+    /// other enabled queue when empty. The BSP owns queue transitions.
+    pub fn pick_next_on(&mut self,cpu:usize)->Result<Option<ScheduleDecision>,MtssError>{
+        if cpu>=8 || self.cpu_mask&(1<<cpu)==0 {return Ok(None);}
+        if self.cpu_mask!=1 && self.current.is_some(){return Err(MtssError::AlreadyCurrent);}
+        let record=if let Some(record)=self.run_queues[cpu].next(){record}
+        else {
+            let Some(victim)=(0..8).filter(|&n|n!=cpu && self.cpu_mask&(1<<n)!=0 && !self.run_queues[n].is_empty())
+                .max_by_key(|&n|self.run_queues[n].len()) else{return Ok(None);};
+            self.steals=self.steals.saturating_add(1);
+            self.run_queues[victim].next().expect("nonempty victim")
         };
-        self.dispatch(record.thread, LifecycleReason::Scheduled)
-            .map(Some)
+        self.current_cpu=cpu;
+        self.dispatch(record.thread,LifecycleReason::Scheduled).map(Some)
     }
 
     /// Account one timer tick and request/perform preemption only when a slice expires.
@@ -631,7 +681,7 @@ impl<
             self.now,
         ));
         Ok(ScheduleDecision::new(
-            self.config.cpu,
+            if self.cpu_mask==1 {self.config.cpu}else{CpuId::new(self.current_cpu as u32)},
             previous,
             thread,
             self.now,
@@ -651,7 +701,8 @@ impl<
             thread.reset_timeslice(default_timeslice);
             (Self::schedule_record(*thread), thread.task)
         };
-        self.run_queue.requeue(record)?;
+        let cpu=if self.cpu_mask&(1<<self.current_cpu)!=0 {self.current_cpu}else{0};
+        self.run_queues[cpu].requeue(record)?;
         self.emit(MtssEvent::thread(
             MtssEventKind::ThreadRunnable,
             task,
@@ -713,7 +764,7 @@ impl<
     }
 
     fn ensure_run_queue_capacity(&self) -> Result<(), MtssError> {
-        if self.run_queue.len() == RUN_QUEUE_DEPTH {
+        if self.run_queues.iter().map(|q|q.len()).sum::<usize>() >= RUN_QUEUE_DEPTH {
             Err(MtssError::RunQueueFull)
         } else {
             Ok(())
@@ -739,7 +790,7 @@ impl<
     }
 
     fn unschedule_thread(&mut self, thread: ThreadId) {
-        self.run_queue.remove_thread(thread);
+        for queue in &mut self.run_queues {queue.remove_thread(thread);}
         if self.current == Some(thread) {
             self.current = None;
         }
