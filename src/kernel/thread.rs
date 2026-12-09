@@ -235,7 +235,10 @@ pub struct ThreadControlBlock {
     pub cpu_time: u128,
     pub signal_mask: SignalMask,
     pub active_signal: Option<u8>,
-    pub saved_signal_context: Option<(CpuContext, SignalMask)>,
+    pub signal_frames: [Option<(CpuContext,SignalMask,u8)>;4],
+    pub signal_depth: usize,
+    pub signal_alt_base: u64,
+    pub signal_alt_size: u64,
     pub thread_group: ProcessId,
     pub tls_base: u64,
     pub fs_base: u64,
@@ -269,7 +272,7 @@ impl ThreadControlBlock {
             cpu_time: 0,
             signal_mask: SignalMask::EMPTY,
             active_signal: None,
-            saved_signal_context: None,
+            signal_frames:[None;4],signal_depth:0,signal_alt_base:0,signal_alt_size:0,
             thread_group: process,
             tls_base: 0,
             fs_base: 0,
@@ -326,7 +329,7 @@ impl ThreadControlBlock {
         self.gs_base = 0;
         self.state = ThreadState::Ready;
         self.active_signal = None;
-        self.saved_signal_context = None;
+        self.signal_frames=[None;4];self.signal_depth=0;self.signal_alt_base=0;self.signal_alt_size=0;
         self.io_wait=None;
         self.job_resume_ready=false;
     }
@@ -372,7 +375,15 @@ impl ThreadControlBlock {
     }
 
     pub fn finish_signal(&mut self) {
-        self.active_signal = None;
+        self.active_signal=self.signal_depth.checked_sub(1).and_then(|i|self.signal_frames[i]).map(|f|f.2);
+    }
+    pub fn on_signal_altstack(&self,sp:u64)->bool {
+        self.signal_alt_size!=0 && sp>=self.signal_alt_base && sp<self.signal_alt_base.saturating_add(self.signal_alt_size)
+    }
+    pub fn pop_signal_frame(&mut self)->Option<(CpuContext,SignalMask,u8)>{
+        let i=self.signal_depth.checked_sub(1)?;
+        let frame=self.signal_frames[i].take()?;
+        self.signal_depth=i;self.finish_signal();Some(frame)
     }
 
     pub fn accumulate_cpu_time(&mut self, ticks: u64) {

@@ -205,6 +205,8 @@ pub enum SyscallNumber {
     Kill = 142,
     RtSigreturn = 143,
     Siglongjmp = 144,
+    Sigaltstack = 145,
+    Sigdepth = 146,
 
     // Time syscalls (160-179).
     ClockGettime = 160,
@@ -319,6 +321,8 @@ impl SyscallNumber {
             142 => Some(Self::Kill),
             143 => Some(Self::RtSigreturn),
             144 => Some(Self::Siglongjmp),
+            145 => Some(Self::Sigaltstack),
+            146 => Some(Self::Sigdepth),
             160 => Some(Self::ClockGettime),
             161 => Some(Self::Nanosleep),
             162 => Some(Self::TimerCreate),
@@ -412,6 +416,8 @@ pub const MIRAGE_SYSCALL_RT_SIGPROCMASK: u64 = SyscallNumber::RtSigprocmask.raw(
 pub const MIRAGE_SYSCALL_KILL: u64 = SyscallNumber::Kill.raw();
 pub const MIRAGE_SYSCALL_RT_SIGRETURN: u64 = SyscallNumber::RtSigreturn.raw();
 pub const MIRAGE_SYSCALL_SIGLONGJMP: u64 = SyscallNumber::Siglongjmp.raw();
+pub const MIRAGE_SYSCALL_SIGALTSTACK: u64 = SyscallNumber::Sigaltstack.raw();
+pub const MIRAGE_SYSCALL_SIGDEPTH: u64 = SyscallNumber::Sigdepth.raw();
 pub const MIRAGE_SYSCALL_CLOCK_GETTIME: u64 = SyscallNumber::ClockGettime.raw();
 pub const MIRAGE_SYSCALL_NANOSLEEP: u64 = SyscallNumber::Nanosleep.raw();
 pub const MIRAGE_SYSCALL_TIMER_CREATE: u64 = SyscallNumber::TimerCreate.raw();

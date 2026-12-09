@@ -2104,6 +2104,8 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             SyscallNumber::Kill => self.syscall_kill(context),
             SyscallNumber::RtSigreturn => self.syscall_rt_sigreturn(context),
             SyscallNumber::Siglongjmp => self.syscall_siglongjmp(context),
+            SyscallNumber::Sigaltstack => self.syscall_sigaltstack(context),
+            SyscallNumber::Sigdepth => {let i=self.locate_thread(context.thread.ok_or(KernelError::UnknownThread)?)?;let t=self.thread_table[i].ok_or(KernelError::UnknownThread)?;if t.process!=context.caller{return Err(KernelError::InvalidArgument);} Ok(t.signal_depth as u64)},
             SyscallNumber::ClockGettime => self.syscall_clock_gettime(context),
             SyscallNumber::Nanosleep => self.syscall_nanosleep(context),
             SyscallNumber::TimerCreate => self.syscall_timer_create(context),
@@ -2380,7 +2382,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         let new = if context.arg(1) != 0 {
             if matches!(signal,9|19) { return Err(KernelError::InvalidArgument); }
             let action = read_user_value::<SignalAction>(context.arg(1))?;
-            if action.flags != 0 { return Err(KernelError::InvalidArgument); }
+            if action.flags & !(0x08000000|0x40000000|0x80000000) != 0 { return Err(KernelError::InvalidArgument); }
             if action.handler > 1 && (!memory::find_user_mapping_protection(root, action.handler, 1).is_some_and(|p| p.execute)
                 || !memory::find_user_mapping_protection(root, context.arg(3), 1).is_some_and(|p| p.execute)) {
                 return Err(KernelError::InvalidPointer);
@@ -2428,7 +2430,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         let index = self.locate_thread(thread)?;
         let tcb = self.thread_table[index].as_mut().ok_or(KernelError::UnknownThread)?;
         if tcb.process != context.caller { return Err(KernelError::InvalidArgument); }
-        let (saved, mask) = tcb.saved_signal_context.take().ok_or(KernelError::InvalidArgument)?;
+        let (saved, mask, _) = tcb.pop_signal_frame().ok_or(KernelError::InvalidArgument)?;
         tcb.context = saved;
         tcb.signal_mask = mask;
         tcb.finish_signal();
@@ -2437,6 +2439,30 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
 
     // Restore only the userspace integer ABI registers, never selectors,
     // flags, CR3 or other privileged state from an untrusted jump buffer.
+    fn syscall_sigaltstack(&mut self,ctx:SyscallContext)->KernelResult<u64>{
+        // Native stack_t: sp, flags (32-bit plus padding), size.
+        let i=self.locate_thread(ctx.thread.ok_or(KernelError::UnknownThread)?)?;
+        let t=self.thread_table[i].ok_or(KernelError::UnknownThread)?;
+        if t.process!=ctx.caller{return Err(KernelError::InvalidArgument);}
+        let root=self.process_table[self.locate_process(ctx.caller)?].ok_or(KernelError::UnknownProcess)?.address_space_root;
+        let active=t.on_signal_altstack(t.context.rsp);
+        let new=if ctx.arg(0)!=0 {
+            if active{return Err(KernelError::InvalidArgument);}
+            let v=read_user_value::<[u64;3]>(ctx.arg(0))?;
+            match v[1] as u32 {
+                2=>Some((0,0)),
+                0=>{if v[2]<8192 || v[0].checked_add(v[2]).is_none() ||
+                    !memory::find_user_mapping_protection(root,v[0],usize::try_from(v[2]).map_err(|_|KernelError::InvalidArgument)?).is_some_and(|p|p.read&&p.write) {
+                    return Err(KernelError::InvalidPointer);
+                } Some((v[0],v[2]))},
+                _=>return Err(KernelError::InvalidArgument),
+            }
+        }else{None};
+        if ctx.arg(1)!=0 {write_user_value(ctx.arg(1),[t.signal_alt_base,if active{1}else if t.signal_alt_size==0{2}else{0},t.signal_alt_size])?;}
+        if let Some((base,size))=new{let t=self.thread_table[i].as_mut().ok_or(KernelError::UnknownThread)?;t.signal_alt_base=base;t.signal_alt_size=size;}
+        Ok(0)
+    }
+
     fn syscall_siglongjmp(&mut self,ctx:SyscallContext)->KernelResult<u64>{
         let thread=ctx.thread.ok_or(KernelError::UnknownThread)?;
         let i=self.locate_thread(thread)?;
@@ -2444,10 +2470,10 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         if current.process!=ctx.caller || current.context.privilege_mode!=PrivilegeMode::User{return Err(KernelError::InvalidArgument);}
         let root=self.process_table[self.locate_process(ctx.caller)?].ok_or(KernelError::UnknownProcess)?.address_space_root;
         let ptr=ctx.arg(0);
-        let mut bytes=[0u8;80];
-        if !memory::find_user_mapping_protection(root,ptr,80).is_some_and(|p|p.read)
+        let mut bytes=[0u8;88];
+        if !memory::find_user_mapping_protection(root,ptr,88).is_some_and(|p|p.read)
             || !memory::copy_from_user(root,ptr,&mut bytes){return Err(KernelError::InvalidPointer);}
-        let mut j=[0u64;10];
+        let mut j=[0u64;11];
         for (i,chunk) in bytes.chunks_exact(8).enumerate(){j[i]=u64::from_le_bytes(chunk.try_into().map_err(|_|KernelError::InvalidArgument)?);}
         let sp=j[6];let ip=j[7];
         if j[8]>1 || sp&7!=0 || !memory::find_user_mapping_protection(root,ip,1).is_some_and(|p|p.execute)
@@ -2455,10 +2481,10 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             return Err(KernelError::InvalidPointer);
         }
         let t=self.thread_table[i].as_mut().ok_or(KernelError::UnknownThread)?;
-        // Mirage delivers one signal frame on the normal downward-growing
-        // stack. A jump above the interrupted RSP abandons that frame.
-        if let Some((saved,mask))=t.saved_signal_context {
-            if sp>=saved.rsp {t.saved_signal_context=None;t.finish_signal();t.signal_mask=mask;}
+        if j[10]>t.signal_depth as u64{return Err(KernelError::InvalidArgument);}
+        while t.signal_depth>j[10] as usize {
+            let (_,mask,_)=t.pop_signal_frame().ok_or(KernelError::InvalidArgument)?;
+            t.signal_mask=mask;
         }
         if j[8]!=0 {let mut mask=SignalMask::from_bits(j[9]);mask.remove(9);mask.remove(19);t.signal_mask=mask;}
         t.context.rbx=j[0];t.context.rbp=j[1];t.context.r12=j[2];t.context.r13=j[3];
@@ -4561,7 +4587,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         // its unrelated futex, child-wait, or timer operation.
         if matches!(signal,20..=22) && pcb.signal_actions[signal as usize].handler==0 &&
             pcb.state==ProcessState::Blocked && !pcb.job_stopped &&
-            self.thread_table.iter().flatten().any(|t|t.process==pid && !t.signal_mask.contains(signal) && t.saved_signal_context.is_none()) {
+            self.thread_table.iter().flatten().any(|t|t.process==pid && !t.signal_mask.contains(signal)) {
             return self.stop_job(pid,signal);
         }
         self.process_table[index].as_mut().ok_or(KernelError::UnknownProcess)?
@@ -4610,8 +4636,8 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         let thread_index = self.locate_thread(thread)?;
         let tcb = self.thread_table[thread_index].ok_or(KernelError::UnknownThread)?;
         let process_index = self.locate_process(pid)?;
-        // Defer nested catchable signals; SIGKILL remains unmaskable.
-        let mask = if tcb.saved_signal_context.is_some() { SignalMask::from_bits(u64::MAX) } else { tcb.signal_mask };
+        // Defer catchable signals only at the bounded nesting limit.
+        let mask = if tcb.signal_depth==tcb.signal_frames.len() { SignalMask::from_bits(u64::MAX) } else { tcb.signal_mask };
         let Some(signal) = self.process_table[process_index].as_mut()
             .ok_or(KernelError::UnknownProcess)?.take_deliverable_signal(mask) else { return Ok(()); };
         let pcb = self.process_table[process_index].ok_or(KernelError::UnknownProcess)?;
@@ -4628,18 +4654,25 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         let root = pcb.address_space_root;
         // Preserve the SysV red zone and enter a one-argument handler with
         // RSP % 16 == 8. Restorer returns through a privileged saved context.
-        let Some(sp) = tcb.context.rsp.checked_sub(136).map(|s| (s & !15).saturating_sub(8)) else {
+        let on_alt=tcb.on_signal_altstack(tcb.context.rsp);
+        let use_alt=action.flags&0x08000000!=0 && tcb.signal_alt_size!=0;
+        let top=if use_alt&&!on_alt{tcb.signal_alt_base.saturating_add(tcb.signal_alt_size)}else{tcb.context.rsp};
+        let Some(sp) = top.checked_sub(136).map(|s| (s & !15).saturating_sub(8)) else {
             self.exit_process(pid, ExitStatus::signaled(11)); return Ok(());
         };
         if !memory::find_user_mapping_protection(root, action.handler, 1).is_some_and(|p| p.execute)
             || !memory::find_user_mapping_protection(root, restorer, 1).is_some_and(|p| p.execute)
+            || ((use_alt||on_alt) && sp<tcb.signal_alt_base)
+            || !memory::find_user_mapping_protection(root,sp,8).is_some_and(|p|p.write)
             || !memory::copy_to_user(root, sp, &restorer.to_le_bytes()) {
             self.exit_process(pid, ExitStatus::signaled(11)); return Ok(());
         }
+        if action.flags&0x80000000!=0 {if let Some(p)=self.process_table[process_index].as_mut(){p.signal_actions[signal as usize]=SignalAction::DEFAULT;p.signal_restorers[signal as usize]=0;}}
         if let Some(tcb) = self.thread_table[thread_index].as_mut() {
-            tcb.saved_signal_context = Some((tcb.context, tcb.signal_mask));
+            tcb.signal_frames[tcb.signal_depth]=Some((tcb.context,tcb.signal_mask,signal));
+            tcb.signal_depth+=1;
             let mut mask = SignalMask::from_bits(tcb.signal_mask.bits() | action.mask.bits());
-            mask.insert(signal); mask.remove(SIGKILL);
+            if action.flags&0x40000000==0{mask.insert(signal);} mask.remove(SIGKILL);mask.remove(19);
             tcb.signal_mask = mask;
             tcb.context.rsp = sp;
             tcb.context.clear_trap();
@@ -5181,7 +5214,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         let i=self.locate_thread(thread)?;
         let t=self.thread_table[i].ok_or(KernelError::UnknownThread)?;
         let p=self.process_table[self.locate_process(ctx.caller)?].ok_or(KernelError::UnknownProcess)?;
-        if t.saved_signal_context.is_none() && p.pending_signals.any_unmasked(t.signal_mask,|s|{
+        if p.pending_signals.any_unmasked(t.signal_mask,|s|{
             let h=p.signal_actions[s as usize].handler;
             h!=1 && !(h==0 && matches!(s,SIGCHLD|18|23|28))
         }) {return Err(KernelError::Interrupted);}

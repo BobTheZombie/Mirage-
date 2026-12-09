@@ -179,6 +179,7 @@ int cfsetospeed(struct termios *t,speed_t speed){if(speed!=B38400){errno=EINVAL;
 
 void __mirage_sigsetjmp_mask(sigjmp_buf env,int save){
     env[8]=!!save;env[9]=0;
+    long depth=C0(SIGDEPTH);if(depth<0)abort();env[10]=(unsigned long)depth;
     if(save && sigprocmask(SIG_SETMASK,0,&env[9])<0)abort();
 }
 void siglongjmp(sigjmp_buf env,int value){
@@ -186,3 +187,6 @@ void siglongjmp(sigjmp_buf env,int value){
     /* The successful syscall replaces the saved ring-3 return context. */
     abort();
 }
+
+_Static_assert(sizeof(stack_t)==24,"native stack_t ABI");
+int sigaltstack(const stack_t *ss,stack_t *old){return (int)C2(SIGALTSTACK,ss,old);}

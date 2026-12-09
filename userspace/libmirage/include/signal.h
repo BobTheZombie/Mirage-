@@ -29,7 +29,16 @@ typedef void (*sighandler_t)(int);
 #define SIG_BLOCK 0
 #define SIG_UNBLOCK 1
 #define SIG_SETMASK 2
-/* Mirage native ABI; currently flags must be zero. */
+/* Native one-argument signal handlers. */
+#define SA_ONSTACK 0x08000000UL
+#define SA_NODEFER 0x40000000UL
+#define SA_RESETHAND 0x80000000UL
+#define SS_ONSTACK 1
+#define SS_DISABLE 2
+#define MINSIGSTKSZ 8192
+#define SIGSTKSZ 32768
+typedef struct {void *ss_sp;int ss_flags;size_t ss_size;} stack_t;
+int sigaltstack(const stack_t *,stack_t *);
 struct sigaction { sighandler_t sa_handler; sigset_t sa_mask; unsigned long sa_flags; };
 int sigaction(int,const struct sigaction *,struct sigaction *);
 int sigprocmask(int,const sigset_t *,sigset_t *);
