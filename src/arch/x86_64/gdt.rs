@@ -53,41 +53,35 @@ impl TaskStateSegment {
 #[derive(Clone, Copy)]
 struct Stack([u8; STACK_SIZE]);
 
-static mut DOUBLE_FAULT_STACK: Stack = Stack([0; STACK_SIZE]);
-static mut PAGE_FAULT_STACK: Stack = Stack([0; STACK_SIZE]);
-static mut INTERRUPT_STACK: Stack = Stack([0; STACK_SIZE]);
+static mut DOUBLE_FAULT_STACKS: [Stack;MAX_CORES] = [Stack([0;STACK_SIZE]);MAX_CORES];
+static mut PAGE_FAULT_STACKS: [Stack;MAX_CORES] = [Stack([0;STACK_SIZE]);MAX_CORES];
+static mut INTERRUPT_STACKS: [Stack;MAX_CORES] = [Stack([0;STACK_SIZE]);MAX_CORES];
 static mut KERNEL_STACKS: [Stack; MAX_CORES] = [Stack([0; STACK_SIZE]); MAX_CORES];
-static mut TSS: TaskStateSegment = TaskStateSegment::new();
-static mut GDT: [u64; GDT_ENTRIES] = [0; GDT_ENTRIES];
+static mut TSS: [TaskStateSegment;MAX_CORES] = [TaskStateSegment::new();MAX_CORES];
+static mut GDT: [[u64;GDT_ENTRIES];MAX_CORES] = [[0;GDT_ENTRIES];MAX_CORES];
 
 /// Build and load a GDT containing kernel/user segments and a TSS with dedicated IST stacks.
-pub fn initialize() {
-    unsafe {
-        TSS.interrupt_stack_table[(DOUBLE_FAULT_IST_INDEX - 1) as usize] =
-            stack_top(core::ptr::addr_of!(DOUBLE_FAULT_STACK));
-        TSS.interrupt_stack_table[(PAGE_FAULT_IST_INDEX - 1) as usize] =
-            stack_top(core::ptr::addr_of!(PAGE_FAULT_STACK));
-        TSS.interrupt_stack_table[(INTERRUPT_IST_INDEX - 1) as usize] =
-            stack_top(core::ptr::addr_of!(INTERRUPT_STACK));
-        TSS.privilege_stack_table[0] = kernel_stack_top(0);
+pub fn initialize() { initialize_core(0); }
 
-        GDT[0] = 0;
-        GDT[1] = code_descriptor(0, true);
-        GDT[2] = data_descriptor(0);
-        GDT[3] = code_descriptor(3, true);
-        GDT[4] = data_descriptor(3);
-        let (tss_low, tss_high) = tss_descriptor(core::ptr::addr_of!(TSS));
-        GDT[5] = tss_low;
-        GDT[6] = tss_high;
-
-        load();
+/// Must execute on the corresponding hardware CPU, once before user entry.
+pub fn initialize_core(index:usize){
+    assert!(index<MAX_CORES);
+    unsafe{
+        TSS[index]=TaskStateSegment::new();
+        TSS[index].interrupt_stack_table[(DOUBLE_FAULT_IST_INDEX-1) as usize]=stack_top(core::ptr::addr_of!(DOUBLE_FAULT_STACKS[index]));
+        TSS[index].interrupt_stack_table[(PAGE_FAULT_IST_INDEX-1) as usize]=stack_top(core::ptr::addr_of!(PAGE_FAULT_STACKS[index]));
+        TSS[index].interrupt_stack_table[(INTERRUPT_IST_INDEX-1) as usize]=stack_top(core::ptr::addr_of!(INTERRUPT_STACKS[index]));
+        TSS[index].privilege_stack_table[0]=kernel_stack_top(index);
+        let (low,high)=tss_descriptor(core::ptr::addr_of!(TSS[index]));
+        GDT[index]=[0,code_descriptor(0,true),data_descriptor(0),code_descriptor(3,true),data_descriptor(3),low,high];
+        load(index);
     }
 }
 
 pub fn tss_rsp0() -> u64 {
     #[cfg(not(test))]
     unsafe {
-        TSS.privilege_stack_table[0]
+        TSS[0].privilege_stack_table[0]
     }
 
     #[cfg(test)]
@@ -97,17 +91,16 @@ pub fn tss_rsp0() -> u64 {
 }
 
 pub fn set_current_kernel_stack(core_index: usize) {
-    set_tss_rsp0(kernel_stack_top(core_index));
+    set_core_tss_rsp0(core_index,kernel_stack_top(core_index));
 }
 
-pub fn set_tss_rsp0(stack_top: u64) {
+pub fn set_tss_rsp0(stack_top:u64){set_core_tss_rsp0(0,stack_top);}
+pub fn set_core_tss_rsp0(index:usize,stack_top:u64){
+    assert!(index<MAX_CORES);
     #[cfg(not(test))]
-    unsafe {
-        TSS.privilege_stack_table[0] = stack_top;
-    }
-
+    unsafe {TSS[index].privilege_stack_table[0]=stack_top;}
     #[cfg(test)]
-    let _ = stack_top;
+    let _=stack_top;
 }
 
 pub fn kernel_stack_top(core_index: usize) -> u64 {
@@ -147,12 +140,14 @@ unsafe fn tss_descriptor(tss: *const TaskStateSegment) -> (u64, u64) {
     (low, high)
 }
 
-unsafe fn load() {
+unsafe fn load(index:usize) {
+    #[cfg(test)]
+    let _=index;
     #[cfg(not(test))]
     {
         let pointer = DescriptorTablePointer {
             limit: (size_of::<[u64; GDT_ENTRIES]>() - 1) as u16,
-            base: core::ptr::addr_of!(GDT) as u64,
+            base: core::ptr::addr_of!(GDT[index]) as u64,
         };
 
         core::arch::asm!("lgdt [{0}]", in(reg) &pointer, options(readonly, nostack, preserves_flags));

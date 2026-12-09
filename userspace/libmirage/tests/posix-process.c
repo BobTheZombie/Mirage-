@@ -16,6 +16,16 @@ static volatile sig_atomic_t seen;
 static void caught(int sig){seen=sig;}
 static sigjmp_buf escape;
 static void jump_handler(int sig){siglongjmp(escape,sig);}
+static unsigned char alt_storage[SIGSTKSZ] __attribute__((aligned(16)));
+static volatile sig_atomic_t nested_seen;
+static void nested_handler(int sig){
+    volatile unsigned char local=0;
+    uintptr_t p=(uintptr_t)&local;
+    assert(p>=(uintptr_t)alt_storage && p<(uintptr_t)alt_storage+sizeof alt_storage);
+    stack_t state;assert(sigaltstack(0,&state)==0 && state.ss_flags==SS_ONSTACK);
+    if(sig==SIGUSR1){nested_seen=1;assert(raise(SIGUSR2)==0);assert(nested_seen==2);nested_seen=3;}
+    else {assert(sig==SIGUSR2 && nested_seen==1);nested_seen=2;}
+}
 int main(int argc,char **argv){
     if(argc==2 && !strcmp(argv[1],"--exec-child")){
         assert(getenv("MIRAGE_EXEC") && !strcmp(getenv("MIRAGE_EXEC"),"ok"));
@@ -42,6 +52,12 @@ int main(int argc,char **argv){
     assert(raise(SIGINT)==0 && seen==SIGINT);
     assert(signal(SIGINT,SIG_IGN)!=SIG_ERR);
     seen=0;assert(raise(SIGINT)==0 && seen==0);
+    stack_t alt={alt_storage,0,sizeof alt_storage},off={0,SS_DISABLE,0};
+    assert(sigaltstack(&alt,0)==0);
+    struct sigaction sa={nested_handler,0,SA_ONSTACK};
+    assert(sigaction(SIGUSR1,&sa,0)==0 && sigaction(SIGUSR2,&sa,0)==0);
+    assert(raise(SIGUSR1)==0 && nested_seen==3);
+    assert(sigaltstack(&off,0)==0);
     unsigned char *p=malloc(192*1024);assert(p);p[0]=17;
     pid_t child=fork();assert(child>=0);
     if(!child){
@@ -76,5 +92,11 @@ int main(int argc,char **argv){
     assert(write(pp[1],"x",1)==-1 && errno==EPIPE);
     assert(close(pp[1])==0);
     assert(waitpid(child,&status,WNOHANG)==-1 && errno==ECHILD);
+    /* A child with no syscalls after the handshake can only yield execution
+       through hardware preemption; enforce an external VM watchdog. */
+    int ready[2];assert(pipe(ready)==0);child=fork();assert(child>=0);
+    if(!child){close(ready[0]);assert(write(ready[1],"r",1)==1);for(;;)__asm__ volatile("pause" ::: "memory");}
+    close(ready[1]);assert(read(ready[0],&b,1)==1 && b=='r');close(ready[0]);
+    assert(kill(child,SIGKILL)==0 && waitpid(child,&status,0)==child && WIFSIGNALED(status)&&WTERMSIG(status)==SIGKILL);
     puts("Mirage POSIX process smoke passed");return 0;
 }

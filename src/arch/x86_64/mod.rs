@@ -131,6 +131,7 @@ pub static __mirage_current_core: AtomicUsize = AtomicUsize::new(usize::MAX);
 pub static __mirage_current_thread: AtomicU64 = AtomicU64::new(0);
 static CURRENT_CONTEXT: [AtomicUsize;MAX_CORES] = [const {AtomicUsize::new(0)};MAX_CORES];
 static CURRENT_THREAD: [AtomicU64;MAX_CORES] = [const {AtomicU64::new(0)};MAX_CORES];
+static DISPATCH_CLAIMS:mirage_mtss::dispatch_claim::DispatchClaims<MAX_CORES,{crate::kernel::thread::MAX_THREADS}>=mirage_mtss::dispatch_claim::DispatchClaims::new();
 const _:()={assert!(core::mem::offset_of!(PerCpuState,scheduler_rsp)==16);assert!(core::mem::offset_of!(PerCpuState,core_index)==24);assert!(core::mem::offset_of!(PerCpuState,thread_raw)==32);};
 static mut PER_CPU: [PerCpuState; MAX_CORES] = [PerCpuState::new(); MAX_CORES];
 
@@ -279,6 +280,7 @@ fn enter_thread_slice_checked(run_context: &mut ThreadSliceRunContext<'_>) -> bo
     interrupts::without_interrupts(|| {
     if run_context.core_index>=MAX_CORES{return false;}
     let core=run_context.core_index;
+    let Some(_claim)=DISPATCH_CLAIMS.try_claim(core,run_context.thread.raw()) else{return false;};
     prepare_core_entry_state(core, run_context.kernel_stack_top);
 
     __mirage_current_core.store(run_context.core_index, Ordering::SeqCst);
@@ -379,7 +381,7 @@ fn prepare_core_entry_state(core_index: usize, kernel_stack_top: u64) {
         PER_CPU[index].kernel_stack_top = stack_top;
         PER_CPU[index].core_index=index as u64;
     }
-    gdt::set_tss_rsp0(stack_top);
+    gdt::set_core_tss_rsp0(index,stack_top);
     msr::write_gs_base(per_cpu_state_ptr(index));
     msr::write_kernel_gs_base(per_cpu_state_ptr(index));
 }
