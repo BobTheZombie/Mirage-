@@ -7,6 +7,7 @@
 #include <time.h>
 #include <stdarg.h>
 #include <sys/wait.h>
+#include <sys/mman.h>
 static int error_number;
 int *__errno_location(void) { return &error_number; }
 unsigned long mirage_syscall6(unsigned long n,unsigned long a,unsigned long b,unsigned long c,unsigned long d,unsigned long e,unsigned long f) {
@@ -90,3 +91,11 @@ pid_t waitpid(pid_t pid,int *status,int options){
     }
 }
 pid_t wait(int *status){return waitpid(-1,status,0);}
+
+void *mmap(void *address,size_t length,int prot,int flags,int fd,off_t offset){
+    if(address || !length || flags!=(MAP_PRIVATE|MAP_ANONYMOUS) || fd!=-1 || offset!=0 ||
+       (prot!=PROT_READ && prot!=(PROT_READ|PROT_WRITE))){errno=EINVAL;return MAP_FAILED;}
+    long r=C2(USER_MAP,length,prot);
+    return r<0?MAP_FAILED:(void*)r;
+}
+int munmap(void *address,size_t length){return (int)C2(USER_UNMAP,address,length);}

@@ -235,6 +235,9 @@ pub enum SyscallNumber {
     SetThreadArea = 242,
     ArchPrctl = 243,
     Yield = 244,
+    // User virtual mappings; separate from legacy kernel memory-service ABI.
+    UserMap = 260,
+    UserUnmap = 261,
 }
 
 impl SyscallNumber {
@@ -334,6 +337,8 @@ impl SyscallNumber {
             242 => Some(Self::SetThreadArea),
             243 => Some(Self::ArchPrctl),
             244 => Some(Self::Yield),
+            260 => Some(Self::UserMap),
+            261 => Some(Self::UserUnmap),
             _ => None,
         }
     }
@@ -423,6 +428,8 @@ pub const MIRAGE_SYSCALL_FUTEX: u64 = SyscallNumber::Futex.raw();
 pub const MIRAGE_SYSCALL_SET_THREAD_AREA: u64 = SyscallNumber::SetThreadArea.raw();
 pub const MIRAGE_SYSCALL_ARCH_PRCTL: u64 = SyscallNumber::ArchPrctl.raw();
 pub const MIRAGE_SYSCALL_YIELD: u64 = SyscallNumber::Yield.raw();
+pub const MIRAGE_SYSCALL_USER_MAP: u64 = SyscallNumber::UserMap.raw();
+pub const MIRAGE_SYSCALL_USER_UNMAP: u64 = SyscallNumber::UserUnmap.raw();
 
 // Userspace-friendly aliases. Keep these in the shared ABI crate so no_std
 // runtime code does not duplicate the kernel's table.

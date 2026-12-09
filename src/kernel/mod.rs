@@ -2101,6 +2101,8 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             SyscallNumber::SetThreadArea => self.syscall_set_thread_area(context),
             SyscallNumber::ArchPrctl => self.syscall_arch_prctl(context),
             SyscallNumber::Yield => self.syscall_yield(context),
+            SyscallNumber::UserMap => self.syscall_user_map(context),
+            SyscallNumber::UserUnmap => self.syscall_user_unmap(context),
         }
     }
 
@@ -3339,6 +3341,26 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         };
         self.device_write(context.caller, id, data)
             .map(|written| written as u64)
+    }
+
+    fn syscall_user_map(&self, context: SyscallContext) -> KernelResult<u64> {
+        if !matches!(context.arg(1), 1 | 3) { return Err(KernelError::InvalidArgument); }
+        let protection = MemoryProtection::from_bits(context.arg(1) as u32);
+        self.security.authorize_memory_mapping(context.caller, protection)
+            .map_err(KernelError::SecurityViolation)?;
+        let root = self.process_table[self.locate_process(context.caller)?]
+            .as_ref().ok_or(KernelError::UnknownProcess)?.address_space_root;
+        memory::map_user_anonymous(context.caller, root, context.arg(0) as usize, protection)
+            .ok_or(KernelError::AllocationFailed)
+    }
+
+    fn syscall_user_unmap(&self, context: SyscallContext) -> KernelResult<u64> {
+        self.security.authorize_memory_service(context.caller).map_err(KernelError::SecurityViolation)?;
+        let root = self.process_table[self.locate_process(context.caller)?]
+            .as_ref().ok_or(KernelError::UnknownProcess)?.address_space_root;
+        if memory::unmap_user_anonymous(context.caller, root, context.arg(0), context.arg(1) as usize) {
+            Ok(0)
+        } else { Err(KernelError::InvalidArgument) }
     }
 
     fn syscall_mmap(&self, context: SyscallContext) -> KernelResult<u64> {

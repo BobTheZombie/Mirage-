@@ -918,6 +918,10 @@ pub fn unmap_user_page(root: u64, virtual_address: u64) -> Option<u64> {
             return None;
         }
         (*pt).entries[slot] = 0;
+        #[cfg(not(test))]
+        if current_address_space_root() == root {
+            core::arch::asm!("invlpg [{}]", in(reg) virtual_address, options(nostack, preserves_flags));
+        }
         Some(entry & ADDRESS_MASK)
     }
 }

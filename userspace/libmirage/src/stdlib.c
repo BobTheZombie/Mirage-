@@ -5,18 +5,31 @@
 #include <errno.h>
 #include <unistd.h>
 #include <stdio.h>
+#include <sys/mman.h>
 /* Bounded, process-private arena: never expose the kernel's backing pointers.
  * Single-threaded bootstrap allocator until user VM/TLS semantics are complete. */
 #define HEAP_BYTES (128UL*1024)
 #define BLOCKS 256
 static _Alignas(4096) unsigned char arena[HEAP_BYTES];
 static struct allocation { size_t offset, size; int used; } blocks[BLOCKS];
+/* Small allocations use the existing arena. Large/exhausted allocations
+ * are private anonymous mappings, linked by metadata in userspace. */
+struct mapped_block { struct mapped_block *next; void *user; size_t length, size; };
+static struct mapped_block *mapped;
+static void *allocate_mapped(size_t n,size_t align){
+    if(n>SIZE_MAX-sizeof(struct mapped_block)-align){errno=ENOMEM;return 0;}
+    size_t len=n+sizeof(struct mapped_block)+align;
+    struct mapped_block *b=mmap(0,len,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    if(b==MAP_FAILED)return 0;
+    uintptr_t address=((uintptr_t)(b+1)+align-1)&~(uintptr_t)(align-1);
+    *b=(struct mapped_block){mapped,(void*)address,len,n};mapped=b;return b->user;
+}
 static void *allocate(size_t n,size_t align) {
     if(!n)n=1;
     if(!align || (align&(align-1)) || align>4096){errno=EINVAL;return 0;}
     int slot=-1;
     for(int i=0;i<BLOCKS;i++)if(!blocks[i].used){slot=i;break;}
-    if(slot<0||n>HEAP_BYTES){errno=ENOMEM;return 0;}
+    if(slot<0||n>HEAP_BYTES/2)return allocate_mapped(n,align);
     size_t at=0;
     while(at<=HEAP_BYTES-n){
         at=(at+align-1)&~(align-1);
@@ -27,12 +40,16 @@ static void *allocate(size_t n,size_t align) {
         }
         if(!collision){blocks[slot]=(struct allocation){at,n,1};return arena+at;}
     }
-    errno=ENOMEM;return 0;
+    return allocate_mapped(n,align);
 }
 void *malloc(size_t n){return allocate(n,16);}
-void free(void *p){if(!p)return;for(int i=0;i<BLOCKS;i++)if(blocks[i].used&&p==arena+blocks[i].offset){blocks[i].used=0;return;}}
+void free(void *p){if(!p)return;for(int i=0;i<BLOCKS;i++)if(blocks[i].used&&p==arena+blocks[i].offset){blocks[i].used=0;return;}
+    struct mapped_block **link=&mapped;
+    while(*link){struct mapped_block *b=*link;if(b->user==p){struct mapped_block *next=b->next;size_t len=b->length;
+        *link=next;if(munmap(b,len)!=0){b->next=next;*link=b;}return;}link=&b->next;}
+}
 void *calloc(size_t n,size_t s){if(s&&n>SIZE_MAX/s){errno=ENOMEM;return 0;}void *p=malloc(n*s);if(p)memset(p,0,n*s);return p;}
-void *realloc(void *p,size_t n){if(!p)return malloc(n);if(!n){free(p);return 0;}for(int i=0;i<BLOCKS;i++)if(blocks[i].used&&p==arena+blocks[i].offset){size_t old=blocks[i].size;if(n<=old){blocks[i].size=n;return p;}void *q=malloc(n);if(q){memcpy(q,p,old);free(p);}return q;}errno=EINVAL;return 0;}
+void *realloc(void *p,size_t n){if(!p)return malloc(n);if(!n){free(p);return 0;}for(int i=0;i<BLOCKS;i++)if(blocks[i].used&&p==arena+blocks[i].offset){size_t old=blocks[i].size;if(n<=old){blocks[i].size=n;return p;}void *q=malloc(n);if(q){memcpy(q,p,old);free(p);}return q;}for(struct mapped_block *b=mapped;b;b=b->next)if(b->user==p){if(n<=b->size){b->size=n;return p;}void *q=malloc(n);if(q){memcpy(q,p,b->size);free(p);}return q;}errno=EINVAL;return 0;}
 void *reallocarray(void *p,size_t n,size_t s){if(s&&n>SIZE_MAX/s){errno=ENOMEM;return 0;}return realloc(p,n*s);}
 void *memalign(size_t a,size_t n){return allocate(n,a);}
 void *aligned_alloc(size_t a,size_t n){if(!a||n%a){errno=EINVAL;return 0;}return allocate(n,a);}
