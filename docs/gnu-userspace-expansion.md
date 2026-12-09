@@ -7,8 +7,7 @@ HOME, PWD, LANG, TERM and SHELL. The 2x bitmap terminal keeps boot UI small.
 Libc adds environment mutation, atexit, getline/getdelim and cooperative
 wait/waitpid; the fork wrapper is experimental and unverified.
 
-Full package ports are deliberately not enabled by default. Extract verified
-release archives under sources/: coreutils-8.32, grep-3.11, sed-4.9,
+Full package ports are deliberately not enabled by default. The build fetches and SHA256-verifies the bootstrap archives automatically. Use `make gnu-sources-all` to fetch and safely extract all pinned packages; `GNU_OFFLINE=1` requires a verified local cache. Existing unmarked extracted trees must be moved aside. Pinned source trees under sources/: coreutils-8.32, grep-3.11, sed-4.9,
 bash-5.2 and Python-3.12.10. Run
 `make gnu-port-probe GNU_PORT=grep` (or coreutils, sed, bash, python).
 Use `make gnu-port-build GNU_PORT=grep` to attempt compilation after configure.

@@ -6,13 +6,13 @@ import subprocess
 import sys
 package, sources, build = sys.argv[1:]
 sources, build = pathlib.Path(sources).resolve(), pathlib.Path(build).resolve()
-# Unpacked, operator-verified source trees; never execute host-built target binaries.
+# Pinned source trees prepared by gnu-port-source; never execute host-built target binaries.
 allowed = {"coreutils":"coreutils-8.32", "grep":"grep-3.11", "sed":"sed-4.9", "bash":"bash-5.2", "python":"Python-3.12.10"}
 if package not in allowed:
     raise SystemExit("choose coreutils, grep, sed, bash or python")
 src = sources / allowed[package]
 if not (src / "configure").is_file():
-    raise SystemExit(f"Unpack verified source into {src} first")
+    raise SystemExit(f"Run make gnu-port-source GNU_PORT={package} first")
 out = build / "ports" / package
 out.mkdir(parents=True, exist_ok=True)
 root = pathlib.Path(__file__).resolve().parents[1]

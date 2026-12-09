@@ -517,16 +517,23 @@ gnu-sysroot-check:
 inspiron5505-iso:
 	MIRAGE_FEATURES="full-boot hw-dell-inspiron-5505 bootdiag-serial" $(MAKE) iso
 
-# Native GNU bootstrap ports; sources are pinned local release archives.
+# Native GNU bootstrap ports; pinned release archives are fetched and verified.
 GNU_SOURCE_DIR ?= $(CURDIR)/sources
 GNU_ROOTFS_SIZE ?= 128M
+GNU_OFFLINE ?= 0
+.PHONY: gnu-sources gnu-sources-all gnu-port-source
+gnu-sources:
+	python3 tools/gnu-fetch.py --directory "$(abspath $(GNU_SOURCE_DIR))" --offline $(GNU_OFFLINE) hello coreutils
+gnu-sources-all:
+	python3 tools/gnu-fetch.py --directory "$(abspath $(GNU_SOURCE_DIR))" --offline $(GNU_OFFLINE) --extract hello coreutils grep sed bash python
+gnu-port-source:
+	python3 tools/gnu-fetch.py --directory "$(abspath $(GNU_SOURCE_DIR))" --offline $(GNU_OFFLINE) --extract "$(GNU_PORT)"
 # Optional full upstream ports; failed configure/build/ELF validation aborts ISO creation.
 GNU_FULL_PORTS ?=
 .PHONY: gnu-programs install-gnu-programs
-gnu-programs: gnu-sysroot-check
+gnu-programs: gnu-sysroot-check gnu-sources
 	$(MAKE) -C userspace/gnu ROOT=$(CURDIR) BUILD=$(abspath $(BUILD_DIR)) SOURCE_DIR=$(abspath $(GNU_SOURCE_DIR)) all
 install-gnu-programs: gnu-programs
-	@set -e; for p in $(GNU_FULL_PORTS); do $(MAKE) gnu-port-install GNU_PORT=$p; done
 	mkdir -p $(BUILD_DIR)/rootfs/usr/bin
 	install -m755 $(BUILD_DIR)/libmirage/gnu-smoke $(BUILD_DIR)/libmirage/posix-process $(BUILD_DIR)/gnu/bin/hello $(BUILD_DIR)/gnu/bin/true $(BUILD_DIR)/gnu/bin/false $(addprefix $(BUILD_DIR)/gnu/bin/,echo printenv basename dirname) $(BUILD_DIR)/rootfs/usr/bin/
 	@set -e; for p in $(GNU_FULL_PORTS); do $(MAKE) gnu-port-install GNU_PORT=$p; done
@@ -534,7 +541,7 @@ install-gnu-programs: gnu-programs
 # Experimental cross-configure probe for upstream packages (not an ISO dependency).
 GNU_PORT ?= coreutils
 .PHONY: gnu-port-probe
-gnu-port-probe: gnu-sysroot
+gnu-port-probe: gnu-sysroot gnu-port-source
 	python3 tools/gnu-port-probe.py "$(GNU_PORT)" "$(abspath $(GNU_SOURCE_DIR))" "$(abspath $(BUILD_DIR))"
 
 # Only runs if configure succeeds. This intentionally fails on missing ABI.

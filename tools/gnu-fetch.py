@@ -1,0 +1,75 @@
+"""Fetch version-pinned GNU/CPython source archives, never execute downloaded code."""
+import argparse
+import fcntl
+import hashlib
+import os
+from pathlib import Path
+import shutil
+import tarfile
+import tempfile
+import urllib.request
+
+# SHA256 from GNU release announcements / distribution source manifests.
+GNU = "https://ftp.gnu.org/gnu/"
+PACKAGES = {
+    "hello": ("hello-2.10", ".tar.gz", GNU+"hello/", "31e066137a962676e89f69d1b65382de95a7ef7d914b8cb956f41ea72e0f516b"),
+    "coreutils": ("coreutils-8.32", ".tar.xz", GNU+"coreutils/", "4458d8de7849df44ccab15e16b1548b285224dbba5f08fac070c1c0e0bcc4cfa"),
+    "grep": ("grep-3.11", ".tar.xz", GNU+"grep/", "1db2aedde89d0dea42b16d9528f894c8d15dae4e190b59aecc78f5a951276eab"),
+    "sed": ("sed-4.9", ".tar.xz", GNU+"sed/", "6e226b732e1cd739464ad6862bd1a1aba42d7982922da7a53519631d24975181"),
+    "bash": ("bash-5.2", ".tar.gz", GNU+"bash/", "a139c166df7ff4471c5e0733051642ee5556c1cc8a4a78f145583c5c81ab32fb"),
+    "python": ("Python-3.12.10", ".tar.xz", "https://www.python.org/ftp/python/3.12.10/", "07ab697474595e06f06647417d3c7fa97ded07afc1a7e4454c5639919b46eaea"),
+}
+def digest(path):
+    with path.open("rb") as f:
+        h=hashlib.sha256()
+        for chunk in iter(lambda:f.read(1024*1024),b""): h.update(chunk)
+    return h.hexdigest()
+
+def fetch(directory, package, offline, extract):
+    name, suffix, base, expected = PACKAGES[package]
+    archive = directory / (name + suffix)
+    with (directory / ("."+name+".lock")).open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if archive.exists() and digest(archive)!=expected:
+            raise SystemExit(f"Checksum mismatch: {archive}; remove it and retry")
+        if not archive.exists():
+            if offline: raise SystemExit(f"Offline: missing {archive}")
+            print("Downloading",base+archive.name,flush=True)
+            fd,tmp=tempfile.mkstemp(prefix="."+name+".",dir=directory)
+            try:
+                with os.fdopen(fd,"wb") as out, urllib.request.urlopen(base+archive.name, timeout=60) as response:
+                    if not response.geturl().startswith("https://"): raise ValueError("insecure redirect")
+                    shutil.copyfileobj(response,out)
+                if digest(Path(tmp))!=expected: raise ValueError("SHA256 mismatch")
+                os.replace(tmp,archive)
+            finally:
+                Path(tmp).unlink(missing_ok=True)
+        print("Verified",archive.name,flush=True)
+        if not extract: return
+        target=directory/name
+        stamp=target/".mirage-source-sha256"
+        if target.exists():
+            if stamp.is_file() and stamp.read_text().strip()==expected: return
+            raise SystemExit(f"Existing unverified tree {target}; move it aside to extract the pinned release")
+        # Python data filter rejects traversal, unsafe links, devices and setuid.
+        if not hasattr(tarfile,"data_filter"): raise SystemExit("Python tarfile data_filter required (updated Python 3.11+)")
+        with tempfile.TemporaryDirectory(prefix="."+name+".",dir=directory) as tmp:
+            with tarfile.open(archive) as tar:
+                for member in tar.getmembers():
+                    if Path(member.name).parts[:1]!=(name,):
+                        raise ValueError("unexpected archive root: "+member.name)
+                tar.extractall(tmp,filter="data")
+            tree=Path(tmp)/name
+            (tree/".mirage-source-sha256").write_text(expected+"\n")
+            tree.rename(target)
+
+def main():
+    p=argparse.ArgumentParser()
+    p.add_argument("--directory",required=True,type=Path)
+    p.add_argument("--offline",type=int,choices=(0,1),default=0)
+    p.add_argument("--extract",action="store_true")
+    p.add_argument("packages",nargs="+",choices=PACKAGES)
+    args=p.parse_args()
+    args.directory.mkdir(parents=True,exist_ok=True)
+    for package in args.packages: fetch(args.directory,package,args.offline,args.extract)
+if __name__=="__main__": main()
