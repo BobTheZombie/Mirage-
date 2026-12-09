@@ -619,6 +619,12 @@ impl PendingSignalQueue {
         Err(SignalQueueError::Full)
     }
 
+    pub fn discard(&mut self, signals: &[u8]) {
+        for slot in &mut self.signals {
+            if slot.is_some_and(|s| signals.contains(&s)) { *slot=None; }
+        }
+    }
+
     pub fn take_unmasked(&mut self, mask: SignalMask) -> Option<u8> {
         let mut idx = 0usize;
         while idx < MAX_PENDING_SIGNALS {
@@ -657,6 +663,9 @@ pub struct ProcessControlBlock<const MAX_FD: usize> {
     pub credentials: ProcessCredentials,
     pub thread_count: u16,
     pub exit_status: Option<ExitStatus>,
+    pub job_stopped: bool,
+    pub stop_report: Option<u8>,
+    pub continue_report: bool,
     pub files: ProcessFileTable<MAX_FD>,
     pub signal_actions: [SignalAction; MAX_SIGNAL_NUMBER + 1],
     pub signal_restorers: [u64; MAX_SIGNAL_NUMBER + 1],
@@ -688,6 +697,9 @@ impl<const MAX_FD: usize> ProcessControlBlock<MAX_FD> {
             credentials: ProcessCredentials::new(0, 0, 0, 0),
             thread_count: 0,
             exit_status: None,
+            job_stopped: false,
+            stop_report: None,
+            continue_report: false,
             files: ProcessFileTable::new(),
             signal_actions: [SignalAction::DEFAULT; MAX_SIGNAL_NUMBER + 1],
             signal_restorers: [0; MAX_SIGNAL_NUMBER + 1],
@@ -712,6 +724,9 @@ impl<const MAX_FD: usize> ProcessControlBlock<MAX_FD> {
     pub fn mark_zombie(&mut self, status: ExitStatus) {
         self.state = ProcessState::Zombie;
         self.exit_status = Some(status);
+        self.job_stopped = false;
+        self.stop_report = None;
+        self.continue_report = false;
     }
 
     pub fn set_exec_image(&mut self, entry_point: u64, address_space_root: u64) {

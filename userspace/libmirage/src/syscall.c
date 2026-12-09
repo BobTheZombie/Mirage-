@@ -121,9 +121,9 @@ void _exit(int status){(void)C1(EXIT,status);for(;;)(void)C0(YIELD);}
 
 pid_t fork(void){return (pid_t)C0(FORK);}
 pid_t waitpid(pid_t pid,int *status,int options){
-    if(options & ~WNOHANG){errno=EINVAL;return -1;}
+    if(options & ~(WNOHANG|WUNTRACED|WCONTINUED)){errno=EINVAL;return -1;}
     for(;;){
-        long r=C3(WAIT4,pid,status,WNOHANG);
+        long r=C3(WAIT4,pid,status,options|WNOHANG);
         if(r<0){if(errno==ESRCH)errno=ECHILD;return -1;}
         if(r || (options&WNOHANG))return (pid_t)r;
         (void)C0(YIELD);

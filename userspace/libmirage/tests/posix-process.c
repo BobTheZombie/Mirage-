@@ -44,6 +44,15 @@ int main(int argc,char **argv){
     int status=-1;assert(waitpid(child,&status,0)==child);
     assert(WIFEXITED(status)&&WEXITSTATUS(status)==23 && p[0]==17);
     free(p);
+    child=fork();assert(child>=0);
+    if(!child){raise(SIGSTOP);_exit(41);}
+    assert(waitpid(child,&status,WUNTRACED)==child);
+    assert(WIFSTOPPED(status)&&WSTOPSIG(status)==SIGSTOP);
+    assert(waitpid(child,&status,WUNTRACED|WNOHANG)==0);
+    assert(kill(child,SIGCONT)==0);
+    /* Exit may race the continued report; a second child held in a pipe
+       is needed for deterministic WCONTINUED runtime acceptance. */
+    assert(waitpid(child,&status,0)==child && WIFEXITED(status)&&WEXITSTATUS(status)==41);
     assert(waitpid(child,&status,WNOHANG)==-1 && errno==ECHILD);
     puts("Mirage POSIX process smoke passed");return 0;
 }

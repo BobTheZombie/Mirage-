@@ -918,6 +918,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         let thread = ThreadId::new(decision.next.raw());
         let index = self.locate_thread(thread).ok()?;
         let tcb = self.thread_table[index]?;
+        if self.process_table[self.locate_process(tcb.process).ok()?].is_some_and(|p|p.job_stopped){return None;}
         Some(Self::schedule_record(tcb.id, tcb.process, tcb.priority))
     }
 
@@ -990,6 +991,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
     }
 
     fn set_process_ready_via_mtss(&mut self, pid: ProcessId, index: usize) -> KernelResult<()> {
+        if self.process_table[index].is_some_and(|p| p.job_stopped) {return Ok(());}
         self.mtss_mark_process_ready(pid)?;
         if let Some(pcb) = self.process_table[index].as_mut() {
             pcb.state = ProcessState::Ready;
@@ -1311,7 +1313,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
     /// switching, syscall entry, and capability checks remain kernel-owned.
     pub fn kernel_schedule_next(&mut self) -> Option<KernelThreadScheduleRecord> {
         if let Some(decision) = self.pending_mtss_decision.take() {
-            return Some(decision);
+            if self.locate_process(decision.process).ok().and_then(|i|self.process_table[i]).is_some_and(|p|!p.job_stopped && p.state!=ProcessState::Zombie){return Some(decision);}
         }
         self.mtss_scheduler
             .pick_next()
@@ -4281,6 +4283,9 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         options: u64,
     ) -> KernelResult<u64> {
         const WNOHANG: u64 = 1;
+        const WUNTRACED: u64 = 2;
+        const WCONTINUED: u64 = 8;
+        if options & !(WNOHANG|WUNTRACED|WCONTINUED) != 0 {return Err(KernelError::InvalidArgument);}
         let parent_index = self.locate_process(parent)?;
         let parent_pgid = self.process_table[parent_index]
             .as_ref()
@@ -4302,6 +4307,18 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                         self.clear_child_wait(parent, current_thread);
                         self.reap_process_at(idx);
                         return Ok(pid.raw());
+                    }
+                    let report = if options & WUNTRACED != 0 && pcb.stop_report.is_some() {
+                        Some(((pcb.stop_report.unwrap() as i32)<<8)|0x7f)
+                    } else if options & WCONTINUED != 0 && pcb.continue_report {Some(0xffff)}
+                    else {None};
+                    if let Some(status)=report {
+                        if status_ptr!=0 {write_user_value(status_ptr,status)?;}
+                        if let Some(child)=self.process_table[idx].as_mut() {
+                            if status==0xffff {child.continue_report=false;} else {child.stop_report=None;}
+                        }
+                        self.clear_child_wait(parent,current_thread);
+                        return Ok(pcb.pid.raw());
                     }
                 }
             }
@@ -4422,18 +4439,67 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         Ok(())
     }
 
+    fn stop_job(&mut self, pid: ProcessId, signal:u8) -> KernelResult<()> {
+        let index=self.locate_process(pid)?;
+        let pcb=self.process_table[index].ok_or(KernelError::UnknownProcess)?;
+        if pcb.job_stopped || pcb.state==ProcessState::Zombie {return Ok(());}
+        for i in 0..Self::THREAD_CAPACITY {
+            if let Some(t)=self.thread_table[i] {
+                if t.process==pid && matches!(t.state,ThreadState::Ready|ThreadState::Running) {
+                    self.block_thread(t.id)?;
+                }
+            }
+        }
+        self.set_process_blocked_via_mtss(pid,index)?;
+        if let Some(p)=self.process_table[index].as_mut() {
+            p.job_stopped=true;p.stop_report=Some(signal);p.continue_report=false;
+        }
+        if self.pending_mtss_decision.is_some_and(|d|d.process==pid){self.pending_mtss_decision=None;}
+        let _=self.wake_parent_child_waiters(pid);
+        let _=self.queue_signal_to_parent(pid,SIGCHLD);
+        Ok(())
+    }
+
+    fn continue_job(&mut self,pid:ProcessId)->KernelResult<()> {
+        let index=self.locate_process(pid)?;
+        let p=self.process_table[index].as_mut().ok_or(KernelError::UnknownProcess)?;
+        if !p.job_stopped{return Ok(());}
+        p.job_stopped=false;p.continue_report=true;p.stop_report=None;
+        self.set_process_ready_via_mtss(pid,index)?;
+        self.make_threads_ready(pid)?;
+        let _=self.wake_parent_child_waiters(pid);
+        let _=self.queue_signal_to_parent(pid,SIGCHLD);
+        Ok(())
+    }
+
     fn queue_signal(&mut self, pid: ProcessId, signal: u8) -> KernelResult<()> {
+        if signal==0 || signal as usize>crate::kernel::process::MAX_SIGNAL_NUMBER{return Err(KernelError::InvalidArgument);}
         let index = self.locate_process(pid)?;
-        self.process_table[index]
-            .as_mut()
-            .ok_or(KernelError::UnknownProcess)?
-            .queue_signal(signal)
-            .map_err(|_| KernelError::InvalidArgument)
+        let pcb=self.process_table[index].ok_or(KernelError::UnknownProcess)?;
+        if pcb.state==ProcessState::Zombie{return Err(KernelError::UnknownProcess);}
+        if signal==18 {
+            if let Some(p)=self.process_table[index].as_mut(){p.pending_signals.discard(&[19,20,21,22]);}
+            self.continue_job(pid)?;
+            if pcb.signal_actions[18].handler<=1{return Ok(());}
+        } else if matches!(signal,19..=22) {
+            if let Some(p)=self.process_table[index].as_mut(){p.pending_signals.discard(&[18]);}
+            if signal==19{return self.stop_job(pid,signal);}
+        }
+        if signal==SIGKILL && pcb.job_stopped {
+            self.exit_process(pid,ExitStatus::signaled(signal));return Ok(());
+        }
+        if pcb.signal_actions[signal as usize].handler==1{return Ok(());}
+        self.process_table[index].as_mut().ok_or(KernelError::UnknownProcess)?
+            .queue_signal(signal).map_err(|_| KernelError::InvalidArgument)?;
+        if matches!(signal,20..=22) && !pcb.job_stopped && pcb.state==ProcessState::Blocked &&
+            self.thread_table.iter().flatten().any(|t| t.process==pid && !t.signal_mask.contains(signal)) {
+            self.set_process_ready_via_mtss(pid,index)?;
+            self.make_threads_ready(pid)?;
+        }
+        Ok(())
     }
 
     fn send_signal(&mut self, caller: ProcessId, selector: i64, signal: u8) -> KernelResult<u64> {
-        // Stop/continue scheduling is not implemented yet; do not fake it.
-        if matches!(signal,18..=22) { return Err(KernelError::InvalidArgument); }
         let from = self.process_table[self.locate_process(caller)?].ok_or(KernelError::UnknownProcess)?;
         let mut found = false;
         let mut permitted = false;
@@ -4472,7 +4538,8 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         if signal == SIGKILL {
             self.exit_process(pid, ExitStatus::signaled(signal)); return Ok(());
         }
-        if action.handler == 1 || (action.handler == 0 && matches!(signal, SIGCHLD | 23 | 28)) { return Ok(()); }
+        if action.handler == 1 || (action.handler == 0 && matches!(signal, SIGCHLD | 18 | 23 | 28)) { return Ok(()); }
+        if action.handler==0 && matches!(signal,19..=22){return self.stop_job(pid,signal);}
         if action.handler == 0 {
             self.exit_process(pid, ExitStatus::signaled(signal)); return Ok(());
         }
@@ -5068,7 +5135,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             }
 
             let _ = self.deliver_signal_checkpoint(scheduled.process, scheduled.thread);
-            if self.locate_thread(scheduled.thread).is_err() {
+            if self.locate_thread(scheduled.thread).is_err() || self.process_table[process_index].is_some_and(|p|p.job_stopped) {
                 self.core_states[core_index].idle_cycle();
                 return;
             }
@@ -5149,6 +5216,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                     let replaced_context = outcome.is_ok() && matches!(SyscallNumber::from_raw(trap.number), Some(SyscallNumber::Execve | SyscallNumber::RtSigreturn));
                     let exec_replaced = outcome.is_ok() && trap.number == SyscallNumber::Execve.raw();
                     let result = outcome.unwrap_or_else(encode_syscall_error);
+                    if self.process_table[process_index].is_some_and(|p|p.job_stopped) && !replaced_context {self.write_thread_syscall_result(trap.thread,result);}
                     if !self.syscall_trap_target_can_resume(scheduled.process, trap.thread) {
                         self.core_states[core_index].finish_cycle();
                         if let Some(next) = self.kernel_schedule_next() {
@@ -5234,7 +5302,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         };
         if self.process_table[process_index]
             .as_ref()
-            .map(|pcb| pcb.state == ProcessState::Zombie)
+            .map(|pcb| pcb.state == ProcessState::Zombie || pcb.job_stopped)
             .unwrap_or(true)
         {
             return false;
@@ -5333,6 +5401,8 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
 
     fn wake_thread(&mut self, thread: ThreadId) -> KernelResult<()> {
         let index = self.locate_thread(thread)?;
+        let owner=self.thread_table[index].ok_or(KernelError::UnknownThread)?.process;
+        if self.process_table[self.locate_process(owner)?].is_some_and(|p| p.job_stopped) {return Ok(());}
         let mut process = None;
         if let Some(tcb) = self.thread_table[index].as_mut() {
             if tcb.state == ThreadState::Blocked {
@@ -5411,6 +5481,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
     }
 
     fn make_threads_ready(&mut self, pid: ProcessId) -> KernelResult<()> {
+        if self.process_table[self.locate_process(pid)?].is_some_and(|p| p.job_stopped) {return Ok(());}
         let mut idx = 0usize;
         while idx < Self::THREAD_CAPACITY {
             if let Some(entry) = self.thread_table.get_mut(idx) {

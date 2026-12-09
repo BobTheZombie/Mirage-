@@ -28,7 +28,7 @@ impl Termios {
     pub const fn raw() -> Self {
         let mut cc = [0; 32];
         cc[VINTR] = 3; cc[VQUIT] = 28; cc[VERASE] = 127;
-        cc[VKILL] = 21; cc[VEOF] = 4; cc[VMIN] = 1;
+        cc[VKILL] = 21; cc[VEOF] = 4; cc[VMIN] = 1; cc[VSUSP]=26;
         Self { iflag: 0, oflag: 0, cflag: CS8_CREAD, lflag: 0,
             cc, ispeed: B38400, ospeed: B38400 }
     }
@@ -36,7 +36,7 @@ impl Termios {
         self.iflag & !ICRNL == 0 && self.oflag == 0 && self.cflag == CS8_CREAD
             && self.lflag & !(ICANON|ECHO|ISIG) == 0
             && self.cc[VTIME] == 0 && self.cc[VMIN] <= 1
-            && self.cc[VSUSP] == 0 && self.ispeed == B38400 && self.ospeed == B38400
+            && self.ispeed == B38400 && self.ospeed == B38400
     }
 }
 const _: () = assert!(core::mem::size_of::<Termios>() == 56);
@@ -74,6 +74,7 @@ impl TerminalLine {
         if self.settings.lflag & ISIG == 0 { None }
         else if self.matches(VINTR,byte) { Some(2) }
         else if self.matches(VQUIT,byte) { Some(3) }
+        else if self.matches(VSUSP,byte) { Some(20) }
         else { None }
     }
     pub fn echo(&self) -> bool { self.settings.lflag & ECHO != 0 }
