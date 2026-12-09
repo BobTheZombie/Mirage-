@@ -21,11 +21,29 @@ core::arch::global_asm!(r#"
 __mirage_ap_probe_entry:
     cli
     cld
+
+    /* CR0/CR4 are per-CPU. Limine APs may enter with OSFXSR clear.
+       Enable x87/SSE2 before any compiler-generated Rust instructions. */
+    mov rax, cr0
+    and rax, -13
+    or rax, 0x2
+    mov cr0, rax
+    mov rax, cr4
+    or rax, 0x600
+    mov cr4, rax
+
     mov rax,[rdi+24]
     lea rcx,[rip+__mirage_ap_probe_stacks]
     mov rsp,[rcx+rax*8]
     and rsp,-16
     xor ebp,ebp
+
+    /* Initialize x87 and MXCSR without disturbing RDI or call alignment. */
+    fninit
+    sub rsp, 16
+    mov dword ptr [rsp], 0x1f80
+    ldmxcsr [rsp]
+    add rsp, 16
     call __mirage_ap_probe_main
 1:
     cli
