@@ -504,7 +504,8 @@ pub(super) fn collect_dispatch(cpu:usize)->(CpuContext,FpuState,ThreadRunOutcome
             let old=LAST_EXECUTOR[work.thread as usize%LAST_EXECUTOR.len()].swap(tag,Ordering::Relaxed);
             if old>>8==work.thread && old&255!=0 && old&255!=cpu as u64+1{
                 let n=MIGRATIONS.fetch_add(1,Ordering::Relaxed)+1;
-                if n==1 || n%1024==0{crate::kprintln!("[MTSS-SMP] migrations={} thread={} from={} to={}",n,work.thread,(old&255)-1,cpu);}
+                // Counters remain live, but do not spam the interactive shell.
+                if n==1{crate::kprintln!("[MTSS-SMP] migrations={} thread={} from={} to={}",n,work.thread,(old&255)-1,cpu);}
             }
         }
     }

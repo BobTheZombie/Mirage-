@@ -197,7 +197,7 @@ mod terminal {
         prompt();
         loop {
             let mut input = [0u8; 1];
-            match syscall::read(0, &mut input) {
+            match syscall::read_waitable(0, &mut input) {
                 Ok(0) => { syscall::yield_now(); continue; }
                 Ok(1) => {},
                 Err(error) if syscall::read_retryable(error) => {

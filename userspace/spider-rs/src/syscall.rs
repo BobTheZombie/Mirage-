@@ -208,6 +208,14 @@ pub fn read_retryable(error: isize) -> bool {
         || error == -(MIRAGE_EINTR as isize)
 }
 
+/// Waitable raw TTY read: the kernel registers an I/O waiter on an empty
+/// queue and wakes the thread when input is available. Retry EAGAIN after
+/// waking. The legacy read() path remains available for nonblocking callers.
+pub fn read_waitable(fd:usize,buffer:&mut [u8])->Result<usize,isize>{
+    let ret=unsafe{syscall4(SYS_READ,fd,buffer.as_mut_ptr() as usize,buffer.len(),1)};
+    if ret>=0{Ok(ret as usize)}else{Err(ret)}
+}
+
 pub fn read(fd: usize, buffer: &mut [u8]) -> Result<usize, isize> {
     let ret = unsafe { syscall3(SYS_READ, fd, buffer.as_mut_ptr() as usize, buffer.len()) };
     if ret >= 0 {
