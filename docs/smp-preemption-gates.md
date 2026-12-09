@@ -39,3 +39,24 @@ returns, not unrelated global timer epochs.
 
 The main loop reports the first actual ring-3 timer trap, separately from
 SMP-probe success and MTSS ONLINE. It is evidence of BSP preemption only.
+
+## Experimental AP worker scheduler
+The opt-in hw-smp-probe path now maps xAPIC MMIO before AP release, calibrates
+AP-local periodic timers against a full BSP PIT IRQ interval, and switches two
+independent ring-0 worker contexts per acknowledged AP using complete GPR and
+IRETQ frames on private stacks. Timer vector 0xe0 and reschedule IPI vector 0xe1
+acknowledge the local APIC directly; vector 0xff returns without EOI. The BSP
+legacy timer and PID1 dispatch path are unchanged. The workers run CPU-bound
+until the BSP has observed both progress counters, at least two timer ticks
+and switches, and a delivered IPI, then remain in interrupt-driven idle loops.
+A calibration failure or missing IPI is reported as FAIL; no AP is promoted
+into the general process scheduler. The AP probe's bounded spin waits remain
+iteration-based; a calibrated LAPIC quantum is one quarter of a measured PIT
+interval, not a fixed wall-clock millisecond value.
+
+Run make qemu-smp-probe and require [SMP-WORKER] PASS for every AP and the
+aggregate. Test 1, 2, 4, 6, and 8 vCPUs on TCG and KVM; 1 CPU has no AP and
+is not a worker PASS. These assembly-only workers do not use SIMD or userspace
+VMs. Full MTSS AP user dispatch, XSTATE save/restore, TLB shootdown, scheduler
+ownership and IRQ-safe shared kernel state remain separate gates. No general
+MTSS ONLINE claim is justified by this test.

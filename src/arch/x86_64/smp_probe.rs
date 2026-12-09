@@ -1,8 +1,10 @@
-//! Opt-in hardware AP rendezvous, not an SMP scheduler.
+//! Opt-in hardware AP rendezvous and isolated preemptive kernel-worker scheduler.
+//! General MTSS process dispatch remains BSP-only until VM and scheduler ownership are SMP-safe.
 use core::sync::atomic::{AtomicBool,AtomicU64,Ordering};
 use crate::kernel::cpu::MAX_CORES;
 use crate::boot::{self,MpInfo};
-use super::{gdt,idt};
+use super::{gdt,idt,msr};
+use crate::kernel::mmio::{map_mmio,PhysAddr,MmioFlags};
 
 const ITERATIONS:u64=10000;
 const SPIN_LIMIT:usize=20_000_000;
@@ -65,7 +67,7 @@ extern "C" fn __mirage_ap_probe_main(info:*const MpInfo)->!{
     while !START.load(Ordering::Acquire){core::hint::spin_loop();}
     for _ in 0..ITERATIONS{COUNTER.fetch_add(1,Ordering::AcqRel);}
     DONE[cpu].store(true,Ordering::Release);
-    park()
+    run_ap_workers(cpu)
 }
 fn park()->!{loop{unsafe{core::arch::asm!("cli","hlt",options(nomem,nostack));}}}
 fn wait(flag:&AtomicBool)->bool{
@@ -76,6 +78,13 @@ pub(super) fn run(){
     let Some(mp)=boot::mp_response() else{crate::kprintln!("[SMP-PROBE] Limine MP response unavailable");return;};
     if mp.flags&1!=0 || mp.cpus.is_null() || mp.cpu_count==0 || mp.cpu_count>4096{
         crate::kprintln!("[SMP-PROBE] unsupported MP response");return;
+    }
+    // Map the LAPIC once on the BSP, before releasing any AP or changing page tables concurrently.
+    let physical=xapic_physical();
+    if let Some(phys)=physical {
+        if let Ok(region)=map_mmio(PhysAddr(phys),4096,MmioFlags::DEVICE){
+            AP_WORKER_LAPIC.store(region.virt.0,Ordering::Release);
+        }
     }
     let mut requested=0usize;
     for n in 0..mp.cpu_count as usize {
@@ -97,5 +106,240 @@ pub(super) fn run(){
     for slot in 1..=requested{if wait(&DONE[slot]){completed+=1;}}
     let count=COUNTER.load(Ordering::Acquire);
     let ok=requested>0 && requested==acked && acked==completed && count==(completed as u64+1)*ITERATIONS;
-    crate::kprintln!("[SMP-PROBE] detected={} requested={} acknowledged={} completed={} increments={} result={} (APs parked; not scheduler online)",mp.cpu_count,requested,acked,completed,count,if ok{"PASS"}else{"PENDING/FAIL"});
+    crate::kprintln!("[SMP-PROBE] detected={} requested={} acknowledged={} completed={} increments={} result={} (AP rendezvous only; general MTSS AP dispatch disabled)",mp.cpu_count,requested,acked,completed,count,if ok{"PASS"}else{"PENDING/FAIL"});
+    let mut preempted=0;
+    let mut ipis=0;
+    for cpu in 1..=requested {
+        if !DONE[cpu].load(Ordering::Acquire){continue;}
+        let ran=wait_until(|| AP_WORKER_COUNT[cpu*2].load(Ordering::Acquire)>0
+            && AP_WORKER_COUNT[cpu*2+1].load(Ordering::Acquire)>0
+            && AP_WORKER_TICKS[cpu].load(Ordering::Acquire)>=2
+            && AP_WORKER_SWITCHES[cpu].load(Ordering::Acquire)>=2);
+        if ran {preempted+=1;}
+        let ipi=ran && send_worker_ipi(EXPECTED[cpu].load(Ordering::Acquire) as u32)
+            && wait_until(|| AP_WORKER_IPIS[cpu].load(Ordering::Acquire)>0);
+        if ipi {ipis+=1;}
+        crate::kprintln!("[SMP-WORKER] cpu={} apic={} period={} ticks={} switches={} work0={} work1={} ipi={} result={}",
+            cpu,EXPECTED[cpu].load(Ordering::Acquire),AP_WORKER_PERIOD[cpu].load(Ordering::Acquire),
+            AP_WORKER_TICKS[cpu].load(Ordering::Acquire),AP_WORKER_SWITCHES[cpu].load(Ordering::Acquire),
+            AP_WORKER_COUNT[cpu*2].load(Ordering::Acquire),AP_WORKER_COUNT[cpu*2+1].load(Ordering::Acquire),
+            AP_WORKER_IPIS[cpu].load(Ordering::Acquire),if ran&&ipi{"PASS"}else{"FAIL"});
+    }
+    // Both worker contexts continue to be scheduled, but halt between interrupts
+    // instead of consuming host CPU after the bounded CPU-bound test.
+    AP_WORKER_IDLE.store(1,Ordering::Release);
+    crate::kprintln!("[SMP-WORKER] requested={} preempted={} ipi_verified={} result={} (isolated ring-0 workers; general MTSS AP dispatch disabled)",
+        requested,preempted,ipis,if ok&&preempted==requested&&ipis==requested{"PASS"}else{"PENDING/FAIL"});
 }
+
+
+// These vectors are installed only for the opt-in probe. They never use the
+// legacy PIC EOI path or invoke Rust from the interrupt handler.
+pub(super) const WORKER_TIMER_VECTOR:u8=0xe0;
+pub(super) const WORKER_IPI_VECTOR:u8=0xe1;
+const APIC_BASE_MSR:u32=0x1b;
+const LAPIC_TIMER:usize=0x320;
+const LAPIC_INITIAL:usize=0x380;
+const LAPIC_CURRENT:usize=0x390;
+const LAPIC_DIVIDE:usize=0x3e0;
+const MASKED:u32=1<<16;
+const WORKER_STACK_SIZE:usize=16384;
+
+#[no_mangle]
+static AP_WORKER_LAPIC:AtomicU64=AtomicU64::new(0);
+#[no_mangle]
+static AP_WORKER_RSP:[AtomicU64;MAX_CORES*2]=[const{AtomicU64::new(0)};MAX_CORES*2];
+#[no_mangle]
+static AP_WORKER_SLOT:[AtomicU64;MAX_CORES]=[const{AtomicU64::new(0)};MAX_CORES];
+#[no_mangle]
+static AP_WORKER_COUNT:[AtomicU64;MAX_CORES*2]=[const{AtomicU64::new(0)};MAX_CORES*2];
+#[no_mangle]
+static AP_WORKER_TICKS:[AtomicU64;MAX_CORES]=[const{AtomicU64::new(0)};MAX_CORES];
+#[no_mangle]
+static AP_WORKER_IPIS:[AtomicU64;MAX_CORES]=[const{AtomicU64::new(0)};MAX_CORES];
+#[no_mangle]
+static AP_WORKER_SWITCHES:[AtomicU64;MAX_CORES]=[const{AtomicU64::new(0)};MAX_CORES];
+#[no_mangle]
+static AP_WORKER_IDLE:AtomicU64=AtomicU64::new(0);
+static AP_WORKER_PERIOD:[AtomicU64;MAX_CORES]=[const{AtomicU64::new(0)};MAX_CORES];
+
+#[repr(align(16))]
+struct WorkerStack([u8;WORKER_STACK_SIZE]);
+static mut WORKER_STACKS:[WorkerStack;MAX_CORES]=[const{WorkerStack([0;WORKER_STACK_SIZE])};MAX_CORES];
+
+extern "C"{
+    fn __mirage_ap_worker(slot:usize)->!;
+    pub(super) fn __mirage_ap_worker_timer();
+    pub(super) fn __mirage_ap_worker_ipi();
+}
+
+fn xapic_physical()->Option<u64>{
+    let base=unsafe{msr::read(APIC_BASE_MSR)};
+    // Require already-enabled xAPIC mode. Never change the BSP's APIC mode.
+    if base&(1<<11)==0 || base&(1<<10)!=0 {return None;}
+    let physical=base&0x000f_ffff_ffff_f000;
+    if physical==0 {None}else{Some(physical)}
+}
+fn lapic_read(base:u64,offset:usize)->u32{
+    unsafe{core::ptr::read_volatile((base as usize+offset) as *const u32)}
+}
+fn lapic_write(base:u64,offset:usize,value:u32){
+    unsafe{core::ptr::write_volatile((base as usize+offset) as *mut u32,value);}
+}
+fn wait_until(mut f:impl FnMut()->bool)->bool{
+    for _ in 0..SPIN_LIMIT{
+        if f(){return true;}
+        core::hint::spin_loop();
+    }
+    f()
+}
+fn send_worker_ipi(apic:u32)->bool{
+    let base=AP_WORKER_LAPIC.load(Ordering::Acquire);
+    if base==0 || apic>255{return false;}
+    if !wait_until(||lapic_read(base,0x300)&(1<<12)==0){return false;}
+    lapic_write(base,0x310,apic<<24);
+    lapic_write(base,0x300,0x4000|WORKER_IPI_VECTOR as u32);
+    wait_until(||lapic_read(base,0x300)&(1<<12)==0)
+}
+
+// Measure the AP-local countdown against one full interval of the existing
+// BSP PIT IRQ epoch. No assumed PIT frequency, TSC frequency or CPU model.
+fn calibrate_period(base:u64)->Option<u32>{
+    lapic_write(base,LAPIC_TIMER,MASKED|WORKER_TIMER_VECTOR as u32);
+    lapic_write(base,LAPIC_DIVIDE,0b0011); // divide by 16
+    let epoch=idt::timer_ticks();
+    if !wait_until(||idt::timer_ticks()!=epoch){return None;}
+    lapic_write(base,LAPIC_INITIAL,u32::MAX);
+    let epoch=idt::timer_ticks();
+    if !wait_until(||idt::timer_ticks()!=epoch){
+        lapic_write(base,LAPIC_INITIAL,0);
+        return None;
+    }
+    let remaining=lapic_read(base,LAPIC_CURRENT);
+    lapic_write(base,LAPIC_INITIAL,0);
+    let elapsed=u32::MAX-remaining;
+    if remaining==0 || elapsed<4000 {return None;}
+    Some(elapsed/4)
+}
+
+fn run_ap_workers(cpu:usize)->!{
+    let base=AP_WORKER_LAPIC.load(Ordering::Acquire);
+    if base==0 || xapic_physical().is_none(){park();}
+    // This changes only the AP's local registers; leave the BSP PIC/PIT alone.
+    lapic_write(base,0x80,0);
+    lapic_write(base,0x350,MASKED); // LINT0: no legacy PIC delivery on APs
+    lapic_write(base,0x360,MASKED); // LINT1: isolated probe
+    lapic_write(base,0x370,MASKED); // error LVT
+    lapic_write(base,0xf0,0x100|super::apic::SPURIOUS_VECTOR as u32);
+    let Some(period)=calibrate_period(base) else{park();};
+    // The second worker has a private stack and a synthetic interrupt return
+    // frame matching the 15 GPR pushes plus the five x86-64 IRETQ words.
+    // First worker starts normally on the AP bootstrap stack.
+    let top=unsafe{core::ptr::addr_of_mut!(WORKER_STACKS[cpu].0).cast::<u8>().add(WORKER_STACK_SIZE)} as u64;
+    let mut frame=[0u64;20];
+    frame[9]=(cpu*2+1) as u64; // RDI
+    frame[15]=__mirage_ap_worker as usize as u64;
+    frame[16]=gdt::KERNEL_CODE_SELECTOR as u64;
+    frame[17]=0x202;
+    frame[18]=top;
+    frame[19]=gdt::KERNEL_DATA_SELECTOR as u64;
+    let rsp=top-core::mem::size_of_val(&frame) as u64;
+    unsafe{core::ptr::write(rsp as *mut [u64;20],frame);}
+    AP_WORKER_RSP[cpu*2+1].store(rsp,Ordering::Release);
+    AP_WORKER_PERIOD[cpu].store(period as u64,Ordering::Release);
+    lapic_write(base,LAPIC_TIMER,(1<<17)|WORKER_TIMER_VECTOR as u32);
+    lapic_write(base,LAPIC_INITIAL,period);
+    // Interrupts remain disabled until the assembly worker is entered.
+    unsafe{__mirage_ap_worker(cpu*2)}
+}
+
+// Restricted ring-0 workers have independent stacks and complete GPR frames.
+// They use no SIMD, Rust, shared Kernel object, user address spaces, or locks.
+// The ISR swaps saved RSPs and returns directly into the other context.
+core::arch::global_asm!(r#"
+    .section .text
+    .global __mirage_ap_worker
+    .type __mirage_ap_worker,@function
+__mirage_ap_worker:
+    sti
+1:
+    lea rax,[rip+AP_WORKER_IDLE]
+    cmp qword ptr [rax],0
+    jne 2f
+    lea rax,[rip+AP_WORKER_COUNT]
+    lock inc qword ptr [rax+rdi*8]
+    jmp 1b
+2:
+    hlt
+    jmp 2b
+
+    .macro AP_SAVE
+    push rax
+    push rbx
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push rbp
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    push r15
+    .endm
+    .macro AP_RESTORE
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rbp
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rbx
+    pop rax
+    iretq
+    .endm
+
+    .global __mirage_ap_worker_timer
+    .type __mirage_ap_worker_timer,@function
+__mirage_ap_worker_timer:
+    AP_SAVE
+    lea r8,[rip+AP_WORKER_TICKS]
+    jmp 3f
+
+    .global __mirage_ap_worker_ipi
+    .type __mirage_ap_worker_ipi,@function
+__mirage_ap_worker_ipi:
+    AP_SAVE
+    lea r8,[rip+AP_WORKER_IPIS]
+3:
+    mov rcx,gs:[24]
+    lock inc qword ptr [r8+rcx*8]
+    lea rdx,[rip+AP_WORKER_SLOT]
+    mov rax,[rdx+rcx*8]
+    lea rsi,[rcx*2+rax]
+    xor rax,1
+    lea rdi,[rcx*2+rax]
+    lea rbx,[rip+AP_WORKER_RSP]
+    mov [rbx+rsi*8],rsp
+    mov rsi,[rbx+rdi*8]
+    test rsi,rsi
+    jz 4f
+    mov [rdx+rcx*8],rax
+    lea rbx,[rip+AP_WORKER_SWITCHES]
+    lock inc qword ptr [rbx+rcx*8]
+    mov rsp,rsi
+4:
+    mov rax,[rip+AP_WORKER_LAPIC]
+    mov dword ptr [rax+0xb0],0
+    AP_RESTORE
+"#);

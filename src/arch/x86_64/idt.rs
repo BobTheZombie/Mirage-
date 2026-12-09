@@ -70,6 +70,7 @@ static mut IDT: [IdtEntry; IDT_ENTRIES] = [IdtEntry::missing(); IDT_ENTRIES];
 #[cfg(not(any(test, feature = "qfs-std")))]
 extern "C" {
     fn __mirage_isr_divide_error();
+    fn __mirage_isr_apic_spurious();
     fn __mirage_isr_debug();
     fn __mirage_isr_non_maskable();
     fn __mirage_isr_breakpoint();
@@ -113,6 +114,8 @@ core::arch::global_asm!(include_str!("entry.S"));
 
 #[cfg(any(test, feature = "qfs-std"))]
 extern "C" fn __mirage_isr_divide_error() {}
+#[cfg(any(test, feature = "qfs-std"))]
+extern "C" fn __mirage_isr_apic_spurious() {}
 #[cfg(any(test, feature = "qfs-std"))]
 extern "C" fn __mirage_isr_debug() {}
 #[cfg(any(test, feature = "qfs-std"))]
@@ -349,6 +352,13 @@ pub fn initialize() {
             user_trap_gate,
         );
 
+        set_gate(super::apic::SPURIOUS_VECTOR, __mirage_isr_apic_spurious as usize, 0, kernel_gate);
+        #[cfg(all(feature="hw-smp-probe",target_os="none",not(feature="emergency-boot"),not(test)))]
+        {
+            use super::smp_probe as workers;
+            set_gate(workers::WORKER_TIMER_VECTOR,workers::__mirage_ap_worker_timer as usize,0,kernel_gate);
+            set_gate(workers::WORKER_IPI_VECTOR,workers::__mirage_ap_worker_ipi as usize,0,kernel_gate);
+        }
         load();
         msr::enable_syscall_entry(
             __mirage_syscall_entry as usize,

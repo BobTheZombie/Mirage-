@@ -351,3 +351,9 @@ __mirage_return_to_user_mode:
     .type __mirage_return_to_kernel_mode,@function
 __mirage_return_to_kernel_mode:
         jmp __mirage_context_restore
+
+    /* A LAPIC spurious interrupt has no ISR bit and must not receive EOI. */
+    .global __mirage_isr_apic_spurious
+    .type __mirage_isr_apic_spurious,@function
+__mirage_isr_apic_spurious:
+    iretq
