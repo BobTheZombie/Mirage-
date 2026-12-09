@@ -80,8 +80,14 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             .open(path, OpenFlags::RDONLY, self.fs_credentials_for(caller)?)
             .map_err(KernelError::Filesystem)?;
         let header = self.read_elf_header(&file, stat.size)?;
-        let address_space_root =
-            memory::create_user_address_space(owner).ok_or(KernelError::AllocationFailed)?;
+        let address_space_root = match memory::create_user_address_space(owner) {
+            Some(root)=>root,
+            None=>{
+                let _=self.root_fs.close(file);
+                crate::kprintln!("[spawn] pid={} address space allocation failed",owner.raw());
+                return Err(KernelError::AllocationFailed);
+            }
+        };
         let entry_point = relocated_address(header.entry, header.file_type)?;
         if let Err(error) = self.load_elf_segments(
             owner,
@@ -91,6 +97,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             header,
             entry_point,
         ) {
+            crate::kprintln!("[spawn] pid={} ELF segment load failed: {:?}",owner.raw(),error);
             let _ = self.root_fs.close(file);
             memory::destroy_user_address_space(address_space_root);
             return Err(error);
@@ -98,6 +105,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         let stack_pointer = match self.build_initial_stack(owner, address_space_root, argv, envp) {
             Ok(stack_pointer) => stack_pointer,
             Err(error) => {
+                crate::kprintln!("[spawn] pid={} initial stack load failed: {:?}",owner.raw(),error);
                 let _ = self.root_fs.close(file);
                 memory::destroy_user_address_space(address_space_root);
                 return Err(error);

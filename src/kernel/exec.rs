@@ -153,8 +153,15 @@ impl<const NPROC: usize, const MSG_DEPTH: usize> Kernel<NPROC, MSG_DEPTH> {
             return Err(KernelError::InvalidArgument);
         }
         let context = CpuContext::new(image.entry_point, image.stack_pointer, crate::kernel::thread::PrivilegeMode::User);
-        self.create_process_task_with_pid(child, image.entry_point, priority, Some(parent),
-            credentials, Some(context), image.address_space_root)
+        let result=self.create_process_task_with_pid(child, image.entry_point, priority, Some(parent),
+            credentials, Some(context), image.address_space_root);
+        if let Err(ref error)=result {
+            crate::kprintln!("[spawn] pid={} admission failed: {:?}",child.raw(),error);
+            // Fresh loader-owned root: destroy is idempotent if admission
+            // already removed it. Do not leak mapped images on failed spawn.
+            memory::destroy_user_address_space(image.address_space_root);
+        }
+        result
     }
 
     /// Fork the caller into a new process and preserve POSIX return semantics:

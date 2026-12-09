@@ -576,6 +576,7 @@ impl<const MAX: usize> SecurityKernel<MAX> {
             if self.domains[idx].is_none() {
                 self.domains[idx] = Some(TaskDomain::from_credentials(pid, creds));
                 if let Err(err) = self.seed_initial_capabilities(pid, creds) {
+                    self.revoke_all_capabilities(pid);
                     self.domains[idx] = None;
                     return Err(err);
                 }
@@ -670,22 +671,32 @@ impl<const MAX: usize> SecurityKernel<MAX> {
         self.domain(parent)?;
         self.domain(child)?;
 
-        let snapshot = self.capabilities;
-        let mut idx = 0;
-        while idx < MAX_CAPABILITY_RECORDS {
-            if let Some(record) = snapshot[idx] {
-                if record.owner == parent && record.rights.contains(CapabilityRight::Transfer) {
-                    self.insert_capability(
-                        child,
-                        record.object,
-                        record.rights.inherited_child(),
-                        Some(record.id),
-                    )?;
+        if parent == child { return Err(IsolationError::PolicyViolation); }
+        // Credential-derived grants are independently issued to each task.
+        // Do not copy an identical object/right set that the child already
+        // holds independently, or repeatedly copy the same source grant.
+        // Preserve distinct inherited grants (and their revocation provenance).
+        let needed = |record: CapabilityRecord, table: &[Option<CapabilityRecord>]| {
+            record.owner == parent && record.rights.contains(CapabilityRight::Transfer)
+                && !table.iter().flatten().any(|existing|
+                    existing.owner == child && existing.object == record.object
+                    && (existing.rights.raw() & record.rights.inherited_child().raw())
+                        == record.rights.inherited_child().raw()
+                    && (existing.parent.is_none() || existing.parent == Some(record.id)))
+        };
+        // Preflight capacity before modifying the child. Only parent records
+        // are scanned; inserted child records cannot become new sources.
+        let count = self.capabilities.iter().flatten().filter(|r|needed(**r,&self.capabilities)).count();
+        if count > self.capabilities.iter().filter(|r|r.is_none()).count() {
+            return Err(IsolationError::CapabilityTableFull);
+        }
+        for idx in 0..MAX_CAPABILITY_RECORDS {
+            if let Some(record) = self.capabilities[idx] {
+                if needed(record,&self.capabilities) {
+                    self.insert_capability(child,record.object,record.rights.inherited_child(),Some(record.id))?;
                 }
             }
-            idx += 1;
         }
-
         Ok(())
     }
 
@@ -1289,6 +1300,32 @@ mod tests {
             security.revoke_capability(child_cap),
             Err(IsolationError::CapabilityMissing)
         );
+    }
+
+    #[test]
+    fn system_process_chain_can_spawn_six_workers_without_duplicate_grants() {
+        let mut security: SecurityKernel<16> = SecurityKernel::new();
+        for n in 1..=4 {
+            security.register_task(pid(n), Credentials::system()).unwrap();
+            if n>1 {security.derive_inherited_child_capabilities(pid(n-1),pid(n)).unwrap();}
+        }
+        for n in 5..=10 {
+            security.register_task(pid(n),Credentials::system()).unwrap();
+            security.derive_inherited_child_capabilities(pid(4),pid(n)).unwrap();
+        }
+        let count=security.capabilities.iter().flatten().count();
+        assert!(count<MAX_CAPABILITY_RECORDS);
+        security.derive_inherited_child_capabilities(pid(4),pid(5)).unwrap();
+        assert_eq!(count,security.capabilities.iter().flatten().count());
+        for n in 5..=10 {
+            assert_eq!(security.check_capability(pid(n),CapabilityObject::ServiceControl,CapabilityRight::Control),Ok(()));
+            security.revoke_task(pid(n));
+        }
+        for n in 5..=10 {
+            security.register_task(pid(n),Credentials::system()).unwrap();
+            security.derive_inherited_child_capabilities(pid(4),pid(n)).unwrap();
+        }
+        assert_eq!(count,security.capabilities.iter().flatten().count());
     }
 
     #[test]
