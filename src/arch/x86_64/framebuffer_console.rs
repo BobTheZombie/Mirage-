@@ -476,7 +476,9 @@ impl FramebufferConsole {
 
     fn advance_cursor(&mut self) {
         self.cursor_column += 1;
-        if self.cursor_column >= self.columns() {
+        // Defer terminal wrapping until the next printable byte. A newline
+        // immediately after a full-width line must not advance twice.
+        if render_mode() != BootRenderMode::Terminal && self.cursor_column >= self.columns() {
             self.newline();
         }
     }

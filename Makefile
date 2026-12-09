@@ -531,3 +531,8 @@ GNU_PORT ?= coreutils
 .PHONY: gnu-port-probe
 gnu-port-probe: gnu-sysroot
 	python3 tools/gnu-port-probe.py "$(GNU_PORT)" "$(abspath $(GNU_SOURCE_DIR))" "$(abspath $(BUILD_DIR))"
+
+# Only runs if configure succeeds. This intentionally fails on missing ABI.
+.PHONY: gnu-port-build
+gnu-port-build: gnu-port-probe
+	$(MAKE) -C "$(BUILD_DIR)/ports/$(GNU_PORT)" all

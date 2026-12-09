@@ -14,3 +14,8 @@ under the applicable GPL terms. No full Coreutils or NLS support is claimed.
 Try hello, hello --version, hello --greeting=Mirage, true, false, gnu-smoke.
 The shell supports simple whitespace splitting, absolute paths and /usr/bin
 lookup only. No job control, quoting, pipes, redirection or Ctrl-C of a child.
+
+Additional bootstrap ports: echo, printenv, basename and dirname from the same
+Coreutils archive. Terminator-rs now supports quoted operands and supplies a
+minimal environment. See docs/gnu-userspace-expansion.md for experimental full
+package configure/build targets; these are not part of the default ISO.

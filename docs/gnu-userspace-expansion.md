@@ -11,6 +11,7 @@ Full package ports are deliberately not enabled by default. Extract verified
 release archives under sources/: coreutils-8.32, grep-3.11, sed-4.9,
 bash-5.2 and Python-3.12.10. Run
 `make gnu-port-probe GNU_PORT=grep` (or coreutils, sed, bash, python).
+Use `make gnu-port-build GNU_PORT=grep` to attempt compilation after configure.
 This runs actual configure with an SDK-only compiler and generic freestanding
 cross host. Inspect build/ports/<package>/config.log. It is not a successful
 port, and does not install binaries. Python requires a matching build Python
