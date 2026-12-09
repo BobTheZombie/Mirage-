@@ -49,6 +49,8 @@ int snprintf(char *,size_t,const char *,...) __MIRAGE_PRINTF(3,4);
 int vprintf(const char *,va_list) __MIRAGE_PRINTF(1,0);
 int vfprintf(FILE *,const char *,va_list) __MIRAGE_PRINTF(2,0);
 int vsnprintf(char *,size_t,const char *,va_list) __MIRAGE_PRINTF(3,0);
+int vasprintf(char **,const char *,va_list) __MIRAGE_PRINTF(2,0);
+int asprintf(char **,const char *,...) __MIRAGE_PRINTF(2,3);
 #define getc fgetc
 #define putc fputc
 #define fopen64 fopen

@@ -86,3 +86,20 @@ ssize_t getdelim(char **line,size_t *cap,int delimiter,FILE *f){
     (*line)[n]=0;return (ssize_t)n;
 }
 ssize_t getline(char **line,size_t *cap,FILE *f){return getdelim(line,cap,'\n',f);}
+
+/* Unsupported format conversions continue to fail explicitly. */
+int vasprintf(char **out,const char *fmt,va_list ap){
+    if(!out){errno=EINVAL;return -1;}
+    *out=0;
+    va_list copy;va_copy(copy,ap);
+    int n=vsnprintf(0,0,fmt,copy);va_end(copy);
+    if(n<0)return -1;
+    char *s=malloc((size_t)n+1);if(!s)return -1;
+    va_copy(copy,ap);
+    int m=vsnprintf(s,(size_t)n+1,fmt,copy);va_end(copy);
+    if(m!=n){free(s);if(m>=0)errno=EIO;return -1;}
+    *out=s;return n;
+}
+int asprintf(char **out,const char *fmt,...){
+    va_list ap;va_start(ap,fmt);int n=vasprintf(out,fmt,ap);va_end(ap);return n;
+}

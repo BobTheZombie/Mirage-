@@ -43,10 +43,11 @@ static long call(unsigned long n,unsigned long a,unsigned long b,unsigned long c
 #define C4(n,a,b,c,d) call(MIRAGE_SYS_##n,U(a),U(b),U(c),U(d),0,0)
 #define C5(n,a,b,c,d,e) call(MIRAGE_SYS_##n,U(a),U(b),U(c),U(d),U(e),0)
 static int do_open(int fd,const char *p,int flags,mode_t mode) {
-    const int supported=O_ACCMODE|O_CREAT|O_EXCL|O_TRUNC|O_APPEND|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK;
+    const int supported=O_ACCMODE|O_CREAT|O_EXCL|O_NOCTTY|O_TRUNC|O_APPEND|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK;
     if ((flags & ~supported) || (flags&O_ACCMODE)==O_ACCMODE) { errno=EINVAL; return -1; }
     /* Kernel currently does not consume openat mode; avoid falsely promising it. */
-    return (int)C4(OPENAT,fd,p,flags,mode);
+    /* Path opens never acquire a controlling terminal in Mirage. */
+    return (int)C4(OPENAT,fd,p,flags&~O_NOCTTY,mode);
 }
 int open(const char *p,int flags,...) { mode_t m=0; if(flags&O_CREAT){va_list a;va_start(a,flags);m=va_arg(a,mode_t);va_end(a);} return do_open(AT_FDCWD,p,flags,m); }
 int openat(int fd,const char *p,int flags,...) { mode_t m=0; if(flags&O_CREAT){va_list a;va_start(a,flags);m=va_arg(a,mode_t);va_end(a);} return do_open(fd,p,flags,m); }
@@ -71,7 +72,11 @@ off_t lseek(int fd,off_t o,int w){return C3(LSEEK,fd,o,w);}
 int fsync(int fd){return (int)C1(FSYNC,fd);}
 int ftruncate(int fd,off_t o){if(o<0){errno=EINVAL;return -1;}return (int)C2(FTRUNCATE,fd,o);}
 int fstat(int fd,struct stat *s){return (int)C4(NEWFSTATAT,fd,0,s,0);}
-int fstatat(int fd,const char *p,struct stat *s,int flags){if(flags||!p){errno=EINVAL;return -1;}return (int)C4(NEWFSTATAT,fd,p,s,0);}
+int fstatat(int fd,const char *p,struct stat *s,int flags){
+    if(!p||(flags&~AT_SYMLINK_NOFOLLOW)){errno=EINVAL;return -1;}
+    if(flags){errno=ENOTSUP;return -1;}
+    return (int)C4(NEWFSTATAT,fd,p,s,0);
+}
 int stat(const char *p,struct stat *s){return fstatat(AT_FDCWD,p,s,0);}
 int statvfs(const char *p,struct statvfs *s){
     if(!p||!s){errno=EFAULT;return -1;}
@@ -88,6 +93,14 @@ int fchmodat(int fd,const char *p,mode_t m,int flags){
     return (int)C4(FCHMODAT,fd,p,m,0);
 }
 int chmod(const char *p,mode_t m){return fchmodat(AT_FDCWD,p,m,0);}
+int fchownat(int fd,const char *p,uid_t uid,gid_t gid,int flags){
+    if(!p||(flags&~AT_SYMLINK_NOFOLLOW)){errno=EINVAL;return -1;}
+    /* The kernel accepts concrete 16-bit IDs. No truncation or ignored flags. */
+    if(flags||uid>UINT16_MAX||gid>UINT16_MAX){errno=ENOTSUP;return -1;}
+    return (int)C5(FCHOWNAT,fd,p,uid,gid,0);
+}
+int chown(const char *p,uid_t uid,gid_t gid){return fchownat(AT_FDCWD,p,uid,gid,0);}
+int lchown(const char *p,uid_t uid,gid_t gid){return fchownat(AT_FDCWD,p,uid,gid,AT_SYMLINK_NOFOLLOW);}
 int unlinkat(int fd,const char *p,int flags){if(flags&~AT_REMOVEDIR){errno=EINVAL;return -1;}return (int)C3(UNLINKAT,fd,p,flags);}
 int unlink(const char *p){return unlinkat(AT_FDCWD,p,0);}
 int rmdir(const char *p){return unlinkat(AT_FDCWD,p,AT_REMOVEDIR);}
@@ -238,8 +251,9 @@ int tcsetattr(int fd,int action,const struct termios *t){
 void cfmakeraw(struct termios *t){t->c_iflag=0;t->c_oflag=0;t->c_lflag=0;t->c_cflag=CS8|CREAD;t->c_cc[VMIN]=1;t->c_cc[VTIME]=0;}
 speed_t cfgetispeed(const struct termios *t){return t->c_ispeed;}
 speed_t cfgetospeed(const struct termios *t){return t->c_ospeed;}
-int cfsetispeed(struct termios *t,speed_t speed){if(speed!=B38400 && speed!=B0){errno=EINVAL;return -1;}t->c_ispeed=speed==B0?t->c_ospeed:speed;return 0;}
-int cfsetospeed(struct termios *t,speed_t speed){if(speed!=B38400){errno=EINVAL;return -1;}t->c_ospeed=speed;return 0;}
+/* Change the userspace struct only; TCSETS validates the actual mode. */
+int cfsetispeed(struct termios *t,speed_t speed){if(speed>B38400){errno=EINVAL;return -1;}t->c_ispeed=speed==B0?t->c_ospeed:speed;return 0;}
+int cfsetospeed(struct termios *t,speed_t speed){if(speed>B38400){errno=EINVAL;return -1;}t->c_ospeed=speed;return 0;}
 
 void __mirage_sigsetjmp_mask(sigjmp_buf env,int save){
     env[8]=!!save;env[9]=0;

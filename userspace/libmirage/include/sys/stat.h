@@ -29,6 +29,11 @@ struct stat {
 #define S_ISREG(m) (((m)&S_IFMT)==S_IFREG)
 #define S_ISLNK(m) (((m)&S_IFMT)==S_IFLNK)
 #define S_ISSOCK(m) (((m)&S_IFMT)==S_IFSOCK)
+/* These special object types are not exposed through native stat. */
+#define S_TYPEISMQ(s) ((void)(s),0)
+#define S_TYPEISSEM(s) ((void)(s),0)
+#define S_TYPEISSHM(s) ((void)(s),0)
+#define S_TYPEISTMO(s) ((void)(s),0)
 #define S_ISUID 04000
 #define S_ISGID 02000
 #define S_ISVTX 01000
