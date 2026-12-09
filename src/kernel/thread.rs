@@ -226,6 +226,21 @@ impl CpuContext {
 #[derive(Clone,Copy,Debug)]
 pub struct IoWait {pub fd:usize,pub write:bool,pub bytes:usize,pub description:usize,pub generation:u64,pub event_increment:u64}
 
+/// FXSAVE64 image: x87, MMX, XMM0-15 and MXCSR (no AVX/XSAVE).
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FpuState(pub [u8; 512]);
+impl FpuState {
+    pub const fn new() -> Self {
+        let mut image = [0; 512];
+        image[0] = 0x7f; image[1] = 0x03; // x87 control word
+        image[24] = 0x80; image[25] = 0x1f; // MXCSR
+        Self(image)
+    }
+}
+const _: () = assert!(core::mem::size_of::<FpuState>() == 512);
+const _: () = assert!(core::mem::align_of::<FpuState>() == 16);
+
 #[derive(Clone, Copy, Debug)]
 pub struct ThreadControlBlock {
     pub id: ThreadId,
@@ -235,6 +250,7 @@ pub struct ThreadControlBlock {
     pub entry_point: u64,
     pub stack_pointer: u64,
     pub context: CpuContext,
+    pub fpu: FpuState,
     pub cpu_time: u128,
     pub signal_mask: SignalMask,
     pub active_signal: Option<u8>,
@@ -272,6 +288,7 @@ impl ThreadControlBlock {
             context: CpuContext::canonical_user_entry_frame(entry_point, stack_pointer).unwrap_or(
                 CpuContext::new(entry_point, stack_pointer, PrivilegeMode::User),
             ),
+            fpu: FpuState::new(),
             cpu_time: 0,
             signal_mask: SignalMask::EMPTY,
             active_signal: None,
@@ -323,6 +340,7 @@ impl ThreadControlBlock {
     pub fn replace_exec_image(&mut self, entry_point: u64, stack_pointer: u64) {
         self.entry_point = entry_point;
         self.stack_pointer = stack_pointer;
+        self.fpu = FpuState::new();
         self.context =
             CpuContext::canonical_user_entry_frame(entry_point, stack_pointer).unwrap_or(
                 CpuContext::new(entry_point, stack_pointer, PrivilegeMode::User),
@@ -396,4 +414,13 @@ impl ThreadControlBlock {
 
 const fn is_canonical_user_address(address: u64) -> bool {
     address < 0x0000_8000_0000_0000
+}
+
+#[cfg(test)]
+#[test]
+fn fpu_reset_image_has_default_controls() {
+    let f = FpuState::new();
+    assert_eq!(u16::from_le_bytes([f.0[0],f.0[1]]),0x037f);
+    assert_eq!(u32::from_le_bytes(f.0[24..28].try_into().unwrap()),0x1f80);
+    assert_eq!(f.0[4],0); // abridged x87 tag: all registers empty
 }

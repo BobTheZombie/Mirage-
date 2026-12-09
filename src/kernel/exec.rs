@@ -186,6 +186,7 @@ impl<const NPROC: usize, const MSG_DEPTH: usize> Kernel<NPROC, MSG_DEPTH> {
             self.write_thread_syscall_result(child_thread, 0);
             if let (Some(src), Ok(i)) = (source, self.locate_thread(child_thread)) {
                 if let Some(tcb) = self.thread_table[i].as_mut() {
+                    tcb.fpu = src.fpu;
                     tcb.signal_mask = src.signal_mask;
                     tcb.active_signal = src.active_signal;
                     // fork inherits the calling thread's signal frames and alternate
@@ -570,6 +571,9 @@ impl<const NPROC: usize, const MSG_DEPTH: usize> Kernel<NPROC, MSG_DEPTH> {
 
         let mut tcb = ThreadControlBlock::new(id, pid, context.rip, priority, context.rsp);
         tcb.context = context;
+        if let Some(source) = request.current_thread.and_then(|id| self.locate_thread(id).ok()).and_then(|i| self.thread_table[i]) {
+            tcb.fpu = source.fpu;
+        }
         tcb.signal_mask = self
             .source_signal_mask(request.current_thread)
             .unwrap_or(crate::kernel::process::SignalMask::EMPTY);

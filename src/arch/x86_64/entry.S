@@ -148,11 +148,17 @@ __mirage_interrupt_entry:
         or rax, rdx
         mov [rsp + 184], rax
 
-        mov rdi, rsp
+        /* Save FP state before any compiled Rust runs. Keep CpuContext
+           at its original address and align the call stack explicitly. */
+        mov rbx, rsp
+        and rsp, -16
+        sub rsp, 512
+        fxsave64 [rsp]
+        mov rdi, rbx
         /* Kernel-mode traps may precede per-CPU GS initialization. */
         mov rsi, -1
         xor edx, edx
-        cmp qword ptr [rsp + 208], 3
+        cmp qword ptr [rbx + 208], 3
         jne 9f
         mov rsi, gs:[24]
         mov rdx, gs:[32]
@@ -160,22 +166,29 @@ __mirage_interrupt_entry:
         call __mirage_arch_save_trap_frame
 
         /* Only a user-mode trap may unwind a dispatched user slice. */
-        cmp qword ptr [rsp + 208], 3
+        cmp qword ptr [rbx + 208], 3
         jne 4f
-        mov rax, [rsp + 192]
+        mov rax, [rbx + 192]
         cmp rax, 32
         je 3f
         cmp rax, 128
         je 3f
         cmp rax, 14
         jne 4f
-        cmp qword ptr [rsp + 208], 3
-        jne 4f
 3:
         mov rax, gs:[16]
         test rax, rax
         je 4f
         mov qword ptr gs:[16], 0
+        mov rdi, gs:[40]
+        test rdi, rdi
+        jz 7f
+        mov rsi, rsp
+        mov ecx, 64
+        rep movsq
+        mov rdx, gs:[48]
+        fxrstor64 [rdx]
+7:
         mov rsp, rax
         pop r15
         pop r14
@@ -187,6 +200,8 @@ __mirage_interrupt_entry:
         ret
 
 4:
+        fxrstor64 [rsp]
+        mov rsp, rbx
         cmp qword ptr [rsp + 208], 3
         jne 5f
         swapgs
@@ -281,6 +296,11 @@ __mirage_context_restore:
         push r15
         mov gs:[16], rsp
 
+        mov rax, gs:[48]
+        test rax, rax
+        jz 6f
+        fxsave64 [rax]
+6:
         mov rax, [rdi + 176]
         mov rdx, rax
         shr rdx, 32
@@ -323,6 +343,11 @@ __mirage_context_restore:
         push rax
         mov rax, [rdi + 120]
         push rax
+        mov rax, gs:[40]
+        test rax, rax
+        jz 6f
+        fxrstor64 [rax]
+6:
         swapgs
 4:
         mov rbx, [rdi + 8]

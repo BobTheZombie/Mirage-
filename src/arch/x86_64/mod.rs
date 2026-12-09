@@ -25,7 +25,7 @@ use crate::kernel::cpu::MAX_CORES;
 use crate::kernel::memory;
 use crate::kernel::process::ProcessId;
 use crate::kernel::syscall::{SyscallFrame, SYSCALL_MAX_ARGS};
-use crate::kernel::thread::{CpuContext, ThreadId, SYSCALL_TRAP_VECTOR, TIMER_INTERRUPT_VECTOR};
+use crate::kernel::thread::{CpuContext, FpuState, ThreadId, SYSCALL_TRAP_VECTOR, TIMER_INTERRUPT_VECTOR};
 
 #[cfg(feature = "hw-laptop-hotkeys")]
 pub mod acpi_ec;
@@ -106,6 +106,8 @@ pub struct PerCpuState {
     pub scheduler_rsp:u64,
     pub core_index:u64,
     pub thread_raw:u64,
+    pub user_fx:u64,
+    pub kernel_fx:u64,
 }
 
 impl PerCpuState {
@@ -113,7 +115,7 @@ impl PerCpuState {
         Self {
             kernel_stack_top: 0,
             user_rsp: 0,
-            scheduler_rsp:0,core_index:u64::MAX,thread_raw:0,
+            scheduler_rsp:0,core_index:u64::MAX,thread_raw:0,user_fx:0,kernel_fx:0,
         }
     }
 }
@@ -136,7 +138,7 @@ static CURRENT_THREAD: [AtomicU64;MAX_CORES] = [const {AtomicU64::new(0)};MAX_CO
 static USER_TIMER_TRAPS:AtomicU64=AtomicU64::new(0);
 pub fn user_timer_traps()->u64{USER_TIMER_TRAPS.load(Ordering::Acquire)}
 static DISPATCH_CLAIMS:mirage_mtss::dispatch_claim::DispatchClaims<MAX_CORES,{crate::kernel::thread::MAX_THREADS}>=mirage_mtss::dispatch_claim::DispatchClaims::new();
-const _:()={assert!(core::mem::offset_of!(PerCpuState,scheduler_rsp)==16);assert!(core::mem::offset_of!(PerCpuState,core_index)==24);assert!(core::mem::offset_of!(PerCpuState,thread_raw)==32);};
+const _:()={assert!(core::mem::offset_of!(PerCpuState,scheduler_rsp)==16);assert!(core::mem::offset_of!(PerCpuState,core_index)==24);assert!(core::mem::offset_of!(PerCpuState,thread_raw)==32);assert!(core::mem::offset_of!(PerCpuState,user_fx)==40);assert!(core::mem::offset_of!(PerCpuState,kernel_fx)==48);};
 static mut PER_CPU: [PerCpuState; MAX_CORES] = [PerCpuState::new(); MAX_CORES];
 
 /// Perform one-time CPU and memory initialisation.
@@ -227,7 +229,11 @@ fn initialize_framebuffer_console(_boot_info: &BootInfo) {
 /// Control comes back only after an interrupt or syscall entry stub saves a new
 /// frame in the same context. Unit tests use the same register ABI by staging a
 /// trap frame in the thread context before invoking the scheduler.
-pub fn run_thread_slice(mut run_context: ThreadSliceRunContext<'_>) -> ThreadRunOutcome {
+pub fn run_thread_slice(run_context: ThreadSliceRunContext<'_>) -> ThreadRunOutcome {
+    run_thread_slice_with_fpu(run_context, &mut FpuState::new())
+}
+
+pub fn run_thread_slice_with_fpu(mut run_context: ThreadSliceRunContext<'_>, fpu: &mut FpuState) -> ThreadRunOutcome {
     #[cfg(not(test))]
     if run_context.context.privilege_mode == crate::kernel::thread::PrivilegeMode::User
         && run_context.context.sanitize_user_return_frame().is_none()
@@ -235,7 +241,7 @@ pub fn run_thread_slice(mut run_context: ThreadSliceRunContext<'_>) -> ThreadRun
         return ThreadRunOutcome::UserEntryInvalid;
     }
 
-    if !enter_thread_slice_checked(&mut run_context) {
+    if !enter_thread_slice_checked(&mut run_context, fpu) {
         return ThreadRunOutcome::UserEntryInvalid;
     }
 
@@ -276,10 +282,11 @@ pub fn switch_to_thread(mut run_context: ThreadSliceRunContext<'_>) {
 /// [`CpuContext`] trap frame, then calls back into Rust to copy that frame into
 /// the running [`ThreadControlBlock`].
 pub fn enter_thread_slice(run_context: &mut ThreadSliceRunContext<'_>) {
-    let _ = enter_thread_slice_checked(run_context);
+    let _ = enter_thread_slice_checked(run_context, &mut FpuState::new());
 }
 
-fn enter_thread_slice_checked(run_context: &mut ThreadSliceRunContext<'_>) -> bool {
+fn enter_thread_slice_checked(run_context: &mut ThreadSliceRunContext<'_>, fpu: &mut FpuState) -> bool {
+    let mut kernel_fpu = FpuState::new();
     // Do not allow a kernel-mode IRQ to race publication of a user context.
     interrupts::without_interrupts(|| {
     if run_context.core_index>=MAX_CORES{return false;}
@@ -292,7 +299,12 @@ fn enter_thread_slice_checked(run_context: &mut ThreadSliceRunContext<'_>) -> bo
     CURRENT_THREAD[core].store(run_context.thread.raw(),Ordering::Release);
     CURRENT_CONTEXT[core].store(run_context.context as *mut CpuContext as usize,Ordering::Release);
     #[cfg(not(test))]
-    unsafe{PER_CPU[core].thread_raw=run_context.thread.raw();}
+    unsafe{PER_CPU[core].thread_raw=run_context.thread.raw();
+        PER_CPU[core].user_fx=fpu as *mut FpuState as u64;
+        PER_CPU[core].kernel_fx=&mut kernel_fpu as *mut FpuState as u64;
+    }
+    #[cfg(test)]
+    let _ = (fpu, &mut kernel_fpu);
 
     #[cfg(not(test))]
     let entered = if paging::switch_address_space(run_context.address_space_root).is_some() {
@@ -311,7 +323,7 @@ fn enter_thread_slice_checked(run_context: &mut ThreadSliceRunContext<'_>) -> bo
     CURRENT_CONTEXT[core].store(0,Ordering::Release);
     CURRENT_THREAD[core].store(0,Ordering::Release);
     #[cfg(not(test))]
-    unsafe{PER_CPU[core].thread_raw=0;}
+    unsafe{PER_CPU[core].thread_raw=0;PER_CPU[core].user_fx=0;PER_CPU[core].kernel_fx=0;}
     __mirage_current_thread.store(0, Ordering::SeqCst);
     __mirage_current_core.store(usize::MAX, Ordering::SeqCst);
     entered

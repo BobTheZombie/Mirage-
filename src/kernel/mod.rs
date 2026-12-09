@@ -5428,14 +5428,14 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                         *entry = None;
                         terminated = true;
                     } else {
-                        run_outcome = x86_64::run_thread_slice(ThreadSliceRunContext {
+                        run_outcome = x86_64::run_thread_slice_with_fpu(ThreadSliceRunContext {
                             core_index,
                             thread: scheduled.thread,
                             process: scheduled.process,
                             address_space_root,
                             kernel_stack_top,
                             context: &mut thread.context,
-                        });
+                        }, &mut thread.fpu);
                         if run_outcome != ThreadRunOutcome::UserEntryInvalid {
                             thread.mark_running();
                             thread.accumulate_cpu_time(1);
