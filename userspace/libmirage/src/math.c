@@ -206,7 +206,13 @@ static long double fp_parse(const char *input,char **end,int *numeric_nonzero){
     if(!mantissa)return negative?-0.0L:0.0L;
     *numeric_nonzero=1;
     long double value=(long double)mantissa;
-    if(discard>base/2||(discard==base/2&&(sticky||(mantissa&1))))value+=1;
+    if(base==16 && discard>=0){
+        /* A leading hex digit below 8 leaves extra precision in the
+         * 64-bit x87 significand. Keep the next nibble and sticky bit. */
+        long double tail=(long double)discard/16.0L;
+        if(sticky)tail+=1.0L/32.0L;
+        value+=tail;
+    }else if(discard>base/2||(discard==base/2&&(sticky||(mantissa&1))))value+=1;
     if(base==16){
         if(exponent>20000)value=HUGE_VALL;
         else if(exponent<-20000)value=0;
