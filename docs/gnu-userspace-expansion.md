@@ -64,3 +64,14 @@ remain excluded by -nostdinc. Reconfigure and discard old Coreutils objects
 once after this change to avoid mixing objects compiled with different
 header precedence. Floating point conversion and full Unicode locale support
 remain separate implementation tasks; this change is not a full GNU build.
+
+### Cross-configure locale execution guard
+After calendar support was added, the Coreutils 8.32 traditional French
+locale probe could link a native Mirage conftest. Older Gnulib locale
+macros can run such programs on the build host despite cross-compilation.
+Set gt_cv_locale_fr, gt_cv_locale_fr_utf8, gt_cv_locale_ja and
+gt_cv_locale_zh_CN to none in the configure environment: libmirage accepts
+only C/POSIX. No French/Japanese/Chinese locale is available on the target.
+This avoids these specific native executions; other configure probes
+remain subject to review. Interrupt the old configure process before
+retrying. Do not run a Mirage conftest directly on Linux.

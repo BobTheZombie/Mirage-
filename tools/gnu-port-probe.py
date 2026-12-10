@@ -39,6 +39,15 @@ env = dict(os.environ, CC=str(wrapper), CFLAGS="-O2", CPPFLAGS="", LDFLAGS="", L
 for key in ("CPATH","C_INCLUDE_PATH","CPLUS_INCLUDE_PATH","LIBRARY_PATH","PKG_CONFIG_PATH","PKG_CONFIG_LIBDIR"):
     env.pop(key,None)
 env["PKG_CONFIG_LIBDIR"]=str(sdk/"lib/pkgconfig")
+# Gnulib locale discovery runs linked conftest programs directly (even in
+# cross builds in older releases). Mirage ELF files must not execute under
+# the build host's Linux syscall ABI. The SDK supports only C/POSIX, so these
+# are known target facts, not optimistic guesses about missing functions.
+# Supply explicitly, overriding any inherited build-host locale cache values.
+for locale_cache in ("gt_cv_locale_fr", "gt_cv_locale_fr_utf8",
+                     "gt_cv_locale_ja", "gt_cv_locale_zh_CN"):
+    env[locale_cache] = "none"
+
 guess = next(src.rglob("config.guess"),None)
 if guess is None: raise SystemExit("no config.guess")
 host_build = subprocess.check_output(["sh",str(guess)],text=True).strip()
