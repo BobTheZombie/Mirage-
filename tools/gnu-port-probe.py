@@ -30,7 +30,18 @@ if not pathlib.Path(compiler_include).is_dir() or not pathlib.Path(compiler_runt
 # -isystem places the SDK after package -I directories, even when the
 # wrapper supplies its flags first. #include_next can then reach libmirage.
 # -nostdinc continues to exclude host libc headers.
-flags = ["-m64","-msse2","-mno-avx","-mno-red-zone","-ffreestanding","-fno-builtin","-fno-pie","-fno-stack-protector","-fno-asynchronous-unwind-tables","-nostdinc", "-isystem",str(sdk/"include"),"-idirafter",compiler_include]
+# A Linux-hosted GCC still predefines Linux OS macros, even with
+# -ffreestanding and -nostdinc. Do not select Linux-specific code paths
+# or Linux syscall numbers when compiling native Mirage programs.
+target_identity = ["-U__linux__", "-U__linux", "-Ulinux", "-U__gnu_linux__", "-D__MIRAGE__=1"]
+flags = target_identity + ["-m64","-msse2","-mno-avx","-mno-red-zone","-ffreestanding","-fno-builtin","-fno-pie","-fno-stack-protector","-fno-asynchronous-unwind-tables","-nostdinc", "-isystem",str(sdk/"include"),"-idirafter",compiler_include]
+# Check the actual target preprocessor identity rather than trusting
+# the host triplet. Host-side build generators retain the host compiler.
+defines = subprocess.check_output(cc+flags+["-dM","-E","-x","c","-"], input="", text=True)
+macros = {line.split()[1] for line in defines.splitlines()
+          if line.startswith("#define ")}
+if macros.intersection({"__linux__", "__linux", "linux", "__gnu_linux__"}) or "__MIRAGE__" not in macros:
+    raise SystemExit("Mirage target compiler exposes an incorrect OS identity")
 link = ["-nostdlib","-static","-no-pie","-Wl,--build-id=none","-Wl,-T,"+str(root/"linker/x86_64-user.ld"),str(sdk/"lib/crt0.o")]
 wrapper.write_text("#!/bin/sh\nset -eu\nfor arg in \"$@\"; do\ncase \"$arg\" in -c|-S|-E|-M|-MM|-fsyntax-only|--version|-dump*|-print*) exec "+shlex.join(cc+flags)+" \"$@\";; esac\ndone\nexec "+shlex.join(cc+flags+link)+" \"$@\" "+shlex.join(["-Wl,--start-group",str(sdk/"lib/libc.a"),compiler_runtime,"-Wl,--end-group"])+"\n")
 wrapper.chmod(0o755)

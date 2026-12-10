@@ -4,7 +4,8 @@ SOURCE_DIR ?= $(ROOT)/sources
 CC ?= gcc
 S := $(BUILD)/sysroot/usr
 OUT := $(BUILD)/gnu
-CFLAGS := -std=gnu11 -O2 -m64 -mgeneral-regs-only -mno-red-zone -ffreestanding -fno-builtin -fno-pie -fno-stack-protector -fno-asynchronous-unwind-tables -nostdinc -I$(S)/include -I$(CURDIR)/compat
+TARGET_OS_FLAGS := -U__linux__ -U__linux -Ulinux -U__gnu_linux__ -D__MIRAGE__=1
+CFLAGS := $(TARGET_OS_FLAGS) -std=gnu11 -O2 -m64 -mgeneral-regs-only -mno-red-zone -ffreestanding -fno-builtin -fno-pie -fno-stack-protector -fno-asynchronous-unwind-tables -nostdinc -I$(S)/include -I$(CURDIR)/compat
 LINK := -nostdlib -static -no-pie -Wl,-e,_start -Wl,-z,noexecstack -Wl,--build-id=none -Wl,-T,$(ROOT)/linker/x86_64-user.ld
 .PHONY: all
 EXTRA := echo printenv basename dirname

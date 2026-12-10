@@ -11,7 +11,8 @@ INC := $(SYSROOT)/usr/include
 LIB := $(SYSROOT)/usr/lib
 ABI := $(ROOT)/crates/mirage-abi/src/syscall.rs
 HEADERS := $(shell find include -type f)
-CFLAGS := -std=gnu11 -O2 -Wall -Wextra -Werror -m64 -mgeneral-regs-only -mno-red-zone -ffreestanding -fno-builtin -fno-pie -fno-stack-protector -fno-asynchronous-unwind-tables -nostdinc -I$(INC)
+TARGET_OS_FLAGS := -U__linux__ -U__linux -Ulinux -U__gnu_linux__ -D__MIRAGE__=1
+CFLAGS := $(TARGET_OS_FLAGS) -std=gnu11 -O2 -Wall -Wextra -Werror -m64 -mgeneral-regs-only -mno-red-zone -ffreestanding -fno-builtin -fno-pie -fno-stack-protector -fno-asynchronous-unwind-tables -nostdinc -I$(INC)
 OBJECTS := $(addprefix $(OBJDIR)/,syscall.o setjmp.o locale.o time.o accounts.o math.o string.o stdlib.o stdio.o dirent.o mntent.o getopt.o regex/regcomp.o regex/regexec.o regex/regerror.o regex/tre-mem.o)
 .PHONY: all headers check
 all: $(LIB)/libc.a $(LIB)/crt0.o

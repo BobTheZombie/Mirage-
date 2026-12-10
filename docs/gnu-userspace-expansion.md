@@ -125,3 +125,16 @@ in native stdio_ext queries, seek/tell and input flush offsets; fclose
 releases only libc-owned buffers. Coreutils randread uses a read-only
 stream. Regression checks exercise both buffer ownership modes and
 read-ahead/pushback interaction. Threaded stdio remains outstanding.
+
+### Native target preprocessor identity
+Linux-hosted GCC predefines __linux__, __linux, linux and __gnu_linux__
+even for freestanding code. Native SDK, bootstrap GNU and full GNU port
+compilation now undefine these OS macros and define __MIRAGE__. The
+full-port wrapper verifies the resulting preprocessor macro set.
+Generic Unix and ELF architecture macros are preserved. CC_FOR_BUILD
+and BUILD_CC remain host compilers. sys/syscall.h exposes the explicit
+Mirage raw syscall interface, not Linux SYS_* aliases or an unsafe
+variadic syscall shim. Gnulib renameatu should select the portable
+renameat path. The current kernel's RENAME_NOREPLACE check is not
+advertised as an atomic Linux renameat2 interface. Reconfigure and
+remove existing port objects once after the identity change.
