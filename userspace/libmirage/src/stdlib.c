@@ -56,6 +56,22 @@ void *memalign(size_t a,size_t n){return allocate(n,a);}
 void *aligned_alloc(size_t a,size_t n){if(!a||n%a){errno=EINVAL;return 0;}return allocate(n,a);}
 int posix_memalign(void **p,size_t a,size_t n){if(!p||a<sizeof(void*)||(a&(a-1)))return EINVAL;int saved=errno;void *q=allocate(n,a);int e=q?0:errno;errno=saved;if(q)*p=q;return e;}
 char **environ;
+/* Borrow argv storage, which persists throughout normal process startup.
+ * No /proc lookup or allocation is needed. setprogname likewise borrows
+ * the supplied string; callers must keep that string alive. */
+static char unknown_program[]="?";
+char *program_invocation_name=unknown_program;
+char *program_invocation_short_name=unknown_program;
+void setprogname(const char *name){
+    if(!name||!*name)name=unknown_program;
+    const char *base=strrchr(name,'/');
+    program_invocation_name=(char *)name;
+    program_invocation_short_name=(char *)(base?base+1:name);
+}
+const char *getprogname(void){return program_invocation_short_name;}
+void __mirage_init_progname(long argc,char **argv){
+    setprogname(argc>0&&argv?argv[0]:0);
+}
 char *getenv(const char *name){if(!name||!*name||strchr(name,'='))return 0;size_t n=strlen(name);if(environ)for(char **p=environ;*p;p++)if(!strncmp(*p,name,n)&&(*p)[n]=='=')return *p+n+1;return 0;}
 static unsigned long parse(const char *s,char **end,int base,int *neg,int *overflow,unsigned long limit_pos,unsigned long limit_neg){
     const char *original=s;while(isspace((unsigned char)*s))s++;

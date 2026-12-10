@@ -53,6 +53,15 @@ static int test_vsprintf(char *out,const char *fmt,...){
 }
 int main(int argc,char **argv) {
     char msg[64];
+    const char *initial=argc>0&&argv[0]&&*argv[0]?argv[0]:"?";
+    const char *short_name=strrchr(initial,'/');
+    assert(!strcmp(program_invocation_name,initial));
+    assert(!strcmp(getprogname(),short_name?short_name+1:initial));
+    assert(getprogname()==program_invocation_short_name);
+    setprogname("/usr/bin/progname-test");
+    assert(!strcmp(getprogname(),"progname-test"));
+    assert(!strcmp(program_invocation_name,"/usr/bin/progname-test"));
+    setprogname(initial);
     struct tm calendar;
     time_t epoch=0,pre=-1,leap=951782400;
     assert(gmtime_r(&epoch,&calendar)==&calendar);

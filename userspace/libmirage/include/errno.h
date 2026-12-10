@@ -88,6 +88,9 @@ __BEGIN_DECLS
 #define ENOTRECOVERABLE 131
 #define EWOULDBLOCK EAGAIN
 #define EOPNOTSUPP ENOTSUP
+/* GNU-compatible invocation name variables. */
+extern char *program_invocation_name;
+extern char *program_invocation_short_name;
 int *__errno_location(void);
 #define errno (*__errno_location())
 __END_DECLS
