@@ -71,14 +71,14 @@ static int test_vsprintf(char *out,const char *fmt,...){
 int main(int argc,char **argv) {
     char msg[64];
     struct utsname identity;
-    char host[HOST_NAME_MAX+1];
+    char hostname_buf[HOST_NAME_MAX+1];
     assert(uname(&identity)==0);
     assert(!strcmp(identity.sysname,"Mirage") && !strcmp(identity.machine,"x86_64"));
     assert(identity.release[0] && identity.version[0]);
-    assert(gethostname(host,sizeof host)==0 && !strcmp(host,identity.nodename));
-    errno=0;assert(gethostname(host,0)==-1 && errno==ENAMETOOLONG);
+    assert(gethostname(hostname_buf,sizeof hostname_buf)==0 && !strcmp(hostname_buf,identity.nodename));
+    errno=0;assert(gethostname(hostname_buf,0)==-1 && errno==ENAMETOOLONG);
     errno=0;assert(uname(NULL)==-1 && errno==EFAULT);
-    errno=0;assert(sethostname(host,HOST_NAME_MAX+1)==-1 && errno==EINVAL);
+    errno=0;assert(sethostname(hostname_buf,HOST_NAME_MAX+1)==-1 && errno==EINVAL);
     struct stat nullst, nullfdst;
     assert(stat("/dev/null",&nullst)==0&&S_ISCHR(nullst.st_mode));
     assert(access("/dev/null",R_OK|W_OK)==0);
