@@ -36,6 +36,8 @@
 #include <sys/select.h>
 #include <poll.h>
 #include <sys/statvfs.h>
+#include <sys/statfs.h>
+#include <sys/vfs.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
@@ -48,7 +50,8 @@
 #include <unistd.h>
 #include <mirage/syscall.h>
 _Static_assert(sizeof(struct stat)==120,"CStat size");
-_Static_assert(sizeof(struct statvfs)==88,"native statvfs size");
+_Static_assert(sizeof(struct statvfs)==112,"typed statvfs size");
+_Static_assert(sizeof(struct statfs)==112,"native statfs size");
 _Static_assert(sizeof(socklen_t)==4,"native socket length");
 _Static_assert(sizeof(struct sockaddr)==16,"socket address layout");
 _Static_assert(sizeof(struct sockaddr_storage)==128,"socket storage layout");
@@ -242,6 +245,18 @@ int main(int argc,char **argv) {
         assert(statvfs("/",&usage)==0);
         assert(usage.f_bsize>0 && usage.f_blocks>=usage.f_bfree &&
                usage.f_bfree>=usage.f_bavail && (usage.f_flag&ST_RDONLY));
+        assert(!strcmp(usage.f_basetype,"ext4") && usage.f_type==0xef53);
+        struct statfs fs_usage;
+        assert(statfs("/",&fs_usage)==0);
+        assert(fs_usage.f_type==usage.f_type && !strcmp(fs_usage.f_fstypename,"ext4"));
+        assert(fs_usage.f_blocks==usage.f_blocks && fs_usage.f_frsize==usage.f_frsize);
+        assert(fs_usage.f_namelen==usage.f_namemax && fs_usage.f_fsid==usage.f_fsid);
+        int fs_fd=open("/",O_RDONLY|O_DIRECTORY);assert(fs_fd>=0);
+        assert(fstatfs(fs_fd,&fs_usage)==0 && fs_usage.f_type==0xef53);
+        assert(fstatvfs(fs_fd,&usage)==0 && !strcmp(usage.f_basetype,"ext4"));
+        assert(close(fs_fd)==0);
+        errno=0;assert(statfs("/no-mirage-such-file",&fs_usage)==-1 && errno==ENOENT);
+        errno=0;assert(fstatfs(-1,&fs_usage)==-1 && errno==EBADF);
     }
     sigjmp_buf sj;
     switch(sigsetjmp(sj,1)){case 0:siglongjmp(sj,17);case 17:break;default:assert(0);}

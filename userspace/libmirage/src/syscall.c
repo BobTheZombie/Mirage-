@@ -9,6 +9,7 @@
 #include <sys/select.h>
 #include <poll.h>
 #include <sys/statvfs.h>
+#include <sys/vfs.h>
 #include <stdio.h>
 #include <time.h>
 #include <stdarg.h>
@@ -116,11 +117,23 @@ int stat(const char *p,struct stat *s){return fstatat(AT_FDCWD,p,s,0);}
 int lstat(const char *p,struct stat *s){return fstatat(AT_FDCWD,p,s,AT_SYMLINK_NOFOLLOW);}
 int statvfs(const char *p,struct statvfs *s){
     if(!p||!s){errno=EFAULT;return -1;}
-    return (int)C3(STATVFS,AT_FDCWD,p,s);
+    return (int)C3(STATVFS_TYPED,AT_FDCWD,p,s);
 }
 int fstatvfs(int fd,struct statvfs *s){
     if(!s){errno=EFAULT;return -1;}
-    return (int)C3(STATVFS,fd,0,s);
+    return (int)C3(STATVFS_TYPED,fd,0,s);
+}
+_Static_assert(sizeof(struct statvfs)==112,"typed statvfs ABI");
+_Static_assert(sizeof(struct statfs)==112,"statfs ABI");
+_Static_assert(offsetof(struct statfs,f_type)==offsetof(struct statvfs,f_type),"filesystem type offset");
+_Static_assert(offsetof(struct statfs,f_fstypename)==offsetof(struct statvfs,f_basetype),"filesystem name offset");
+int statfs(const char *p,struct statfs *s){
+    if(!p||!s){errno=EFAULT;return -1;}
+    return (int)C3(STATVFS_TYPED,AT_FDCWD,p,s);
+}
+int fstatfs(int fd,struct statfs *s){
+    if(!s){errno=EFAULT;return -1;}
+    return (int)C3(STATVFS_TYPED,fd,0,s);
 }
 int mkdirat(int fd,const char *p,mode_t m){return (int)C3(MKDIRAT,fd,p,m);}
 int mkdir(const char *p,mode_t m){return mkdirat(AT_FDCWD,p,m);}

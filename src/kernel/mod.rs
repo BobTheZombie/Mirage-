@@ -244,6 +244,16 @@ struct MirageStatvfs {
 }
 const _: () = assert!(core::mem::size_of::<MirageStatvfs>() == 88);
 
+// Versioned extension; never write beyond the legacy 88-byte payload.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MirageStatvfsTyped {
+    usage: MirageStatvfs,
+    fs_type: u64,
+    basetype: [u8; 16],
+}
+const _: () = assert!(core::mem::size_of::<MirageStatvfsTyped>() == 112);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RootMountSource {
     BuiltInBlockQfs,
@@ -2170,6 +2180,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             SyscallNumber::UserMap => self.syscall_user_map(context),
             SyscallNumber::UserUnmap => self.syscall_user_unmap(context),
             SyscallNumber::Statvfs => self.syscall_statvfs(context),
+            SyscallNumber::StatvfsTyped => self.syscall_statvfs_typed(context),
             SyscallNumber::Umask => self.syscall_umask(context),
             SyscallNumber::Fchown => self.syscall_fchown(context),
         }
@@ -4005,17 +4016,21 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         self.syscall_newfstatat(context)
     }
 
-    fn syscall_statvfs(&self, context: SyscallContext) -> KernelResult<u64> {
+    fn statvfs_info(&self, context: SyscallContext) -> KernelResult<MirageStatvfsTyped> {
         // All currently mounted paths refer to the single root filesystem.
         // Validate the requested path or descriptor before reporting usage.
         self.ensure_process_exists(context.caller)?;
         if context.arg(1) == 0 {
             let description = self.fd_description(context.caller, context.arg(0) as usize)?;
-            let file = self.open_files.get(description).map_err(map_file_table_error)?;
-            self.root_fs.fstat(&file).map_err(KernelError::Filesystem)?;
+            if !matches!(self.open_files.get_object(description).map_err(map_file_table_error)?, DescriptorObject::Device(h) if h.is_null()) {
+                let file = self.open_files.get(description).map_err(map_file_table_error)?;
+                self.root_fs.fstat(&file).map_err(KernelError::Filesystem)?;
+            }
         } else {
             let path = self.resolve_user_path(context.caller, context.arg(0), context.arg(1))?;
-            self.root_fs.stat(path.as_path()?).map_err(KernelError::Filesystem)?;
+            if !fs::null::matches(path.as_path()?.as_str()) {
+                self.root_fs.stat(path.as_path()?).map_err(KernelError::Filesystem)?;
+            }
         }
         let RootFileSystem::Ext4(fs) = &self.root_fs else {
             // QFS does not yet expose complete inode/reservation counters.
@@ -4033,6 +4048,19 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             flag: if fs.is_read_only() { 1 } else { 0 },
             namemax: 32, // native VFS component limit, not ext4's disk limit
         };
+        let mut basetype = [0u8; 16];
+        basetype[..4].copy_from_slice(b"ext4");
+        Ok(MirageStatvfsTyped { usage: info, fs_type: 0xef53, basetype })
+    }
+
+    fn syscall_statvfs(&self, context: SyscallContext) -> KernelResult<u64> {
+        let info = self.statvfs_info(context)?;
+        write_user_value(context.arg(2), info.usage)?;
+        Ok(0)
+    }
+
+    fn syscall_statvfs_typed(&self, context: SyscallContext) -> KernelResult<u64> {
+        let info = self.statvfs_info(context)?;
         write_user_value(context.arg(2), info)?;
         Ok(0)
     }

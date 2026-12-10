@@ -260,6 +260,7 @@ pub enum SyscallNumber {
     Statvfs = 262,
     Umask = 263,
     Fchown = 264,
+    StatvfsTyped = 265,
 }
 
 impl SyscallNumber {
@@ -368,6 +369,7 @@ impl SyscallNumber {
             262 => Some(Self::Statvfs),
             263 => Some(Self::Umask),
             264 => Some(Self::Fchown),
+            265 => Some(Self::StatvfsTyped),
             _ => None,
         }
     }
@@ -466,6 +468,7 @@ pub const MIRAGE_SYSCALL_USER_UNMAP: u64 = SyscallNumber::UserUnmap.raw();
 pub const MIRAGE_SYSCALL_STATVFS: u64 = SyscallNumber::Statvfs.raw();
 pub const MIRAGE_SYSCALL_UMASK: u64 = SyscallNumber::Umask.raw();
 pub const MIRAGE_SYSCALL_FCHOWN: u64 = SyscallNumber::Fchown.raw();
+pub const MIRAGE_SYSCALL_STATVFS_TYPED: u64 = SyscallNumber::StatvfsTyped.raw();
 
 // Userspace-friendly aliases. Keep these in the shared ABI crate so no_std
 // runtime code does not duplicate the kernel's table.

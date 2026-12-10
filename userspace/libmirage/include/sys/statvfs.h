@@ -10,6 +10,9 @@ struct statvfs {
     fsblkcnt_t f_blocks, f_bfree, f_bavail;
     fsfilcnt_t f_files, f_ffree, f_favail;
     unsigned long f_fsid, f_flag, f_namemax;
+    /* Mirage extension: type magic and NUL-terminated filesystem name. */
+    unsigned long f_type;
+    char f_basetype[16];
 };
 #define ST_RDONLY 1UL
 #define ST_NOSUID 2UL
