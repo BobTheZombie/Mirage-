@@ -5,6 +5,10 @@
 __BEGIN_DECLS
 #define O_ACCMODE 00000003
 #define O_RDONLY 00000000
+/* Portable directory-search fallback (as on systems without O_SEARCH).
+ * Pair with O_DIRECTORY. Native search-only descriptors are not available:
+ * directory opens still require the usual read permission. */
+#define O_SEARCH O_RDONLY
 #define O_WRONLY 00000001
 #define O_RDWR 00000002
 #define O_CREAT 00000100

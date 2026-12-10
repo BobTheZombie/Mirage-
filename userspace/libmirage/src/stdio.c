@@ -69,6 +69,10 @@ static int format(struct sink *s,const char *fmt,va_list args){
 int vfprintf(FILE *f,const char *fmt,va_list a){struct sink s={.f=f};return format(&s,fmt,a);}
 int vprintf(const char *fmt,va_list a){return vfprintf(stdout,fmt,a);}
 int vsnprintf(char *p,size_t n,const char *fmt,va_list a){struct sink s={.buf=p,.cap=n};return format(&s,fmt,a);}
+/* sprintf has the standard caller-provided-buffer contract. Reuse the
+ * same formatter rather than linking the host libc or imposing a hidden cap. */
+int vsprintf(char *p,const char *fmt,va_list a){return vsnprintf(p,SIZE_MAX,fmt,a);}
+int sprintf(char *p,const char *fmt,...){va_list a;va_start(a,fmt);int r=vsprintf(p,fmt,a);va_end(a);return r;}
 int fprintf(FILE *f,const char *fmt,...){va_list a;va_start(a,fmt);int r=vfprintf(f,fmt,a);va_end(a);return r;}
 int printf(const char *fmt,...){va_list a;va_start(a,fmt);int r=vprintf(fmt,a);va_end(a);return r;}
 int snprintf(char *p,size_t n,const char *fmt,...){va_list a;va_start(a,fmt);int r=vsnprintf(p,n,fmt,a);va_end(a);return r;}

@@ -47,6 +47,9 @@ _Static_assert(offsetof(struct dirent,d_name)==19,"CDirEntry name");
 _Static_assert(sizeof(struct timespec)==16,"MirageTimespec");
 _Static_assert(MIRAGE_SYS_WRITE==19,"Mirage ABI, not Linux");
 _Static_assert(CHARCLASS_NAME_MAX >= 14,"POSIX character class name limit");
+static int test_vsprintf(char *out,const char *fmt,...){
+    va_list ap;va_start(ap,fmt);int n=vsprintf(out,fmt,ap);va_end(ap);return n;
+}
 int main(int argc,char **argv) {
     char msg[64];
     FILE *mounts=setmntent(MOUNTED,"r");
@@ -125,6 +128,17 @@ int main(int argc,char **argv) {
     p=realloc(p,64);assert(p);strcat(p," libc");
     assert(snprintf(msg,sizeof msg,"%s: %d",p,42)==19);
     assert(!strcmp(msg,"GNU/Mirage libc: 42"));
+    assert(sprintf(msg,"/proc/self/fd/%d/../fd",12)==22);
+    assert(!strcmp(msg,"/proc/self/fd/12/../fd"));
+    assert(test_vsprintf(msg,"%s:%ld","fd",42L)==5);
+    assert(!strcmp(msg,"fd:42"));
+    char *allocated=0;
+    assert(asprintf(&allocated,"%s/%d","fd",12)==5);
+    assert(allocated && !strcmp(allocated,"fd/12"));free(allocated);
+    int dir_fd=open("/usr/bin",O_SEARCH|O_DIRECTORY|O_NOCTTY|O_NONBLOCK);
+    assert(dir_fd>=0);
+    int child_fd=openat(dir_fd,"m1-terminal",O_RDONLY);
+    assert(child_fd>=0);assert(close(child_fd)==0);assert(close(dir_fd)==0);
     free(p);
     void *aligned=0;assert(posix_memalign(&aligned,64,32)==0);assert(!((uintptr_t)aligned%64));free(aligned);
     errno=0;assert(close(-1)==-1 && errno!=0);

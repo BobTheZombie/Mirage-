@@ -45,6 +45,8 @@ int remove(const char *);
 void perror(const char *);
 int printf(const char *,...) __MIRAGE_PRINTF(1,2);
 int fprintf(FILE *,const char *,...) __MIRAGE_PRINTF(2,3);
+int sprintf(char *,const char *,...) __MIRAGE_PRINTF(2,3);
+int vsprintf(char *,const char *,va_list) __MIRAGE_PRINTF(2,0);
 int snprintf(char *,size_t,const char *,...) __MIRAGE_PRINTF(3,4);
 int vprintf(const char *,va_list) __MIRAGE_PRINTF(1,0);
 int vfprintf(FILE *,const char *,va_list) __MIRAGE_PRINTF(2,0);
