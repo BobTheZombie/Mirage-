@@ -60,6 +60,14 @@ int creat(const char *p,mode_t mode){return open(p,O_WRONLY|O_CREAT|O_TRUNC,mode
 /* This is a fixed build-time kernel limit, not a count of currently
  * available global file descriptions. No mutable per-process rlimit yet. */
 int getdtablesize(void){return (int)MIRAGE_OPEN_MAX;}
+int getpagesize(void){return (int)MIRAGE_PAGE_SIZE;}
+long sysconf(int name){
+    switch(name){
+        case _SC_PAGESIZE:return (long)MIRAGE_PAGE_SIZE;
+        case _SC_OPEN_MAX:return (long)MIRAGE_OPEN_MAX;
+        default:errno=EINVAL;return -1;
+    }
+}
 int getrlimit(int resource,struct rlimit *lim){
     if(resource<RLIMIT_CPU||resource>RLIMIT_RTTIME){errno=EINVAL;return -1;}
     if(!lim){errno=EFAULT;return -1;}

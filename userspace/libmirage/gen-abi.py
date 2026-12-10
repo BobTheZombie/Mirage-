@@ -15,6 +15,8 @@ lines = ["/* Generated from crates/mirage-abi/src/syscall.rs. */",
          "#define MIRAGE_SYSCALL_ERROR_BIT (1UL << 63)"]
 open_max = re.search(r"pub const MIRAGE_OPEN_MAX: usize = (\d+);", src).group(1)
 lines.append(f"#define MIRAGE_OPEN_MAX {open_max}UL")
+page_size = re.search(r"pub const MIRAGE_PAGE_SIZE: usize = (\d+);", src).group(1)
+lines.append(f"#define MIRAGE_PAGE_SIZE {page_size}UL")
 for alias, name in aliases:
     lines.append(f"#define MIRAGE_SYS_{alias} {calls[name]}UL")
 for name, val in errors:

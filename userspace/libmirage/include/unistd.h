@@ -46,6 +46,12 @@ ssize_t pwrite(int, const void *, size_t, off_t);
 off_t lseek(int, off_t, int);
 int close(int);
 int getdtablesize(void);
+int getpagesize(void);
+/* Native sysconf selectors; only the fixed, implemented limits below. */
+#define _SC_PAGESIZE 0
+#define _SC_PAGE_SIZE _SC_PAGESIZE
+#define _SC_OPEN_MAX 1
+long sysconf(int);
 int fsync(int);
 int ftruncate(int, off_t);
 int unlink(const char *);

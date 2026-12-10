@@ -16,7 +16,7 @@ use crate::arch::x86_64::{boot::BootInfo, paging};
 use crate::kernel::process::ProcessId;
 use crate::kernel::sync::SpinLock;
 
-pub const PAGE_SIZE: usize = 4096;
+pub const PAGE_SIZE: usize = mirage_abi::syscall::MIRAGE_PAGE_SIZE;
 pub const DEFAULT_HEAP_BYTES: usize = 128 * 1024;
 pub const EARLY_HEAP_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_ALLOCATION_RECORDS: usize = 512;

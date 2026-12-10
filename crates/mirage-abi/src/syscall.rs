@@ -22,6 +22,9 @@ pub const SYSCALL_MAX_ARGS: usize = 6;
 /// Shared with the C SDK's RLIMIT_NOFILE and getdtablesize implementations.
 pub const MIRAGE_OPEN_MAX: usize = 64;
 
+/// Base userspace VM page size for the x86_64 Mirage ABI.
+pub const MIRAGE_PAGE_SIZE: usize = 4096;
+
 /// High bit set on a trap return value means the low bits carry a
 /// [`SyscallErrorCode`] instead of a successful result.
 pub const MIRAGE_SYSCALL_ERROR_BIT: u64 = 1 << 63;

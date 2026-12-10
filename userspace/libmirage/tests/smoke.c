@@ -102,6 +102,12 @@ int main(int argc,char **argv) {
     assert(getrlimit(RLIMIT_NOFILE,&descriptors)==0);
     assert(descriptors.rlim_cur==MIRAGE_OPEN_MAX&&descriptors.rlim_max==MIRAGE_OPEN_MAX);
     assert(getdtablesize()==(int)MIRAGE_OPEN_MAX);
+    errno=0;
+    assert(getpagesize()==(int)MIRAGE_PAGE_SIZE && errno==0);
+    assert(sysconf(_SC_PAGESIZE)==getpagesize() && errno==0);
+    assert(sysconf(_SC_PAGE_SIZE)==getpagesize() && errno==0);
+    assert(sysconf(_SC_OPEN_MAX)==getdtablesize() && errno==0);
+    assert(sysconf(-1)==-1 && errno==EINVAL);
     assert(setrlimit(RLIMIT_NOFILE,&descriptors)==0);
     struct rlimit lower={MIRAGE_OPEN_MAX-1,MIRAGE_OPEN_MAX};
     errno=0;assert(setrlimit(RLIMIT_NOFILE,&lower)==-1&&errno==ENOTSUP);
@@ -269,11 +275,11 @@ int main(int argc,char **argv) {
     unsigned char *large=calloc(1,192*1024);assert(large && large[0]==0 && large[192*1024-1]==0);
     large[192*1024-1]=123;large=realloc(large,256*1024);
     assert(large && large[192*1024-1]==123);free(large);
-    unsigned char *page=mmap(0,4096,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    unsigned char *page=mmap(0,(size_t)getpagesize(),PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
     assert(page!=MAP_FAILED && page[0]==0);page[0]=42;
-    assert(munmap(page,4096)==0);
-    page=mmap(0,4096,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
-    assert(page!=MAP_FAILED && page[0]==0);assert(munmap(page,4096)==0);
+    assert(munmap(page,(size_t)getpagesize())==0);
+    page=mmap(0,(size_t)getpagesize(),PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    assert(page!=MAP_FAILED && page[0]==0);assert(munmap(page,(size_t)getpagesize())==0);
     regex_t re;regmatch_t match[3];
     assert(regcomp(&re,"(ab|a)+[[:digit:]]",REG_EXTENDED|REG_ICASE)==0);
     assert(regexec(&re,"xxABa7z",3,match,0)==0 && match[0].rm_so==2 && match[0].rm_eo==6);
