@@ -14,7 +14,7 @@ HEADERS := $(shell find include -type f)
 TARGET_OS_FLAGS := -U__linux__ -U__linux -Ulinux -U__gnu_linux__ -D__MIRAGE__=1
 CFLAGS := $(TARGET_OS_FLAGS) -std=gnu11 -O2 -Wall -Wextra -Werror -m64 -mgeneral-regs-only -mno-red-zone -ffreestanding -fno-builtin -fno-pie -fno-stack-protector -fno-asynchronous-unwind-tables -nostdinc -I$(INC)
 OBJECTS := $(addprefix $(OBJDIR)/,syscall.o setjmp.o locale.o time.o accounts.o netdb.o math.o string.o stdlib.o stdio.o dirent.o mntent.o getopt.o regex/regcomp.o regex/regexec.o regex/regerror.o regex/tre-mem.o)
-.PHONY: all headers check
+.PHONY: all headers check header-order-check
 all: $(LIB)/libc.a $(LIB)/crt0.o
 headers: $(INC)/mirage/abi-numbers.h $(addprefix $(INC)/,$(patsubst include/%,%,$(HEADERS)))
 $(INC)/%: include/%
@@ -49,7 +49,13 @@ $(OBJDIR)/posix-process: tests/posix-process.c $(LIB)/libc.a $(LIB)/crt0.o
 	$(CC) $(CFLAGS) -nostdlib -static -no-pie -Wl,-e,_start -Wl,-z,noexecstack -Wl,--build-id=none -Wl,-T,$(ROOT)/linker/x86_64-user.ld $(LIB)/crt0.o $< $(LIB)/libc.a -o $@
 $(OBJDIR)/math-smoke: tests/math-smoke.c $(LIB)/libc.a $(LIB)/crt0.o
 	$(CC) $(FP_CFLAGS) -nostdlib -static -no-pie -Wl,-e,_start -Wl,-z,noexecstack -Wl,--build-id=none -Wl,-T,$(ROOT)/linker/x86_64-user.ld $(LIB)/crt0.o $< $(LIB)/libc.a -o $@
-check: all $(OBJDIR)/gnu-smoke $(OBJDIR)/posix-process $(OBJDIR)/math-smoke
+# Model Gnulib's stdint -> time -> sys/types include interposition.
+# Put the wrappers before the installed native headers, as the GNU port does.
+header-order-check: headers
+	$(CC) -Itests/gnulib-headers $(CFLAGS) -fsyntax-only tests/header-order.c
+	$(CC) -Itests/gnulib-headers $(CFLAGS) -DMIRAGE_TIME_FIRST -fsyntax-only tests/header-order.c
+	$(CC) -Itests/gnulib-headers $(CFLAGS) -DMIRAGE_STDINT_FIRST -fsyntax-only tests/header-order.c
+check: all header-order-check $(OBJDIR)/gnu-smoke $(OBJDIR)/posix-process $(OBJDIR)/math-smoke
 	test -z "$($(NM) -u $(OBJDIR)/math-smoke)"
 	$(READELF) -h $(OBJDIR)/gnu-smoke | grep -E 'Type:.*EXEC'
 	! $(READELF) -l $(OBJDIR)/gnu-smoke | grep -q INTERP

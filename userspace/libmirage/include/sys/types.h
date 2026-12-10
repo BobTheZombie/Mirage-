@@ -1,7 +1,7 @@
 #ifndef _MIRAGE_SYS_TYPES_H
 #define _MIRAGE_SYS_TYPES_H
 #include <stddef.h>
-#include <stdint.h>
+#include <mirage/time-types.h>
 #if !defined(__x86_64__) || __SIZEOF_POINTER__ != 8 || __SIZEOF_LONG__ != 8
 #error "Mirage C sysroot currently supports x86_64 LP64 only"
 #endif
@@ -17,9 +17,7 @@ typedef unsigned long dev_t;
 typedef unsigned long nlink_t;
 typedef long blksize_t;
 typedef long blkcnt_t;
-typedef long time_t;
-typedef int clockid_t;
 /* Native network request lengths are u32. */
-typedef uint32_t socklen_t;
-typedef uint16_t sa_family_t;
+typedef __UINT32_TYPE__ socklen_t;
+typedef __UINT16_TYPE__ sa_family_t;
 #endif /* _MIRAGE_SYS_TYPES_H */

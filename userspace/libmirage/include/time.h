@@ -1,6 +1,7 @@
 #ifndef _MIRAGE_TIME_H
 #define _MIRAGE_TIME_H
-#include <sys/types.h>
+#include <stddef.h>
+#include <mirage/time-types.h>
 #include <features.h>
 __BEGIN_DECLS
 struct timespec { time_t tv_sec; long tv_nsec; };

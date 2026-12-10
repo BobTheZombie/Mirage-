@@ -1,6 +1,7 @@
 #ifndef _MIRAGE_SYS_RESOURCE_H
 #define _MIRAGE_SYS_RESOURCE_H
 #include <sys/types.h>
+#include <stdint.h>
 #include <features.h>
 __BEGIN_DECLS
 typedef uint64_t rlim_t;

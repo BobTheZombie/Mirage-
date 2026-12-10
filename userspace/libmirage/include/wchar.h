@@ -1,7 +1,6 @@
 #ifndef _MIRAGE_WCHAR_H
 #define _MIRAGE_WCHAR_H
 #include <stddef.h>
-#include <stdint.h>
 #include <features.h>
 typedef __WINT_TYPE__ wint_t;
 typedef struct { unsigned int state; } mbstate_t;

@@ -1,6 +1,7 @@
 #ifndef _MIRAGE_SYS_SOCKET_H
 #define _MIRAGE_SYS_SOCKET_H
 #include <sys/types.h>
+#include <stdint.h>
 #include <features.h>
 __BEGIN_DECLS
 /* POSIX-compatible source layout for native address buffers. The kernel

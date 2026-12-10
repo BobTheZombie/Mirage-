@@ -1,6 +1,7 @@
 /* Gregorian calendar and C-locale formatting. The current kernel provides
  * monotonic ticks, not wall time. Local calendar policy is UTC only. */
 #include <time.h>
+#include <stdint.h>
 #include <errno.h>
 #include <limits.h>
 #include <string.h>
