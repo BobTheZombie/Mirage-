@@ -185,3 +185,17 @@ only an unchanged limit; decreases fail with ENOTSUP and increases
 beyond capacity fail with EPERM. Other resource selectors are declared
 but unsupported. No dynamic per-process resource accounting is
 introduced. Kernel and SDK must be built from matching revisions.
+
+### Descriptor readiness and monotonic sleep
+sys/select.h supplies fd_set and FD_* helpers, bounded by the shared
+native descriptor capacity. poll.h mirrors MiragePollFd. nanosleep
+calls the existing native timer syscall. poll/select perform zero-timeout
+native scans followed by scheduler-backed sleeps (10ms maximum between
+scans with descriptors); no busy loop or realtime clock dependency.
+Zero-descriptor finite waits use the remaining duration. Invalid fds
+are reported as POLLNVAL by poll and EBADF by select. select leaves its
+timeval unchanged. This is a bootstrap implementation, not atomic
+multi-fd readiness or signal-mask-aware pselect. Kernel readiness
+limitations and incomplete nanosleep signal interruption semantics
+remain; device/socket readiness is not validated. Runtime smoke tests
+are required. RTC/wall time remains a separate kernel subsystem.

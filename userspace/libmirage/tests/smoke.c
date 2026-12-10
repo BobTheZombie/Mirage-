@@ -31,6 +31,8 @@
 #include <utime.h>
 #include <sys/utime.h>
 #include <sys/time.h>
+#include <sys/select.h>
+#include <poll.h>
 #include <sys/statvfs.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -62,6 +64,21 @@ static int test_vsprintf(char *out,const char *fmt,...){
 }
 int main(int argc,char **argv) {
     char msg[64];
+    _Static_assert(sizeof(struct pollfd)==8,"native pollfd layout");
+    fd_set readers;FD_ZERO(&readers);FD_SET(3,&readers);
+    assert(FD_ISSET(3,&readers));FD_CLR(3,&readers);assert(!FD_ISSET(3,&readers));
+    struct timeval immediate={0,0};
+    assert(select(0,0,0,0,&immediate)==0);
+    struct timespec bad_sleep={0,1000000000L};
+    errno=0;assert(nanosleep(&bad_sleep,0)==-1&&errno==EINVAL);
+    struct timespec zero_sleep={0,0};assert(nanosleep(&zero_sleep,0)==0);
+    int readyfd=open("/usr/bin/m1-terminal",O_RDONLY);assert(readyfd>=0);
+    struct pollfd readycheck={readyfd,POLLIN,0};
+    assert(poll(&readycheck,1,0)==1&&(readycheck.revents&POLLIN));
+    FD_SET(readyfd,&readers);
+    assert(select(readyfd+1,&readers,0,0,&immediate)==1&&FD_ISSET(readyfd,&readers));
+    assert(close(readyfd)==0);
+    errno=0;assert(select(readyfd+1,&readers,0,0,&immediate)==-1&&errno==EBADF);
     struct rlimit descriptors;
     assert(getrlimit(RLIMIT_NOFILE,&descriptors)==0);
     assert(descriptors.rlim_cur==MIRAGE_OPEN_MAX&&descriptors.rlim_max==MIRAGE_OPEN_MAX);

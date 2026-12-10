@@ -6,6 +6,8 @@
 #include <sys/resource.h>
 #include <utime.h>
 #include <sys/time.h>
+#include <sys/select.h>
+#include <poll.h>
 #include <sys/statvfs.h>
 #include <stdio.h>
 #include <time.h>
@@ -213,6 +215,120 @@ int getgroups(int n,gid_t groups[]){
 int setuid(uid_t u){return (int)C1(SETUID,u);}
 int setgid(gid_t g){return (int)C1(SETGID,g);}
 int clock_gettime(clockid_t id,struct timespec *t){if(id!=CLOCK_MONOTONIC){errno=ENOTSUP;return -1;}return (int)C2(CLOCK_GETTIME,id,t);}
+/* Timer-backed sleep: do not use wall time or spin. The underlying
+ * sleep syscall still has incomplete signal interruption semantics. */
+int nanosleep(const struct timespec *req,struct timespec *rem){
+    if(!req){errno=EFAULT;return -1;}
+    if(req->tv_sec<0||req->tv_nsec<0||req->tv_nsec>=1000000000L){errno=EINVAL;return -1;}
+    if(!req->tv_sec&&!req->tv_nsec)return 0;
+    return (int)C2(NANOSLEEP,req,rem);
+}
+static int remaining(const struct timespec *start,const struct timespec *duration,struct timespec *left){
+    struct timespec now;
+    if(clock_gettime(CLOCK_MONOTONIC,&now)<0)return -1;
+    time_t sec=now.tv_sec-start->tv_sec;
+    long ns=now.tv_nsec-start->tv_nsec;
+    if(ns<0){--sec;ns+=1000000000L;}
+    if(sec<0){errno=EIO;return -1;}
+    if(sec>duration->tv_sec||(sec==duration->tv_sec&&ns>=duration->tv_nsec)){
+        *left=(struct timespec){0,0};return 0;
+    }
+    left->tv_sec=duration->tv_sec-sec;left->tv_nsec=duration->tv_nsec-ns;
+    if(left->tv_nsec<0){--left->tv_sec;left->tv_nsec+=1000000000L;}
+    return 1;
+}
+static int poll_scan(struct pollfd *fds,nfds_t n){
+    int ready=0;
+    for(nfds_t i=0;i<n;i++){
+        fds[i].revents=0;
+        if(fds[i].fd<0)continue;
+        /* One aligned record avoids the kernel's current contiguous
+           user-buffer requirement across a page boundary. */
+        _Alignas(8) struct pollfd item=fds[i];
+        if(C3(POLL,&item,1,0)<0)return -1;
+        fds[i].revents=item.revents;
+        if(item.revents)++ready;
+    }
+    return ready;
+}
+/* Re-scan after bounded scheduler-backed sleeps: the current raw
+ * blocking poll syscall does not perform a post-wake readiness scan. */
+static int poll_wait(struct pollfd *fds,nfds_t n,const struct timespec *duration){
+    struct timespec start={0,0},left;
+    int timed=duration!=0;
+    if(timed&&clock_gettime(CLOCK_MONOTONIC,&start)<0)return -1;
+    for(;;){
+        int r=poll_scan(fds,n);
+        if(r|| (timed&&!duration->tv_sec&&!duration->tv_nsec))return r;
+        struct timespec pause={0,10000000L};
+        if(timed){
+            int more=remaining(&start,duration,&left);
+            if(more<=0)return more;
+            if(!n)pause=left;
+            else if(!left.tv_sec&&left.tv_nsec<pause.tv_nsec)pause=left;
+        }
+        if(nanosleep(&pause,0)<0)return -1;
+    }
+}
+int poll(struct pollfd *fds,nfds_t n,int timeout){
+    if(n>MIRAGE_OPEN_MAX){errno=EINVAL;return -1;}
+    if(n&&!fds){errno=EFAULT;return -1;}
+    struct timespec duration={0,0};
+    if(timeout>=0){duration.tv_sec=timeout/1000;duration.tv_nsec=(timeout%1000)*1000000L;}
+    return poll_wait(fds,n,timeout<0?0:&duration);
+}
+int select(int nfds,fd_set *rd,fd_set *wr,fd_set *ex,struct timeval *tv){
+    if(nfds<0||nfds>FD_SETSIZE){errno=EINVAL;return -1;}
+    struct timespec duration={0,0};
+    if(tv){
+        if(tv->tv_sec<0||tv->tv_usec<0||tv->tv_usec>=1000000L){errno=EINVAL;return -1;}
+        duration.tv_sec=tv->tv_sec;duration.tv_nsec=tv->tv_usec*1000L;
+    }
+    struct pollfd fds[FD_SETSIZE];nfds_t n=0;
+    for(int i=0;i<nfds;i++){
+        short events=0;
+        if(rd&&FD_ISSET(i,rd))events|=POLLIN;
+        if(wr&&FD_ISSET(i,wr))events|=POLLOUT;
+        if(ex&&FD_ISSET(i,ex))events|=POLLPRI;
+        if(events){
+            if(fcntl(i,F_GETFD)<0){errno=EBADF;return -1;}
+            fds[n++]=(struct pollfd){i,events,0};
+        }
+    }
+    /* Ignore unrequested readiness (e.g. HUP on an exception-only fd)
+       rather than returning an early zero. */
+    struct timespec start={0,0},left=duration;
+    if(tv&&clock_gettime(CLOCK_MONOTONIC,&start)<0)return -1;
+    for(;;){
+        int r=poll_scan(fds,n);if(r<0)return -1;
+        fd_set rout,wout,eout;FD_ZERO(&rout);FD_ZERO(&wout);FD_ZERO(&eout);
+        int count=0;
+        for(nfds_t i=0;i<n;i++){
+            int fd=fds[i].fd;short ev=fds[i].events,rev=fds[i].revents;
+            if(rev&POLLNVAL){errno=EBADF;return -1;}
+            if((ev&POLLIN)&&(rev&(POLLIN|POLLHUP|POLLERR))){FD_SET(fd,&rout);++count;}
+            if((ev&POLLOUT)&&(rev&(POLLOUT|POLLERR))){FD_SET(fd,&wout);++count;}
+            if((ev&POLLPRI)&&(rev&POLLPRI)){FD_SET(fd,&eout);++count;}
+        }
+        if(tv){
+            int more=remaining(&start,&duration,&left);
+            if(more<0)return -1;
+        }
+        if(count||(tv&&!left.tv_sec&&!left.tv_nsec)){
+            if(rd)*rd=rout;
+            if(wr)*wr=wout;
+            if(ex)*ex=eout;
+            /* POSIX permits leaving the timeout unchanged. */
+            return count;
+        }
+        struct timespec pause={0,10000000L};
+        if(tv){
+            if(!n)pause=left;
+            else if(!left.tv_sec&&left.tv_nsec<pause.tv_nsec)pause=left;
+        }
+        if(nanosleep(&pause,0)<0)return -1;
+    }
+}
 /* The kernel has no timestamp mutation operation yet. This legacy
  * entry point is needed by Gnulib's final fallback; it must fail
  * explicitly instead of reporting a fictitious metadata update. */
