@@ -1,5 +1,6 @@
 """Configure upstream source trees against the Mirage SDK; fail visibly at missing ABI."""
 import hashlib
+from mirage_coreutils import prepare_coreutils
 import os
 import pathlib
 import shlex
@@ -63,6 +64,9 @@ for p in (sdk / "lib/libc.a", sdk / "lib/crt0.o",
           root / "linker/x86_64-user.ld", pathlib.Path(__file__).resolve(),
           src / "configure", pathlib.Path(compiler_runtime)):
     hash_file(p, str(p))
+if package == "coreutils":
+    hash_file(root / "tools/mirage_coreutils.py", "coreutils-port-adapter")
+    hash_file(src / "src/uptime.c", "upstream-uptime.c")
 digest.update(shlex.join(cc + flags + link).encode("utf-8"))
 digest.update(subprocess.check_output(cc + ["--version"]))
 fingerprint = digest.hexdigest()
@@ -73,6 +77,9 @@ if out.exists() and (not stamp.is_file() or stamp.read_text().strip() != fingerp
     print("Mirage SDK/configure inputs changed; resetting generated port build:", out, flush=True)
     shutil.rmtree(out)
 out.mkdir(parents=True, exist_ok=True)
+if package == "coreutils":
+    # Adapt a private source copy, never mutate the verified extraction.
+    src = prepare_coreutils(src, out / ".mirage-source")
 wrapper.write_text("#!/bin/sh\nset -eu\nfor arg in \"$@\"; do\ncase \"$arg\" in -c|-S|-E|-M|-MM|-fsyntax-only|--version|-dump*|-print*) exec "+shlex.join(cc+flags)+" \"$@\";; esac\ndone\nexec "+shlex.join(cc+flags+link)+" \"$@\" "+shlex.join(["-Wl,--start-group",str(sdk/"lib/libc.a"),compiler_runtime,"-Wl,--end-group"])+"\n")
 wrapper.chmod(0o755)
 env = dict(os.environ, CC=str(wrapper), CFLAGS="-O2", CPPFLAGS="", LDFLAGS="", LIBS="", CONFIG_SITE="/dev/null",
@@ -106,6 +113,9 @@ if package == "coreutils":
     # lifecycle or thread-local allocator/errno yet. Use serial GNU
     # libraries; sort itself falls back when pthread_create returns EAGAIN.
     args += ["--disable-threads"]
+    # The pinned upstream probe recognizes utmp/sysctl but not the native
+    # boot-relative monotonic clock used by our explicitly adapted uptime.
+    env["gnulib_cv_have_boot_time"] = "yes"
     # stdbuf depends on LD_PRELOAD and a shared object; Mirage has no dynamic loader.
     # Request the other optional upstream utilities rather than silently omit them.
     args += ["--enable-install-program=arch,hostname,kill,uptime",
