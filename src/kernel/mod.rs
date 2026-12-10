@@ -3682,6 +3682,17 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             };
             self.open_files.insert_object(DescriptorObject::Device(fs::DeviceHandle::null(mode)))
                 .map_err(map_file_table_error)?
+        } else if fs::console::matches(path.as_str()) {
+            let flags=context.arg(2) as u32;
+            if flags & fs::O_DIRECTORY != 0 {return Err(KernelError::Filesystem(VfsError::NotDirectory));}
+            if flags & (fs::O_CREAT|fs::O_EXCL) == (fs::O_CREAT|fs::O_EXCL) {return Err(KernelError::Filesystem(VfsError::AlreadyExists));}
+            // Opening the console never acquires a controlling terminal or
+            // bypasses the foreground/session checks in read and ioctl.
+            let console=match flags&3 {
+                0=>ConsoleDescriptor::Stdin,1=>ConsoleDescriptor::Stdout,2=>ConsoleDescriptor::ReadWrite,
+                _=>return Err(KernelError::InvalidArgument),
+            };
+            self.open_files.insert_object(DescriptorObject::Console(console)).map_err(map_file_table_error)?
         } else {
             let file = self.root_fs.open(path, raw_flags.without_descriptor_flags(), credentials)
                 .map_err(KernelError::Filesystem)?;
@@ -3776,7 +3787,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             DescriptorObject::Device(handle) => self
                 .device_read(context.caller, handle.id(), buffer)
                 .map(|read| read as u64).map_err(|e|match e{KernelError::DeviceFault(DriverError::Busy)=>KernelError::MessageQueueEmpty,other=>other}),
-            DescriptorObject::Console(ConsoleDescriptor::Stdin)
+            DescriptorObject::Console(ConsoleDescriptor::Stdin | ConsoleDescriptor::ReadWrite)
                 if self.terminal_can_read(context.caller) =>
             {
                 if buffer.is_empty() {return Ok(0);}
@@ -3811,7 +3822,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                 }
                 if waitable || self.open_files.status_flags(description).map_err(map_file_table_error)? as u64 & O_NONBLOCK_RAW !=0 {Err(KernelError::MessageQueueEmpty)} else {Ok(0)}
             }
-            DescriptorObject::Console(ConsoleDescriptor::Stdin)=>self.background_terminal_signal(context,21),
+            DescriptorObject::Console(ConsoleDescriptor::Stdin | ConsoleDescriptor::ReadWrite)=>self.background_terminal_signal(context,21),
             DescriptorObject::Socket(_) | DescriptorObject::Console(_) => {
                 Err(KernelError::InvalidArgument)
             }
@@ -4022,13 +4033,14 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         self.ensure_process_exists(context.caller)?;
         if context.arg(1) == 0 {
             let description = self.fd_description(context.caller, context.arg(0) as usize)?;
-            if !matches!(self.open_files.get_object(description).map_err(map_file_table_error)?, DescriptorObject::Device(h) if h.is_null()) {
+            let object=self.open_files.get_object(description).map_err(map_file_table_error)?;
+            if !matches!(object, DescriptorObject::Device(h) if h.is_null()) && !matches!(object,DescriptorObject::Console(_)) {
                 let file = self.open_files.get(description).map_err(map_file_table_error)?;
                 self.root_fs.fstat(&file).map_err(KernelError::Filesystem)?;
             }
         } else {
             let path = self.resolve_user_path(context.caller, context.arg(0), context.arg(1))?;
-            if !fs::null::matches(path.as_path()?.as_str()) {
+            if !fs::is_builtin_device(path.as_path()?.as_str()) {
                 self.root_fs.stat(path.as_path()?).map_err(KernelError::Filesystem)?;
             }
         }
@@ -4070,8 +4082,11 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         let out = user_out_ptr::<CStat>(context.arg(2))?;
         let stat = if path_ptr == 0 {
             let description = self.fd_description(context.caller, context.arg(0) as usize)?;
-            if matches!(self.open_files.get_object(description).map_err(map_file_table_error)?,DescriptorObject::Device(h) if h.is_null()){
+            let object=self.open_files.get_object(description).map_err(map_file_table_error)?;
+            if matches!(object,DescriptorObject::Device(h) if h.is_null()){
                 fs::null::stat()
+            }else if matches!(object,DescriptorObject::Console(_)){
+                fs::console::stat()
             }else{
                 let file=self.open_files.get(description).map_err(map_file_table_error)?;
                 CStat::from_kernel(self.root_fs.fstat(&file).map_err(KernelError::Filesystem)?)
@@ -4080,6 +4095,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             let path_buf = self.resolve_user_path(context.caller, context.arg(0), path_ptr)?;
             let path=path_buf.as_path()?;
             if fs::null::matches(path.as_str()){fs::null::stat()}
+            else if fs::console::matches(path.as_str()){fs::console::stat()}
             else{CStat::from_kernel(self.root_fs.stat(path).map_err(KernelError::Filesystem)?)}
         };
         unsafe { out.write(stat) };
@@ -4098,18 +4114,18 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         let virtual_dev=file.path()=="/dev";
         let mut written = 0usize;
         while written < entries.len() {
-            if virtual_dev&&cursor==0 {
-                entries[written]=fs::null::dirent();
+            if virtual_dev&&cursor<2 {
+                entries[written]=if cursor==0{fs::null::dirent()}else{fs::console::dirent()};
                 cursor+=1;written+=1;continue;
             }
             let mut kernel_entry = [DirEntry::empty(); 1];
             let count = self
                 .root_fs
-                .readdir_inode(file.inode(), cursor-if virtual_dev{1}else{0}, &mut kernel_entry)
+                .readdir_inode(file.inode(), cursor-if virtual_dev{2}else{0}, &mut kernel_entry)
                 .map_err(KernelError::Filesystem)?;
             if count == 0 {break;}
             cursor += count;
-            if virtual_dev&&kernel_entry[0].name()=="null"{continue;}
+            if virtual_dev&&matches!(kernel_entry[0].name(),"null"|"console"){continue;}
             entries[written] = CDirEntry::from_kernel(&kernel_entry[0], cursor);
             written += 1;
         }
@@ -4128,7 +4144,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
     fn syscall_mkdirat(&self, context: SyscallContext) -> KernelResult<u64> {
         let path_buf = self.resolve_user_path(context.caller, context.arg(0), context.arg(1))?;
         let path = path_buf.as_path()?;
-        if fs::null::matches(path_buf.as_path()?.as_str()){return Err(KernelError::Filesystem(VfsError::AlreadyExists));}
+        if fs::is_builtin_device(path_buf.as_path()?.as_str()){return Err(KernelError::Filesystem(VfsError::AlreadyExists));}
         let requested = context.arg(2) as u32;
         let umask = self.process_files(context.caller)?.umask().bits() as u32;
         let credentials = self.fs_credentials_for(context.caller)?;
@@ -4142,7 +4158,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
     fn syscall_unlinkat(&self, context: SyscallContext) -> KernelResult<u64> {
         let path_buf = self.resolve_user_path(context.caller, context.arg(0), context.arg(1))?;
         let path = path_buf.as_path()?;
-        if fs::null::matches(path_buf.as_path()?.as_str()){return Err(KernelError::Filesystem(VfsError::ReadOnly));}
+        if fs::is_builtin_device(path_buf.as_path()?.as_str()){return Err(KernelError::Filesystem(VfsError::ReadOnly));}
         let flags = context.arg(2);
         let result = if (flags & AT_REMOVEDIR) != 0 {
             self.root_fs
@@ -4159,7 +4175,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             self.resolve_user_path(context.caller, context.arg(0), context.arg(1))?;
         let new_path_buf =
             self.resolve_user_path(context.caller, context.arg(2), context.arg(3))?;
-        if fs::null::matches(old_path_buf.as_path()?.as_str())||fs::null::matches(new_path_buf.as_path()?.as_str()){return Err(KernelError::Filesystem(VfsError::ReadOnly));}
+        if fs::is_builtin_device(old_path_buf.as_path()?.as_str())||fs::is_builtin_device(new_path_buf.as_path()?.as_str()){return Err(KernelError::Filesystem(VfsError::ReadOnly));}
         let flags = context.arg(4);
         if flags & !RENAME_NOREPLACE != 0 {
             return Err(KernelError::InvalidArgument);
@@ -4274,7 +4290,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         {
             return Err(KernelError::InvalidArgument);
         }
-        if fs::null::matches(path_buf.as_path()?.as_str()){
+        if fs::is_builtin_device(path_buf.as_path()?.as_str()){
             return if mode & fs::X_OK != 0 {Err(KernelError::Filesystem(VfsError::PermissionDenied))}else{Ok(0)};
         }
         let stat = self
@@ -4318,7 +4334,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
 
     fn syscall_fchmodat(&self, context: SyscallContext) -> KernelResult<u64> {
         let path_buf = self.resolve_user_path(context.caller, context.arg(0), context.arg(1))?;
-        if fs::null::matches(path_buf.as_path()?.as_str()){return Err(KernelError::Filesystem(VfsError::ReadOnly));}
+        if fs::is_builtin_device(path_buf.as_path()?.as_str()){return Err(KernelError::Filesystem(VfsError::ReadOnly));}
         self.root_fs
             .chmod(
                 path_buf.as_path()?,
@@ -4335,6 +4351,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         let file = match object {
             DescriptorObject::Regular(file) => file,
             DescriptorObject::Device(h) if h.is_null() => return Err(KernelError::Filesystem(VfsError::ReadOnly)),
+            DescriptorObject::Console(_) => return Err(KernelError::Filesystem(VfsError::ReadOnly)),
             _ => return Err(KernelError::Filesystem(VfsError::Unsupported)),
         };
         let uid = context.arg(1);
@@ -4353,7 +4370,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
 
     fn syscall_fchownat(&self, context: SyscallContext) -> KernelResult<u64> {
         let path_buf = self.resolve_user_path(context.caller, context.arg(0), context.arg(1))?;
-        if fs::null::matches(path_buf.as_path()?.as_str()){return Err(KernelError::Filesystem(VfsError::ReadOnly));}
+        if fs::is_builtin_device(path_buf.as_path()?.as_str()){return Err(KernelError::Filesystem(VfsError::ReadOnly));}
         self.root_fs
             .chown(
                 path_buf.as_path()?,
@@ -4370,7 +4387,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         Path::new_unchecked_rooted(target).map_err(map_path_error)?;
         let link_path_buf =
             self.resolve_user_path(context.caller, context.arg(1), context.arg(2))?;
-        if fs::null::matches(link_path_buf.as_path()?.as_str()){return Err(KernelError::Filesystem(VfsError::AlreadyExists));}
+        if fs::is_builtin_device(link_path_buf.as_path()?.as_str()){return Err(KernelError::Filesystem(VfsError::AlreadyExists));}
         self.root_fs
             .symlink(
                 target,
@@ -4383,7 +4400,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
 
     fn syscall_readlinkat(&self, context: SyscallContext) -> KernelResult<u64> {
         let path_buf = self.resolve_user_path(context.caller, context.arg(0), context.arg(1))?;
-        if fs::null::matches(path_buf.as_path()?.as_str()){return Err(KernelError::Filesystem(VfsError::InvalidArgument));}
+        if fs::is_builtin_device(path_buf.as_path()?.as_str()){return Err(KernelError::Filesystem(VfsError::InvalidArgument));}
         let buffer = user_slice_mut(context.arg(2), context.arg(3) as usize)?;
         self.root_fs
             .readlink(path_buf.as_path()?, buffer)
@@ -4396,7 +4413,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             self.resolve_user_path(context.caller, context.arg(0), context.arg(1))?;
         let new_path_buf =
             self.resolve_user_path(context.caller, context.arg(2), context.arg(3))?;
-        if fs::null::matches(old_path_buf.as_path()?.as_str())||fs::null::matches(new_path_buf.as_path()?.as_str()){return Err(KernelError::Filesystem(VfsError::ReadOnly));}
+        if fs::is_builtin_device(old_path_buf.as_path()?.as_str())||fs::is_builtin_device(new_path_buf.as_path()?.as_str()){return Err(KernelError::Filesystem(VfsError::ReadOnly));}
         let flags = context.arg(4);
         if flags & !AT_SYMLINK_FOLLOW != 0 {
             return Err(KernelError::InvalidArgument);
@@ -4460,7 +4477,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                 resolved.truncate_to_root(root_len);
             }
         }
-        if fs::null::matches(resolved.as_path()?.as_str())&&raw.ends_with('/') {
+        if fs::is_builtin_device(resolved.as_path()?.as_str())&&raw.ends_with('/') {
             return Err(KernelError::Filesystem(VfsError::NotDirectory));
         }
         Ok(resolved)
@@ -5046,7 +5063,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         // Never steal input from the original raw Terminator polling mode.
         if self.terminal_line.settings.lflag & (tty_line::ISIG|tty_line::ICANON)==0 &&
             !self.thread_table.iter().flatten().any(|t| t.io_wait.is_some() && self.terminal_can_read(t.process) &&
-                t.io_wait.is_some_and(|w|!w.write && matches!(self.fd_object(t.process,w.fd),Ok(DescriptorObject::Console(ConsoleDescriptor::Stdin))))) {return;}
+                t.io_wait.is_some_and(|w|!w.write && matches!(self.fd_object(t.process,w.fd),Ok(DescriptorObject::Console(ConsoleDescriptor::Stdin | ConsoleDescriptor::ReadWrite))))) {return;}
         for _ in 0..256 {
             if self.terminal_line.canonical() && self.terminal_line.ready(){break;}
             if !self.terminal_line.canonical() && self.terminal_line.raw_full(){break;}
@@ -5389,7 +5406,8 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                     None => revents |= POLLNVAL,
                 }
             }
-            DescriptorObject::Console(ConsoleDescriptor::Stdin) => {
+            DescriptorObject::Console(ConsoleDescriptor::Stdin | ConsoleDescriptor::ReadWrite) => {
+                if matches!(object,DescriptorObject::Console(ConsoleDescriptor::ReadWrite)){revents|=events&POLLOUT;}
                 if self.terminal_line.canonical() && self.terminal_line.ready() ||
                    !self.terminal_line.canonical() && self.terminal_line.raw_ready(1,KERNEL_TIME.now().as_nanos()) {
                     revents|=events&(POLLIN|POLLPRI);
@@ -5452,7 +5470,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         let id=self.fd_description(ctx.caller,ctx.arg(0) as usize)?;
         if self.open_files.status_flags(id).map_err(map_file_table_error)? as u64 & O_NONBLOCK_RAW!=0{return Ok(());}
         let object=self.open_files.get_object(id).map_err(map_file_table_error)?;
-        if !matches!(object,DescriptorObject::Pipe(_)|DescriptorObject::EventFd(_)|DescriptorObject::Device(_)|DescriptorObject::Console(ConsoleDescriptor::Stdin)){return Ok(());}
+        if !matches!(object,DescriptorObject::Pipe(_)|DescriptorObject::EventFd(_)|DescriptorObject::Device(_)|DescriptorObject::Console(ConsoleDescriptor::Stdin | ConsoleDescriptor::ReadWrite)){return Ok(());}
         let i=self.locate_thread(thread)?;
         let t=self.thread_table[i].ok_or(KernelError::UnknownThread)?;
         let p=self.process_table[self.locate_process(ctx.caller)?].ok_or(KernelError::UnknownProcess)?;

@@ -484,6 +484,23 @@ int sigdelset(sigset_t *set,int sig){if(!set||sig<1||sig>64){errno=EINVAL;return
 int sigismember(const sigset_t *set,int sig){if(!set||sig<1||sig>64){errno=EINVAL;return -1;}return !!(*set&(1UL<<(sig-1)));}
 sighandler_t signal(int sig,sighandler_t handler){struct sigaction a={handler,0,0},old;if(sigaction(sig,&a,&old))return SIG_ERR;return old.sa_handler;}
 int isatty(int fd){if(C3(IOCTL,fd,0x6d01,0)==0)return 1;if(errno==EINVAL)errno=ENOTTY;return 0;}
+/* All native console descriptors name the same kernel console device.
+ * The existing identity ioctl tests the open description, not the fd number. */
+int ttyname_r(int fd,char *buf,size_t size){
+    static const char name[]="/dev/console";
+    int saved=errno;
+    if(!isatty(fd)){int e=errno;errno=saved;return e;}
+    if(size<sizeof name)return ERANGE;
+    if(!buf)return EINVAL;
+    memcpy(buf,name,sizeof name);
+    return 0;
+}
+char *ttyname(int fd){
+    static char name[sizeof "/dev/console"];
+    int e=ttyname_r(fd,name,sizeof name);
+    if(e){errno=e;return NULL;}
+    return name;
+}
 pid_t tcgetpgrp(int fd){int p=0;return C3(IOCTL,fd,0x540f,&p)<0?-1:p;}
 int tcsetpgrp(int fd,pid_t p){return (int)C3(IOCTL,fd,0x5410,&p);}
 

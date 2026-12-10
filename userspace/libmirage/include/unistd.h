@@ -86,6 +86,8 @@ pid_t setsid(void);
 pid_t getpgid(pid_t);
 pid_t getpgrp(void);
 int isatty(int);
+char *ttyname(int);
+int ttyname_r(int,char *,size_t);
 pid_t tcgetpgrp(int);
 int tcsetpgrp(int,pid_t);
 pid_t getppid(void);

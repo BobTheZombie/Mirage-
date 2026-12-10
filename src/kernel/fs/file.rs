@@ -304,6 +304,7 @@ pub enum ConsoleDescriptor {
     Stdin,
     Stdout,
     Stderr,
+    ReadWrite,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -451,6 +452,7 @@ impl<const MAX: usize> FileTable<MAX> {
             },
             DescriptorObject::Pipe(e)=>if e.direction()==PipeDirection::Read{0}else{1},
             DescriptorObject::Console(ConsoleDescriptor::Stdin)=>0,
+            DescriptorObject::Console(ConsoleDescriptor::ReadWrite)=>2,
             DescriptorObject::Console(_)=>1,
             _=>2,
         };
