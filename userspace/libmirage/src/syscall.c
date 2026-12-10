@@ -3,6 +3,8 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <utime.h>
+#include <sys/time.h>
 #include <sys/statvfs.h>
 #include <stdio.h>
 #include <time.h>
@@ -191,6 +193,20 @@ int getgroups(int n,gid_t groups[]){
 int setuid(uid_t u){return (int)C1(SETUID,u);}
 int setgid(gid_t g){return (int)C1(SETGID,g);}
 int clock_gettime(clockid_t id,struct timespec *t){if(id!=CLOCK_MONOTONIC){errno=ENOTSUP;return -1;}return (int)C2(CLOCK_GETTIME,id,t);}
+/* The kernel has no timestamp mutation operation yet. This legacy
+ * entry point is needed by Gnulib's final fallback; it must fail
+ * explicitly instead of reporting a fictitious metadata update. */
+int utime(const char *path,const struct utimbuf *times){
+    (void)path;(void)times;errno=ENOSYS;return -1;
+}
+int gettimeofday(struct timeval *tv,void *tz){
+    /* No timezone ABI and no RTC-backed realtime clock. */
+    if(!tv||tz){errno=EINVAL;return -1;}
+    struct timespec t;
+    if(clock_gettime(CLOCK_REALTIME,&t)<0)return -1;
+    tv->tv_sec=t.tv_sec;tv->tv_usec=t.tv_nsec/1000;
+    return 0;
+}
 void _exit(int status){(void)C1(EXIT,status);for(;;)(void)C0(YIELD);}
 
 

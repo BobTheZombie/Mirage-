@@ -138,3 +138,16 @@ variadic syscall shim. Gnulib renameatu should select the portable
 renameat path. The current kernel's RENAME_NOREPLACE check is not
 advertised as an atomic Linux renameat2 interface. Reconfigure and
 remove existing port objects once after the identity change.
+
+### Timestamp compatibility headers
+The SDK now exposes utime.h, sys/utime.h (the older Gnulib fallback),
+sys/time.h, timeval, utimbuf, and UTIME_NOW/UTIME_OMIT. The kernel has
+no filesystem timestamp mutation syscall, so utime explicitly fails
+with ENOSYS; it does not modify a file or report success. Gnulib can
+supply its higher-level utimensat/futimens fallbacks, but actual timestamp
+writes remain unsupported. gettimeofday delegates to CLOCK_REALTIME
+and currently fails with ENOTSUP, leaving the destination untouched.
+There is no fabricated epoch or monotonic-as-wall-clock conversion.
+Timestamp-preserving cp/install and touch still require native VFS
+timestamp mutation and a realtime clock. Smoke tests assert these
+failure semantics; no guest execution is implied.

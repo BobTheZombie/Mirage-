@@ -27,6 +27,9 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
+#include <utime.h>
+#include <sys/utime.h>
+#include <sys/time.h>
 #include <sys/statvfs.h>
 #include <sys/socket.h>
 #include <mntent.h>
@@ -55,6 +58,12 @@ static int test_vsprintf(char *out,const char *fmt,...){
 }
 int main(int argc,char **argv) {
     char msg[64];
+    struct utimbuf requested_times={.actime=100,.modtime=200};
+    errno=0;assert(utime("/usr/bin/m1-terminal",&requested_times)==-1&&errno==ENOSYS);
+    struct timeval wall={.tv_sec=123,.tv_usec=456};
+    errno=0;assert(gettimeofday(&wall,0)==-1&&errno==ENOTSUP);
+    assert(wall.tv_sec==123&&wall.tv_usec==456);
+    assert(UTIME_NOW!=UTIME_OMIT&&UTIME_OMIT>=1000000000L);
     /* Account tables are staged by boot-rootfs-image, not host NSS. */
     FILE *account_file=fopen("/etc/passwd","r");
     if(account_file){
