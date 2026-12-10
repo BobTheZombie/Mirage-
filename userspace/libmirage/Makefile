@@ -56,7 +56,7 @@ header-order-check: headers
 	$(CC) -Itests/gnulib-headers $(CFLAGS) -DMIRAGE_TIME_FIRST -fsyntax-only tests/header-order.c
 	$(CC) -Itests/gnulib-headers $(CFLAGS) -DMIRAGE_STDINT_FIRST -fsyntax-only tests/header-order.c
 check: all header-order-check $(OBJDIR)/gnu-smoke $(OBJDIR)/posix-process $(OBJDIR)/math-smoke
-	test -z "$($(NM) -u $(OBJDIR)/math-smoke)"
+	test -z "$$($(NM) -u $(OBJDIR)/math-smoke)"
 	$(READELF) -h $(OBJDIR)/gnu-smoke | grep -E 'Type:.*EXEC'
 	! $(READELF) -l $(OBJDIR)/gnu-smoke | grep -q INTERP
 	test -z "$$($(NM) -u $(OBJDIR)/gnu-smoke)"

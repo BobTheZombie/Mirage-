@@ -2,6 +2,7 @@
 #include <math.h>
 #include <errno.h>
 #include <limits.h>
+#include <stdlib.h>
 long double fabsl(long double x){return __builtin_fabsl(x);}
 double fabs(double x){return __builtin_fabs(x);}
 float fabsf(float x){return __builtin_fabsf(x);}
@@ -95,3 +96,137 @@ double fmod(double x,double y){return (double)fmodl(x,y);}
 float fmodf(float x,float y){return (float)fmodl(x,y);}
 double remainder(double x,double y){return (double)remainderl(x,y);}
 float remainderf(float x,float y){return (float)remainderl(x,y);}
+
+/* Bootstrap C/POSIX floating parser. Retain an extended-precision
+ * significand and scale after consuming the complete input. This is
+ * not yet a correctly-rounded arbitrary-length decimal conversion. */
+static int fp_digit(unsigned char c){
+    if(c>='0'&&c<='9')return c-'0';
+    if(c>='a'&&c<='f')return c-'a'+10;
+    if(c>='A'&&c<='F')return c-'A'+10;
+    return -1;
+}
+static int fp_space(unsigned char c){return c==' '||(c>=9&&c<=13);}
+static int fp_word(const char *s,const char *word){
+    while(*word){
+        unsigned char c=(unsigned char)*s++;
+        if(c>='A'&&c<='Z')c=(unsigned char)(c+('a'-'A'));
+        if(c!=(unsigned char)*word++)return 0;
+    }
+    return 1;
+}
+static int fp_payload(unsigned char c){
+    return (c>='0'&&c<='9')||(c>='a'&&c<='z')||(c>='A'&&c<='Z')||c=='_';
+}
+#define FP_EXP_CAP 1000000000L
+static long fp_exp_add(long a,long b){
+    long x=a+b;
+    return x>FP_EXP_CAP?FP_EXP_CAP:x<-FP_EXP_CAP?-FP_EXP_CAP:x;
+}
+static long fp_exponent(const char **cursor,char lower,char upper){
+    const char *s=*cursor;
+    if(*s!=lower&&*s!=upper)return 0;
+    const char *p=s+1;
+    int neg=0;
+    if(*p=='+'||*p=='-'){neg=*p=='-';++p;}
+    if(*p<'0'||*p>'9')return 0;
+    long n=0;
+    while(*p>='0'&&*p<='9'){
+        if(n<FP_EXP_CAP){n=n*10+(*p-'0');if(n>FP_EXP_CAP)n=FP_EXP_CAP;}
+        ++p;
+    }
+    *cursor=p;
+    return neg?-n:n;
+}
+static long double fp_decimal_scale(long double x,long exponent){
+    static const long double powers[]={
+        1e1L,1e2L,1e4L,1e8L,1e16L,1e32L,1e64L,
+        1e128L,1e256L,1e512L,1e1024L,1e2048L,1e4096L
+    };
+    if(exponent>6000)return HUGE_VALL;
+    if(exponent<-6000)return 0;
+    unsigned long n=(unsigned long)(exponent<0?-exponent:exponent);
+    for(unsigned i=0;n;i++,n>>=1){
+        if(n&1)x=exponent<0?x/powers[i]:x*powers[i];
+    }
+    return x;
+}
+static long double fp_parse(const char *input,char **end,int *numeric_nonzero){
+    const char *s=input;
+    *numeric_nonzero=0;
+    if(end)*end=(char *)input;
+    while(fp_space((unsigned char)*s))++s;
+    int negative=0;
+    if(*s=='+'||*s=='-'){negative=*s=='-';++s;}
+    if(fp_word(s,"inf")){
+        s+=3;if(fp_word(s,"inity"))s+=5;
+        if(end)*end=(char *)s;
+        return negative?-HUGE_VALL:HUGE_VALL;
+    }
+    if(fp_word(s,"nan")){
+        s+=3;
+        if(*s=='('){
+            const char *p=s+1;
+            while(fp_payload((unsigned char)*p))++p;
+            if(*p==')')s=p+1;
+        }
+        if(end)*end=(char *)s;
+        return copysignl(__builtin_nanl(""),negative?-1.0L:1.0L);
+    }
+    int base=10,limit=19,unit=1;
+    if(s[0]=='0'&&(s[1]=='x'||s[1]=='X')){
+        const char *p=s+2;
+        if(*p=='.')++p;
+        if(fp_digit((unsigned char)*p)>=0){
+            s+=2;base=16;limit=16;unit=4;
+        }
+    }
+    unsigned long long mantissa=0;
+    int count=0,any=0,point=0,discard=-1,sticky=0;
+    long exponent=0;
+    for(;;++s){
+        if(*s=='.'&&!point){point=1;continue;}
+        int d=fp_digit((unsigned char)*s);
+        if(d<0||d>=base)break;
+        any=1;
+        if(point)exponent=fp_exp_add(exponent,-unit);
+        if(!count&&!d)continue;
+        if(count<limit){
+            mantissa=mantissa*(unsigned)base+(unsigned)d;
+            ++count;
+        }else{
+            exponent=fp_exp_add(exponent,unit);
+            if(discard<0)discard=d;
+            else if(d)sticky=1;
+        }
+    }
+    if(!any)return 0;
+    exponent=fp_exp_add(exponent,base==16?fp_exponent(&s,'p','P'):fp_exponent(&s,'e','E'));
+    if(end)*end=(char *)s;
+    if(!mantissa)return negative?-0.0L:0.0L;
+    *numeric_nonzero=1;
+    long double value=(long double)mantissa;
+    if(discard>base/2||(discard==base/2&&(sticky||(mantissa&1))))value+=1;
+    if(base==16){
+        if(exponent>20000)value=HUGE_VALL;
+        else if(exponent<-20000)value=0;
+        else value=scalbnl(value,(int)exponent);
+    }else value=fp_decimal_scale(value,exponent);
+    return negative?-value:value;
+}
+#undef FP_EXP_CAP
+/* Explicit nonzero tracking distinguishes literal zero/inf/nan from
+ * finite input that overflowed or underflowed during conversion. */
+#define STRTOFP(name,type) \
+type name(const char *s,char **end){ \
+    int saved=errno,nonzero; \
+    type value=(type)fp_parse(s,end,&nonzero); \
+    int kind=fpclassify(value); \
+    errno=nonzero&&(kind==FP_INFINITE||kind==FP_ZERO||kind==FP_SUBNORMAL)?ERANGE:saved; \
+    return value; \
+}
+STRTOFP(strtold,long double)
+STRTOFP(strtod,double)
+STRTOFP(strtof,float)
+#undef STRTOFP
+double atof(const char *s){return strtod(s,NULL);}
