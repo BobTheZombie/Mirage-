@@ -9,6 +9,7 @@ __BEGIN_DECLS
 /* setlocale supports only C/POSIX, both single-byte locales.
  * Keep this consistent with MB_LEN_MAX in limits.h. */
 #define MB_CUR_MAX ((size_t)1)
+int wctomb(char *,wchar_t);
 void *malloc(size_t);
 void *calloc(size_t,size_t);
 void *realloc(void *,size_t);

@@ -1,4 +1,5 @@
 #include <locale.h>
+#include <errno.h>
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
@@ -30,4 +31,13 @@ struct lconv *localeconv(void){
         CHAR_MAX,CHAR_MAX,CHAR_MAX,CHAR_MAX,CHAR_MAX,CHAR_MAX,CHAR_MAX,CHAR_MAX,
         CHAR_MAX,CHAR_MAX,CHAR_MAX,CHAR_MAX,CHAR_MAX,CHAR_MAX};
     return &c;
+}
+
+/* C/POSIX only: one byte per character, with the same unsigned-byte
+ * mapping as the private TRE locale adapter. No shift state or UTF-8. */
+int wctomb(char *s,wchar_t wc){
+    if(!s)return 0;
+    if((uintmax_t)wc>UCHAR_MAX){errno=EILSEQ;return -1;}
+    *(unsigned char *)s=(unsigned char)wc;
+    return 1;
 }

@@ -210,6 +210,18 @@ int main(int argc,char **argv) {
     switch(_setjmp(jb)){case 0:_longjmp(jb,37);case 37:break;default:assert(0);}
     assert(setlocale(LC_ALL,"C") && !setlocale(LC_ALL,"unsupported"));
     assert(MB_CUR_MAX==1 && MB_CUR_MAX<=MB_LEN_MAX);
+    char encoded[2]={0,42};
+    assert(wctomb(NULL,(wchar_t)-1)==0);
+    for(unsigned int byte=0;byte<=UCHAR_MAX;byte++){
+        assert(wctomb(encoded,(wchar_t)byte)==1);
+        assert((unsigned char)encoded[0]==byte && encoded[1]==42);
+    }
+    encoded[0]=42;errno=0;
+    assert(wctomb(encoded,(wchar_t)(UCHAR_MAX+1))==-1 && errno==EILSEQ);
+    assert(encoded[0]==42 && encoded[1]==42);
+    errno=0;
+    assert(wctomb(encoded,(wchar_t)-1)==-1 && errno==EILSEQ);
+    assert(encoded[0]==42 && encoded[1]==42);
     assert(setlocale(LC_CTYPE,"POSIX") && MB_CUR_MAX==1);
     assert(!strcmp(localeconv()->decimal_point,"."));
     char words[]="a:b::c";char *save=0;
