@@ -47,6 +47,12 @@ env["PKG_CONFIG_LIBDIR"]=str(sdk/"lib/pkgconfig")
 for locale_cache in ("gt_cv_locale_fr", "gt_cv_locale_fr_utf8",
                      "gt_cv_locale_ja", "gt_cv_locale_zh_CN"):
     env[locale_cache] = "none"
+# Gnulib 2020's fflush probe assumes read-ahead buffering and cannot
+# distinguish an unbuffered implementation. Native fflush now restores
+# the seekable input offset and discards pushback; fseeko also accounts for
+# pushback. Use the native implementations, not foreign FILE internals.
+# This is a source-based cross-build assertion, pending guest smoke tests.
+env["gl_cv_func_fflush_stdin"] = "guessing yes"
 
 guess = next(src.rglob("config.guess"),None)
 if guess is None: raise SystemExit("no config.guess")

@@ -75,3 +75,16 @@ only C/POSIX. No French/Japanese/Chinese locale is available on the target.
 This avoids these specific native executions; other configure probes
 remain subject to review. Interrupt the old configure process before
 retrying. Do not run a Mirage conftest directly on Linux.
+
+### Native stdio stream introspection
+Coreutils 8.32 Gnulib supports the __freading family through configure
+link probes. libmirage now tracks read/write permissions and the last
+stream operation; stdio_ext.h exposes native introspection, pending-output
+counts, one-byte pushback inspection/consumption, purge and error-setting.
+There is no output/read-ahead buffering apart from ungetc. Seekable input
+fflush restores the logical offset before discarding pushback; fseeko
+discards pushback and clears EOF. The Gnulib 2020 fflush probe assumes
+read-ahead buffering, so the cross profile selects native fflush/fseeko
+based on these source semantics (not a guest runtime test). The smoke
+program covers the stream hooks and seekable input flush. This does not
+implement threaded stdio locking, full buffering, or floating formatting.

@@ -22,6 +22,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdio_ext.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
@@ -173,6 +174,23 @@ int main(int argc,char **argv) {
     struct stat st;assert(stat("/usr/bin/m1-terminal",&st)==0 && S_ISREG(st.st_mode));
     struct stat lst;assert(lstat("/usr/bin/m1-terminal",&lst)==0 && lst.st_ino==st.st_ino);
     assert(!strcmp(strerror(EAFNOSUPPORT),"Address family not supported"));
+    assert(__freading(stdin)&&!__fwriting(stdin));
+    assert(__fwriting(stdout)&&!__freading(stdout));
+    assert(__fpending(stdout)==0);
+    FILE *probe=fopen("/usr/bin/m1-terminal","r");assert(probe);
+    assert(__freading(probe)&&__freadable(probe)&&!__fwritable(probe));
+    int first=fgetc(probe);assert(first==127);
+    assert(ungetc('X',probe)=='X'&&__freadahead(probe)==1);
+    size_t ahead=0;const char *next=__freadptr(probe,&ahead);
+    assert(next&&ahead==1&&*next=='X');
+    __freadptrinc(probe,1);assert(__freadahead(probe)==0&&fgetc(probe)=='E');
+    assert(ungetc('Y',probe)=='Y'&&ftello(probe)==1);
+    assert(fflush(probe)==0&&__freadahead(probe)==0&&ftello(probe)==1);
+    assert(fgetc(probe)=='E');
+    assert(ungetc('Z',probe)=='Z');__fpurge(probe);
+    assert(__freadahead(probe)==0&&fgetc(probe)=='L');
+    __fseterr(probe);assert(ferror(probe));clearerr(probe);assert(!ferror(probe));
+    assert(fclose(probe)==0);
     FILE *unit=fopen("/etc/spider/units/default.target","r");assert(unit);
     char *line=0;size_t cap=0;ssize_t count=getline(&line,&cap,unit);
     assert(count>0 && line[count]==0 && (size_t)count<cap);
