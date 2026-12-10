@@ -555,10 +555,25 @@ GNU_PORT ?= coreutils
 gnu-port-probe: gnu-sysroot gnu-port-source
 	python3 tools/gnu-port-probe.py "$(GNU_PORT)" "$(abspath $(GNU_SOURCE_DIR))" "$(abspath $(BUILD_DIR))"
 
-# Only runs if configure succeeds. This intentionally fails on missing ABI.
+# Build the production port after configure. Coreutils 8.32's recursive
+# all target also builds gnulib-tests (including CPU-accounting benchmarks).
+# Keep the upstream all target and its generated-source prerequisites, but
+# restrict its top-level SUBDIRS to the production directories. Staging
+# still requires and validates every configured bin_PROGRAMS executable.
 .PHONY: gnu-port-build
 gnu-port-build: gnu-port-probe
+ifeq ($(GNU_PORT),coreutils)
+	$(MAKE) -C "$(BUILD_DIR)/ports/coreutils" all SUBDIRS="po ."
+else
 	$(MAKE) -C "$(BUILD_DIR)/ports/$(GNU_PORT)" all
+endif
+
+# Explicit build-only target for upstream test/benchmark development.
+# Do not run target tests under the build host's Linux ABI.
+.PHONY: gnu-coreutils-test-build
+gnu-coreutils-test-build:
+	$(MAKE) gnu-port-build GNU_PORT=coreutils
+	$(MAKE) -C "$(BUILD_DIR)/ports/coreutils/gnulib-tests" all
 
 .PHONY: gnu-port-install
 gnu-port-install: gnu-port-build
