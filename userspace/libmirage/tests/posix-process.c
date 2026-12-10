@@ -32,6 +32,12 @@ int main(int argc,char **argv){
         assert(getenv("MIRAGE_EXEC") && !strcmp(getenv("MIRAGE_EXEC"),"ok"));
         assert(getppid()>0);assert(umask(027)==027);return 23;
     }
+    if(argc==3 && !strcmp(argv[1],"--exec-list-child")){
+        assert(!strcmp(argv[0],"custom-argv0") && !strcmp(argv[2],"tail"));
+        assert(getenv("MIRAGE_EXEC_LIST") && !strcmp(getenv("MIRAGE_EXEC_LIST"),"ok"));
+        assert(!getenv("MIRAGE_EXEC_PARENT_ONLY"));
+        return 24;
+    }
     char *cwd=getcwd(0,0);assert(cwd&&cwd[0]=='/');free(cwd);
     assert(getgroups(0,0)>=0);
     FILE *input=fopen("/usr/bin/true","r");assert(input);
@@ -80,6 +86,27 @@ int main(int argc,char **argv){
     assert(WIFEXITED(status)&&WEXITSTATUS(status)==23 && p[0]==17);
     assert(umask(parent_mask)==027);
     free(p);
+    for(int variant=0;variant<3;variant++){
+        child=fork();assert(child>=0);
+        if(!child){
+            if(variant==0){
+                assert(setenv("MIRAGE_EXEC_LIST","ok",1)==0);
+                assert(unsetenv("MIRAGE_EXEC_PARENT_ONLY")==0);
+                execl("/usr/bin/posix-process","custom-argv0","--exec-list-child","tail",(char *)NULL);
+            }else if(variant==1){
+                assert(setenv("MIRAGE_EXEC_PARENT_ONLY","yes",1)==0);
+                char *explicit_env[]={"MIRAGE_EXEC_LIST=ok",NULL};
+                execle("/usr/bin/posix-process","custom-argv0","--exec-list-child","tail",(char *)NULL,explicit_env);
+            }else{
+                assert(setenv("MIRAGE_EXEC_LIST","ok",1)==0);
+                assert(unsetenv("MIRAGE_EXEC_PARENT_ONLY")==0);
+                assert(setenv("PATH","/nonexistent:/usr/bin",1)==0);
+                execlp("posix-process","custom-argv0","--exec-list-child","tail",(char *)NULL);
+            }
+            perror("exec list");_exit(99);
+        }
+        assert(waitpid(child,&status,0)==child && WIFEXITED(status) && WEXITSTATUS(status)==24);
+    }
     int gate[2];assert(pipe(gate)==0);
     child=fork();assert(child>=0);
     if(!child){char token;close(gate[1]);raise(SIGSTOP);assert(read(gate[0],&token,1)==1&&token=='x');close(gate[0]);_exit(41);}

@@ -389,10 +389,10 @@ static int exec_candidate(const char *path,char *const argv[]){
     execv(path,argv);
     if(errno!=ENOEXEC)return -1;
     /* POSIX text-file fallback, using the installed native shell. */
-    char *args[65];size_t i=1,n=2;
+    char *args[MIRAGE_MAX_EXEC_ARGS+1];size_t i=1,n=2;
     args[0]=(char *)"/bin/sh";args[1]=(char *)path;
     if(argv && argv[0])while(argv[i]){
-        if(n>=64){errno=E2BIG;return -1;}
+        if(n>=MIRAGE_MAX_EXEC_ARGS){errno=E2BIG;return -1;}
         args[n++]=argv[i++];
     }
     args[n]=0;
@@ -418,6 +418,40 @@ int execvp(const char *file,char *const argv[]){
         p=end+1;
     }while(1);
     errno=denied?EACCES:too_long?ENAMETOOLONG:ENOENT;return -1;
+}
+/* Build the null-terminated vector without allocating heap storage.
+ * The va_list remains positioned after the sentinel for execle's envp. */
+static int exec_list(char *argv[MIRAGE_MAX_EXEC_ARGS+1],const char *arg,va_list *ap){
+    size_t n=0;
+    while(arg){
+        if(n>=MIRAGE_MAX_EXEC_ARGS){errno=E2BIG;return -1;}
+        argv[n++]=(char *)arg;
+        arg=va_arg(*ap,char *);
+    }
+    argv[n]=NULL;
+    return 0;
+}
+int execl(const char *path,const char *arg,...){
+    char *argv[MIRAGE_MAX_EXEC_ARGS+1];
+    va_list ap;va_start(ap,arg);
+    int result=exec_list(argv,arg,&ap);
+    va_end(ap);
+    return result<0?-1:execv(path,argv);
+}
+int execle(const char *path,const char *arg,...){
+    char *argv[MIRAGE_MAX_EXEC_ARGS+1];
+    va_list ap;va_start(ap,arg);
+    int result=exec_list(argv,arg,&ap);
+    char *const *envp=result<0?NULL:va_arg(ap,char *const *);
+    va_end(ap);
+    return result<0?-1:execve(path,argv,envp);
+}
+int execlp(const char *file,const char *arg,...){
+    char *argv[MIRAGE_MAX_EXEC_ARGS+1];
+    va_list ap;va_start(ap,arg);
+    int result=exec_list(argv,arg,&ap);
+    va_end(ap);
+    return result<0?-1:execvp(file,argv);
 }
 int setpgid(pid_t pid,pid_t group){return (int)C2(SETPGID,pid,group);}
 pid_t setsid(void){return (pid_t)C0(SETSID);}

@@ -102,6 +102,23 @@ int main(int argc,char **argv) {
     assert(getrlimit(RLIMIT_NOFILE,&descriptors)==0);
     assert(descriptors.rlim_cur==MIRAGE_OPEN_MAX&&descriptors.rlim_max==MIRAGE_OPEN_MAX);
     assert(getdtablesize()==(int)MIRAGE_OPEN_MAX);
+    /* A missing explicit path must preserve the execve error. */
+    errno=0;assert(execl("/no-mirage-such-file","missing",(char *)NULL)==-1 && errno==ENOENT);
+    errno=0;assert(execlp("/no-mirage-such-file","missing",(char *)NULL)==-1 && errno==ENOENT);
+    char *missing_env[]={NULL};
+    errno=0;assert(execle("/no-mirage-such-file","missing",(char *)NULL,missing_env)==-1 && errno==ENOENT);
+    /* 65 non-null arguments exceed the shared 64-entry ABI limit. */
+    errno=0;
+    assert(execl("/no-mirage-such-file","arg0",
+        "a","a","a","a","a","a","a","a",
+        "a","a","a","a","a","a","a","a",
+        "a","a","a","a","a","a","a","a",
+        "a","a","a","a","a","a","a","a",
+        "a","a","a","a","a","a","a","a",
+        "a","a","a","a","a","a","a","a",
+        "a","a","a","a","a","a","a","a",
+        "a","a","a","a","a","a","a","a",
+        (char *)NULL)==-1 && errno==E2BIG);
     mode_t oldmask=umask(0077);
     assert(oldmask!=(mode_t)-1);
     assert(umask(0170027)==0077);

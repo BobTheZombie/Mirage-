@@ -78,7 +78,7 @@ impl ProcessCredentials {
 }
 
 /// Maximum argument pointers recorded for one exec request.
-pub const MAX_EXEC_ARGS: usize = 64;
+pub const MAX_EXEC_ARGS: usize = mirage_abi::syscall::MIRAGE_MAX_EXEC_ARGS;
 /// Maximum environment pointers recorded for one exec request.
 pub const MAX_EXEC_ENVS: usize = 64;
 
