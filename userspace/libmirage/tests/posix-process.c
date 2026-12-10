@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -14,6 +15,9 @@
 #include <sys/wait.h>
 #include <unistd.h>
 static volatile sig_atomic_t seen;
+static volatile sig_atomic_t child_notices;
+static void child_notice(int sig){if(sig==SIGCHLD)++child_notices;}
+static void *never_started(void *p){return p;}
 static void caught(int sig){seen=sig;}
 static sigjmp_buf escape;
 static void jump_handler(int sig){siglongjmp(escape,sig);}
@@ -107,6 +111,16 @@ int main(int argc,char **argv){
         }
         assert(waitpid(child,&status,0)==child && WIFEXITED(status) && WEXITSTATUS(status)==24);
     }
+    pthread_t unavailable;
+    errno=0;assert(pthread_create(&unavailable,NULL,never_started,NULL)==EAGAIN && errno==0);
+    sigset_t before,block,observed;
+    assert(sigemptyset(&block)==0 && sigaddset(&block,SIGUSR1)==0);
+    assert(pthread_sigmask(SIG_BLOCK,&block,&before)==0);
+    assert(pthread_sigmask(SIG_SETMASK,NULL,&observed)==0 && sigismember(&observed,SIGUSR1)==1);
+    assert(pthread_sigmask(SIG_SETMASK,&before,NULL)==0);
+    errno=0;assert(pthread_sigmask(-1,&block,NULL)==EINVAL && errno==0);
+    struct sigaction child_action={child_notice,0,SA_NOCLDSTOP},old_child_action;
+    assert(sigaction(SIGCHLD,&child_action,&old_child_action)==0);
     int gate[2];assert(pipe(gate)==0);
     child=fork();assert(child>=0);
     if(!child){char token;close(gate[1]);raise(SIGSTOP);assert(read(gate[0],&token,1)==1&&token=='x');close(gate[0]);_exit(41);}
@@ -117,8 +131,11 @@ int main(int argc,char **argv){
     assert(kill(child,SIGCONT)==0);
     assert(waitpid(child,&status,WCONTINUED)==child&&WIFCONTINUED(status));
     assert(waitpid(child,&status,WCONTINUED|WNOHANG)==0);
+    assert(child_notices==0);
     assert(write(gate[1],"x",1)==1&&close(gate[1])==0);
     assert(waitpid(child,&status,0)==child && WIFEXITED(status)&&WEXITSTATUS(status)==41);
+    assert(child_notices==1);
+    assert(sigaction(SIGCHLD,&old_child_action,NULL)==0);
     int pp[2];assert(pipe2(pp,O_NONBLOCK)==0);
     int other=dup(pp[0]);assert(other>=0);
     assert(fcntl(other,F_GETFL)&O_NONBLOCK);

@@ -102,6 +102,10 @@ host_build = subprocess.check_output(["sh",str(guess)],text=True).strip()
 args = [str(src/"configure"),"--build="+host_build,"--host=x86_64-unknown-none","--prefix=/usr"]
 if package in ("coreutils","grep","sed","bash"): args += ["--disable-nls"]
 if package == "coreutils":
+    # Native clone/futex exist, but the C SDK has no complete pthread
+    # lifecycle or thread-local allocator/errno yet. Use serial GNU
+    # libraries; sort itself falls back when pthread_create returns EAGAIN.
+    args += ["--disable-threads"]
     # stdbuf depends on LD_PRELOAD and a shared object; Mirage has no dynamic loader.
     # Request the other optional upstream utilities rather than silently omit them.
     args += ["--enable-install-program=arch,hostname,kill,uptime",

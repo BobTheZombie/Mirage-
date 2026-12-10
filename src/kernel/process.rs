@@ -9,6 +9,7 @@ pub const MAX_SIGNAL_NUMBER: usize = 64;
 pub const SIGKILL: u8 = 9;
 pub const SIGTERM: u8 = 15;
 pub const SIGCHLD: u8 = 17;
+pub const SA_NOCLDSTOP: u64 = 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProcessCredentials {

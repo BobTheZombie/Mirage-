@@ -2,9 +2,9 @@
 #define _MIRAGE_SIGNAL_H
 #include <sys/types.h>
 #include <features.h>
+#include <mirage/signal-types.h>
 __BEGIN_DECLS
 typedef int sig_atomic_t;
-typedef unsigned long sigset_t;
 typedef void (*sighandler_t)(int);
 #define SIG_DFL ((sighandler_t)0)
 #define SIG_IGN ((sighandler_t)1)
@@ -32,6 +32,7 @@ typedef void (*sighandler_t)(int);
 #define SIG_UNBLOCK 1
 #define SIG_SETMASK 2
 /* Native one-argument signal handlers. */
+#define SA_NOCLDSTOP 1UL
 #define SA_ONSTACK 0x08000000UL
 #define SA_NODEFER 0x40000000UL
 #define SA_RESETHAND 0x80000000UL
@@ -44,6 +45,7 @@ int sigaltstack(const stack_t *,stack_t *);
 struct sigaction { sighandler_t sa_handler; sigset_t sa_mask; unsigned long sa_flags; };
 int sigaction(int,const struct sigaction *,struct sigaction *);
 int sigprocmask(int,const sigset_t *,sigset_t *);
+int pthread_sigmask(int,const sigset_t *,sigset_t *);
 int sigemptyset(sigset_t *);
 int sigfillset(sigset_t *);
 int sigaddset(sigset_t *,int);

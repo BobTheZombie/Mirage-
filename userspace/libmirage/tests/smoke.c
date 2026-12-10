@@ -23,6 +23,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <pthread.h>
 #include <stdio_ext.h>
 #include <stdlib.h>
 #include <string.h>
@@ -102,6 +103,16 @@ int main(int argc,char **argv) {
     assert(getrlimit(RLIMIT_NOFILE,&descriptors)==0);
     assert(descriptors.rlim_cur==MIRAGE_OPEN_MAX&&descriptors.rlim_max==MIRAGE_OPEN_MAX);
     assert(getdtablesize()==(int)MIRAGE_OPEN_MAX);
+    pthread_mutex_t mutex=PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t cond=PTHREAD_COND_INITIALIZER;
+    assert(pthread_mutex_init(&mutex,NULL)==0);
+    assert(pthread_cond_init(&cond,NULL)==0);
+    assert(pthread_mutex_lock(&mutex)==0);
+    assert(pthread_mutex_trylock(&mutex)==EBUSY);
+    assert(pthread_mutex_destroy(&mutex)==EBUSY);
+    assert(pthread_cond_signal(&cond)==0 && pthread_cond_broadcast(&cond)==0);
+    assert(pthread_mutex_unlock(&mutex)==0);
+    assert(pthread_cond_destroy(&cond)==0 && pthread_mutex_destroy(&mutex)==0);
     /* A missing explicit path must preserve the execve error. */
     errno=0;assert(execl("/no-mirage-such-file","missing",(char *)NULL)==-1 && errno==ENOENT);
     errno=0;assert(execlp("/no-mirage-such-file","missing",(char *)NULL)==-1 && errno==ENOENT);

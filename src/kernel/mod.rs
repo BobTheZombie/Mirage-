@@ -2423,7 +2423,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         let new = if context.arg(1) != 0 {
             if matches!(signal,9|19) { return Err(KernelError::InvalidArgument); }
             let action = read_user_value::<SignalAction>(context.arg(1))?;
-            if action.flags & !(0x08000000|0x40000000|0x80000000) != 0 { return Err(KernelError::InvalidArgument); }
+            if action.flags & !(crate::kernel::process::SA_NOCLDSTOP|0x08000000|0x40000000|0x80000000) != 0 { return Err(KernelError::InvalidArgument); }
             if action.handler > 1 && (!memory::find_user_mapping_protection(root, action.handler, 1).is_some_and(|p| p.execute)
                 || !memory::find_user_mapping_protection(root, context.arg(3), 1).is_some_and(|p| p.execute)) {
                 return Err(KernelError::InvalidPointer);
@@ -4694,6 +4694,20 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         Ok(())
     }
 
+    // SA_NOCLDSTOP suppresses SIGCHLD on stop/continue, not wait reports
+    // or the exit notification.
+    fn notify_parent_job_change(&mut self, child: ProcessId) -> KernelResult<()> {
+        let i = self.locate_process(child)?;
+        if let Some(parent) = self.process_table[i].as_ref().and_then(|p| p.parent) {
+            let j = self.locate_process(parent)?;
+            let p = self.process_table[j].as_ref().ok_or(KernelError::UnknownProcess)?;
+            if p.signal_actions[SIGCHLD as usize].flags & crate::kernel::process::SA_NOCLDSTOP == 0 {
+                self.queue_signal(parent, SIGCHLD)?;
+            }
+        }
+        Ok(())
+    }
+
     fn group_orphaned(&self,session:SessionId,group:ProcessGroupId)->bool {
         !self.process_table.iter().flatten().any(|p|{
             if p.session!=session || p.process_group!=group || p.state==ProcessState::Zombie{return false;}
@@ -4740,7 +4754,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         }
         if self.pending_mtss_decision.is_some_and(|d|d.process==pid){self.pending_mtss_decision=None;}
         let _=self.wake_parent_child_waiters(pid);
-        let _=self.queue_signal_to_parent(pid,SIGCHLD);
+        let _=self.notify_parent_job_change(pid);
         Ok(())
     }
 
@@ -4759,7 +4773,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             }
         }
         let _=self.wake_parent_child_waiters(pid);
-        let _=self.queue_signal_to_parent(pid,SIGCHLD);
+        let _=self.notify_parent_job_change(pid);
         Ok(())
     }
 

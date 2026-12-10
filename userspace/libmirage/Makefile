@@ -13,7 +13,7 @@ ABI := $(ROOT)/crates/mirage-abi/src/syscall.rs
 HEADERS := $(shell find include -type f)
 TARGET_OS_FLAGS := -U__linux__ -U__linux -Ulinux -U__gnu_linux__ -D__MIRAGE__=1
 CFLAGS := $(TARGET_OS_FLAGS) -std=gnu11 -O2 -Wall -Wextra -Werror -m64 -mgeneral-regs-only -mno-red-zone -ffreestanding -fno-builtin -fno-pie -fno-stack-protector -fno-asynchronous-unwind-tables -nostdinc -I$(INC)
-OBJECTS := $(addprefix $(OBJDIR)/,syscall.o setjmp.o locale.o time.o accounts.o netdb.o math.o string.o stdlib.o stdio.o dirent.o mntent.o getopt.o regex/regcomp.o regex/regexec.o regex/regerror.o regex/tre-mem.o)
+OBJECTS := $(addprefix $(OBJDIR)/,syscall.o pthread.o setjmp.o locale.o time.o accounts.o netdb.o math.o string.o stdlib.o stdio.o dirent.o mntent.o getopt.o regex/regcomp.o regex/regexec.o regex/regerror.o regex/tre-mem.o)
 .PHONY: all headers check header-order-check
 all: $(LIB)/libc.a $(LIB)/crt0.o
 headers: $(INC)/mirage/abi-numbers.h $(addprefix $(INC)/,$(patsubst include/%,%,$(HEADERS)))
