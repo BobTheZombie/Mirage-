@@ -1,10 +1,5 @@
-//! Conceptual hardware clock implementation for the Mirage kernel.
-//!
-//! The clock keeps track of monotonically increasing ticks that model the
-//! platform's programmable interval timer. Even though the kernel does not
-//! interact with real hardware, providing a deterministic clock abstraction
-//! allows subsystems such as the scheduler to coordinate work across multiple
-//! simulated CPU cores.
+//! x86_64 timer support: real PIT programming for bare-metal boots and a
+//! deterministic synthetic tick counter for host simulation/test builds.
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 

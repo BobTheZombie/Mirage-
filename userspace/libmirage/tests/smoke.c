@@ -70,6 +70,8 @@ int main(int argc,char **argv) {
     int nullfd=open("/dev/null",O_RDWR);assert(nullfd>=0);
     assert(fstat(nullfd,&nullfdst)==0&&nullfdst.st_ino==nullst.st_ino&&nullfdst.st_rdev==nullst.st_rdev);
     assert(read(nullfd,msg,sizeof msg)==0&&write(nullfd,"discard",7)==7);
+    struct pollfd nullpoll={nullfd,POLLIN|POLLOUT,0};
+    assert(poll(&nullpoll,1,0)==1&&(nullpoll.revents&(POLLIN|POLLOUT))==(POLLIN|POLLOUT));
     assert(lseek(nullfd,0,SEEK_CUR)==0);
     int nullcopy=dup(nullfd);assert(nullcopy>=0&&close(nullfd)==0);
     assert(write(nullcopy,"x",1)==1&&close(nullcopy)==0);
@@ -137,6 +139,10 @@ int main(int argc,char **argv) {
     }
     struct timespec mono;assert(clock_gettime(CLOCK_MONOTONIC,&mono)==0);
     assert(mono.tv_sec>=0&&mono.tv_nsec>=0&&mono.tv_nsec<1000000000L);
+    struct timespec sleep_for={0,20000000L},after;
+    assert(nanosleep(&sleep_for,0)==0);
+    assert(clock_gettime(CLOCK_MONOTONIC,&after)==0);
+    assert((after.tv_sec-mono.tv_sec)*1000000000L+after.tv_nsec-mono.tv_nsec>=20000000L);
     errno=0;assert(clock_gettime(-1,&mono)==-1&&errno==EINVAL);
     assert(UTIME_NOW!=UTIME_OMIT&&UTIME_OMIT>=1000000000L);
     /* Account tables are staged by boot-rootfs-image, not host NSS. */

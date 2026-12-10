@@ -44,6 +44,7 @@ unsafe fn read(reg:u8)->u8 {
 pub fn read_utc_epoch()->Option<u64>{
     // Bound polling even with broken or absent CMOS hardware.
     unsafe fn sample()->Option<Sample>{
+        if read(0x0d)&0x80==0{return None;}
         for _ in 0..100_000{
             if read(0x0a)&0x80==0{
                 let s=Sample{sec:read(0),min:read(2),hour:read(4),day:read(7),
@@ -58,7 +59,7 @@ pub fn read_utc_epoch()->Option<u64>{
     let mut previous=None;
     for _ in 0..8{
         let current=super::interrupts::without_interrupts(||unsafe{sample()})?;
-        if previous==Some(current){return decode(current).filter(|&epoch|epoch!=0);}
+        if previous==Some(current){return decode(current);}
         previous=Some(current);
     }
     None

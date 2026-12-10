@@ -47,7 +47,7 @@ impl MonotonicTimestamp {
 pub struct KernelTime {
     last_tick: AtomicU64,
     irq_base: AtomicU64,
-    // Zero means no validated RTC epoch. Published after the anchor.
+    // u64::MAX means no validated RTC epoch. Published after the anchor.
     rtc_epoch: AtomicU64,
     rtc_anchor_ticks: AtomicU64,
 }
@@ -57,7 +57,7 @@ impl KernelTime {
         Self {
             last_tick: AtomicU64::new(0),
             irq_base: AtomicU64::new(0),
-            rtc_epoch: AtomicU64::new(0),
+            rtc_epoch: AtomicU64::new(u64::MAX),
             rtc_anchor_ticks: AtomicU64::new(0),
         }
     }
@@ -67,7 +67,7 @@ impl KernelTime {
         HARDWARE_CLOCK.reset();
         HARDWARE_CLOCK.mark_calibrated();
         self.last_tick.store(0, Ordering::SeqCst);
-        self.rtc_epoch.store(0, Ordering::Release);
+        self.rtc_epoch.store(u64::MAX, Ordering::Release);
         self.irq_base.store(0, Ordering::Relaxed);
         #[cfg(all(target_os = "none", not(test)))]
         {
@@ -122,7 +122,7 @@ impl KernelTime {
 
     pub fn realtime_nanos(&self) -> Option<u128> {
         let epoch = self.rtc_epoch.load(Ordering::Acquire);
-        if epoch == 0 { return None; }
+        if epoch == u64::MAX { return None; }
         let now = self.now();
         let elapsed = MonotonicTimestamp::new(
             now.ticks().saturating_sub(self.rtc_anchor_ticks.load(Ordering::Relaxed)),

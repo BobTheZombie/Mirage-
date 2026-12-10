@@ -2527,6 +2527,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             1 => KERNEL_TIME.now().as_nanos(),
             _ => return Err(KernelError::InvalidArgument),
         };
+        validate_user_access(context.arg(1),core::mem::size_of::<MirageTimespec>(),true)?;
         write_user_value(context.arg(1), nanos_to_timespec(nanos))?;
         Ok(0)
     }
