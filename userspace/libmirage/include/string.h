@@ -30,6 +30,7 @@ char *strchrnul(const char *,int);
 size_t strspn(const char *,const char *);
 size_t strcspn(const char *,const char *);
 char *strpbrk(const char *,const char *);
+char *strtok(char *,const char *);
 char *strtok_r(char *,const char *,char **);
 int strcoll(const char *,const char *);
 size_t strxfrm(char *,const char *,size_t);

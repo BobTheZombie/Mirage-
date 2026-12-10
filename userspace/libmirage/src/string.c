@@ -52,6 +52,21 @@ char *strchrnul(const char *s,int c){while(*s && (unsigned char)*s!=(unsigned ch
 size_t strspn(const char *s,const char *set){size_t n=0;while(s[n]&&strchr(set,s[n]))++n;return n;}
 size_t strcspn(const char *s,const char *set){size_t n=0;while(s[n]&&!strchr(set,s[n]))++n;return n;}
 char *strpbrk(const char *s,const char *set){s+=strcspn(s,set);return *s?(char *)s:0;}
-char *strtok_r(char *s,const char *sep,char **save){if(!s)s=*save;s+=strspn(s,sep);if(!*s){*save=s;return 0;}char *end=s+strcspn(s,sep);if(*end)*end++=0;*save=end;return s;}
+char *strtok_r(char *s,const char *sep,char **save){
+    if(!s)s=*save;
+    if(!s)return NULL;
+    s+=strspn(s,sep);
+    if(!*s){*save=s;return NULL;}
+    char *end=s+strcspn(s,sep);
+    if(*end)*end++=0;
+    *save=end;
+    return s;
+}
+/* ISO C strtok uses a saved cursor shared across calls. It is not
+ * thread-safe or reentrant; callers needing independent cursors use strtok_r. */
+char *strtok(char *s,const char *sep){
+    static char *saved;
+    return strtok_r(s,sep,&saved);
+}
 int strcoll(const char *a,const char *b){return strcmp(a,b);}
 size_t strxfrm(char *d,const char *s,size_t n){size_t len=strlen(s);if(n){size_t k=len<n?len+1:n;memcpy(d,s,k);}return len;}
