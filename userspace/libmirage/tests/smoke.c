@@ -154,6 +154,8 @@ int main(int argc,char **argv) {
     if(fd<0){perror("open");return 1;}
     unsigned char magic[4];assert(read(fd,magic,4)==4);assert(!memcmp(magic,"\177ELF",4));assert(close(fd)==0);
     struct stat st;assert(stat("/usr/bin/m1-terminal",&st)==0 && S_ISREG(st.st_mode));
+    struct stat lst;assert(lstat("/usr/bin/m1-terminal",&lst)==0 && lst.st_ino==st.st_ino);
+    assert(!strcmp(strerror(EAFNOSUPPORT),"Address family not supported"));
     FILE *unit=fopen("/etc/spider/units/default.target","r");assert(unit);
     char *line=0;size_t cap=0;ssize_t count=getline(&line,&cap,unit);
     assert(count>0 && line[count]==0 && (size_t)count<cap);

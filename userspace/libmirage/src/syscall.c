@@ -74,10 +74,13 @@ int ftruncate(int fd,off_t o){if(o<0){errno=EINVAL;return -1;}return (int)C2(FTR
 int fstat(int fd,struct stat *s){return (int)C4(NEWFSTATAT,fd,0,s,0);}
 int fstatat(int fd,const char *p,struct stat *s,int flags){
     if(!p||(flags&~AT_SYMLINK_NOFOLLOW)){errno=EINVAL;return -1;}
-    if(flags){errno=ENOTSUP;return -1;}
-    return (int)C4(NEWFSTATAT,fd,p,s,0);
+    /* Both current root backends return the final inode itself, without
+       following symlinks. Preserve that behavior for lstat. Full stat
+       symlink traversal remains a separate VFS task. */
+    return (int)C4(NEWFSTATAT,fd,p,s,flags);
 }
 int stat(const char *p,struct stat *s){return fstatat(AT_FDCWD,p,s,0);}
+int lstat(const char *p,struct stat *s){return fstatat(AT_FDCWD,p,s,AT_SYMLINK_NOFOLLOW);}
 int statvfs(const char *p,struct statvfs *s){
     if(!p||!s){errno=EFAULT;return -1;}
     return (int)C3(STATVFS,AT_FDCWD,p,s);

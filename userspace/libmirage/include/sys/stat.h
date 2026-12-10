@@ -50,6 +50,7 @@ struct stat {
 #define S_IWOTH 0002
 #define S_IXOTH 0001
 int stat(const char *, struct stat *);
+int lstat(const char *, struct stat *);
 int fstat(int, struct stat *);
 int fstatat(int, const char *, struct stat *, int);
 int mkdir(const char *, mode_t);
@@ -57,6 +58,7 @@ int mkdirat(int, const char *, mode_t);
 int chmod(const char *, mode_t);
 int fchmodat(int,const char *,mode_t,int);
 #define stat64 stat
+#define lstat64 lstat
 #define fstat64 fstat
 __END_DECLS
 #endif /* _MIRAGE_SYS_STAT_H */
