@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/ioctl.h>
 #include <termios.h>
 #include <setjmp.h>
@@ -29,7 +30,7 @@ static void nested_handler(int sig){
 int main(int argc,char **argv){
     if(argc==2 && !strcmp(argv[1],"--exec-child")){
         assert(getenv("MIRAGE_EXEC") && !strcmp(getenv("MIRAGE_EXEC"),"ok"));
-        assert(getppid()>0);return 23;
+        assert(getppid()>0);assert(umask(027)==027);return 23;
     }
     char *cwd=getcwd(0,0);assert(cwd&&cwd[0]=='/');free(cwd);
     assert(getgroups(0,0)>=0);
@@ -64,8 +65,11 @@ int main(int argc,char **argv){
     assert(raise(SIGUSR1)==0 && nested_seen==3);
     assert(sigaltstack(&off,0)==0);
     unsigned char *p=malloc(192*1024);assert(p);p[0]=17;
+    mode_t parent_mask=umask(027);assert(parent_mask!=(mode_t)-1);
     pid_t child=fork();assert(child>=0);
     if(!child){
+        assert(umask(077)==027);
+        assert(umask(027)==077);
         p[0]=99;
         char *args[]={"/usr/bin/posix-process","--exec-child",0};
         char *env[]={"MIRAGE_EXEC=ok",0};
@@ -74,6 +78,7 @@ int main(int argc,char **argv){
     }
     int status=-1;assert(waitpid(child,&status,0)==child);
     assert(WIFEXITED(status)&&WEXITSTATUS(status)==23 && p[0]==17);
+    assert(umask(parent_mask)==027);
     free(p);
     int gate[2];assert(pipe(gate)==0);
     child=fork();assert(child>=0);

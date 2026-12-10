@@ -102,6 +102,11 @@ int main(int argc,char **argv) {
     assert(getrlimit(RLIMIT_NOFILE,&descriptors)==0);
     assert(descriptors.rlim_cur==MIRAGE_OPEN_MAX&&descriptors.rlim_max==MIRAGE_OPEN_MAX);
     assert(getdtablesize()==(int)MIRAGE_OPEN_MAX);
+    mode_t oldmask=umask(0077);
+    assert(oldmask!=(mode_t)-1);
+    assert(umask(0170027)==0077);
+    assert(umask(oldmask)==0027);
+    errno=0;assert(fchown(-1,0,0)==-1 && errno==EBADF);
     errno=0;
     assert(getpagesize()==(int)MIRAGE_PAGE_SIZE && errno==0);
     assert(sysconf(_SC_PAGESIZE)==getpagesize() && errno==0);

@@ -1194,6 +1194,20 @@ impl FileSystem for QfsFileSystem {
             return Err(FsError::ReadOnly);
         }
         let record = self.state.lock().resolve_inode(path)?;
+        self.fchown(&File::new(InodeId::new(record.inode), crate::kernel::fs::file::FileMode::ReadOnly), uid, gid, credentials)
+    }
+
+    fn fchown(
+        &self,
+        file: &File,
+        uid: u16,
+        gid: u16,
+        credentials: Credentials,
+    ) -> Result<(), FsError> {
+        if self.read_only {
+            return Err(FsError::ReadOnly);
+        }
+        let record = self.lookup_inode_record(file.inode())?;
         if !credentials.is_kernel && credentials.uid != 0 {
             return Err(FsError::PermissionDenied);
         }
@@ -1768,6 +1782,22 @@ mod tests {
         assert_eq!(fs.lookup_inode(docs.id).unwrap().id, docs.id);
         assert!(docs.id.raw() > InodeId::ROOT.raw());
         assert!(link.id.raw() > docs.id.raw());
+    }
+
+    #[test]
+    fn descriptor_chown_targets_inode_after_rename() {
+        let fs = QfsFileSystem::new(false);
+        let root = Credentials::kernel();
+        fs.mkdir(path("/old"), Permissions::new(0o755, 0, 0), root).unwrap();
+        let file = fs.open(path("/old"), OpenFlags::RDONLY, root).unwrap();
+        fs.rename(path("/old"), path("/new"), root).unwrap();
+        fs.mkdir(path("/old"), Permissions::new(0o755, 0, 0), root).unwrap();
+        assert_eq!(fs.fchown(&file, 7, 8, Credentials::user(7, 8)), Err(FsError::PermissionDenied));
+        fs.fchown(&file, 7, 8, root).unwrap();
+        let stat = fs.stat(path("/new")).unwrap();
+        assert_eq!((stat.uid, stat.gid), (7, 8));
+        let stat = fs.stat(path("/old")).unwrap();
+        assert_eq!((stat.uid, stat.gid), (0, 0));
     }
 
     #[test]

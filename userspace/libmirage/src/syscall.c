@@ -124,11 +124,18 @@ int fstatvfs(int fd,struct statvfs *s){
 }
 int mkdirat(int fd,const char *p,mode_t m){return (int)C3(MKDIRAT,fd,p,m);}
 int mkdir(const char *p,mode_t m){return mkdirat(AT_FDCWD,p,m);}
+mode_t umask(mode_t mask){return (mode_t)C1(UMASK,mask);}
 int fchmodat(int fd,const char *p,mode_t m,int flags){
     if(flags){errno=ENOTSUP;return -1;}
     return (int)C4(FCHMODAT,fd,p,m,0);
 }
 int chmod(const char *p,mode_t m){return fchmodat(AT_FDCWD,p,m,0);}
+int fchown(int fd,uid_t uid,gid_t gid){
+    if((uid>UINT16_MAX && uid!=(uid_t)-1)||(gid>UINT16_MAX && gid!=(gid_t)-1)){
+        errno=EINVAL;return -1;
+    }
+    return (int)C3(FCHOWN,fd,uid,gid);
+}
 int fchownat(int fd,const char *p,uid_t uid,gid_t gid,int flags){
     if(!p||(flags&~AT_SYMLINK_NOFOLLOW)){errno=EINVAL;return -1;}
     /* The kernel accepts concrete 16-bit IDs. No truncation or ignored flags. */

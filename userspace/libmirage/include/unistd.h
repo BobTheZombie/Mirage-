@@ -90,6 +90,7 @@ uid_t getuid(void);
 uid_t geteuid(void);
 gid_t getgid(void);
 gid_t getegid(void);
+int fchown(int,uid_t,gid_t);
 int fchownat(int,const char *,uid_t,gid_t,int);
 int chown(const char *,uid_t,gid_t);
 int lchown(const char *,uid_t,gid_t);

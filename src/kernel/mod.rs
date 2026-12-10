@@ -453,6 +453,19 @@ impl FileSystem for RootFileSystem {
             Self::Ext4(fs) => fs.chmod(path, mode, credentials),
         }
     }
+    fn fchown(
+        &self,
+        file: &crate::kernel::fs::File,
+        uid: u16,
+        gid: u16,
+        credentials: FsCredentials,
+    ) -> Result<(), VfsError> {
+        match self {
+            Self::Qfs(fs) => fs.fchown(file, uid, gid, credentials),
+            Self::Ext4(fs) => fs.fchown(file, uid, gid, credentials),
+        }
+    }
+
     fn chown(
         &self,
         path: Path<'_>,
@@ -2157,6 +2170,8 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             SyscallNumber::UserMap => self.syscall_user_map(context),
             SyscallNumber::UserUnmap => self.syscall_user_unmap(context),
             SyscallNumber::Statvfs => self.syscall_statvfs(context),
+            SyscallNumber::Umask => self.syscall_umask(context),
+            SyscallNumber::Fchown => self.syscall_fchown(context),
         }
     }
 
@@ -4077,6 +4092,11 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         Ok(written as u64)
     }
 
+    fn syscall_umask(&mut self, context: SyscallContext) -> KernelResult<u64> {
+        let mask = fs::Permissions::new((context.arg(0) & 0o777) as u16, 0, 0);
+        Ok(self.process_files_mut(context.caller)?.set_umask(mask).bits() as u64)
+    }
+
     fn syscall_mkdirat(&self, context: SyscallContext) -> KernelResult<u64> {
         let path_buf = self.resolve_user_path(context.caller, context.arg(0), context.arg(1))?;
         let path = path_buf.as_path()?;
@@ -4279,6 +4299,28 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             )
             .map(|_| 0)
             .map_err(KernelError::Filesystem)
+    }
+
+    fn syscall_fchown(&self, context: SyscallContext) -> KernelResult<u64> {
+        let description = self.fd_description(context.caller, context.arg(0) as usize)?;
+        let object = self.open_files.get_object(description).map_err(map_file_table_error)?;
+        let file = match object {
+            DescriptorObject::Regular(file) => file,
+            DescriptorObject::Device(h) if h.is_null() => return Err(KernelError::Filesystem(VfsError::ReadOnly)),
+            _ => return Err(KernelError::Filesystem(VfsError::Unsupported)),
+        };
+        let uid = context.arg(1);
+        let gid = context.arg(2);
+        // POSIX (uid_t)-1 / (gid_t)-1 retain the corresponding existing ID.
+        if (uid > u16::MAX as u64 && uid != u32::MAX as u64)
+            || (gid > u16::MAX as u64 && gid != u32::MAX as u64) {
+            return Err(KernelError::InvalidArgument);
+        }
+        let stat = self.root_fs.fstat(&file).map_err(KernelError::Filesystem)?;
+        let uid = if uid == u32::MAX as u64 { stat.uid } else { uid as u16 };
+        let gid = if gid == u32::MAX as u64 { stat.gid } else { gid as u16 };
+        self.root_fs.fchown(&file, uid, gid, self.fs_credentials_for(context.caller)?)
+            .map(|_| 0).map_err(KernelError::Filesystem)
     }
 
     fn syscall_fchownat(&self, context: SyscallContext) -> KernelResult<u64> {
@@ -7199,6 +7241,22 @@ mod tests {
                 .unwrap(),
             bytes.len() as u64
         );
+    }
+
+    #[test]
+    fn umask_is_process_scoped_and_masks_permission_bits() {
+        let mut kernel = boot_kernel();
+        let pid = kernel.spawn_initial_process(Credentials::system()).unwrap();
+        let ctx = |mask| SyscallContext::new(pid, None, [mask, 0, 0, 0, 0, 0]);
+        assert_eq!(kernel.handle_syscall(SyscallNumber::Umask.raw(), ctx(0o170077)).unwrap(), 0o022);
+        assert_eq!(kernel.handle_syscall(SyscallNumber::Umask.raw(), ctx(0o027)).unwrap(), 0o077);
+        let inherited = kernel.inherit_process_file_table(pid).unwrap();
+        assert_eq!(inherited.umask().bits(), 0o027);
+        kernel.release_inherited_prefix(&inherited, MAX_OPEN_FILES);
+        assert_eq!(kernel.handle_syscall(SyscallNumber::Umask.raw(), ctx(0o022)).unwrap(), 0o027);
+        let bad = kernel.handle_syscall(SyscallNumber::Fchown.raw(),
+            SyscallContext::new(pid, None, [99, 0, 0, 0, 0, 0])).unwrap_err();
+        assert_eq!(syscall_error_code(bad), SyscallErrorCode::BadFileDescriptor);
     }
 
     #[test]

@@ -249,6 +249,16 @@ pub trait FileSystem {
         Err(VfsError::Unsupported)
     }
 
+    fn fchown(
+        &self,
+        _file: &File,
+        _uid: u16,
+        _gid: u16,
+        _credentials: Credentials,
+    ) -> Result<(), VfsError> {
+        Err(VfsError::Unsupported)
+    }
+
     fn chown(
         &self,
         _path: Path<'_>,
