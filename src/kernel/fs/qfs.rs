@@ -1371,7 +1371,7 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
-    use crate::kernel::fs::{file::FileMode, permissions::AccessMode};
+    use crate::kernel::fs::{file::{FileMode, OpenFlags}, permissions::AccessMode};
 
     struct MemBlockDevice {
         sectors: Mutex<Vec<[u8; QFS_SECTOR_SIZE]>>,
