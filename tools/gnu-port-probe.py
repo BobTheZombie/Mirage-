@@ -1,7 +1,9 @@
 """Configure upstream source trees against the Mirage SDK; fail visibly at missing ABI."""
+import hashlib
 import os
 import pathlib
 import shlex
+import shutil
 import subprocess
 import sys
 package, sources, build = sys.argv[1:]
@@ -14,7 +16,6 @@ src = sources / allowed[package]
 if not (src / "configure").is_file():
     raise SystemExit(f"Run make gnu-port-source GNU_PORT={package} first")
 out = build / "ports" / package
-out.mkdir(parents=True, exist_ok=True)
 root = pathlib.Path(__file__).resolve().parents[1]
 sdk = build / "sysroot/usr"
 wrapper = out / "mirage-cc"
@@ -43,6 +44,35 @@ macros = {line.split()[1] for line in defines.splitlines()
 if macros.intersection({"__linux__", "__linux", "linux", "__gnu_linux__"}) or "__MIRAGE__" not in macros:
     raise SystemExit("Mirage target compiler exposes an incorrect OS identity")
 link = ["-nostdlib","-static","-no-pie","-Wl,--build-id=none","-Wl,-T,"+str(root/"linker/x86_64-user.ld"),str(sdk/"lib/crt0.o")]
+# A Gnulib replacement header may stop being generated when the SDK
+# acquires the real header. Reconfiguring in place does not necessarily
+# delete the old replacement (e.g. lib/netinet/in.h). Invalidate the
+# dedicated out-of-tree build on SDK/configuration changes, including
+# migration from builds that predate the fingerprint. Never touch src.
+digest = hashlib.sha256()
+def hash_file(p, name):
+    digest.update(name.encode("utf-8") + b"\0")
+    with p.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            digest.update(chunk)
+    digest.update(b"\0")
+for p in sorted((sdk / "include").rglob("*")):
+    if p.is_file():
+        hash_file(p, str(p.relative_to(sdk)))
+for p in (sdk / "lib/libc.a", sdk / "lib/crt0.o",
+          root / "linker/x86_64-user.ld", pathlib.Path(__file__).resolve(),
+          src / "configure", pathlib.Path(compiler_runtime)):
+    hash_file(p, str(p))
+digest.update(shlex.join(cc + flags + link).encode("utf-8"))
+digest.update(subprocess.check_output(cc + ["--version"]))
+fingerprint = digest.hexdigest()
+stamp = out / ".mirage-sdk-fingerprint"
+if out.is_symlink():
+    raise SystemExit("refusing to reset a symlinked GNU port build directory")
+if out.exists() and (not stamp.is_file() or stamp.read_text().strip() != fingerprint):
+    print("Mirage SDK/configure inputs changed; resetting generated port build:", out, flush=True)
+    shutil.rmtree(out)
+out.mkdir(parents=True, exist_ok=True)
 wrapper.write_text("#!/bin/sh\nset -eu\nfor arg in \"$@\"; do\ncase \"$arg\" in -c|-S|-E|-M|-MM|-fsyntax-only|--version|-dump*|-print*) exec "+shlex.join(cc+flags)+" \"$@\";; esac\ndone\nexec "+shlex.join(cc+flags+link)+" \"$@\" "+shlex.join(["-Wl,--start-group",str(sdk/"lib/libc.a"),compiler_runtime,"-Wl,--end-group"])+"\n")
 wrapper.chmod(0o755)
 env = dict(os.environ, CC=str(wrapper), CFLAGS="-O2", CPPFLAGS="", LDFLAGS="", LIBS="", CONFIG_SITE="/dev/null",
@@ -84,5 +114,9 @@ if package == "bash":
 if package == "python":
     args += ["--disable-shared","--without-ensurepip","--with-build-python="+sys.executable]
 print("EXPERIMENTAL configure probe:", shlex.join(args),flush=True)
+# Invalidate the marker until configure successfully finishes. A partial
+# configure must not be reused as a valid configuration.
+stamp.unlink(missing_ok=True)
 subprocess.run(args,cwd=out,env=env,check=True)
+stamp.write_text(fingerprint + "\n")
 print("Configuration completed; not a runtime or full compilation result. See",out)

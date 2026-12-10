@@ -163,3 +163,15 @@ Gnulib still supplies getaddrinfo/getnameinfo; its older replacement has
 limited flags and address selection. Legacy lookup return storage and
 h_errno are process-global, not thread safe. Tests cover layouts,
 numeric conversion and local database lookups, pending guest execution.
+
+### Invalidate stale generated Gnulib headers
+When the SDK gains a real header (such as netinet/in.h), Gnulib may
+stop generating its old substitute but leave the previous file in
+lib/. Because package include directories take precedence, that old
+file can hide the new SDK types and declarations. The port probe now
+fingerprints installed SDK headers, libc/crt0, linker script, configure
+script, compiler/runtime and its own configuration code. A changed or
+missing fingerprint resets only the dedicated generated package build
+directory before configuring. Successful configure records the new
+fingerprint. Downloaded source trees and the sibling installation
+manifest remain untouched. Identical inputs keep compiled objects.
