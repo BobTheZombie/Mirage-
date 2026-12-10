@@ -12,7 +12,7 @@ LIB := $(SYSROOT)/usr/lib
 ABI := $(ROOT)/crates/mirage-abi/src/syscall.rs
 HEADERS := $(shell find include -type f)
 CFLAGS := -std=gnu11 -O2 -Wall -Wextra -Werror -m64 -mgeneral-regs-only -mno-red-zone -ffreestanding -fno-builtin -fno-pie -fno-stack-protector -fno-asynchronous-unwind-tables -nostdinc -I$(INC)
-OBJECTS := $(addprefix $(OBJDIR)/,syscall.o setjmp.o locale.o time.o accounts.o string.o stdlib.o stdio.o dirent.o mntent.o getopt.o regex/regcomp.o regex/regexec.o regex/regerror.o regex/tre-mem.o)
+OBJECTS := $(addprefix $(OBJDIR)/,syscall.o setjmp.o locale.o time.o accounts.o math.o string.o stdlib.o stdio.o dirent.o mntent.o getopt.o regex/regcomp.o regex/regexec.o regex/regerror.o regex/tre-mem.o)
 .PHONY: all headers check
 all: $(LIB)/libc.a $(LIB)/crt0.o
 headers: $(INC)/mirage/abi-numbers.h $(addprefix $(INC)/,$(patsubst include/%,%,$(HEADERS)))
@@ -24,6 +24,12 @@ $(INC)/mirage/abi-numbers.h: gen-abi.py $(ABI)
 $(OBJDIR)/%.o: src/%.c $(addprefix $(INC)/,$(patsubst include/%,%,$(HEADERS))) $(INC)/mirage/abi-numbers.h
 	mkdir -p $(OBJDIR)
 	$(CC) $(CFLAGS) -c $< -o $@
+# Only floating-point code uses the x87/SSE2 userspace ABI. Kernel code
+# and other bootstrap libc objects remain unchanged.
+FP_CFLAGS = $(filter-out -mgeneral-regs-only,$(CFLAGS)) -msse2 -mno-avx
+$(OBJDIR)/math.o: src/math.c $(addprefix $(INC)/,$(patsubst include/%,%,$(HEADERS))) $(INC)/mirage/abi-numbers.h
+	mkdir -p $(OBJDIR)
+	$(CC) $(FP_CFLAGS) -c $< -o $@
 $(OBJDIR)/setjmp.o: src/setjmp.S
 	mkdir -p $(OBJDIR)
 	$(CC) -m64 -fno-pie -c $< -o $@
@@ -40,7 +46,10 @@ $(OBJDIR)/gnu-smoke: tests/smoke.c $(LIB)/libc.a $(LIB)/crt0.o
 	$(CC) $(CFLAGS) -nostdlib -static -no-pie -Wl,-e,_start -Wl,-z,noexecstack -Wl,--build-id=none -Wl,-T,$(ROOT)/linker/x86_64-user.ld $(LIB)/crt0.o $< $(LIB)/libc.a -o $@
 $(OBJDIR)/posix-process: tests/posix-process.c $(LIB)/libc.a $(LIB)/crt0.o
 	$(CC) $(CFLAGS) -nostdlib -static -no-pie -Wl,-e,_start -Wl,-z,noexecstack -Wl,--build-id=none -Wl,-T,$(ROOT)/linker/x86_64-user.ld $(LIB)/crt0.o $< $(LIB)/libc.a -o $@
-check: all $(OBJDIR)/gnu-smoke $(OBJDIR)/posix-process
+$(OBJDIR)/math-smoke: tests/math-smoke.c $(LIB)/libc.a $(LIB)/crt0.o
+	$(CC) $(FP_CFLAGS) -nostdlib -static -no-pie -Wl,-e,_start -Wl,-z,noexecstack -Wl,--build-id=none -Wl,-T,$(ROOT)/linker/x86_64-user.ld $(LIB)/crt0.o $< $(LIB)/libc.a -o $@
+check: all $(OBJDIR)/gnu-smoke $(OBJDIR)/posix-process $(OBJDIR)/math-smoke
+	test -z "$($(NM) -u $(OBJDIR)/math-smoke)"
 	$(READELF) -h $(OBJDIR)/gnu-smoke | grep -E 'Type:.*EXEC'
 	! $(READELF) -l $(OBJDIR)/gnu-smoke | grep -q INTERP
 	test -z "$$($(NM) -u $(OBJDIR)/gnu-smoke)"

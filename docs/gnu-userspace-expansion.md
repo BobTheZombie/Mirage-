@@ -101,3 +101,17 @@ authentication service; x is a password placeholder. The root home is /
 and the shell is /bin/sh (provided by the full shell port). No host NSS,
 shadow authentication, or supplementary-group mutation is introduced.
 Non-reentrant calls and enumeration retain process-global state.
+
+### Floating-point math foundation
+A native math.h provides compiler-backed classification, comparisons,
+NaN/infinity constants, and declarations for implemented primitives.
+math.c implements absolute value, sign copying, integer rounding,
+square root, binary exponent scaling, decomposition, and remainder
+using x87/SSE2-compatible operations. These are in libc.a for the
+existing static cross-linker. The floating-point object and its smoke
+test opt into x87/SSE2 while leaving AVX disabled; other libc objects
+keep their original flags. Gnulib supplies other selected replacements,
+including its string-to-floating conversion where available. This is
+not complete libm: transcendental functions, full fenv and floating
+printf remain outstanding. The math smoke test is linked by SDK check
+and must be executed in Mirage, never directly under Linux.
