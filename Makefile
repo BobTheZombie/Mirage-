@@ -86,6 +86,8 @@ install-intel-firmware:
 
 boot-rootfs-image: install-spider-rs install-gnu-programs
 	mkdir -p $(BUILD_DIR)/rootfs/etc
+	@test -e $(BUILD_DIR)/rootfs/etc/passwd || printf '%s\n' 'root:x:0:0:root:/:/bin/sh' > $(BUILD_DIR)/rootfs/etc/passwd
+	@test -e $(BUILD_DIR)/rootfs/etc/group || printf '%s\n' 'root:x:0:' > $(BUILD_DIR)/rootfs/etc/group
 	printf '%s\n' '# Mirage ISO: single read-only ext4 boot module' 'rootfs / ext4 ro 0 0' > $(BUILD_DIR)/rootfs/etc/mtab
 	rm -f $(BUILD_DIR)/rootfs.img
 	truncate -s $(GNU_ROOTFS_SIZE) $(BUILD_DIR)/rootfs.img

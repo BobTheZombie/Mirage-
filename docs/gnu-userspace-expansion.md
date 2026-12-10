@@ -88,3 +88,16 @@ read-ahead buffering, so the cross profile selects native fflush/fseeko
 based on these source semantics (not a guest runtime test). The smoke
 program covers the stream hooks and seekable input flush. This does not
 implement threaded stdio locking, full buffering, or floating formatting.
+
+### Native account databases
+libmirage reads the guest's /etc/passwd and /etc/group, with lookup by
+name or numeric ID, reentrant lookup, and enumeration. Account records
+are colon-delimited; group members are comma-delimited and exposed as a
+null-terminated aligned pointer array. Unknown accounts are not invented;
+missing files and I/O errors are reported. The ISO staging rule creates a
+minimal root account/group only if the corresponding file is absent.
+Existing staged files are preserved. These files are metadata, not an
+authentication service; x is a password placeholder. The root home is /
+and the shell is /bin/sh (provided by the full shell port). No host NSS,
+shadow authentication, or supplementary-group mutation is introduced.
+Non-reentrant calls and enumeration retain process-global state.

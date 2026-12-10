@@ -30,6 +30,8 @@
 #include <sys/statvfs.h>
 #include <sys/socket.h>
 #include <mntent.h>
+#include <pwd.h>
+#include <grp.h>
 #include <sys/types.h>
 #include <time.h>
 #include <unistd.h>
@@ -53,6 +55,29 @@ static int test_vsprintf(char *out,const char *fmt,...){
 }
 int main(int argc,char **argv) {
     char msg[64];
+    /* Account tables are staged by boot-rootfs-image, not host NSS. */
+    FILE *account_file=fopen("/etc/passwd","r");
+    if(account_file){
+        fclose(account_file);
+        struct passwd pw,*pr=0;
+        char abuf[256];
+        assert(getpwuid_r(0,&pw,abuf,sizeof abuf,&pr)==0&&pr==&pw);
+        assert(!strcmp(pw.pw_name,"root")&&pw.pw_gid==0);
+        assert(getpwnam("root")&&getpwnam("root")->pw_uid==0);
+        assert(getpwuid_r(0,&pw,abuf,1,&pr)==ERANGE&&!pr);
+        setpwent();assert(getpwent());endpwent();
+    }
+    account_file=fopen("/etc/group","r");
+    if(account_file){
+        fclose(account_file);
+        struct group gr,*grr=0;
+        char gbuf[256];
+        assert(getgrgid_r(0,&gr,gbuf,sizeof gbuf,&grr)==0&&grr==&gr);
+        assert(!strcmp(gr.gr_name,"root")&&gr.gr_mem);
+        assert(getgrnam("root")&&getgrnam("root")->gr_gid==0);
+        assert(getgrgid_r(0,&gr,gbuf,1,&grr)==ERANGE&&!grr);
+        setgrent();assert(getgrent());endgrent();
+    }
     const char *initial=argc>0&&argv[0]&&*argv[0]?argv[0]:"?";
     const char *short_name=strrchr(initial,'/');
     assert(!strcmp(program_invocation_name,initial));
