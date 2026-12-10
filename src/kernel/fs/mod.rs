@@ -49,3 +49,5 @@ pub use stdlib::{
     S_IFREG, S_IFSOCK, W_OK, X_OK,
 };
 pub use vfs::{FileSystem, FsError, SuperBlock, VfsError};
+
+pub mod null;

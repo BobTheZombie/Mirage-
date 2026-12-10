@@ -64,6 +64,22 @@ static int test_vsprintf(char *out,const char *fmt,...){
 }
 int main(int argc,char **argv) {
     char msg[64];
+    struct stat nullst, nullfdst;
+    assert(stat("/dev/null",&nullst)==0&&S_ISCHR(nullst.st_mode));
+    assert(access("/dev/null",R_OK|W_OK)==0);
+    int nullfd=open("/dev/null",O_RDWR);assert(nullfd>=0);
+    assert(fstat(nullfd,&nullfdst)==0&&nullfdst.st_ino==nullst.st_ino&&nullfdst.st_rdev==nullst.st_rdev);
+    assert(read(nullfd,msg,sizeof msg)==0&&write(nullfd,"discard",7)==7);
+    assert(lseek(nullfd,0,SEEK_CUR)==0);
+    int nullcopy=dup(nullfd);assert(nullcopy>=0&&close(nullfd)==0);
+    assert(write(nullcopy,"x",1)==1&&close(nullcopy)==0);
+    nullfd=open("/dev/null",O_WRONLY);assert(nullfd>=0);
+    errno=0;assert(read(nullfd,msg,1)==-1&&errno==EBADF);
+    assert((fcntl(nullfd,F_GETFL)&O_ACCMODE)==O_WRONLY);
+    assert(close(nullfd)==0);
+    nullfd=open("/dev/null",O_RDONLY);assert(nullfd>=0);
+    errno=0;assert(write(nullfd,"x",1)==-1&&errno==EBADF);
+    assert(close(nullfd)==0);
     _Static_assert(sizeof(struct pollfd)==8,"native pollfd layout");
     fd_set readers;FD_ZERO(&readers);FD_SET(3,&readers);
     assert(FD_ISSET(3,&readers));FD_CLR(3,&readers);assert(!FD_ISSET(3,&readers));

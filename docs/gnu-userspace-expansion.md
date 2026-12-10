@@ -213,3 +213,17 @@ An unavailable RTC returns ENOTSUP, not a fake epoch. This is a low
 resolution PIT clock, not a calibrated TSC/HPET; lost IRQs, oscillator
 drift, NTP, timezone configuration and RTC writes remain outstanding.
 File timestamp mutation is still unsupported.
+
+### Kernel-backed /dev/null
+The native descriptor layer provides a public null pseudo-device.
+It does not go through the PCI/device capability API or write to the
+underlying filesystem. Reads return EOF, writes discard validated
+user ranges, seek returns zero, and access mode, dup/close, fcntl,
+poll, FIONREAD, pread/pwrite and stat/fstat work through the existing
+descriptor table. The ISO stages /dev as a directory; getdents on
+that directory injects the character node, skipping a conflicting
+on-disk null name. The node is fixed, not a general devfs mount.
+Metadata-changing operations on the exact node are rejected.
+No /dev/zero, /dev/rtc0, device hotplug or persistent mknod support
+is claimed. The null path is also available on QFS; enumeration
+requires a real /dev directory there.
