@@ -135,6 +135,41 @@ char *getcwd(char *p,size_t n){
     errno=e;return 0;
 }
 int access(const char *p,int m){return (int)C4(FACCESSAT,AT_FDCWD,p,m,0);}
+/* Report only established limits. An indeterminate value is -1 without
+ * changing errno; invalid selectors or objects set errno. The native VFS
+ * enforces MAX_COMPONENT_BYTES=32 and MAX_PATH_BYTES=128 (plus NUL). */
+static long pathconf_limit(int name){
+    switch(name){
+    case _PC_NAME_MAX:return NAME_MAX;
+    case _PC_PATH_MAX:return PATH_MAX;
+    case _PC_NO_TRUNC:return 1;
+    case _PC_VDISABLE:return 0;
+    case _PC_LINK_MAX:case _PC_MAX_CANON:case _PC_MAX_INPUT:
+    case _PC_PIPE_BUF:case _PC_CHOWN_RESTRICTED:case _PC_SYNC_IO:
+    case _PC_ASYNC_IO:case _PC_PRIO_IO:case _PC_SOCK_MAXBUF:
+    case _PC_FILESIZEBITS:case _PC_REC_INCR_XFER_SIZE:
+    case _PC_REC_MAX_XFER_SIZE:case _PC_REC_MIN_XFER_SIZE:
+    case _PC_REC_XFER_ALIGN:case _PC_ALLOC_SIZE_MIN:
+    case _PC_SYMLINK_MAX:case _PC_2_SYMLINKS:
+        return -1;
+    default:errno=EINVAL;return -1;
+    }
+}
+long pathconf(const char *p,int name){
+    if(!p){errno=EFAULT;return -1;}
+    struct stat st;
+    int saved=errno;
+    if(stat(p,&st)<0)return -1;
+    errno=saved;
+    return pathconf_limit(name);
+}
+long fpathconf(int fd,int name){
+    int saved=errno;
+    /* F_GETFD also validates non-filesystem descriptors such as pipes. */
+    if(fcntl(fd,F_GETFD)<0)return -1;
+    errno=saved;
+    return pathconf_limit(name);
+}
 int dup(int fd){return (int)C1(DUP,fd);}
 int dup2(int a,int b){return (int)C2(DUP2,a,b);}
 int pipe2(int p[2],int flags){if(flags&~(O_CLOEXEC|O_NONBLOCK)){errno=EINVAL;return -1;}return (int)C2(PIPE2,p,flags);}

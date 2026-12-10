@@ -137,6 +137,14 @@ int main(int argc,char **argv) {
     assert(allocated && !strcmp(allocated,"fd/12"));free(allocated);
     int dir_fd=open("/usr/bin",O_SEARCH|O_DIRECTORY|O_NOCTTY|O_NONBLOCK);
     assert(dir_fd>=0);
+    assert(pathconf("/usr/bin",_PC_NAME_MAX)==NAME_MAX);
+    assert(fpathconf(dir_fd,_PC_NAME_MAX)==NAME_MAX);
+    assert(fpathconf(dir_fd,_PC_PATH_MAX)==PATH_MAX);
+    assert(fpathconf(dir_fd,_PC_NO_TRUNC)==1);
+    errno=0;assert(fpathconf(dir_fd,_PC_LINK_MAX)==-1 && errno==0);
+    errno=0;assert(fpathconf(dir_fd,-1)==-1 && errno==EINVAL);
+    errno=0;assert(fpathconf(-1,_PC_NAME_MAX)==-1 && errno!=0);
+    errno=0;assert(pathconf("/no-mirage-such-file",_PC_NAME_MAX)==-1 && errno!=0);
     int child_fd=openat(dir_fd,"m1-terminal",O_RDONLY);
     assert(child_fd>=0);assert(close(child_fd)==0);assert(close(dir_fd)==0);
     free(p);
