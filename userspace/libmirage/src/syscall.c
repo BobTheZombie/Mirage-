@@ -51,6 +51,7 @@ static int do_open(int fd,const char *p,int flags,mode_t mode) {
 }
 int open(const char *p,int flags,...) { mode_t m=0; if(flags&O_CREAT){va_list a;va_start(a,flags);m=va_arg(a,mode_t);va_end(a);} return do_open(AT_FDCWD,p,flags,m); }
 int openat(int fd,const char *p,int flags,...) { mode_t m=0; if(flags&O_CREAT){va_list a;va_start(a,flags);m=va_arg(a,mode_t);va_end(a);} return do_open(fd,p,flags,m); }
+int creat(const char *p,mode_t mode){return open(p,O_WRONLY|O_CREAT|O_TRUNC,mode);}
 int close(int fd){return (int)C1(CLOSE,fd);}
 /* Blocking pipe/event/console operations park in MTSS before returning
    EAGAIN; retry after the wake, with a fresh user-buffer validation. */

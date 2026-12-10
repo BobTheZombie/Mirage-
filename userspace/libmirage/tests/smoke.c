@@ -52,6 +52,21 @@ static int test_vsprintf(char *out,const char *fmt,...){
 }
 int main(int argc,char **argv) {
     char msg[64];
+    struct tm calendar;
+    time_t epoch=0,pre=-1,leap=951782400;
+    assert(gmtime_r(&epoch,&calendar)==&calendar);
+    assert(calendar.tm_year==70 && calendar.tm_mon==0 && calendar.tm_mday==1 && calendar.tm_wday==4);
+    assert(strftime(msg,sizeof msg,"%F %T %z",&calendar)==25);
+    assert(!strcmp(msg,"1970-01-01 00:00:00 +0000"));
+    assert(gmtime_r(&pre,&calendar) && calendar.tm_year==69 && calendar.tm_mon==11 &&
+           calendar.tm_mday==31 && calendar.tm_sec==59);
+    assert(timegm(&calendar)==pre);
+    assert(gmtime_r(&leap,&calendar) && calendar.tm_mon==1 && calendar.tm_mday==29);
+    assert(timegm(&calendar)==leap);
+    calendar.tm_mon=12;calendar.tm_mday=1;
+    assert(timegm(&calendar)==978307200);
+    assert(calendar.tm_year==101 && calendar.tm_mon==0 && calendar.tm_mday==1);
+    assert(strftime(msg,4,"%Y",&calendar)==0);
     FILE *mounts=setmntent(MOUNTED,"r");
     if(mounts){
         struct mntent *m=getmntent(mounts);

@@ -39,6 +39,8 @@ __BEGIN_DECLS
 int fcntl(int,int,...);
 int open(const char *, int, ...);
 int openat(int, const char *, int, ...);
+int creat(const char *,mode_t);
+#define creat64 creat
 #define open64 open
 #define openat64 openat
 __END_DECLS
