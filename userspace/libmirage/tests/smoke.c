@@ -111,8 +111,17 @@ int main(int argc,char **argv) {
     struct utimbuf requested_times={.actime=100,.modtime=200};
     errno=0;assert(utime("/usr/bin/m1-terminal",&requested_times)==-1&&errno==ENOSYS);
     struct timeval wall={.tv_sec=123,.tv_usec=456};
-    errno=0;assert(gettimeofday(&wall,0)==-1&&errno==ENOTSUP);
-    assert(wall.tv_sec==123&&wall.tv_usec==456);
+    errno=0;
+    if(gettimeofday(&wall,0)==0){
+        assert(wall.tv_sec>0&&wall.tv_usec>=0&&wall.tv_usec<1000000);
+        struct timespec realtime;assert(clock_gettime(CLOCK_REALTIME,&realtime)==0);
+        assert(realtime.tv_sec>=wall.tv_sec);
+    }else{
+        assert(errno==ENOTSUP&&wall.tv_sec==123&&wall.tv_usec==456);
+    }
+    struct timespec mono;assert(clock_gettime(CLOCK_MONOTONIC,&mono)==0);
+    assert(mono.tv_sec>=0&&mono.tv_nsec>=0&&mono.tv_nsec<1000000000L);
+    errno=0;assert(clock_gettime(-1,&mono)==-1&&errno==EINVAL);
     assert(UTIME_NOW!=UTIME_OMIT&&UTIME_OMIT>=1000000000L);
     /* Account tables are staged by boot-rootfs-image, not host NSS. */
     FILE *account_file=fopen("/etc/passwd","r");

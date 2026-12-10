@@ -2522,14 +2522,12 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
     }
 
     fn syscall_clock_gettime(&self, context: SyscallContext) -> KernelResult<u64> {
-        let out = user_out_ptr::<MirageTimespec>(context.arg(1))?;
-        let nanos = KERNEL_TIME.now().as_nanos();
-        unsafe {
-            out.write(MirageTimespec {
-                tv_sec: (nanos / 1_000_000_000) as i64,
-                tv_nsec: (nanos % 1_000_000_000) as i64,
-            });
-        }
+        let nanos = match context.arg(0) {
+            0 => KERNEL_TIME.realtime_nanos().ok_or(KernelError::Filesystem(VfsError::Unsupported))?,
+            1 => KERNEL_TIME.now().as_nanos(),
+            _ => return Err(KernelError::InvalidArgument),
+        };
+        write_user_value(context.arg(1), nanos_to_timespec(nanos))?;
         Ok(0)
     }
 

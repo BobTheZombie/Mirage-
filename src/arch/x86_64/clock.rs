@@ -10,6 +10,20 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// The default tick frequency used by the conceptual hardware clock.
 pub const DEFAULT_FREQUENCY_HZ: u64 = 1_000_000;
+/// PIT input oscillator and mode-2 reload (approximately 100 Hz).
+pub const PIT_HZ: u64 = 1_193_182;
+pub const PIT_DIVISOR: u64 = 11_932;
+#[cfg(all(target_os = "none", not(test)))]
+pub fn start_pit() -> u64 {
+    super::interrupts::without_interrupts(|| {
+        unsafe {
+            core::arch::asm!("out dx, al", in("dx") 0x43u16, in("al") 0x34u8, options(nomem, nostack, preserves_flags));
+            core::arch::asm!("out dx, al", in("dx") 0x40u16, in("al") PIT_DIVISOR as u8, options(nomem, nostack, preserves_flags));
+            core::arch::asm!("out dx, al", in("dx") 0x40u16, in("al") (PIT_DIVISOR >> 8) as u8, options(nomem, nostack, preserves_flags));
+        }
+        super::timer_ticks()
+    })
+}
 
 /// A minimal model of a multi-core aware hardware clock.
 pub struct HardwareClock {

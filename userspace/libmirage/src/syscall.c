@@ -214,7 +214,7 @@ int getgroups(int n,gid_t groups[]){
 }
 int setuid(uid_t u){return (int)C1(SETUID,u);}
 int setgid(gid_t g){return (int)C1(SETGID,g);}
-int clock_gettime(clockid_t id,struct timespec *t){if(id!=CLOCK_MONOTONIC){errno=ENOTSUP;return -1;}return (int)C2(CLOCK_GETTIME,id,t);}
+int clock_gettime(clockid_t id,struct timespec *t){if(!t){errno=EFAULT;return -1;}if(id!=CLOCK_MONOTONIC&&id!=CLOCK_REALTIME){errno=EINVAL;return -1;}return (int)C2(CLOCK_GETTIME,id,t);}
 /* Timer-backed sleep: do not use wall time or spin. The underlying
  * sleep syscall still has incomplete signal interruption semantics. */
 int nanosleep(const struct timespec *req,struct timespec *rem){
@@ -336,7 +336,7 @@ int utime(const char *path,const struct utimbuf *times){
     (void)path;(void)times;errno=ENOSYS;return -1;
 }
 int gettimeofday(struct timeval *tv,void *tz){
-    /* No timezone ABI and no RTC-backed realtime clock. */
+    /* No timezone ABI; realtime comes from the kernel RTC anchor. */
     if(!tv||tz){errno=EINVAL;return -1;}
     struct timespec t;
     if(clock_gettime(CLOCK_REALTIME,&t)<0)return -1;

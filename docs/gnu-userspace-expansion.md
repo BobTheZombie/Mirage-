@@ -199,3 +199,17 @@ multi-fd readiness or signal-mask-aware pselect. Kernel readiness
 limitations and incomplete nanosleep signal interruption semantics
 remain; device/socket readiness is not validated. Runtime smoke tests
 are required. RTC/wall time remains a separate kernel subsystem.
+
+### Hardware RTC and kernel clocks
+On bare-metal x86_64 the PIT channel 0 is explicitly programmed in
+mode 2 with reload 11932 (1193182 Hz oscillator, approximately 100 Hz).
+The monotonic clock is derived from observed BSP timer IRQ counts,
+not the number of scheduler invocations. Host tests retain the synthetic
+clock. CMOS RTC reads are bounded, require stable samples and validate
+BCD/binary, 12/24-hour and Gregorian fields. UTC is assumed; without a
+trusted ACPI century register, the two-digit year uses 1970–2069.
+A validated epoch anchors CLOCK_REALTIME to the monotonic source.
+An unavailable RTC returns ENOTSUP, not a fake epoch. This is a low
+resolution PIT clock, not a calibrated TSC/HPET; lost IRQs, oscillator
+drift, NTP, timezone configuration and RTC writes remain outstanding.
+File timestamp mutation is still unsupported.

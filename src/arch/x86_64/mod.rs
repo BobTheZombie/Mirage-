@@ -37,6 +37,7 @@ pub mod nvme;
 pub mod apic;
 pub mod boot;
 pub mod clock;
+pub mod rtc;
 pub mod device;
 pub mod early_console;
 pub mod early_debug;
