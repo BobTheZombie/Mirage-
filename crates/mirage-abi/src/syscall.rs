@@ -28,6 +28,9 @@ pub const MIRAGE_PAGE_SIZE: usize = 4096;
 /// Maximum number of non-null argv entries accepted by native execve.
 pub const MIRAGE_MAX_EXEC_ARGS: usize = 64;
 
+/// Maximum hostname bytes, not including the terminating NUL.
+pub const MIRAGE_HOST_NAME_MAX: usize = 64;
+
 /// High bit set on a trap return value means the low bits carry a
 /// [`SyscallErrorCode`] instead of a successful result.
 pub const MIRAGE_SYSCALL_ERROR_BIT: u64 = 1 << 63;
@@ -261,6 +264,8 @@ pub enum SyscallNumber {
     Umask = 263,
     Fchown = 264,
     StatvfsTyped = 265,
+    Uname = 266,
+    Sethostname = 267,
 }
 
 impl SyscallNumber {
@@ -370,6 +375,8 @@ impl SyscallNumber {
             263 => Some(Self::Umask),
             264 => Some(Self::Fchown),
             265 => Some(Self::StatvfsTyped),
+            266 => Some(Self::Uname),
+            267 => Some(Self::Sethostname),
             _ => None,
         }
     }
@@ -469,6 +476,8 @@ pub const MIRAGE_SYSCALL_STATVFS: u64 = SyscallNumber::Statvfs.raw();
 pub const MIRAGE_SYSCALL_UMASK: u64 = SyscallNumber::Umask.raw();
 pub const MIRAGE_SYSCALL_FCHOWN: u64 = SyscallNumber::Fchown.raw();
 pub const MIRAGE_SYSCALL_STATVFS_TYPED: u64 = SyscallNumber::StatvfsTyped.raw();
+pub const MIRAGE_SYSCALL_UNAME: u64 = SyscallNumber::Uname.raw();
+pub const MIRAGE_SYSCALL_SETHOSTNAME: u64 = SyscallNumber::Sethostname.raw();
 
 // Userspace-friendly aliases. Keep these in the shared ABI crate so no_std
 // runtime code does not duplicate the kernel's table.

@@ -47,6 +47,8 @@ off_t lseek(int, off_t, int);
 int close(int);
 int getdtablesize(void);
 int getpagesize(void);
+int gethostname(char *,size_t);
+int sethostname(const char *,size_t);
 /* Native sysconf selectors; only the fixed, implemented limits below. */
 #define _SC_PAGESIZE 0
 #define _SC_PAGE_SIZE _SC_PAGESIZE

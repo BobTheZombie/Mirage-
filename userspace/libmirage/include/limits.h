@@ -24,6 +24,7 @@
 #define LLONG_MIN (-LLONG_MAX-1LL)
 #define ULLONG_MAX (LLONG_MAX*2ULL+1ULL)
 #define SSIZE_MAX LONG_MAX
+#define HOST_NAME_MAX 64
 #define NAME_MAX 32
 #define PATH_MAX 129
 #define MB_LEN_MAX 1

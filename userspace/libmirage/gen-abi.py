@@ -19,6 +19,8 @@ page_size = re.search(r"pub const MIRAGE_PAGE_SIZE: usize = (\d+);", src).group(
 lines.append(f"#define MIRAGE_PAGE_SIZE {page_size}UL")
 max_exec_args = re.search(r"pub const MIRAGE_MAX_EXEC_ARGS: usize = (\d+);", src).group(1)
 lines.append(f"#define MIRAGE_MAX_EXEC_ARGS {max_exec_args}UL")
+hostname_max = re.search(r"pub const MIRAGE_HOST_NAME_MAX: usize = (\d+);", src).group(1)
+lines.append(f"#define MIRAGE_HOST_NAME_MAX {hostname_max}UL")
 for alias, name in aliases:
     lines.append(f"#define MIRAGE_SYS_{alias} {calls[name]}UL")
 for name, val in errors:

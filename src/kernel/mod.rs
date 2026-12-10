@@ -254,6 +254,30 @@ struct MirageStatvfsTyped {
 }
 const _: () = assert!(core::mem::size_of::<MirageStatvfsTyped>() == 112);
 
+const UTS_LEN: usize = mirage_abi::syscall::MIRAGE_HOST_NAME_MAX + 1;
+
+const fn uts_field(text: &str) -> [u8; UTS_LEN] {
+    let mut field = [0; UTS_LEN];
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && i < UTS_LEN - 1 {
+        field[i] = bytes[i];
+        i += 1;
+    }
+    field
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MirageUtsname {
+    sysname: [u8; UTS_LEN],
+    nodename: [u8; UTS_LEN],
+    release: [u8; UTS_LEN],
+    version: [u8; UTS_LEN],
+    machine: [u8; UTS_LEN],
+}
+const _: () = assert!(core::mem::size_of::<MirageUtsname>() == 5 * UTS_LEN);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RootMountSource {
     BuiltInBlockQfs,
@@ -890,6 +914,7 @@ pub struct Kernel<const MAX_PROC: usize, const MSG_DEPTH: usize> {
     devices: DeviceManager<MAX_DEVICES>,
     service_registry: ServiceRegistry<MAX_SERVICE_REGISTRATIONS, MAX_DEVICE_CLAIMS>,
     root_fs: RootFileSystem,
+    hostname: [u8; UTS_LEN],
     boot_runtime_image: Option<crate::kernel::boot_runtime::BootRuntimeRamFs>,
     terminal_owner: Option<ProcessId>,
     terminal_foreground: Option<ProcessId>,
@@ -1064,6 +1089,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             devices: DeviceManager::new(),
             service_registry: ServiceRegistry::new(),
             root_fs: RootFileSystem::new(),
+            hostname: uts_field("mirage"),
             boot_runtime_image: None,
             terminal_owner: None,
             terminal_foreground: None,
@@ -1110,6 +1136,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         self.mtss_initialized = false;
         self.mtss_ticks = 0;
         self.pending_mtss_decision = None;
+        self.hostname = uts_field("mirage");
         self.security.reset();
         self.devices.reset();
         self.boot_runtime_image = None;
@@ -2181,6 +2208,8 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             SyscallNumber::UserUnmap => self.syscall_user_unmap(context),
             SyscallNumber::Statvfs => self.syscall_statvfs(context),
             SyscallNumber::StatvfsTyped => self.syscall_statvfs_typed(context),
+            SyscallNumber::Uname => self.syscall_uname(context),
+            SyscallNumber::Sethostname => self.syscall_sethostname(context),
             SyscallNumber::Umask => self.syscall_umask(context),
             SyscallNumber::Fchown => self.syscall_fchown(context),
         }
@@ -2350,6 +2379,37 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         pcb.set_process_group(pgid);
         self.notify_new_orphans(&before);
         Ok(sid.raw())
+    }
+
+    fn syscall_uname(&self, context: SyscallContext) -> KernelResult<u64> {
+        self.ensure_process_exists(context.caller)?;
+        if context.arg(0) == 0 { return Err(KernelError::InvalidPointer); }
+        let info = MirageUtsname {
+            sysname: uts_field("Mirage"),
+            nodename: self.hostname,
+            release: uts_field(env!("CARGO_PKG_VERSION")),
+            version: uts_field(concat!("Mirage kernel ", env!("CARGO_PKG_VERSION"))),
+            machine: uts_field("x86_64"),
+        };
+        write_user_value(context.arg(0), info)?;
+        Ok(0)
+    }
+
+    fn syscall_sethostname(&mut self, context: SyscallContext) -> KernelResult<u64> {
+        if self.process_credentials(context.caller)?.euid != 0 {
+            return Err(KernelError::Filesystem(VfsError::PermissionDenied));
+        }
+        let length = context.arg(1);
+        if length >= UTS_LEN as u64 { return Err(KernelError::InvalidArgument); }
+        if length != 0 && context.arg(0) == 0 { return Err(KernelError::InvalidPointer); }
+        let mut next = [0; UTS_LEN];
+        if length != 0 {
+            let bytes = user_slice(context.arg(0), length as usize)?;
+            let used = bytes.iter().position(|&byte| byte == 0).unwrap_or(bytes.len());
+            next[..used].copy_from_slice(&bytes[..used]);
+        }
+        self.hostname = next;
+        Ok(0)
     }
 
     fn syscall_getuid(&self, context: SyscallContext) -> KernelResult<u64> {
@@ -7301,6 +7361,28 @@ mod tests {
                 .unwrap(),
             bytes.len() as u64
         );
+    }
+
+    #[test]
+    fn uname_and_hostname_use_kernel_identity() {
+        let mut kernel = boot_kernel();
+        let pid = kernel.spawn_initial_process(Credentials::system()).unwrap();
+        let mut info = MirageUtsname {
+            sysname: [0; UTS_LEN], nodename: [0; UTS_LEN],
+            release: [0; UTS_LEN], version: [0; UTS_LEN], machine: [0; UTS_LEN],
+        };
+        let name = b"mirage-test";
+        let set = SyscallContext::new(pid, None, [name.as_ptr() as u64, name.len() as u64, 0, 0, 0, 0]);
+        kernel.handle_syscall(SyscallNumber::Sethostname.raw(), set).unwrap();
+        let get = SyscallContext::new(pid, None, [&mut info as *mut MirageUtsname as u64, 0, 0, 0, 0, 0]);
+        kernel.handle_syscall(SyscallNumber::Uname.raw(), get).unwrap();
+        assert_eq!(info.sysname, uts_field("Mirage"));
+        assert_eq!(info.machine, uts_field("x86_64"));
+        assert_eq!(info.release, uts_field(env!("CARGO_PKG_VERSION")));
+        assert_eq!(info.nodename, uts_field("mirage-test"));
+        let too_long = SyscallContext::new(pid, None, [name.as_ptr() as u64, UTS_LEN as u64, 0, 0, 0, 0]);
+        assert!(kernel.handle_syscall(SyscallNumber::Sethostname.raw(), too_long).is_err());
+        assert_eq!(kernel.hostname, uts_field("mirage-test"));
     }
 
     #[test]

@@ -3,6 +3,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <sys/utsname.h>
 #include <sys/resource.h>
 #include <utime.h>
 #include <sys/time.h>
@@ -232,6 +233,28 @@ int pipe2(int p[2],int flags){if(flags&~(O_CLOEXEC|O_NONBLOCK)){errno=EINVAL;ret
 int pipe(int p[2]){return pipe2(p,0);}
 pid_t getpid(void){return (pid_t)C0(GETPID);}
 pid_t getppid(void){return (pid_t)C0(GETPPID);}
+_Static_assert(sizeof(struct utsname)==5*(MIRAGE_HOST_NAME_MAX+1),"native uname ABI");
+_Static_assert(HOST_NAME_MAX==MIRAGE_HOST_NAME_MAX,"hostname limit ABI");
+int uname(struct utsname *name){
+    if(!name){errno=EFAULT;return -1;}
+    return (int)C1(UNAME,name);
+}
+int gethostname(char *name,size_t size){
+    if(!name){errno=EFAULT;return -1;}
+    struct utsname info;
+    if(uname(&info)<0)return -1;
+    size_t n=strlen(info.nodename)+1;
+    if(n>size){errno=ENAMETOOLONG;return -1;}
+    memcpy(name,info.nodename,n);
+    return 0;
+}
+int sethostname(const char *name,size_t size){
+    if(size>HOST_NAME_MAX){errno=EINVAL;return -1;}
+    if(!name&&size){errno=EFAULT;return -1;}
+    int result=(int)C2(SETHOSTNAME,name,size);
+    if(result<0&&errno==EACCES)errno=EPERM;
+    return result;
+}
 uid_t getuid(void){return (uid_t)C0(GETUID);}
 uid_t geteuid(void){return (uid_t)C0(GETEUID);}
 gid_t getgid(void){return (gid_t)C0(GETGID);}
