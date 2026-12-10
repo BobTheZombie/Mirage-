@@ -13,6 +13,8 @@ aliases = re.findall(r"pub const MIRAGE_SYSCALL_(\w+): u64 = SyscallNumber::(\w+
 lines = ["/* Generated from crates/mirage-abi/src/syscall.rs. */",
          "#ifndef _MIRAGE_ABI_NUMBERS_H", "#define _MIRAGE_ABI_NUMBERS_H",
          "#define MIRAGE_SYSCALL_ERROR_BIT (1UL << 63)"]
+open_max = re.search(r"pub const MIRAGE_OPEN_MAX: usize = (\d+);", src).group(1)
+lines.append(f"#define MIRAGE_OPEN_MAX {open_max}UL")
 for alias, name in aliases:
     lines.append(f"#define MIRAGE_SYS_{alias} {calls[name]}UL")
 for name, val in errors:

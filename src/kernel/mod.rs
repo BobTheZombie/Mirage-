@@ -105,7 +105,7 @@ pub const MESSAGE_DEPTH: usize = 16;
 // core kernel service devices registered during BootInfoApplied. A full QEMU
 // boot with one module-backed rootfs and ATAPI media can exceed twelve slots.
 pub const MAX_DEVICES: usize = 24;
-pub const MAX_OPEN_FILES: usize = 64;
+pub const MAX_OPEN_FILES: usize = syscall::MIRAGE_OPEN_MAX;
 pub const MAX_KERNEL_PIPES: usize = 32;
 pub const MAX_KERNEL_EVENTFDS: usize = 32;
 const PIPE_BUFFER_BYTES: usize = 4096;

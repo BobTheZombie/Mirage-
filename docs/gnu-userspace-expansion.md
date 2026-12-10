@@ -175,3 +175,13 @@ missing fingerprint resets only the dedicated generated package build
 directory before configuring. Successful configure records the new
 fingerprint. Downloaded source trees and the sibling installation
 manifest remain untouched. Identical inputs keep compiled objects.
+
+### Fixed descriptor resource limit
+The shared Rust ABI now defines MIRAGE_OPEN_MAX=64, used by the kernel
+process/global file table capacity and generated C ABI header.
+getdtablesize and getrlimit(RLIMIT_NOFILE) report this fixed capacity,
+not the number of currently available descriptors. setrlimit accepts
+only an unchanged limit; decreases fail with ENOTSUP and increases
+beyond capacity fail with EPERM. Other resource selectors are declared
+but unsupported. No dynamic per-process resource accounting is
+introduced. Kernel and SDK must be built from matching revisions.

@@ -3,6 +3,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <sys/resource.h>
 #include <utime.h>
 #include <sys/time.h>
 #include <sys/statvfs.h>
@@ -54,6 +55,25 @@ static int do_open(int fd,const char *p,int flags,mode_t mode) {
 int open(const char *p,int flags,...) { mode_t m=0; if(flags&O_CREAT){va_list a;va_start(a,flags);m=va_arg(a,mode_t);va_end(a);} return do_open(AT_FDCWD,p,flags,m); }
 int openat(int fd,const char *p,int flags,...) { mode_t m=0; if(flags&O_CREAT){va_list a;va_start(a,flags);m=va_arg(a,mode_t);va_end(a);} return do_open(fd,p,flags,m); }
 int creat(const char *p,mode_t mode){return open(p,O_WRONLY|O_CREAT|O_TRUNC,mode);}
+/* This is a fixed build-time kernel limit, not a count of currently
+ * available global file descriptions. No mutable per-process rlimit yet. */
+int getdtablesize(void){return (int)MIRAGE_OPEN_MAX;}
+int getrlimit(int resource,struct rlimit *lim){
+    if(resource<RLIMIT_CPU||resource>RLIMIT_RTTIME){errno=EINVAL;return -1;}
+    if(!lim){errno=EFAULT;return -1;}
+    if(resource!=RLIMIT_NOFILE){errno=ENOTSUP;return -1;}
+    *lim=(struct rlimit){MIRAGE_OPEN_MAX,MIRAGE_OPEN_MAX};
+    return 0;
+}
+int setrlimit(int resource,const struct rlimit *lim){
+    if(resource<RLIMIT_CPU||resource>RLIMIT_RTTIME){errno=EINVAL;return -1;}
+    if(!lim){errno=EFAULT;return -1;}
+    if(lim->rlim_cur>lim->rlim_max){errno=EINVAL;return -1;}
+    if(resource!=RLIMIT_NOFILE){errno=ENOTSUP;return -1;}
+    if(lim->rlim_max>MIRAGE_OPEN_MAX){errno=EPERM;return -1;}
+    if(lim->rlim_cur!=MIRAGE_OPEN_MAX||lim->rlim_max!=MIRAGE_OPEN_MAX){errno=ENOTSUP;return -1;}
+    return 0;
+}
 int close(int fd){return (int)C1(CLOSE,fd);}
 /* Blocking pipe/event/console operations park in MTSS before returning
    EAGAIN; retry after the wake, with a fresh user-buffer validation. */

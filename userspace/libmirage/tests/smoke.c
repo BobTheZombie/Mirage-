@@ -27,6 +27,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
+#include <sys/resource.h>
 #include <utime.h>
 #include <sys/utime.h>
 #include <sys/time.h>
@@ -61,6 +62,15 @@ static int test_vsprintf(char *out,const char *fmt,...){
 }
 int main(int argc,char **argv) {
     char msg[64];
+    struct rlimit descriptors;
+    assert(getrlimit(RLIMIT_NOFILE,&descriptors)==0);
+    assert(descriptors.rlim_cur==MIRAGE_OPEN_MAX&&descriptors.rlim_max==MIRAGE_OPEN_MAX);
+    assert(getdtablesize()==(int)MIRAGE_OPEN_MAX);
+    assert(setrlimit(RLIMIT_NOFILE,&descriptors)==0);
+    struct rlimit lower={MIRAGE_OPEN_MAX-1,MIRAGE_OPEN_MAX};
+    errno=0;assert(setrlimit(RLIMIT_NOFILE,&lower)==-1&&errno==ENOTSUP);
+    errno=0;assert(getrlimit(RLIMIT_CPU,&descriptors)==-1&&errno==ENOTSUP);
+    errno=0;assert(getrlimit(-1,&descriptors)==-1&&errno==EINVAL);
     _Static_assert(sizeof(struct sockaddr_in)==16,"IPv4 address layout");
     _Static_assert(sizeof(struct sockaddr_in6)==28,"IPv6 address layout");
     struct in_addr ipv4;

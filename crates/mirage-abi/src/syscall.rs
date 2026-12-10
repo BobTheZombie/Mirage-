@@ -18,6 +18,10 @@
 
 pub const SYSCALL_MAX_ARGS: usize = 6;
 
+/// Fixed descriptor slots per process in the current kernel configuration.
+/// Shared with the C SDK's RLIMIT_NOFILE and getdtablesize implementations.
+pub const MIRAGE_OPEN_MAX: usize = 64;
+
 /// High bit set on a trap return value means the low bits carry a
 /// [`SyscallErrorCode`] instead of a successful result.
 pub const MIRAGE_SYSCALL_ERROR_BIT: u64 = 1 << 63;
