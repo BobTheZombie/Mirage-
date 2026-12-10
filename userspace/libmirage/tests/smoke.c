@@ -150,7 +150,7 @@ int main(int argc,char **argv) {
     free(p);
     void *aligned=0;assert(posix_memalign(&aligned,64,32)==0);assert(!((uintptr_t)aligned%64));free(aligned);
     errno=0;assert(close(-1)==-1 && errno!=0);
-    int fd=open("/usr/bin/m1-terminal",O_RDONLY);
+    int fd=open("/usr/bin/m1-terminal",O_RDONLY|O_BINARY);
     if(fd<0){perror("open");return 1;}
     unsigned char magic[4];assert(read(fd,magic,4)==4);assert(!memcmp(magic,"\177ELF",4));assert(close(fd)==0);
     struct stat st;assert(stat("/usr/bin/m1-terminal",&st)==0 && S_ISREG(st.st_mode));

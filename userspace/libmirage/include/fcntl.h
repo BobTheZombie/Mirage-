@@ -21,6 +21,10 @@ __BEGIN_DECLS
 #define O_CLOEXEC 02000000
 #define O_NONBLOCK 00004000
 #define O_LARGEFILE 0
+/* Native Unix byte streams have no DOS text/binary translation.
+ * Both portability flags are intentionally zero, including for Gnulib. */
+#define O_BINARY 0
+#define O_TEXT 0
 #define AT_FDCWD (-100)
 #define AT_SYMLINK_NOFOLLOW 0x100
 #define AT_REMOVEDIR 0x200
