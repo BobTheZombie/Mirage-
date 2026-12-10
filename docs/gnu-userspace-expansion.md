@@ -115,3 +115,13 @@ including its string-to-floating conversion where available. This is
 not complete libm: transcendental functions, full fenv and floating
 printf remain outstanding. The math smoke test is linked by SDK check
 and must be executed in Mirage, never directly under Linux.
+
+### Explicit stdio read buffering
+setvbuf accepts _IONBF on unused streams and _IOFBF on read-only
+streams, using caller-owned or allocated storage. Default streams
+remain unbuffered. _IOLBF and buffered output/update streams fail with
+ENOTSUP; setbuf is a void compatibility wrapper. Read-ahead is included
+in native stdio_ext queries, seek/tell and input flush offsets; fclose
+releases only libc-owned buffers. Coreutils randread uses a read-only
+stream. Regression checks exercise both buffer ownership modes and
+read-ahead/pushback interaction. Threaded stdio remains outstanding.
