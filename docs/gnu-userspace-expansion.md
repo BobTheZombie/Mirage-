@@ -151,3 +151,15 @@ There is no fabricated epoch or monotonic-as-wall-clock conversion.
 Timestamp-preserving cp/install and touch still require native VFS
 timestamp mutation and a realtime clock. Smoke tests assert these
 failure semantics; no guest execution is implied.
+
+### Local networking metadata
+Native netinet/in.h, arpa/inet.h and netdb.h expose IPv4/IPv6 address
+layouts, host/service records, byte-order functions and numeric address
+conversion. Host lookups use numeric addresses, guest /etc/hosts and a
+localhost fallback. Service lookups read guest /etc/services.
+The ISO seeds minimal local tables only when absent. No DNS queries,
+socket transport, remote resolution or host NSS access is implemented.
+Gnulib still supplies getaddrinfo/getnameinfo; its older replacement has
+limited flags and address selection. Legacy lookup return storage and
+h_errno are process-global, not thread safe. Tests cover layouts,
+numeric conversion and local database lookups, pending guest execution.

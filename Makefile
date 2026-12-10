@@ -88,6 +88,8 @@ boot-rootfs-image: install-spider-rs install-gnu-programs
 	mkdir -p $(BUILD_DIR)/rootfs/etc
 	@test -e $(BUILD_DIR)/rootfs/etc/passwd || printf '%s\n' 'root:x:0:0:root:/:/bin/sh' > $(BUILD_DIR)/rootfs/etc/passwd
 	@test -e $(BUILD_DIR)/rootfs/etc/group || printf '%s\n' 'root:x:0:' > $(BUILD_DIR)/rootfs/etc/group
+	@test -e $(BUILD_DIR)/rootfs/etc/hosts || printf '%s\n' '127.0.0.1 localhost' '::1 localhost' > $(BUILD_DIR)/rootfs/etc/hosts
+	@test -e $(BUILD_DIR)/rootfs/etc/services || printf '%s\n' 'ssh 22/tcp' 'domain 53/tcp' 'domain 53/udp' 'http 80/tcp' 'https 443/tcp' > $(BUILD_DIR)/rootfs/etc/services
 	printf '%s\n' '# Mirage ISO: single read-only ext4 boot module' 'rootfs / ext4 ro 0 0' > $(BUILD_DIR)/rootfs/etc/mtab
 	rm -f $(BUILD_DIR)/rootfs.img
 	truncate -s $(GNU_ROOTFS_SIZE) $(BUILD_DIR)/rootfs.img

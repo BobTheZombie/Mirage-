@@ -32,6 +32,9 @@
 #include <sys/time.h>
 #include <sys/statvfs.h>
 #include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <netdb.h>
 #include <mntent.h>
 #include <pwd.h>
 #include <grp.h>
@@ -58,6 +61,26 @@ static int test_vsprintf(char *out,const char *fmt,...){
 }
 int main(int argc,char **argv) {
     char msg[64];
+    _Static_assert(sizeof(struct sockaddr_in)==16,"IPv4 address layout");
+    _Static_assert(sizeof(struct sockaddr_in6)==28,"IPv6 address layout");
+    struct in_addr ipv4;
+    struct in6_addr ipv6;
+    assert(ntohs(htons(443))==443 && ntohl(htonl(0x12345678))==0x12345678);
+    assert(inet_pton(AF_INET,"127.0.0.1",&ipv4)==1);
+    assert(inet_ntop(AF_INET,&ipv4,msg,sizeof msg)&&!strcmp(msg,"127.0.0.1"));
+    assert(inet_pton(AF_INET,"256.0.0.1",&ipv4)==0);
+    assert(inet_pton(AF_INET6,"2001:db8::1",&ipv6)==1);
+    assert(inet_ntop(AF_INET6,&ipv6,msg,sizeof msg));
+    struct in6_addr roundtrip;
+    assert(inet_pton(AF_INET6,msg,&roundtrip)==1&&!memcmp(&ipv6,&roundtrip,16));
+    assert(inet_pton(AF_INET6,"1::2::3",&ipv6)==0);
+    struct hostent *host=gethostbyname("127.0.0.1");
+    assert(host&&host->h_addrtype==AF_INET&&host->h_length==4&&host->h_addr_list[0]);
+    host=gethostbyname("localhost");assert(host&&host->h_addr_list[0]);
+    FILE *services=fopen("/etc/services","r");
+    if(services){fclose(services);struct servent *svc=getservbyname("https","tcp");
+        assert(svc&&ntohs((uint16_t)svc->s_port)==443);}
+
     struct utimbuf requested_times={.actime=100,.modtime=200};
     errno=0;assert(utime("/usr/bin/m1-terminal",&requested_times)==-1&&errno==ENOSYS);
     struct timeval wall={.tv_sec=123,.tv_usec=456};
