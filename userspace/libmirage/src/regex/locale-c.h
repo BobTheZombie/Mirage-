@@ -1,4 +1,4 @@
-/* Private single-byte C-locale adapter for TRE. No public wide-char ABI. */
+/* TRE classification adapter; conversion uses the public C-locale ABI. */
 #ifndef MIRAGE_TRE_LOCALE_C
 #define MIRAGE_TRE_LOCALE_C
 #include <stddef.h>
@@ -6,18 +6,10 @@
 #include <ctype.h>
 #include <string.h>
 #include <limits.h>
-typedef unsigned int wint_t;
+#include <stdlib.h>
+#include <wchar.h>
 typedef unsigned int wctype_t;
-typedef struct { unsigned int state; } mbstate_t;
 #define RE_DUP_MAX 255
-static inline int mbtowc(wchar_t *out,const char *s,size_t n){
-    if(!s)return 0;
-    if(!n)return -1;
-    unsigned char c=(unsigned char)*s;
-    if(out)*out=c;
-    return c?1:0;
-}
-static inline size_t wcslen(const wchar_t *s){const wchar_t *p=s;while(*p)++p;return (size_t)(p-s);}
 #define WC_FN(name) static inline int isw##name(wint_t c){return c<128 && is##name((int)c);}
 WC_FN(alnum) WC_FN(alpha) WC_FN(blank) WC_FN(cntrl) WC_FN(digit) WC_FN(graph)
 WC_FN(lower) WC_FN(print) WC_FN(punct) WC_FN(space) WC_FN(upper) WC_FN(xdigit)

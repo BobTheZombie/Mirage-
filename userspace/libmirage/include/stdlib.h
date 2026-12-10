@@ -10,6 +10,10 @@ __BEGIN_DECLS
  * Keep this consistent with MB_LEN_MAX in limits.h. */
 #define MB_CUR_MAX ((size_t)1)
 int wctomb(char *,wchar_t);
+int mbtowc(wchar_t *,const char *,size_t);
+int mblen(const char *,size_t);
+size_t mbstowcs(wchar_t *,const char *,size_t);
+size_t wcstombs(char *,const wchar_t *,size_t);
 void *malloc(size_t);
 void *calloc(size_t,size_t);
 void *realloc(void *,size_t);

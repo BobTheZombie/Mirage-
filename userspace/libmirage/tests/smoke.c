@@ -3,6 +3,7 @@
 #include <regex.h>
 #include <setjmp.h>
 #include <locale.h>
+#include <wchar.h>
 #include <sys/mman.h>
 #include <ctype.h>
 #include <dirent.h>
@@ -223,6 +224,41 @@ int main(int argc,char **argv) {
     assert(wctomb(encoded,(wchar_t)-1)==-1 && errno==EILSEQ);
     assert(encoded[0]==42 && encoded[1]==42);
     assert(setlocale(LC_CTYPE,"POSIX") && MB_CUR_MAX==1);
+    mbstate_t state={0};
+    wchar_t decoded=42;
+    assert(mbsinit(NULL) && mbsinit(&state));
+    assert(mbtowc(&decoded,NULL,0)==0 && decoded==42);
+    errno=0;assert(mbtowc(&decoded,"x",0)==-1 && errno==EILSEQ && decoded==42);
+    assert(mbrtowc(&decoded,"x",0,&state)==(size_t)-2 && decoded==42);
+    assert(mbrtowc(&decoded,NULL,0,&state)==0 && decoded==42);
+    for(unsigned int byte=0;byte<=UCHAR_MAX;byte++){
+        encoded[0]=(char)byte;
+        assert(mbtowc(&decoded,encoded,1)==(byte?1:0) && decoded==(wchar_t)byte);
+        assert(mbrtowc(&decoded,encoded,1,&state)==(byte?1U:0U));
+        assert(mbrlen(encoded,1,&state)==(byte?1U:0U));
+        assert(mblen(encoded,1)==(byte?1:0));
+        assert(wcrtomb(encoded,decoded,&state)==1 && (unsigned char)encoded[0]==byte);
+        assert(btowc((int)byte)==byte && wctob(byte)==(int)byte);
+    }
+    assert(wcrtomb(NULL,(wchar_t)-1,&state)==1 && mbsinit(&state));
+    errno=0;assert(wcrtomb(encoded,(wchar_t)-1,&state)==(size_t)-1 && errno==EILSEQ);
+    assert(btowc(-1)==WEOF && wctob(WEOF)==-1);
+    const char bytes[]="a\377";
+    const char *mbsrc=bytes;
+    wchar_t wide[4]={42,42,42,42};
+    assert(mbsrtowcs(NULL,&mbsrc,0,&state)==2 && mbsrc==bytes);
+    assert(mbsrtowcs(wide,&mbsrc,1,&state)==1 && mbsrc==bytes+1 && wide[1]==42);
+    assert(mbsrtowcs(wide+1,&mbsrc,3,&state)==1 && !mbsrc && wide[1]==255 && wide[2]==0 && wide[3]==42);
+    const wchar_t *wcsrc=wide;
+    char roundtrip[4]={42,42,42,42};
+    assert(wcsrtombs(NULL,&wcsrc,0,&state)==2 && wcsrc==wide);
+    assert(wcsrtombs(roundtrip,&wcsrc,1,&state)==1 && wcsrc==wide+1 && roundtrip[1]==42);
+    assert(wcsrtombs(roundtrip+1,&wcsrc,3,&state)==1 && !wcsrc && !memcmp(roundtrip,bytes,3) && roundtrip[3]==42);
+    assert(mbstowcs(wide,bytes,4)==2 && wcslen(wide)==2);
+    assert(wcstombs(roundtrip,wide,4)==2 && !memcmp(roundtrip,bytes,3));
+    const wchar_t badwide[]={65,(wchar_t)-1,0};
+    wcsrc=badwide;errno=0;
+    assert(wcsrtombs(roundtrip,&wcsrc,4,&state)==(size_t)-1 && errno==EILSEQ && wcsrc==badwide+1);
     assert(!strcmp(localeconv()->decimal_point,"."));
     char words[]="a:b::c";char *save=0;
     assert(!strcmp(strtok_r(words,":",&save),"a"));
