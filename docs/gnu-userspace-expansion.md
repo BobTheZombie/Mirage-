@@ -54,3 +54,13 @@ lengths), sa_family_t, and the generic sockaddr/storage layouts. These are
 source compatibility definitions only; socket operations are deliberately
 not supplied as successful stubs, and networking remains subject to actual
 function probes and native service completion. No host headers are used.
+
+### Single-byte locale and Gnulib include ordering
+The native C/POSIX locale exposes MB_CUR_MAX=1, matching MB_LEN_MAX.
+The cross compiler now treats the SDK as a system include directory, so
+upstream generated Gnulib wrappers take priority over the native headers.
+Those wrappers can reach the SDK with include_next; host libc headers
+remain excluded by -nostdinc. Reconfigure and discard old Coreutils objects
+once after this change to avoid mixing objects compiled with different
+header precedence. Floating point conversion and full Unicode locale support
+remain separate implementation tasks; this change is not a full GNU build.

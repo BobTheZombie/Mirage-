@@ -6,6 +6,9 @@
 __BEGIN_DECLS
 #define EXIT_SUCCESS 0
 #define EXIT_FAILURE 1
+/* setlocale supports only C/POSIX, both single-byte locales.
+ * Keep this consistent with MB_LEN_MAX in limits.h. */
+#define MB_CUR_MAX ((size_t)1)
 void *malloc(size_t);
 void *calloc(size_t,size_t);
 void *realloc(void *,size_t);

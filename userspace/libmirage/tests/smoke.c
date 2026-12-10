@@ -69,6 +69,8 @@ int main(int argc,char **argv) {
     switch(setjmp(jb)){case 0:longjmp(jb,0);case 1:break;default:assert(0);}
     switch(_setjmp(jb)){case 0:_longjmp(jb,37);case 37:break;default:assert(0);}
     assert(setlocale(LC_ALL,"C") && !setlocale(LC_ALL,"unsupported"));
+    assert(MB_CUR_MAX==1 && MB_CUR_MAX<=MB_LEN_MAX);
+    assert(setlocale(LC_CTYPE,"POSIX") && MB_CUR_MAX==1);
     assert(!strcmp(localeconv()->decimal_point,"."));
     char words[]="a:b::c";char *save=0;
     assert(!strcmp(strtok_r(words,":",&save),"a"));

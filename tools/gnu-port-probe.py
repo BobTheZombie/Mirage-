@@ -26,7 +26,11 @@ compiler_include = subprocess.check_output(cc+["-print-file-name=include"],text=
 compiler_runtime = subprocess.check_output(cc+["-m64","-print-libgcc-file-name"],text=True).strip()
 if not pathlib.Path(compiler_include).is_dir() or not pathlib.Path(compiler_runtime).is_file():
     raise SystemExit("GNU port compiler must supply its own internal headers and libgcc")
-flags = ["-m64","-msse2","-mno-avx","-mno-red-zone","-ffreestanding","-fno-builtin","-fno-pie","-fno-stack-protector","-fno-asynchronous-unwind-tables","-nostdinc", "-I"+str(sdk/"include"),"-idirafter",compiler_include]
+# Package-generated Gnulib wrappers must precede the native system headers.
+# -isystem places the SDK after package -I directories, even when the
+# wrapper supplies its flags first. #include_next can then reach libmirage.
+# -nostdinc continues to exclude host libc headers.
+flags = ["-m64","-msse2","-mno-avx","-mno-red-zone","-ffreestanding","-fno-builtin","-fno-pie","-fno-stack-protector","-fno-asynchronous-unwind-tables","-nostdinc", "-isystem",str(sdk/"include"),"-idirafter",compiler_include]
 link = ["-nostdlib","-static","-no-pie","-Wl,--build-id=none","-Wl,-T,"+str(root/"linker/x86_64-user.ld"),str(sdk/"lib/crt0.o")]
 wrapper.write_text("#!/bin/sh\nset -eu\nfor arg in \"$@\"; do\ncase \"$arg\" in -c|-S|-E|-M|-MM|-fsyntax-only|--version|-dump*|-print*) exec "+shlex.join(cc+flags)+" \"$@\";; esac\ndone\nexec "+shlex.join(cc+flags+link)+" \"$@\" "+shlex.join(["-Wl,--start-group",str(sdk/"lib/libc.a"),compiler_runtime,"-Wl,--end-group"])+"\n")
 wrapper.chmod(0o755)
