@@ -18,6 +18,7 @@ void setbuf(FILE *,char *);
 #define SEEK_CUR 1
 #define SEEK_END 2
 FILE *fopen(const char *,const char *);
+FILE *freopen(const char *,const char *,FILE *);
 FILE *fdopen(int,const char *);
 int fclose(FILE *);
 int fflush(FILE *);
@@ -61,5 +62,6 @@ int asprintf(char **,const char *,...) __MIRAGE_PRINTF(2,3);
 #define getc fgetc
 #define putc fputc
 #define fopen64 fopen
+#define freopen64 freopen
 __END_DECLS
 #endif /* _MIRAGE_STDIO_H */

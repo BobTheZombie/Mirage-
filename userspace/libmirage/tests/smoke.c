@@ -390,6 +390,30 @@ int main(int argc,char **argv) {
     probe=fopen("/usr/bin/m1-terminal","r");assert(probe);
     assert(setvbuf(probe,0,_IOFBF,32)==0&&fgetc(probe)==127);
     assert(fclose(probe)==0);
+    /* freopen must retain stream identity and descriptor, reset the
+       buffered state, and close the original descriptor on failure. */
+    probe=fopen("/usr/bin/m1-terminal","r");assert(probe);
+    int reopen_fd=fileno(probe);
+    assert(setvbuf(probe,0,_IOFBF,32)==0 && fgetc(probe)==127);
+    assert(ungetc('X',probe)=='X' && __freadahead(probe)>0);
+    __fseterr(probe);
+    assert(freopen("/dev/null","r",probe)==probe && fileno(probe)==reopen_fd);
+    assert(!feof(probe) && !ferror(probe) && __freadahead(probe)==0 && __fbufsize(probe)==0);
+    assert(fgetc(probe)==EOF && feof(probe));
+    assert(freopen("/usr/bin/m1-terminal","rb",probe)==probe);
+    assert(fileno(probe)==reopen_fd && !feof(probe) && fgetc(probe)==127);
+    assert(fclose(probe)==0);
+    /* Force open to allocate a lower descriptor than the old stream. */
+    int gap_fd=open("/usr/bin/m1-terminal",O_RDONLY);assert(gap_fd>=0);
+    probe=fopen("/usr/bin/m1-terminal","r");assert(probe);
+    reopen_fd=fileno(probe);assert(reopen_fd>gap_fd && close(gap_fd)==0);
+    assert(freopen("/dev/null","w",probe)==probe && fileno(probe)==reopen_fd);
+    assert(fcntl(gap_fd,F_GETFD)==-1 && errno==EBADF);
+    assert(fputc('x',probe)=='x' && fclose(probe)==0);
+    probe=fopen("/usr/bin/m1-terminal","r");assert(probe);
+    reopen_fd=fileno(probe);
+    errno=0;assert(freopen("/no-mirage-such-file","r",probe)==NULL && errno==ENOENT);
+    errno=0;assert(fcntl(reopen_fd,F_GETFD)==-1 && errno==EBADF);
     assert(setvbuf(stdout,0,_IONBF,0)==0);
     errno=0;assert(setvbuf(stderr,0,_IOLBF,BUFSIZ)!=0&&errno==ENOTSUP);
     FILE *unit=fopen("/etc/spider/units/default.target","r");assert(unit);

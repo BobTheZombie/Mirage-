@@ -68,6 +68,36 @@ int fclose(FILE *f){
     if(f->dynamic)free(f);
     errno=saved;return r;
 }
+/* Reassociate an existing stream, including stdin/stdout/stderr.
+ * Closing the old descriptor before open also permits reopening at the
+ * descriptor limit. No output buffering exists; fflush attempts to
+ * restore the logical input offset before dropping the old stream. */
+FILE *freopen(const char *path,const char *mode,FILE *f){
+    if(!f||f->fd<0){errno=EBADF;return NULL;}
+    int flags=mode_flags(mode);
+    int oldfd=f->fd,dynamic=f->dynamic;
+    (void)fflush(f);
+    (void)close(oldfd);
+    if(f->owns_buffer)free(f->buffer);
+    *f=(FILE){.fd=-1,.dynamic=dynamic,.pushback=EOF};
+    int error;
+    if(flags<0){error=EINVAL;goto fail;}
+    /* Changing mode without a pathname is implementation-defined.
+     * Mirage cannot reliably reopen the same inode by name or handle. */
+    if(!path){error=ENOTSUP;goto fail;}
+    int fd=open(path,flags,0666);
+    if(fd<0){error=errno;goto fail;}
+    if(fd!=oldfd){
+        if(dup2(fd,oldfd)<0){error=errno;(void)close(fd);goto fail;}
+        (void)close(fd);
+    }
+    *f=(FILE){.fd=oldfd,.dynamic=dynamic,.pushback=EOF,.access=flags&O_ACCMODE};
+    return f;
+fail:
+    if(dynamic)free(f);
+    errno=error;
+    return NULL;
+}
 int fflush(FILE *f){
     /* There is no output buffer. For seekable input, discard read-ahead
        and ungetc while restoring the logical file offset. Nonseekable
