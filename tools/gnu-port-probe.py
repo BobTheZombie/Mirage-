@@ -67,6 +67,10 @@ for p in (sdk / "lib/libc.a", sdk / "lib/crt0.o",
 if package == "coreutils":
     hash_file(root / "tools/mirage_coreutils.py", "coreutils-port-adapter")
     hash_file(src / "src/uptime.c", "upstream-uptime.c")
+parallel_gnu = os.environ.get("MIRAGE_GNU_THREADS", "0")
+if parallel_gnu not in ("0", "1"):
+    raise SystemExit("MIRAGE_GNU_THREADS must be 0 or 1")
+digest.update(("gnu-threads=" + parallel_gnu).encode("utf-8"))
 digest.update(shlex.join(cc + flags + link).encode("utf-8"))
 digest.update(subprocess.check_output(cc + ["--version"]))
 fingerprint = digest.hexdigest()
@@ -109,10 +113,9 @@ host_build = subprocess.check_output(["sh",str(guess)],text=True).strip()
 args = [str(src/"configure"),"--build="+host_build,"--host=x86_64-unknown-none","--prefix=/usr"]
 if package in ("coreutils","grep","sed","bash"): args += ["--disable-nls"]
 if package == "coreutils":
-    # Native clone/futex exist, but the C SDK has no complete pthread
-    # lifecycle or thread-local allocator/errno yet. Use serial GNU
-    # libraries; sort itself falls back when pthread_create returns EAGAIN.
-    args += ["--disable-threads"]
+    # Opt-in Gnulib POSIX threading while the native lifecycle/TLS
+    # implementation is under guest acceptance. Default remains serial.
+    args += ["--enable-threads=posix" if parallel_gnu == "1" else "--disable-threads"]
     # The pinned upstream probe recognizes utmp/sysctl but not the native
     # boot-relative monotonic clock used by our explicitly adapted uptime.
     env["gnulib_cv_have_boot_time"] = "yes"

@@ -34,7 +34,9 @@ struct worker {
 static struct worker workers[WORKER_LIMIT];
 static pthread_mutex_t registry=PTHREAD_MUTEX_INITIALIZER;
 static struct mirage_tls main_tls={.self=&main_tls};
-static unsigned int tls_active;
+static unsigned int tls_active,workers_enabled;
+/* Absolute linker symbols: their address is the size, not a load. */
+extern const unsigned char __mirage_tls_start[],__mirage_tls_filesz[],__mirage_tls_span[];
 
 struct mirage_tls *__mirage_tls_current(void){
     if(!__atomic_load_n(&tls_active,__ATOMIC_ACQUIRE))return &main_tls;
@@ -42,11 +44,40 @@ struct mirage_tls *__mirage_tls_current(void){
     __asm__ volatile("mov %%fs:0,%0":"=r"(tls));
     return tls;
 }
-int mirage_pthread_enable(void){
+static size_t tls_span(void){return (size_t)__mirage_tls_span;}
+static struct mirage_tls *init_tls_image(void *base){
+    size_t span=tls_span(),filesz=(size_t)__mirage_tls_filesz;
+    memset(base,0,span+sizeof(struct mirage_tls));
+    if(filesz)memcpy(base,__mirage_tls_start,filesz);
+    struct mirage_tls *tp=(struct mirage_tls *)((unsigned char *)base+span);
+    tp->self=tp;
+    return tp;
+}
+static int activate_main_tls(void){
     if(__atomic_load_n(&tls_active,__ATOMIC_ACQUIRE))return 0;
-    unsigned long raw=mirage_syscall6(MIRAGE_SYS_SET_THREAD_AREA,(unsigned long)&main_tls,0,0,0,0,0);
+    struct mirage_tls *tp=&main_tls;
+    void *region=NULL;
+    size_t length=tls_span()+sizeof(struct mirage_tls);
+    if(tls_span()){
+        region=mmap(NULL,length,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+        if(region==MAP_FAILED)return errno;
+        tp=init_tls_image(region);
+        *tp=main_tls;tp->self=tp;
+    }
+    unsigned long raw=mirage_syscall6(MIRAGE_SYS_SET_THREAD_AREA,(unsigned long)tp,0,0,0,0,0);
     int e=mirage_error_to_errno(raw);
-    if(!e)__atomic_store_n(&tls_active,1,__ATOMIC_RELEASE);
+    if(e){if(region)(void)munmap(region,length);return e;}
+    __atomic_store_n(&tls_active,1,__ATOMIC_RELEASE);
+    return 0;
+}
+void __mirage_tls_startup(void){
+    /* Existing non-TLS programs retain the bootstrap path until opt-in.
+     * Programs with compiler TLS must install FS before entering main. */
+    if(tls_span()&&activate_main_tls())_exit(127);
+}
+int mirage_pthread_enable(void){
+    int e=activate_main_tls();
+    if(!e)__atomic_store_n(&workers_enabled,1,__ATOMIC_RELEASE);
     return e;
 }
 pthread_t pthread_self(void){
@@ -94,7 +125,7 @@ void __mirage_pthread_run(void){
 int pthread_create(pthread_t *t,const pthread_attr_t *a,void *(*fn)(void *),void *p){
     int saved=errno,e=0;
     if(!t||!fn||(a&&(a->detachstate>PTHREAD_CREATE_DETACHED||a->stacksize<PTHREAD_STACK_MIN||a->stacksize>1024UL*1024)))return EINVAL;
-    if(!__atomic_load_n(&tls_active,__ATOMIC_ACQUIRE)){
+    if(!__atomic_load_n(&workers_enabled,__ATOMIC_ACQUIRE)){
         const char *opt=getenv("MIRAGE_EXPERIMENTAL_PTHREAD");
         if(!opt||strcmp(opt,"1"))return EAGAIN;
         e=mirage_pthread_enable();if(e)return e;
@@ -106,12 +137,14 @@ int pthread_create(pthread_t *t,const pthread_attr_t *a,void *(*fn)(void *),void
     if(!w){e=EAGAIN;goto out;}
     size_t stacksize=a?a->stacksize:WORKER_STACK;
     stacksize=(stacksize+4095)&~4095UL;
-    void *stack=mmap(NULL,stacksize,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    size_t mapped=stacksize+(tls_span()?tls_span()+sizeof(struct mirage_tls):0);
+    void *stack=mmap(NULL,mapped,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
     if(stack==MAP_FAILED){e=EAGAIN;goto out;}
-    *w=(struct worker){.stack=stack,.stacksize=stacksize,.arg=p,.entry=fn,.used=1,.detached=a&&a->detachstate==PTHREAD_CREATE_DETACHED};
-    w->tls.self=&w->tls;w->tls.worker=w;
+    *w=(struct worker){.stack=stack,.stacksize=mapped,.arg=p,.entry=fn,.used=1,.detached=a&&a->detachstate==PTHREAD_CREATE_DETACHED};
+    struct mirage_tls *tp=tls_span()?init_tls_image((unsigned char *)stack+stacksize):&w->tls;
+    tp->self=tp;tp->worker=w;
     unsigned long raw=mirage_syscall6(MIRAGE_SYS_CLONE,(unsigned long)__mirage_pthread_start,
-        2,CLONE_THREAD_FLAGS,(unsigned long)&w->tls,(unsigned long)stack+stacksize,0);
+        2,CLONE_THREAD_FLAGS,(unsigned long)tp,(unsigned long)stack+stacksize,0);
     e=mirage_error_to_errno(raw);
     if(e){
         /* A failed clone has no live stack; make failed unmap retryable. */
@@ -232,7 +265,7 @@ int pthread_once(pthread_once_t *once,void (*init)(void)){
 /* Reject fork while any experimental worker remains registered.
  * A proper multithreaded fork/atfork implementation is still required. */
 int __mirage_pthread_fork_prepare(void){
-    if(!__atomic_load_n(&tls_active,__ATOMIC_ACQUIRE))return 0;
+    if(!__atomic_load_n(&workers_enabled,__ATOMIC_ACQUIRE))return 0;
     int e=registry_lock();if(e)return e;
     reap_detached();
     for(unsigned i=0;i<WORKER_LIMIT;i++)if(workers[i].used){

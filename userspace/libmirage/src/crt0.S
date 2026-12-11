@@ -14,6 +14,9 @@ _start:
     mov %rsi,%r13
     mov %rdx,%r14
     and $-16,%rsp
+    call __mirage_tls_startup
+    mov %r12,%rdi
+    mov %r13,%rsi
     call __mirage_init_progname
     mov %r12,%rdi
     mov %r13,%rsi

@@ -17,11 +17,16 @@ static pthread_key_t key;
 static unsigned arrived,go,once_count,destructed;
 static unsigned long total;
 static int *error_slots[WORKERS];
+static _Thread_local int compiler_tls=123;
+static _Thread_local _Alignas(64) unsigned compiler_zero;
+static int *compiler_slots[WORKERS];
 static void initialize(void){++once_count;}
 static void destroy_value(void *p){free(p);__atomic_add_fetch(&destructed,1,__ATOMIC_RELAXED);}
 static void *worker(void *arg){
     unsigned n=(unsigned)(uintptr_t)arg;
     assert(pthread_self()!=0);
+    assert(compiler_tls==123 && compiler_zero==0 && ((uintptr_t)&compiler_zero%64)==0);
+    compiler_tls=(int)n+1000;compiler_zero=n+1;compiler_slots[n]=&compiler_tls;
     assert(pthread_once(&once,initialize)==0);
     unsigned *value=malloc(sizeof *value);assert(value);*value=n;
     assert(pthread_setspecific(key,value)==0 && pthread_getspecific(key)==value);
@@ -31,6 +36,7 @@ static void *worker(void *arg){
     while(!go)assert(pthread_cond_wait(&ready,&lock)==0);
     assert(pthread_mutex_unlock(&lock)==0);
     assert(errno==(int)n+40);
+    assert(compiler_tls==(int)n+1000 && compiler_zero==n+1);
     for(unsigned i=0;i<ITERATIONS;i++){
         unsigned *p=malloc(sizeof *p);assert(p);*p=n+i;
         assert(pthread_mutex_lock(&lock)==0);++total;assert(pthread_mutex_unlock(&lock)==0);
@@ -50,6 +56,8 @@ static void *detached_worker(void *p){
     return NULL;
 }
 int main(void){
+    assert(compiler_tls==123 && compiler_zero==0 && ((uintptr_t)&compiler_zero%64)==0);
+    compiler_tls=321;compiler_zero=99;
     assert(mirage_pthread_enable()==0);
     assert(pthread_key_create(&key,destroy_value)==0);
     pthread_t workers[WORKERS];errno=99;
@@ -57,8 +65,8 @@ int main(void){
     assert(pthread_mutex_lock(&lock)==0);
     while(arrived<WORKERS)assert(pthread_cond_wait(&ready,&lock)==0);
     for(unsigned i=0;i<WORKERS;i++){
-        assert(error_slots[i]!=&errno);
-        for(unsigned j=0;j<i;j++)assert(error_slots[i]!=error_slots[j]);
+        assert(error_slots[i]!=&errno && compiler_slots[i]!=&compiler_tls);
+        for(unsigned j=0;j<i;j++)assert(error_slots[i]!=error_slots[j] && compiler_slots[i]!=compiler_slots[j]);
     }
     go=1;assert(pthread_cond_broadcast(&ready)==0);
     assert(pthread_mutex_unlock(&lock)==0);
@@ -67,6 +75,7 @@ int main(void){
         assert((uintptr_t)result==i+100);
     }
     assert(errno==99 && once_count==1 && destructed==WORKERS && total==WORKERS*ITERATIONS);
+    assert(compiler_tls==321 && compiler_zero==99);
     assert(pthread_key_delete(key)==0);
     assert(pthread_join(pthread_self(),NULL)==EDEADLK);
     pthread_attr_t attr;pthread_t detached;
