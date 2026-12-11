@@ -44,9 +44,16 @@ struct mirage_tls *__mirage_tls_current(void){
     __asm__ volatile("mov %%fs:0,%0":"=r"(tls));
     return tls;
 }
-static size_t tls_span(void){return (size_t)__mirage_tls_span;}
+/* These are absolute linker values, possibly zero. Do not let C's
+ * non-null object-address assumptions optimize away the zero-size case. */
+static size_t tls_span(void){
+    size_t n;__asm__("mov $__mirage_tls_span,%0":"=r"(n));return n;
+}
+static size_t tls_filesz(void){
+    size_t n;__asm__("mov $__mirage_tls_filesz,%0":"=r"(n));return n;
+}
 static struct mirage_tls *init_tls_image(void *base){
-    size_t span=tls_span(),filesz=(size_t)__mirage_tls_filesz;
+    size_t span=tls_span(),filesz=tls_filesz();
     memset(base,0,span+sizeof(struct mirage_tls));
     if(filesz)memcpy(base,__mirage_tls_start,filesz);
     struct mirage_tls *tp=(struct mirage_tls *)((unsigned char *)base+span);
