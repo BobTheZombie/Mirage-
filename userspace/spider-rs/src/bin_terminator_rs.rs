@@ -62,6 +62,90 @@ fn split_args(input: &str, buf: &mut [u8; 128], spans: &mut [(usize,usize); 15])
     }
     Ok(count)
 }
+// The native shell accepts a bounded foreground pipeline. Tokens retain
+// quoted/escaped metacharacters as literal argument bytes.
+const MAX_STAGES:usize=4;
+const MAX_ARGS:usize=16;
+const MAX_REDIRECTS:usize=8;
+type Span=(usize,usize);
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum RedirectKind { Read, Write, Append, Dup(u8), Close }
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+struct Redirect { fd:u8, kind:RedirectKind, path:Span }
+const EMPTY_REDIRECT:Redirect=Redirect{fd:0,kind:RedirectKind::Read,path:(0,0)};
+#[derive(Clone,Copy)]
+struct Stage {
+    args:[Span;MAX_ARGS], argc:usize,
+    redirs:[Redirect;MAX_REDIRECTS], nr:usize,
+}
+impl Stage { const EMPTY:Self=Self{args:[(0,0);MAX_ARGS],argc:0,redirs:[EMPTY_REDIRECT;MAX_REDIRECTS],nr:0}; }
+struct Pipeline { stages:[Stage;MAX_STAGES], count:usize, buf:[u8;CAP], special:bool }
+fn shell_word(input:&[u8],i:&mut usize,buf:&mut [u8;CAP],pos:&mut usize)->Result<Span,()>{
+    let start=*pos;let initial=*i;let mut quote=0u8;
+    while *i<input.len(){
+        let b=input[*i];
+        if quote==0&&(b.is_ascii_whitespace()||matches!(b,b'|'|b'<'|b'>'|b'&'|b';')){break;}
+        *i+=1;
+        if b==b'\\'&&quote==0{
+            let next=*input.get(*i).ok_or(())?;*i+=1;
+            *buf.get_mut(*pos).ok_or(())?=next;*pos+=1;
+        }else if (b==b'\''||b==b'"')&&(quote==0||quote==b){
+            quote=if quote==0{b}else{0};
+        }else{
+            *buf.get_mut(*pos).ok_or(())?=b;*pos+=1;
+        }
+    }
+    if quote!=0||*i==initial{return Err(());}
+    Ok((start,*pos))
+}
+fn parse_pipeline(line:&str)->Result<Pipeline,()>{
+    let input=line.as_bytes();
+    let mut p=Pipeline{stages:[Stage::EMPTY;MAX_STAGES],count:1,buf:[0;CAP],special:false};
+    let(mut i,mut pos)=(0,0);
+    while i<input.len(){
+        if input[i].is_ascii_whitespace(){i+=1;continue;}
+        let current=p.count-1;
+        if input[i]==b'|'{
+            if p.stages[current].argc==0||p.count==MAX_STAGES{return Err(());}
+            p.count+=1;p.special=true;i+=1;continue;
+        }
+        let mut fd=None;
+        if input[i].is_ascii_digit()&&input.get(i+1).is_some_and(|b|matches!(*b,b'<'|b'>')){
+            fd=Some(input[i]-b'0');i+=1;
+        }
+        if matches!(input[i],b'<'|b'>'){
+            p.special=true;
+            let op=input[i];i+=1;
+            let target=fd.unwrap_or(if op==b'<'{0}else{1});
+            let mut kind=if op==b'<'{RedirectKind::Read}else{RedirectKind::Write};
+            if op==b'>'&&input.get(i)==Some(&b'>'){kind=RedirectKind::Append;i+=1;}
+            let mut path=(0,0);
+            if input.get(i)==Some(&b'&'){
+                if kind==RedirectKind::Append{return Err(());}
+                i+=1;
+                let source=*input.get(i).ok_or(())?;i+=1;
+                kind=if source==b'-'{RedirectKind::Close}
+                    else if source.is_ascii_digit(){RedirectKind::Dup(source-b'0')}else{return Err(());};
+                if input.get(i).is_some_and(|b|!b.is_ascii_whitespace()&&!matches!(*b,b'|'|b'<'|b'>')){return Err(());}
+            }else{
+                while input.get(i).is_some_and(|b|b.is_ascii_whitespace()){i+=1;}
+                path=shell_word(input,&mut i,&mut p.buf,&mut pos)?;
+                if path.0==path.1{return Err(());}
+            }
+            let s=&mut p.stages[current];
+            if s.nr==MAX_REDIRECTS{return Err(());}
+            s.redirs[s.nr]=Redirect{fd:target,kind,path};s.nr+=1;
+        }else{
+            let word=shell_word(input,&mut i,&mut p.buf,&mut pos)?;
+            let s=&mut p.stages[current];
+            if s.argc==MAX_ARGS{return Err(());}
+            s.args[s.argc]=word;s.argc+=1;
+        }
+    }
+    if p.special&&p.stages[p.count-1].argc==0{return Err(());}
+    Ok(p)
+}
+
 #[cfg(target_os = "none")]
 mod terminal {
     use super::{Edit, Line};
@@ -167,18 +251,153 @@ mod terminal {
             Err(e) => { let _ = writeln!(Output, "{}: spawn error {:#x}", cmd, e as usize); }
         }
     }
+    use mirage_abi::syscall as abi;
+    fn call2(n:u64,a:usize,b:usize)->isize{unsafe{syscall::syscall3(n as usize,a,b,0)}}
+    fn dup_to(from:usize,to:usize)->bool{call2(abi::MIRAGE_SYSCALL_DUP2,from,to)>=0}
+    fn pipe_pair()->Result<[usize;2],()>{
+        let mut fds=[-1i32;2];
+        if call2(abi::MIRAGE_SYSCALL_PIPE2,fds.as_mut_ptr() as usize,0)<0{return Err(());}
+        if fds[0]<3||fds[1]<3{
+            for fd in fds{if fd>=0{let _=syscall::close(fd as usize);}}
+            return Err(());
+        }
+        Ok([fds[0] as usize,fds[1] as usize])
+    }
+    fn terminal_group(group:i32)->bool{
+        unsafe{syscall::syscall3(abi::MIRAGE_SYSCALL_IOCTL as usize,0,0x5410,&group as *const i32 as usize)>=0}
+    }
+    fn span_text(p:&super::Pipeline,span:super::Span)->&str{
+        core::str::from_utf8(&p.buf[span.0..span.1]).unwrap_or("")
+    }
+    fn child_error(msg:&str)->!{
+        let _=syscall::write(2,msg.as_bytes());syscall::exit(126)
+    }
+    fn apply_redirect(p:&super::Pipeline,r:super::Redirect)->bool{
+        use super::RedirectKind::*;
+        let target=r.fd as usize;
+        match r.kind{
+            Dup(source)=>dup_to(source as usize,target),
+            Close=>{let _=syscall::close(target);true},
+            Read|Write|Append=>{
+                let path=span_text(p,r.path);
+                let mut nul=[0u8;129];
+                if path.len()>=nul.len(){return false;}
+                nul[..path.len()].copy_from_slice(path.as_bytes());
+                let flags=match r.kind{Read=>0,Write=>0o1|0o100|0o1000,Append=>0o1|0o100|0o2000,_=>unreachable!()};
+                let fd=unsafe{syscall::syscall4(abi::MIRAGE_SYSCALL_OPENAT as usize,usize::MAX-99,nul.as_ptr() as usize,flags,0o666)};
+                if fd<0{return false;}
+                if fd as usize==target{return true;}
+                let ok=dup_to(fd as usize,target);
+                let _=syscall::close(fd as usize);ok
+            }
+        }
+    }
+    fn exec_stage(p:&super::Pipeline,index:usize)->!{
+        let stage=&p.stages[index];
+        let cmd=span_text(p,stage.args[0]);
+        let mut executable=[0u8;129];
+        let prefix=if cmd.contains('/') {""}else{"/usr/bin/"};
+        if cmd.is_empty()||prefix.len()+cmd.len()>=executable.len(){child_error("exec: invalid command\n");}
+        executable[..prefix.len()].copy_from_slice(prefix.as_bytes());
+        executable[prefix.len()..prefix.len()+cmd.len()].copy_from_slice(cmd.as_bytes());
+        let mut strings=[[0u8;129];super::MAX_ARGS];
+        let mut argv=[0usize;super::MAX_ARGS+1];
+        for i in 0..stage.argc{
+            let arg=span_text(p,stage.args[i]);
+            strings[i][..arg.len()].copy_from_slice(arg.as_bytes());
+            argv[i]=strings[i].as_ptr() as usize;
+        }
+        let dir=cwd();let current=cstr(&dir);
+        let mut pwd=[0u8;134];pwd[..4].copy_from_slice(b"PWD=");
+        pwd[4..4+current.len()].copy_from_slice(current.as_bytes());
+        let env=[
+            b"PATH=/usr/bin:/bin\0".as_ptr() as usize,b"HOME=/\0".as_ptr() as usize,
+            b"LANG=C\0".as_ptr() as usize,b"TERM=dumb\0".as_ptr() as usize,
+            b"SHELL=/usr/bin/terminator-rs\0".as_ptr() as usize,pwd.as_ptr() as usize,0];
+        unsafe{syscall::syscall3(abi::MIRAGE_SYSCALL_EXECVE as usize,executable.as_ptr() as usize,argv.as_ptr() as usize,env.as_ptr() as usize);}
+        child_error("exec: command failed\n")
+    }
+    fn pipeline(p:&super::Pipeline){
+        let mut pipes=[[0usize;2];super::MAX_STAGES-1];
+        let mut made=0;
+        for i in 0..p.count-1{
+            match pipe_pair(){Ok(pair)=>{pipes[i]=pair;made+=1;},Err(())=>{
+                for pair in &pipes[..made]{for fd in pair{let _=syscall::close(*fd);}}
+                error("pipe");return;
+            }}
+        }
+        // Children wait on a gate until the entire process group and all pipe
+        // endpoints exist. This avoids an early leader exit racing setpgid.
+        let gate=match pipe_pair(){Ok(g)=>g,Err(())=>{
+            for pair in &pipes[..made]{for fd in pair{let _=syscall::close(*fd);}}
+            error("pipe");return;
+        }};
+        let mut children=[0isize;super::MAX_STAGES];let mut launched=0;
+        let mut group=0usize;let mut failed=false;
+        for i in 0..p.count{
+            let pid=unsafe{syscall::syscall0(abi::MIRAGE_SYSCALL_FORK as usize)};
+            if pid==0{
+                let _=syscall::close(gate[1]);
+                let mut byte=[0u8;1];
+                loop{
+                    match syscall::read_waitable(gate[0],&mut byte){
+                        Ok(0)=>break,
+                        Ok(_)=>continue,
+                        Err(e) if syscall::read_retryable(e)=>syscall::yield_now(),
+                        Err(_)=>child_error("pipeline: startup gate failed\n"),
+                    }
+                }
+                let _=syscall::close(gate[0]);
+                if i>0&&!dup_to(pipes[i-1][0],0){child_error("pipeline: stdin duplication failed\n");}
+                if i+1<p.count&&!dup_to(pipes[i][1],1){child_error("pipeline: stdout duplication failed\n");}
+                for pair in &pipes[..made]{for fd in pair{let _=syscall::close(*fd);}}
+                let stage=&p.stages[i];
+                for r in &stage.redirs[..stage.nr]{
+                    if !apply_redirect(p,*r){child_error("pipeline: redirection failed\n");}
+                }
+                exec_stage(p,i);
+            }
+            if pid<0{failed=true;break;}
+            children[launched]=pid;launched+=1;
+            if group==0{group=pid as usize;}
+            if call2(abi::MIRAGE_SYSCALL_SETPGID,pid as usize,group)<0{failed=true;break;}
+        }
+        let _=syscall::close(gate[0]);
+        for pair in &pipes[..made]{for fd in pair{let _=syscall::close(*fd);}}
+        let own_group=call2(abi::MIRAGE_SYSCALL_GETPGID,0,0);
+        if !failed&&!terminal_group(group as i32){failed=true;}
+        if failed{
+            for pid in &children[..launched]{let _=call2(abi::MIRAGE_SYSCALL_KILL,*pid as usize,9);}
+        }
+        let _=syscall::close(gate[1]);
+        let mut last=1;
+        for pid in &children[..launched]{
+            match syscall::wait(*pid){
+                Ok(status)=>last=if status&127==0{(status>>8)&255}else{128+(status&127)},
+                Err(_)=>last=1,
+            }
+        }
+        if own_group>0{let _=terminal_group(own_group as i32);}
+        if failed{error("pipeline");}else{let _=writeln!(Output,"[exit {}]",last);}
+    }
     fn command(line: &str) -> bool {
         let line = line.trim();
+        match super::parse_pipeline(line){
+            Ok(plan) if plan.special=>{pipeline(&plan);return true;},
+            Err(())=>{out("shell: invalid or unsupported syntax\n");return true;},
+            _=>{}
+        }
         let split = line.find(char::is_whitespace).unwrap_or(line.len());
         let (cmd, tail) = line.split_at(split);
         let arg = tail.trim();
         match cmd {
             "" => {},
-            "help" => out("help  clear  echo  pwd  cd  ls  cat  uname  id  pid  exit\nExternal commands: /usr/bin/NAME or NAME; quoted arguments supported.\nCtrl-C cancels input; Ctrl-L clears the console.\n"),
+            "help" => out("help  clear  echo  pwd  cd  ls  cat  uname  id  pid  exit\nExternal commands: /usr/bin/NAME or NAME; quoted arguments, < > >> | and fd duplication supported.\nCtrl-C cancels input; Ctrl-L clears the console.\n"),
             "clear" => clear(),
             "echo" => external(cmd, arg),
             "pwd" => { out(cstr(&cwd())); out("\n"); },
             "cd" => cd(if arg.is_empty() { "/" } else { arg }),
+            "ls" if arg.starts_with('-') || arg.contains(char::is_whitespace) => external(cmd,arg),
             "ls" => ls(if arg.is_empty() { "." } else { arg }),
             "cat" if !arg.is_empty() => cat(arg),
             "cat" => out("usage: cat FILE\n"),
@@ -279,4 +498,19 @@ fn quoted_argument_lexer_preserves_case() {
     assert_eq!(&buf[spans[1].0..spans[1].1], b"Hello World");
     assert_eq!(spans[2].0, spans[2].1);
     assert!(split_args("'unterminated", &mut buf, &mut spans).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn bounded_pipeline_parser_preserves_literal_operators(){
+    let p=parse_pipeline("echo 'a|b' > /tmp/x | wc -c 2>&1").unwrap();
+    assert!(p.special);assert_eq!(p.count,2);
+    let a=p.stages[0].args[1];assert_eq!(&p.buf[a.0..a.1],b"a|b");
+    assert_eq!(p.stages[0].redirs[0].kind,RedirectKind::Write);
+    assert_eq!(p.stages[1].redirs[0].kind,RedirectKind::Dup(1));
+    assert_eq!(p.stages[1].redirs[0].fd,2);
+    assert!(!parse_pipeline("echo '>'").unwrap().special);
+    assert!(parse_pipeline("echo >").is_err());
+    assert!(parse_pipeline("echo | | wc").is_err());
+    assert!(parse_pipeline("echo >> /tmp/x").is_ok());
 }
