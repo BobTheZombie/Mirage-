@@ -91,6 +91,14 @@ fn command(opcode: u8, nsid: u32, prp: u64, cdw10: u32, cdw11: u32, cdw12: u32) 
     cmd[10] = cdw10; cmd[11] = cdw11; cmd[12] = cdw12;
     cmd
 }
+// One aligned bounce page is sufficient: NLB is zero-based. Keep
+// each command within PRP1; no PRP list or additional DMA ownership needed.
+fn run_nlb(bytes: usize, block: usize) -> Result<u32> {
+    if block == 0 || bytes == 0 || bytes > PAGE || bytes % block != 0 {
+        return Err("NVMe invalid transfer length");
+    }
+    Ok((bytes / block - 1) as u32)
+}
 fn geometry(nsid: u32, nsze: u64, nlbaf: u8, flbas: u8, lbaf: u32, dps: u8) -> Result<Namespace> {
     let format = flbas & 0x0f;
     let shift = ((lbaf >> 16) & 0xff) as u8;
@@ -139,19 +147,21 @@ impl Controller {
         self.submit(0, command(6, nsid, self.data.phys, cns, 0, 0)).map(|_| ())
     }
     unsafe fn read_one(&mut self, lba: u64) -> Result<()> {
-        self.submit(1, command(2, self.namespace.nsid, self.data.phys,
-            lba as u32, (lba >> 32) as u32, 0)).map(|_| ())
+        self.read_run(lba, self.namespace.block_size as usize)
     }
-    unsafe fn write_one(&mut self,lba:u64,data:&[u8])->Result<()> {
-        if data.len()!=self.namespace.block_size as usize || data.len()>PAGE {
-            return Err("NVMe invalid write length");
-        }
+    unsafe fn read_run(&mut self, lba: u64, bytes: usize) -> Result<()> {
+        let nlb = run_nlb(bytes, self.namespace.block_size as usize)?;
+        self.submit(1, command(2, self.namespace.nsid, self.data.phys,
+            lba as u32, (lba >> 32) as u32, nlb)).map(|_| ())
+    }
+    unsafe fn write_run(&mut self,lba:u64,data:&[u8])->Result<()> {
+        let nlb=run_nlb(data.len(),self.namespace.block_size as usize)?;
         for (i,byte) in data.iter().enumerate() {
             write_volatile((self.data.virt as *mut u8).add(i),*byte);
         }
         // submit orders the bounce buffer and SQ before ringing the doorbell.
         self.submit(1,command(1,self.namespace.nsid,self.data.phys,
-            lba as u32,(lba>>32) as u32,0)).map(|_|())
+            lba as u32,(lba>>32) as u32,nlb)).map(|_|())
     }
     unsafe fn flush_namespace(&mut self)->Result<()> {
         // NVM Flush has no PRP or transfer length. Completion is the
@@ -275,9 +285,9 @@ impl BlockStorageDevice for NvmeBlockDriver {
         if first.checked_add(count).map_or(true, |end| end > c.namespace.block_count) {
             return Err(DeviceError::Unsupported);
         }
-        for (i, chunk) in buffer.chunks_exact_mut(size).enumerate() {
+        for (i, chunk) in buffer.chunks_mut(PAGE).enumerate() {
             unsafe {
-                if c.read_one(first+i as u64).is_err() {
+                if c.read_run(first+(i*PAGE/size) as u64,chunk.len()).is_err() {
                     if c.failed { c.quiesce(); }
                     return Err(DeviceError::Unsupported);
                 }
@@ -297,9 +307,9 @@ impl BlockStorageDevice for NvmeBlockDriver {
         if first.checked_add(count).is_none_or(|end|end>c.namespace.block_count){
             return Err(DeviceError::Unsupported);
         }
-        for (i,chunk) in data.chunks_exact(size).enumerate(){
+        for (i,chunk) in data.chunks(PAGE).enumerate(){
             unsafe {
-                if c.write_one(first+i as u64,chunk).is_err(){
+                if c.write_run(first+(i*PAGE/size) as u64,chunk).is_err(){
                     // Quiesce after timeout or identity mismatch; the pinned
                     // DMA page must not be reused by an outstanding command.
                     if c.failed{c.quiesce();}
@@ -332,6 +342,16 @@ mod tests {
         let c = command(2, 3, 0x1234_5678_9000, 7, 8, 0);
         assert_eq!((c[0], c[1], c[6], c[7], c[10], c[11]), (2,3,0x56789000,0x1234,7,8));
     }
+    #[test]
+    fn contiguous_dma_page_transfer_counts() {
+        assert_eq!(run_nlb(512,512),Ok(0));
+        assert_eq!(run_nlb(4096,512),Ok(7));
+        assert_eq!(run_nlb(4096,4096),Ok(0));
+        assert!(run_nlb(4608,512).is_err());
+        assert!(run_nlb(513,512).is_err());
+        assert!(run_nlb(0,512).is_err());
+    }
+
     #[test]
     fn nvm_write_and_flush_command_layouts() {
         let write=command(1,3,0x1234_5678_9000,0x7654_3210,0xfedc_ba98,0);
