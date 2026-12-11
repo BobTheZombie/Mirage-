@@ -207,8 +207,8 @@ int fseek(FILE *f,long o,int w){return fseeko(f,o,w);}
 long ftell(FILE *f){return ftello(f);}
 void rewind(FILE *f){(void)fseek(f,0,SEEK_SET);clearerr(f);}
 void perror(const char *s){int e=errno;if(s&&*s){fputs(s,stderr);fputs(": ",stderr);}fputs(strerror(e),stderr);fputc('\n',stderr);errno=e;}
-/* Shared integer/string formatter. Floating point and wide conversions
- * remain explicit ENOTSUP until their ABI and locale support are ready. */
+/* Shared integer, string and floating-point formatter. Wide and positional
+ * conversions remain explicit ENOTSUP pending locale and parser support. */
 struct sink{FILE *f;char *buf;size_t cap,count;int failed;};
 static void emit(struct sink *s,char c){if(s->failed)return;if(s->count>=INT_MAX){errno=EOVERFLOW;s->failed=1;return;}if(s->f){if(fputc(c,s->f)==EOF){s->failed=1;return;}}else if(s->cap&&s->count<s->cap-1)s->buf[s->count]=c;s->count++;}
 static void repeat(struct sink *s,char c,size_t n){
@@ -231,6 +231,169 @@ static int decimal(const char **p){
         n=n*10+d;
     }
     return n;
+}
+/* Exact binary-to-decimal conversion for the AMD64 x87 long-double ABI.
+ * A finite value is mantissa * 2^exponent. Multiplying by powers of 2
+ * or 5 gives an exact decimal integer; no intermediate FP rounding or
+ * dependence on host libc is required. Round to nearest, ties to even.
+ * The bounds cover the full 80-bit extended precision exponent range. */
+_Static_assert(__LDBL_MANT_DIG__==64 && __SIZEOF_LONG_DOUBLE__==16,"Mirage AMD64 long double ABI");
+#define FP_BASE 1000000000U
+#define FP_LIMBS 1300
+#define FP_DIGITS 12000
+struct fp_decimal { char digits[FP_DIGITS]; size_t n; int exponent; };
+static size_t unsigned_digits(char *out,unsigned v,unsigned min_width){
+    char reverse[16];size_t n=0;
+    do{reverse[n++]=(char)('0'+v%10);v/=10;}while(v);
+    while(n<min_width)reverse[n++]='0';
+    for(size_t i=0;i<n;i++)out[i]=reverse[n-i-1];
+    return n;
+}
+static int exact_decimal(struct fp_decimal *d,uint64_t mantissa,int exponent){
+    if(!mantissa){d->digits[0]='0';d->n=1;d->exponent=0;return 0;}
+    while(exponent<0&&!(mantissa&1)){mantissa>>=1;exponent++;}
+    uint32_t limbs[FP_LIMBS];size_t count=0;
+    do{limbs[count++]=(uint32_t)(mantissa%FP_BASE);mantissa/=FP_BASE;}while(mantissa);
+    unsigned factor=exponent<0?5U:2U;
+    int steps=exponent<0?-exponent:exponent;
+    for(int k=0;k<steps;k++){
+        uint64_t carry=0;
+        for(size_t j=0;j<count;j++){
+            uint64_t v=(uint64_t)limbs[j]*factor+carry;
+            limbs[j]=(uint32_t)(v%FP_BASE);carry=v/FP_BASE;
+        }
+        if(carry){if(count==FP_LIMBS)return -1;limbs[count++]=(uint32_t)carry;}
+    }
+    size_t n=unsigned_digits(d->digits,limbs[count-1],1);
+    while(--count){
+        if(n+9>FP_DIGITS)return -1;
+        n+=unsigned_digits(d->digits+n,limbs[count-1],9);
+    }
+    d->n=n;d->exponent=(int)n-1-(exponent<0?-exponent:0);
+    return 0;
+}
+static int nonzero_tail(const char *p,size_t n){
+    for(size_t i=0;i<n;i++)if(p[i]!='0')return 1;
+    return 0;
+}
+static void round_decimal(struct fp_decimal *d,int64_t keep){
+    if(keep>=(int64_t)d->n)return;
+    if(keep<=0){
+        int up=keep==0&&(d->digits[0]>'5'||(d->digits[0]=='5'&&nonzero_tail(d->digits+1,d->n-1)));
+        if(up){d->digits[0]='1';d->exponent++;}
+        else{d->digits[0]='0';d->exponent=0;}
+        d->n=1;return;
+    }
+    size_t k=(size_t)keep;
+    int up=d->digits[k]>'5'||(d->digits[k]=='5'&&((d->digits[k-1]-'0')%2||nonzero_tail(d->digits+k+1,d->n-k-1)));
+    d->n=k;
+    if(!up)return;
+    while(k&&d->digits[k-1]=='9'){d->digits[--k]='0';}
+    if(k){d->digits[k-1]++;return;}
+    d->digits[0]='1';d->n=1;d->exponent++;
+}
+static void emit_range(struct sink *s,const char *digits,size_t n,int64_t start,size_t length){
+    if(start<0){
+        size_t zeros=(size_t)(-start);
+        if(zeros>length)zeros=length;
+        repeat(s,'0',zeros);length-=zeros;start+=(int64_t)zeros;
+    }
+    if(!length||s->failed)return;
+    size_t from=(size_t)start;
+    size_t take=from<n?n-from:0;if(take>length)take=length;
+    for(size_t i=0;i<take&&!s->failed;i++)emit(s,digits[from+i]);
+    repeat(s,'0',length-take);
+}
+static size_t exponent_text(char *out,char marker,int exponent,unsigned min_width){
+    out[0]=marker;out[1]=exponent<0?'-':'+';
+    return 2+unsigned_digits(out+2,(unsigned)(exponent<0?-exponent:exponent),min_width);
+}
+static size_t fp_header(struct sink *s,const char *prefix,size_t pn,size_t body,int width,int left,int zero){
+    size_t len=pn+body;
+    if(len>(size_t)INT_MAX-s->count){errno=EOVERFLOW;s->failed=1;return 0;}
+    size_t pad=(size_t)width>len?(size_t)width-len:0;
+    if(!left&&!zero)repeat(s,' ',pad);
+    for(size_t i=0;i<pn;i++)emit(s,prefix[i]);
+    if(!left&&zero)repeat(s,'0',pad);
+    return left?pad:0;
+}
+static void format_fp(struct sink *s,long double value,char c,int width,int prec,int left,int plus,int space,int alt,int zero){
+    unsigned char raw[16];memcpy(raw,&value,sizeof raw);
+    uint64_t mantissa=0;
+    for(unsigned i=0;i<8;i++)mantissa|=(uint64_t)raw[i]<<(8*i);
+    unsigned se=(unsigned)raw[8]|(unsigned)raw[9]<<8;
+    unsigned encoded=se&0x7fffU;
+    char prefix[3];size_t pn=0;
+    if(se&0x8000U)prefix[pn++]='-';else if(plus)prefix[pn++]='+';else if(space)prefix[pn++]=' ';
+    int upper=c>='A'&&c<='Z';
+    char kind=(char)(upper?c-'A'+'a':c);
+    if(encoded==0x7fffU){
+        int infinity=mantissa==(UINT64_C(1)<<63);
+        const char *special=infinity?(upper?"INF":"inf"):(upper?"NAN":"nan");
+        size_t pad=fp_header(s,prefix,pn,3,width,left,0);
+        for(unsigned i=0;i<3;i++)emit(s,special[i]);
+        repeat(s,' ',pad);return;
+    }
+    int exponent=(encoded?(int)encoded:1)-16383-63;
+    if(kind=='a'){
+        char hex[16];unsigned digits[16];unsigned lead=0;int power=0;
+        if(mantissa){
+            while(!(mantissa&(UINT64_C(1)<<63))){mantissa<<=1;exponent--;}
+            lead=1;power=exponent+63;
+        }
+        uint64_t fraction=mantissa<<1;
+        for(unsigned i=0;i<16;i++)digits[i]=(unsigned)((fraction>>(60-4*i))&15U);
+        size_t n=16;
+        if(prec>=0&&prec<16){
+            n=(size_t)prec;
+            int rest=0;for(size_t j=n+1;j<16;j++)if(digits[j])rest=1;
+            unsigned last=n?digits[n-1]:lead;
+            int up=digits[n]>8||(digits[n]==8&&(rest||(last&1)));
+            if(up){
+                size_t k=n;
+                while(k&&digits[k-1]==15)digits[--k]=0;
+                if(k)digits[k-1]++;else lead++;
+                if(lead==2){lead=1;power++;}
+            }
+        }else if(prec<0){while(n&&!digits[n-1])n--;}
+        const char *alphabet=upper?"0123456789ABCDEF":"0123456789abcdef";
+        for(size_t i=0;i<n;i++)hex[i]=alphabet[digits[i]];
+        size_t fractional=prec<0?n:(size_t)prec;
+        char expbuf[16];size_t en=exponent_text(expbuf,upper?'P':'p',power,1);
+        prefix[pn++]='0';prefix[pn++]=upper?'X':'x';
+        size_t pad=fp_header(s,prefix,pn,1+(fractional||alt)+fractional+en,width,left,zero);
+        emit(s,alphabet[lead]);if(fractional||alt)emit(s,'.');
+        emit_range(s,hex,n,0,fractional);
+        for(size_t i=0;i<en;i++)emit(s,expbuf[i]);
+        repeat(s,' ',pad);return;
+    }
+    struct fp_decimal d;
+    if(exact_decimal(&d,mantissa,exponent)<0){errno=EOVERFLOW;s->failed=1;return;}
+    int p=prec<0?6:prec;
+    int scientific=kind=='e';size_t fractional;
+    if(kind=='g'){
+        if(!p)p=1;
+        round_decimal(&d,p);
+        scientific=d.exponent<-4||d.exponent>=p;
+        if(!alt)while(d.n>1&&d.digits[d.n-1]=='0')d.n--;
+        int64_t f;
+        if(scientific)f=alt?(int64_t)p-1:(int64_t)d.n-1;
+        else f=alt?(int64_t)p-d.exponent-1:(int64_t)d.n-d.exponent-1;
+        fractional=f>0?(size_t)f:0;
+    }else{
+        round_decimal(&d,scientific?(int64_t)p+1:(int64_t)p+d.exponent+1);
+        fractional=(size_t)p;
+    }
+    char expbuf[16];size_t en=scientific?exponent_text(expbuf,upper?'E':'e',d.exponent,2):0;
+    size_t whole=scientific||d.exponent<0?1:(size_t)d.exponent+1;
+    size_t pad=fp_header(s,prefix,pn,whole+(fractional||alt)+fractional+en,width,left,zero);
+    if(scientific)emit(s,d.digits[0]);
+    else if(d.exponent<0)emit(s,'0');
+    else emit_range(s,d.digits,d.n,0,whole);
+    if(fractional||alt)emit(s,'.');
+    emit_range(s,d.digits,d.n,scientific?1:(int64_t)d.exponent+1,fractional);
+    for(size_t i=0;i<en;i++)emit(s,expbuf[i]);
+    repeat(s,' ',pad);
 }
 enum { L_NONE,L_HH,L_H,L_L,L_LL,L_Z,L_J,L_T,L_CAP };
 static int format(struct sink *s,const char *fmt,va_list args){
@@ -274,6 +437,12 @@ static int format(struct sink *s,const char *fmt,va_list args){
             if(!left)repeat(s,' ',pad);
             for(size_t i=0;i<n&&!s->failed;i++)emit(s,p[i]);
             if(left)repeat(s,' ',pad);
+            continue;
+        }
+        if(c=='f'||c=='F'||c=='e'||c=='E'||c=='g'||c=='G'||c=='a'||c=='A'){
+            if(len!=L_NONE&&len!=L_L&&len!=L_CAP){errno=EINVAL;s->failed=1;break;}
+            long double value=len==L_CAP?va_arg(a,long double):(long double)va_arg(a,double);
+            format_fp(s,value,c,width,prec,left,plus,space,alt,zero);
             continue;
         }
         int sign=c=='d'||c=='i',pointer=c=='p';
