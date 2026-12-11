@@ -96,7 +96,7 @@ pub(super) fn run(){
     for n in 0..mp.cpu_count as usize {
         if requested>=MAX_CORES-1{break;}
         let Some(info)=(unsafe{(*mp.cpus.add(n)).as_ref()}) else{continue;};
-        if info.lapic_id==mp.bsp_lapic_id || info.lapic_id>255 || info.goto_address.load(Ordering::Acquire)!=0{continue;}
+        if info.lapic_id==mp.bsp_lapic_id || info.lapic_id>=255 || info.goto_address.load(Ordering::Acquire)!=0{continue;}
         let slot=requested+1;
         EXPECTED[slot].store(info.lapic_id as u64,Ordering::Relaxed);
         #[cfg(not(feature="hw-smp-mtss"))]
@@ -126,7 +126,17 @@ pub(super) fn run(){
         for cpu in 1..=requested {
             if wait(&DISPATCH_READY[cpu]) {online+=1;}
         }
-        crate::kprintln!("[MTSS-SMP] executor CPUs={} requested={} (single-owner parallel execution batches)",online,requested+1);
+        crate::kprintln!("[MTSS-SMP] executor CPUs={} requested={} capacity={} mask={:#x} (single-owner parallel execution batches)",
+            online,requested+1,MAX_CORES,executor_mask());
+        if online!=requested+1 {
+            for cpu in 1..=requested {
+                if !DISPATCH_READY[cpu].load(Ordering::Acquire) {
+                    crate::kprintln!("[MTSS-SMP] offline cpu={} apic={} ack={} rendezvous={}",
+                        cpu,EXPECTED[cpu].load(Ordering::Acquire),
+                        ACK[cpu].load(Ordering::Acquire),DONE[cpu].load(Ordering::Acquire));
+                }
+            }
+        }
         return;
     }
     #[cfg(not(feature="hw-smp-mtss"))]
@@ -507,7 +517,7 @@ pub(super) fn execute_dispatch_batch(mask:CpuSet){
     let peak=PEAK_ACTIVE.load(Ordering::Acquire);
     if peak>REPORTED_PEAK.load(Ordering::Relaxed){
         REPORTED_PEAK.store(peak,Ordering::Relaxed);
-        crate::kprintln!("[MTSS-SMP] batch_mask={:#x} overlapping_dispatch_windows={} (all executors joined)",mask,peak);
+        crate::kprintln!("[MTSS-SMP] batch_mask={:#x} selected_cpus={} overlapping_dispatch_windows={} (all executors joined)",mask,mask.count(),peak);
     }
 }
 
