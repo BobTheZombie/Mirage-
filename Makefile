@@ -578,7 +578,7 @@ gnu-programs: gnu-sysroot-check gnu-sources
 install-gnu-programs: gnu-programs
 	python3 tools/gnu-port-stage.py --clean "$(abspath $(BUILD_DIR))"
 	mkdir -p $(BUILD_DIR)/rootfs/usr/bin
-	install -m755 $(BUILD_DIR)/libmirage/gnu-smoke $(BUILD_DIR)/libmirage/posix-process $(BUILD_DIR)/libmirage/pthread-smoke $(BUILD_DIR)/libmirage/math-smoke $(BUILD_DIR)/libmirage/stdio-buffer-smoke $(BUILD_DIR)/gnu/bin/hello $(BUILD_DIR)/gnu/bin/true $(BUILD_DIR)/gnu/bin/false $(addprefix $(BUILD_DIR)/gnu/bin/,echo printenv basename dirname) $(BUILD_DIR)/rootfs/usr/bin/
+	install -m755 $(BUILD_DIR)/libmirage/gnu-smoke $(BUILD_DIR)/libmirage/posix-process $(BUILD_DIR)/libmirage/pthread-smoke $(BUILD_DIR)/libmirage/math-smoke $(BUILD_DIR)/libmirage/stdio-buffer-smoke $(BUILD_DIR)/libmirage/smp-scale-smoke $(BUILD_DIR)/gnu/bin/hello $(BUILD_DIR)/gnu/bin/true $(BUILD_DIR)/gnu/bin/false $(addprefix $(BUILD_DIR)/gnu/bin/,echo printenv basename dirname) $(BUILD_DIR)/rootfs/usr/bin/
 	@set -e; for p in $(GNU_FULL_PORTS); do $(MAKE) gnu-port-install GNU_PORT="$$p"; done
 
 # Experimental cross-configure probe for upstream packages (not an ISO dependency).
@@ -621,21 +621,21 @@ posix-host-check: gnu-sysroot-check
 inspiron5505-smp-probe-iso:
 	MIRAGE_FEATURES="full-boot hw-dell-inspiron-5505 bootdiag-serial hw-smp-probe" $(MAKE) iso
 qemu-smp-probe:
-	MIRAGE_REUSE_IMAGE=0 MIRAGE_FEATURES="full-boot hw-framebuffer hw-ps2-keyboard bootdiag-serial hw-smp-probe" MIRAGE_QEMU_EXTRA_ARGS="-smp 6" tools/run-qemu.sh
+	MIRAGE_REUSE_IMAGE=0 MIRAGE_FEATURES="full-boot hw-framebuffer hw-ps2-keyboard bootdiag-serial hw-smp-probe" MIRAGE_QEMU_EXTRA_ARGS="-smp $(SMP_CPUS)" tools/run-qemu.sh
 
 .PHONY: qemu-smp-mtss
 qemu-smp-mtss:
-	MIRAGE_REUSE_IMAGE=0 MIRAGE_FEATURES="full-boot hw-framebuffer hw-ps2-keyboard bootdiag-serial hw-smp-mtss" MIRAGE_QEMU_EXTRA_ARGS="-smp 6" tools/run-qemu.sh
+	MIRAGE_REUSE_IMAGE=0 MIRAGE_FEATURES="full-boot hw-framebuffer hw-ps2-keyboard bootdiag-serial hw-smp-mtss" MIRAGE_QEMU_EXTRA_ARGS="-smp $(SMP_CPUS)" tools/run-qemu.sh
 
 .PHONY: qemu-smp-next inspiron5505-smp-mtss-iso
 qemu-smp-next:
-	MIRAGE_REUSE_IMAGE=0 MIRAGE_FEATURES="full-boot hw-framebuffer hw-ps2-keyboard bootdiag-serial hw-smp-next" MIRAGE_QEMU_EXTRA_ARGS="-smp 6" tools/run-qemu.sh
+	MIRAGE_REUSE_IMAGE=0 MIRAGE_FEATURES="full-boot hw-framebuffer hw-ps2-keyboard bootdiag-serial hw-smp-next" MIRAGE_QEMU_EXTRA_ARGS="-smp $(SMP_CPUS)" tools/run-qemu.sh
 inspiron5505-smp-mtss-iso:
 	MIRAGE_FEATURES="full-boot hw-dell-inspiron-5505 bootdiag-serial hw-smp-next" $(MAKE) iso
 
 .PHONY: qemu-smp-avx inspiron5505-smp-avx-iso
 qemu-smp-avx:
-	MIRAGE_REUSE_IMAGE=0 MIRAGE_FEATURES="full-boot hw-framebuffer hw-ps2-keyboard bootdiag-serial hw-smp-avx" MIRAGE_QEMU_EXTRA_ARGS="-smp 6" tools/run-qemu.sh
+	MIRAGE_REUSE_IMAGE=0 MIRAGE_FEATURES="full-boot hw-framebuffer hw-ps2-keyboard bootdiag-serial hw-smp-avx" MIRAGE_QEMU_EXTRA_ARGS="-smp $(SMP_CPUS)" tools/run-qemu.sh
 inspiron5505-smp-avx-iso:
 	MIRAGE_FEATURES="full-boot hw-dell-inspiron-5505 bootdiag-serial hw-smp-avx" $(MAKE) iso
 
