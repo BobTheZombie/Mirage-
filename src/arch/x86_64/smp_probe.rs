@@ -2,6 +2,8 @@
 //! Opt-in MTSS physical execution batches keep the BSP as the sole kernel state owner.
 use core::sync::atomic::{AtomicBool,AtomicU64,Ordering};
 use crate::kernel::cpu::MAX_CORES;
+#[cfg(feature="hw-smp-mtss")]
+use mirage_mtss::mtss::CpuSet;
 use crate::boot::{self,MpInfo};
 use super::{gdt,idt,msr};
 use crate::kernel::mmio::{map_mmio,PhysAddr,MmioFlags};
@@ -419,22 +421,22 @@ pub(super) fn next_dispatch_cpu()->usize {
 #[cfg(feature="hw-smp-mtss")]
 static BATCH_GO:AtomicBool=AtomicBool::new(false);
 #[cfg(feature="hw-smp-mtss")]
-static ACTIVE_MASK:AtomicU64=AtomicU64::new(0);
+static ACTIVE_COUNT:AtomicU64=AtomicU64::new(0);
 #[cfg(feature="hw-smp-mtss")]
 static PEAK_ACTIVE:AtomicU64=AtomicU64::new(0);
 #[cfg(feature="hw-smp-mtss")]
 static REPORTED_PEAK:AtomicU64=AtomicU64::new(0);
 
 #[cfg(feature="hw-smp-mtss")]
-pub(super) fn executor_mask()->u64 {
-    let mut mask=1;
-    for cpu in 1..MAX_CORES{if DISPATCH_READY[cpu].load(Ordering::Acquire){mask|=1u64<<cpu;}}
+pub(super) fn executor_mask()->CpuSet {
+    let mut mask=CpuSet::BSP;
+    for cpu in 1..MAX_CORES{if DISPATCH_READY[cpu].load(Ordering::Acquire){mask.insert(cpu);}}
     mask
 }
 
 #[cfg(feature="hw-smp-mtss")]
 pub(super) fn stage_dispatch(cpu:usize,thread:ThreadId,process:ProcessId,root:u64,context:CpuContext,fpu:FpuState){
-    assert!(cpu<MAX_CORES && executor_mask()&(1u64<<cpu)!=0);
+    assert!(cpu<MAX_CORES && executor_mask().contains(cpu));
     let slot=&DISPATCH[cpu];
     assert_eq!(slot.state.load(Ordering::Acquire),0);
     unsafe{(*slot.work.get()).write(DispatchWork{thread:thread.raw(),process:process.raw(),root,context,fpu});}
@@ -444,9 +446,8 @@ pub(super) fn stage_dispatch(cpu:usize,thread:ThreadId,process:ProcessId,root:u6
 fn execute_slot(cpu:usize){
     let slot=&DISPATCH[cpu];
     let mut work=unsafe{(*slot.work.get()).assume_init_read()};
-    let bit=1u64<<cpu;
-    let active=ACTIVE_MASK.fetch_or(bit,Ordering::AcqRel)|bit;
-    PEAK_ACTIVE.fetch_max(active.count_ones() as u64,Ordering::AcqRel);
+    let active=ACTIVE_COUNT.fetch_add(1,Ordering::AcqRel)+1;
+    PEAK_ACTIVE.fetch_max(active,Ordering::AcqRel);
     #[allow(unused_mut)]
     let mut outcome=super::run_local_thread_slice(ThreadSliceRunContext{
         core_index:cpu,thread:ThreadId::new(work.thread),process:ProcessId::new(work.process),
@@ -466,7 +467,7 @@ fn execute_slot(cpu:usize){
             }
         }
     }
-    ACTIVE_MASK.fetch_and(!bit,Ordering::AcqRel);
+    ACTIVE_COUNT.fetch_sub(1,Ordering::AcqRel);
     // Return to the shared kernel root before acknowledging quiescence.
     assert!(paging::switch_address_space(0).is_some());
     unsafe{(*slot.work.get()).write(work);(*slot.result.get()).write(outcome);}
@@ -474,29 +475,29 @@ fn execute_slot(cpu:usize){
 }
 
 #[cfg(feature="hw-smp-mtss")]
-pub(super) fn execute_dispatch_batch(mask:u64){
-    assert!(mask!=0 && mask&!executor_mask()==0);
+pub(super) fn execute_dispatch_batch(mask:CpuSet){
+    assert!(!mask.is_empty() && mask.is_subset(executor_mask()));
     assert!(paging::switch_address_space(0).is_some());
     #[cfg(feature="hw-smp-next")]
     shootdown_before_batch();
     BATCH_GO.store(false,Ordering::Relaxed);
     for cpu in 0..MAX_CORES {
-        if mask&(1u64<<cpu)!=0{
+        if mask.contains(cpu){
             assert_eq!(DISPATCH[cpu].state.load(Ordering::Acquire),0);
             DISPATCH[cpu].state.store(if cpu==0{2}else{1},Ordering::Release);
         }
     }
     // All participating APs must arm before any slice begins. Once released
     // we must join every AP; a timeout cannot safely resume VM mutation.
-    for cpu in 1..MAX_CORES{if mask&(1u64<<cpu)!=0{
+    for cpu in 1..MAX_CORES{if mask.contains(cpu){
         while DISPATCH[cpu].state.load(Ordering::Acquire)!=2{core::hint::spin_loop();}
     }}
     BATCH_GO.store(true,Ordering::Release);
-    if mask&1!=0{execute_slot(0);}
-    for cpu in 0..MAX_CORES{if mask&(1u64<<cpu)!=0{
+    if mask.contains(0){execute_slot(0);}
+    for cpu in 0..MAX_CORES{if mask.contains(cpu){
         while DISPATCH[cpu].state.load(Ordering::Acquire)!=3{core::hint::spin_loop();}
     }}
-    assert_eq!(ACTIVE_MASK.load(Ordering::Acquire),0);
+    assert_eq!(ACTIVE_COUNT.load(Ordering::Acquire),0);
     #[cfg(feature="hw-smp-next")]
     for cpu in 0..MAX_CORES{
         if LOCAL_SYSCALLS[cpu].load(Ordering::Acquire)>0 && !LOCAL_SYSCALL_REPORTED[cpu].swap(true,Ordering::Relaxed){
@@ -619,7 +620,7 @@ fn shootdown_before_batch(){
     let base=AP_WORKER_LAPIC.load(Ordering::Acquire);
     let generation=MTSS_TLB_REQUEST.fetch_add(1,Ordering::AcqRel)+1;
     for cpu in 1..MAX_CORES{
-        if mask&(1<<cpu)==0{continue;}
+        if !mask.contains(cpu){continue;}
         assert!(base!=0);
         assert!(wait_until(||lapic_read(base,0x300)&(1<<12)==0));
         lapic_write(base,0x310,(EXPECTED[cpu].load(Ordering::Acquire) as u32)<<24);
@@ -627,7 +628,7 @@ fn shootdown_before_batch(){
         assert!(wait_until(||lapic_read(base,0x300)&(1<<12)==0));
     }
     for cpu in 1..MAX_CORES{
-        if mask&(1<<cpu)!=0{
+        if mask.contains(cpu){
             assert!(wait_until(||MTSS_TLB_ACK[cpu].load(Ordering::Acquire)==generation),"TLB IPI acknowledgement missing");
         }
     }
