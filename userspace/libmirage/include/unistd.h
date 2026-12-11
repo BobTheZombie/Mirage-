@@ -55,6 +55,8 @@ int sethostname(const char *,size_t);
 #define _SC_OPEN_MAX 1
 long sysconf(int);
 int fsync(int);
+int fdatasync(int);
+void sync(void);
 int ftruncate(int, off_t);
 int unlink(const char *);
 int link(const char *,const char *);
