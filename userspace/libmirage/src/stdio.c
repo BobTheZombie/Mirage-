@@ -8,6 +8,8 @@
 #include <limits.h>
 #include <stdint.h>
 #include <stddef.h>
+#include <pthread.h>
+#include <sys/stat.h>
 enum { STREAM_IDLE, STREAM_READ, STREAM_WRITE };
 struct __mirage_FILE {
     int fd, eof, error, dynamic, pushback;
@@ -16,13 +18,61 @@ struct __mirage_FILE {
     unsigned char *buffer;
     size_t capacity,position,end;
     int owns_buffer,started;
+    int buffering; /* 0=lazy output default, 1=full, 2=line, 3=none */
+    FILE *next;
 };
 static FILE streams[3]={
     {.fd=0,.pushback=EOF,.access=O_RDONLY},
     {.fd=1,.pushback=EOF,.access=O_WRONLY},
-    {.fd=2,.pushback=EOF,.access=O_WRONLY}
+    {.fd=2,.pushback=EOF,.access=O_WRONLY,.buffering=3}
 };
 FILE *stdin=&streams[0],*stdout=&streams[1],*stderr=&streams[2];
+enum { BUFFER_AUTO, BUFFER_FULL, BUFFER_LINE, BUFFER_NONE };
+#define OUTPUT_BUFFER_BYTES 16384U
+static FILE *open_streams;
+static pthread_mutex_t streams_lock=PTHREAD_MUTEX_INITIALIZER;
+static void register_stream(FILE *f){
+    if(pthread_mutex_lock(&streams_lock))abort();
+    f->next=open_streams;open_streams=f;
+    if(pthread_mutex_unlock(&streams_lock))abort();
+}
+static void unregister_stream(FILE *f){
+    if(pthread_mutex_lock(&streams_lock))abort();
+    FILE **p=&open_streams;
+    while(*p&&*p!=f)p=&(*p)->next;
+    if(*p)*p=f->next;
+    if(pthread_mutex_unlock(&streams_lock))abort();
+}
+static void default_output_buffer(FILE *f){
+    if(f->buffering!=BUFFER_AUTO)return;
+    int saved=errno;
+    int mode=isatty(f->fd)?BUFFER_LINE:BUFFER_FULL;
+    f->buffer=malloc(OUTPUT_BUFFER_BYTES);
+    if(f->buffer){
+        f->capacity=OUTPUT_BUFFER_BYTES;f->owns_buffer=1;f->buffering=mode;
+    }else f->buffering=BUFFER_NONE;
+    errno=saved;
+}
+static size_t raw_write(FILE *f,const unsigned char *p,size_t n){
+    size_t k=0;
+    while(k<n){
+        size_t chunk=n-k;if(chunk>(size_t)SSIZE_MAX)chunk=SSIZE_MAX;
+        ssize_t r=write(f->fd,p+k,chunk);
+        if(r<0&&errno==EINTR)continue;
+        if(r<=0){if(!r)errno=EIO;f->error=1;break;}
+        k+=(size_t)r;
+    }
+    return k;
+}
+static int flush_output(FILE *f){
+    if(f->direction!=STREAM_WRITE||!f->end)return 0;
+    size_t k=raw_write(f,f->buffer,f->end);
+    if(k<f->end){
+        memmove(f->buffer,f->buffer+k,f->end-k);
+        f->end-=k;return EOF;
+    }
+    f->position=f->end=0;return 0;
+}
 static int mode_flags(const char *m){if(!m||!*m)return -1;int f=*m=='r'?O_RDONLY:*m=='w'?O_WRONLY|O_CREAT|O_TRUNC:*m=='a'?O_WRONLY|O_CREAT|O_APPEND:-1;if(f<0)return -1;for(m++;*m;m++){if(*m=='+')f=(f&~O_ACCMODE)|O_RDWR;else if(*m!='b')return -1;}return f;}
 FILE *fdopen(int fd,const char *m){
     int flags=mode_flags(m);
@@ -37,34 +87,38 @@ FILE *fdopen(int fd,const char *m){
         int e=errno;free(f);errno=e;return 0;
     }
     *f=(FILE){.fd=fd,.dynamic=1,.pushback=EOF,.access=access};
+    register_stream(f);
     return f;
 }
 FILE *fopen(const char *p,const char *m){int flags=mode_flags(m);if(flags<0){errno=EINVAL;return 0;}int fd=open(p,flags,0666);if(fd<0)return 0;FILE *f=fdopen(fd,m);if(!f){int e=errno;close(fd);errno=e;}return f;}
-static size_t unread(FILE *f){return f->end-f->position+(f->pushback!=EOF);}
+static size_t unread(FILE *f){return f->direction==STREAM_WRITE?0:f->end-f->position+(f->pushback!=EOF);}
 static void discard_input(FILE *f){f->position=f->end=0;f->pushback=EOF;}
 int setvbuf(FILE *f,char *buf,int mode,size_t n){
     if(!f||f->fd<0){errno=EBADF;return -1;}
     if(f->started){errno=EINVAL;return -1;}
     if(mode!=_IOFBF&&mode!=_IOLBF&&mode!=_IONBF){errno=EINVAL;return -1;}
-    /* Explicit opt-in full buffering for read-only streams.
-       Output and line buffering are not implemented yet. */
-    if(mode!=_IONBF&&(mode!=_IOFBF||f->access!=O_RDONLY)){errno=ENOTSUP;return -1;}
+    /* setvbuf applies before the first I/O operation. */
     unsigned char *p=0;int owned=0;
-    if(mode==_IOFBF){
-        if(!n||n>=(size_t)LONG_MAX){errno=EINVAL;return -1;}
+    if(mode!=_IONBF){
+        if(!n)n=BUFSIZ;
+        if(n>=(size_t)LONG_MAX){errno=EINVAL;return -1;}
         p=(unsigned char *)buf;
         if(!p){p=malloc(n);if(!p)return -1;owned=1;}
     }
     if(f->owns_buffer&&f->buffer!=p)free(f->buffer);
     else if(f->owns_buffer&&f->buffer==p)owned=1;
     f->buffer=p;f->capacity=p?n:0;f->owns_buffer=owned;
+    f->buffering=mode==_IONBF?BUFFER_NONE:mode==_IOLBF?BUFFER_LINE:BUFFER_FULL;
     discard_input(f);
     return 0;
 }
 void setbuf(FILE *f,char *buf){(void)setvbuf(f,buf,buf?_IOFBF:_IONBF,buf?BUFSIZ:0);}
 int fclose(FILE *f){
     if(!f||f->fd<0){errno=EBADF;return EOF;}
-    int r=close(f->fd),saved=errno;
+    if(f->dynamic)unregister_stream(f);
+    int flushed=flush_output(f),saved=errno;
+    int r=close(f->fd);
+    if(flushed==EOF)r=EOF;else saved=errno;
     f->fd=-1;if(f->owns_buffer)free(f->buffer);
     f->buffer=0;f->capacity=0;f->owns_buffer=0;discard_input(f);
     if(f->dynamic)free(f);
@@ -72,17 +126,18 @@ int fclose(FILE *f){
 }
 /* Reassociate an existing stream, including stdin/stdout/stderr.
  * Closing the old descriptor before open also permits reopening at the
- * descriptor limit. No output buffering exists; fflush attempts to
- * restore the logical input offset before dropping the old stream. */
+ * descriptor limit. Flush pending output before replacing the stream. */
 FILE *freopen(const char *path,const char *mode,FILE *f){
     if(!f||f->fd<0){errno=EBADF;return NULL;}
     int flags=mode_flags(mode);
     int oldfd=f->fd,dynamic=f->dynamic;
-    (void)fflush(f);
+    int flushed=fflush(f),flush_error=errno;
+    FILE *next=f->next;
     (void)close(oldfd);
     if(f->owns_buffer)free(f->buffer);
-    *f=(FILE){.fd=-1,.dynamic=dynamic,.pushback=EOF};
+    *f=(FILE){.fd=-1,.dynamic=dynamic,.pushback=EOF,.next=next};
     int error;
+    if(flushed==EOF){error=flush_error;goto fail;}
     if(flags<0){error=EINVAL;goto fail;}
     /* Changing mode without a pathname is implementation-defined.
      * Mirage cannot reliably reopen the same inode by name or handle. */
@@ -93,19 +148,32 @@ FILE *freopen(const char *path,const char *mode,FILE *f){
         if(dup2(fd,oldfd)<0){error=errno;(void)close(fd);goto fail;}
         (void)close(fd);
     }
-    *f=(FILE){.fd=oldfd,.dynamic=dynamic,.pushback=EOF,.access=flags&O_ACCMODE};
+    *f=(FILE){.fd=oldfd,.dynamic=dynamic,.pushback=EOF,.access=flags&O_ACCMODE,.next=next,.buffering=f==stderr?BUFFER_NONE:BUFFER_AUTO};
     return f;
 fail:
-    if(dynamic)free(f);
+    if(dynamic){unregister_stream(f);free(f);}
     errno=error;
     return NULL;
 }
 int fflush(FILE *f){
-    /* There is no output buffer. For seekable input, discard read-ahead
-       and ungetc while restoring the logical file offset. Nonseekable
-       input retains unread bytes; POSIX does not require input flush there. */
-    if(!f)return 0;
+    /* Flush all pending output, including dynamically opened streams. */
+    if(!f){
+        int result=0,saved=0;
+        if(pthread_mutex_lock(&streams_lock)){errno=EIO;return EOF;}
+        for(unsigned i=0;i<3;i++)
+            if(streams[i].fd>=0&&flush_output(&streams[i])==EOF){result=EOF;saved=errno;}
+        for(FILE *p=open_streams;p;p=p->next)
+            if(p->fd>=0&&flush_output(p)==EOF){result=EOF;saved=errno;}
+        if(pthread_mutex_unlock(&streams_lock))abort();
+        if(result==EOF)errno=saved;
+        return result;
+    }
     if(f->fd<0){errno=EBADF;return EOF;}
+    if(f->direction==STREAM_WRITE){
+        if(flush_output(f)==EOF)return EOF;
+        f->direction=STREAM_IDLE;return 0;
+    }
+    /* Restore the logical offset before dropping seekable read-ahead. */
     size_t pending=unread(f);
     if(pending){
         int saved=errno;
@@ -126,16 +194,18 @@ int __freading(FILE *f){
 int __fwriting(FILE *f){
     return f->access==O_WRONLY||(f->access==O_RDWR&&f->direction==STREAM_WRITE);
 }
-size_t __fpending(FILE *f){(void)f;return 0;}
+size_t __fpending(FILE *f){return f->direction==STREAM_WRITE?f->end:0;}
 size_t __fbufsize(FILE *f){return f->capacity;}
-int __flbf(FILE *f){(void)f;return 0;}
+int __flbf(FILE *f){return f->buffering==BUFFER_LINE;}
 size_t __freadahead(FILE *f){return unread(f);}
 const char *__freadptr(FILE *f,size_t *n){
+    if(f->direction==STREAM_WRITE){*n=0;return NULL;}
     if(f->pushback!=EOF){*n=1;return (const char *)&f->pushed_byte;}
     *n=f->end-f->position;
     return *n?(const char *)f->buffer+f->position:0;
 }
 void __freadptrinc(FILE *f,size_t n){
+    if(f->direction==STREAM_WRITE)return;
     if(f->pushback!=EOF){if(n==1)f->pushback=EOF;return;}
     if(n<=f->end-f->position)f->position+=n;
 }
@@ -150,6 +220,8 @@ size_t fread(void *p,size_t s,size_t n,FILE *f){
     if(!s||!n)return 0;
     f->started=1;
     if(!__freadable(f)){errno=EBADF;f->error=1;return 0;}
+    if(f->direction==STREAM_WRITE&&fflush(f)==EOF){f->error=1;return 0;}
+    if(f==stdin&&stdout->buffering==BUFFER_LINE)(void)fflush(stdout);
     f->direction=STREAM_READ;
     if(n>SIZE_MAX/s){errno=EOVERFLOW;f->error=1;return 0;}
     size_t k=0,total=s*n;
@@ -174,10 +246,47 @@ size_t fread(void *p,size_t s,size_t n,FILE *f){
     }
     return k/s;
 }
-size_t fwrite(const void *p,size_t s,size_t n,FILE *f){if(!s||!n)return 0;f->started=1;if(!__fwritable(f)){errno=EBADF;f->error=1;return 0;}if(f->pushback!=EOF&&fflush(f)==EOF){f->error=1;return 0;}if(f->pushback!=EOF){errno=ESPIPE;f->error=1;return 0;}f->direction=STREAM_WRITE;if(n>SIZE_MAX/s){errno=EOVERFLOW;f->error=1;return 0;}size_t k=0,total=s*n;while(k<total){ssize_t r=write(f->fd,(const char*)p+k,total-k);if(r<=0){if(!r)errno=EIO;f->error=1;break;}k+=(size_t)r;}return k/s;}
+size_t fwrite(const void *p,size_t s,size_t n,FILE *f){
+    if(!s||!n)return 0;
+    if(f->fd<0||!__fwritable(f)){errno=EBADF;f->error=1;return 0;}
+    if(n>SIZE_MAX/s){errno=EOVERFLOW;f->error=1;return 0;}
+    if(f->direction==STREAM_READ&&unread(f)){
+        if(fflush(f)==EOF){f->error=1;return 0;}
+        if(unread(f)){errno=ESPIPE;f->error=1;return 0;}
+    }
+    f->started=1;f->direction=STREAM_WRITE;
+    default_output_buffer(f);
+    const unsigned char *data=p;
+    size_t k=0,total=s*n;
+    if(!f->capacity)return raw_write(f,data,total)/s;
+    while(k<total){
+        if(f->end==f->capacity&&flush_output(f)==EOF)break;
+        if(f->buffering==BUFFER_FULL&&!f->end&&total-k>=f->capacity){
+            size_t direct=(total-k)/f->capacity*f->capacity;
+            size_t done=raw_write(f,data+k,direct);
+            k+=done;if(done!=direct)break;
+            continue;
+        }
+        size_t take=total-k,space=f->capacity-f->end;
+        if(take>space)take=space;
+        int line=0;
+        if(f->buffering==BUFFER_LINE){
+            const unsigned char *nl=memchr(data+k,'\n',take);
+            if(nl){take=(size_t)(nl-(data+k))+1;line=1;}
+        }
+        memcpy(f->buffer+f->end,data+k,take);
+        f->end+=take;k+=take;
+        if((line||f->end==f->capacity)&&flush_output(f)==EOF){
+            /* Report only elements completed before the failed chunk. */
+            k-=take;break;
+        }
+    }
+    return k/s;
+}
 int fgetc(FILE *f){unsigned char c;return fread(&c,1,1,f)==1?c:EOF;}
 int ungetc(int c,FILE *f){
     if(c==EOF||f->pushback!=EOF||!__freadable(f))return EOF;
+    if(f->direction==STREAM_WRITE&&fflush(f)==EOF)return EOF;
     f->pushed_byte=(unsigned char)c;f->pushback=f->pushed_byte;
     f->started=1;f->direction=STREAM_READ;f->eof=0;return f->pushback;
 }
@@ -188,6 +297,7 @@ char *fgets(char *p,int n,FILE *f){if(n<=0){errno=EINVAL;return 0;}int i=0;while
 int fputs(const char *s,FILE *f){size_t n=strlen(s);return fwrite(s,1,n,f)==n?0:EOF;}
 int puts(const char *s){return fputs(s,stdout)==EOF||fputc('\n',stdout)==EOF?EOF:0;}
 int fseeko(FILE *f,off_t o,int w){
+    if(f->direction==STREAM_WRITE&&fflush(f)==EOF)return -1;
     size_t pending=unread(f);
     if(w==SEEK_CUR&&pending){
         if(o<LONG_MIN+(off_t)pending){errno=EOVERFLOW;return -1;}
@@ -199,6 +309,13 @@ int fseeko(FILE *f,off_t o,int w){
 off_t ftello(FILE *f){
     off_t o=lseek(f->fd,0,SEEK_CUR);
     if(o<0)return -1;
+    if(f->direction==STREAM_WRITE&&f->end){
+        int flags=fcntl(f->fd,F_GETFL);
+        if(flags<0)return -1;
+        if(flags&O_APPEND){struct stat st;if(fstat(f->fd,&st)<0)return -1;o=st.st_size;}
+        if(f->end>(size_t)(LONG_MAX-o)){errno=EOVERFLOW;return -1;}
+        return o+(off_t)f->end;
+    }
     size_t pending=unread(f);
     if((unsigned long)o<pending){errno=EINVAL;return -1;}
     return o-(off_t)pending;
