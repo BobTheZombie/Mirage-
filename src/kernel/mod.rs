@@ -6081,14 +6081,15 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         self.service_io_waiters(false);
         let available=x86_64::executor_mask();
         #[cfg(feature="hw-smp-next")]
-        self.mtss_scheduler.set_executor_mask(available as u8);
+        self.mtss_scheduler.set_executor_set(available);
         let first=x86_64::next_dispatch_cpu();
         let mut selected:[Option<(KernelThreadScheduleRecord,u64)>;cpu::MAX_CORES]=[None;cpu::MAX_CORES];
         // Stage only metadata. No AP is permitted to execute yet; signal
         // delivery and security checks may change other process lifetimes.
         for offset in 0..cpu::MAX_CORES {
             let core=(first+offset)%cpu::MAX_CORES;
-            if available&(1u64<<core)==0 {continue;}
+            if !available.contains(core) {continue;}
+            self.core_states[core].online();
             #[cfg(feature="hw-smp-next")]
             let next=self.pending_mtss_decision.take().or_else(||self.mtss_scheduler.pick_next_on(core).ok().flatten().and_then(|d|self.schedule_record_from_mtss(d)));
             #[cfg(not(feature="hw-smp-next"))]
@@ -6129,7 +6130,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         }
         // Revalidate after all signal delivery and copy complete register
         // images into owned architecture mailboxes. No TCB borrow crosses CPUs.
-        let mut mask=0u64;
+        let mut mask=mirage_mtss::mtss::CpuSet::EMPTY;
         for core in 0..cpu::MAX_CORES {
             let Some((s,root))=selected[core] else{continue;};
             let tid=Self::mtss_thread_id(s.thread);
@@ -6153,9 +6154,9 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             x86_64::stage_dispatch(core,s.thread,s.process,root,t.context,t.fpu);
             self.core_states[core].set_kernel_stack_top(x86_64::kernel_stack_top(core));
             self.core_states[core].start_thread(s.thread);
-            mask|=1u64<<core;
+            mask.insert(core);
         }
-        if mask==0 {return false;}
+        if mask.is_empty() {return false;}
         #[cfg(feature="hw-smp-next")]
         {
             use core::sync::atomic::{AtomicBool,Ordering};
@@ -6179,7 +6180,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         // First save ALL completed hardware images before any syscall may
         // signal, exec, reap or otherwise modify another selected process.
         for core in 0..cpu::MAX_CORES {
-            if mask&(1u64<<core)==0 {continue;}
+            if !mask.contains(core) {continue;}
             let (s,_)=selected[core].unwrap();
             let (context,fpu,outcome)=x86_64::collect_dispatch(core);
             if let Ok(i)=self.locate_thread(s.thread) {
