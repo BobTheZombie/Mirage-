@@ -380,11 +380,17 @@ int select(int nfds,fd_set *rd,fd_set *wr,fd_set *ex,struct timeval *tv){
         if(nanosleep(&pause,0)<0)return -1;
     }
 }
-/* The kernel has no timestamp mutation operation yet. This legacy
- * entry point is needed by Gnulib's final fallback; it must fail
- * explicitly instead of reporting a fictitious metadata update. */
+int utimensat(int fd,const char *path,const struct timespec times[2],int flags){
+    if(!path||(flags&~AT_SYMLINK_NOFOLLOW)){errno=EINVAL;return -1;}
+    return (int)C4(UTIMENSAT,fd,path,times,flags);
+}
+int futimens(int fd,const struct timespec times[2]){
+    return (int)C4(UTIMENSAT,fd,0,times,0);
+}
 int utime(const char *path,const struct utimbuf *times){
-    (void)path;(void)times;errno=ENOSYS;return -1;
+    if(!times)return utimensat(AT_FDCWD,path,0,0);
+    struct timespec t[2]={{times->actime,0},{times->modtime,0}};
+    return utimensat(AT_FDCWD,path,t,0);
 }
 int gettimeofday(struct timeval *tv,void *tz){
     /* No timezone ABI; realtime comes from the kernel RTC anchor. */
