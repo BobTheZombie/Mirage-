@@ -236,6 +236,7 @@ impl QfsState {
 
 /// Heap-free, block-backed QFS filesystem implementation.
 pub struct QfsFileSystem {
+    device_id: u64,
     operation: SpinLock<()>,
     state: SpinLock<QfsState>,
     read_only: bool,
@@ -245,6 +246,7 @@ pub struct QfsFileSystem {
 impl QfsFileSystem {
     pub const fn new(read_only: bool) -> Self {
         Self {
+            device_id: 0,
             operation: SpinLock::new(()),
             state: SpinLock::new(QfsState::new()),
             read_only,
@@ -257,11 +259,54 @@ impl QfsFileSystem {
         block_device: &'static dyn BlockStorageDevice,
     ) -> Self {
         Self {
+            device_id: 0,
             operation: SpinLock::new(()),
             state: SpinLock::new(QfsState::new()),
             read_only,
             block_device: Some(block_device),
         }
+    }
+
+    /// Native device registry ID, assigned by the mount path. Zero denotes
+    /// an anonymous or host-backed image.
+    pub fn set_device_id(&mut self, id: u16) { self.device_id = u64::from(id); }
+
+    fn posix_metadata(state: &QfsState, record: QfsInodeRecord) -> InodeMetadata {
+        let mut meta = record.metadata();
+        if meta.kind == InodeKind::Directory && record.links != 0 {
+            // The on-disk links field counts name records, not POSIX dot
+            // references. Compute directory nlink from the current namespace.
+            meta.links = 2u16.saturating_add(state.inodes.iter().flatten()
+                .filter(|r| r.parent_inode == record.inode && r.inode != record.inode
+                    && r.links != 0 && decode_inode_kind(r.kind) == InodeKind::Directory)
+                .count() as u16);
+        }
+        meta
+    }
+
+    fn c_stat_record(&self, state: &QfsState, record: QfsInodeRecord) -> super::CStat {
+        let mut stat = super::CStat::from_kernel(super::Stat::from_metadata(Self::posix_metadata(state, record)));
+        stat.st_dev = self.device_id;
+        stat.st_blksize = (usize::from(QFS_PAGE_SECTORS) * QFS_SECTOR_SIZE) as i64;
+        // Inline bytes live in the inode table, not allocated data blocks.
+        if state.superblock.flags & QFS_FULL_TABLE != 0 {
+            stat.st_blocks = record.extents.iter().take(record.extent_count as usize)
+                .map(|e| i64::from(e.page_count) * i64::from(QFS_PAGE_SECTORS)).sum();
+        }
+        stat
+    }
+
+    pub fn c_stat(&self, path: Path<'_>) -> Result<super::CStat, FsError> {
+        let _operation = self.operation.lock();
+        let state = self.state.lock();
+        Ok(self.c_stat_record(&state, state.resolve_inode(path)?))
+    }
+
+    pub fn c_fstat(&self, file: &File) -> Result<super::CStat, FsError> {
+        let _operation = self.operation.lock();
+        let state = self.state.lock();
+        let record = state.inode_by_id(file.inode()).ok_or(FsError::NotFound)?;
+        Ok(self.c_stat_record(&state, record))
     }
 
     pub fn block_device(&self) -> Option<&dyn BlockStorageDevice> {
@@ -1136,6 +1181,7 @@ impl QfsFileSystem {
     fn super_block_inner(&self) -> SuperBlock {
         let state = self.state.lock();
         let mut super_block = SuperBlock::new(InodeId::new(state.superblock.root_inode));
+        super_block.device = self.device_id;
         super_block.block_size = state.superblock.sector_size as u32;
         super_block.total_blocks = state.superblock.total_sectors;
         super_block.free_blocks = if state.superblock.flags & QFS_FULL_TABLE != 0 {Self::free_data_sectors(&state)} else {state.superblock.free_sectors};
@@ -1144,7 +1190,8 @@ impl QfsFileSystem {
     }
 
     fn lookup_inner(&self, path: Path<'_>) -> Result<InodeMetadata, FsError> {
-        Ok(self.state.lock().resolve_inode(path)?.metadata())
+        let state = self.state.lock();
+        Ok(Self::posix_metadata(&state, state.resolve_inode(path)?))
     }
 
     fn open_inner(&self, path: Path<'_>, flags: OpenFlags, credentials: Credentials) -> Result<File,FsError> {
@@ -1211,10 +1258,9 @@ impl QfsFileSystem {
     }
 
     fn lookup_inode_inner(&self, inode: InodeId) -> Result<InodeMetadata, FsError> {
-        self.state
-            .lock()
-            .inode_by_id(inode)
-            .map(|record| record.metadata())
+        let state = self.state.lock();
+        state.inode_by_id(inode)
+            .map(|record| Self::posix_metadata(&state, record))
             .ok_or(FsError::NotFound)
     }
 
@@ -2490,6 +2536,24 @@ mod tests {
         assert_eq!((stat.uid, stat.gid), (7, 8));
         let stat = fs.stat(path("/old")).unwrap();
         assert_eq!((stat.uid, stat.gid), (0, 0));
+    }
+
+    #[test]
+    fn posix_directory_links_and_preferred_io_size() {
+        let mut fs = QfsFileSystem::new(false);
+        fs.set_device_id(42);
+        let credentials = Credentials::kernel();
+        let mode = Permissions::new(0o755, 0, 0);
+        assert_eq!(fs.c_stat(path("/")).unwrap().st_nlink, 2);
+        fs.mkdir(path("/alpha"), mode, credentials).unwrap();
+        fs.mkdir(path("/alpha/beta"), mode, credentials).unwrap();
+        assert_eq!(fs.c_stat(path("/")).unwrap().st_nlink, 3);
+        let stat = fs.c_stat(path("/alpha")).unwrap();
+        assert_eq!(stat.st_nlink, 3);
+        assert_eq!(stat.st_dev, 42);
+        assert_eq!(stat.st_blksize, (usize::from(QFS_PAGE_SECTORS) * QFS_SECTOR_SIZE) as i64);
+        fs.rmdir(path("/alpha/beta"), credentials).unwrap();
+        assert_eq!(fs.c_stat(path("/alpha")).unwrap().st_nlink, 2);
     }
 
     #[test]
