@@ -236,6 +236,7 @@ impl QfsState {
 
 /// Heap-free, block-backed QFS filesystem implementation.
 pub struct QfsFileSystem {
+    operation: SpinLock<()>,
     state: SpinLock<QfsState>,
     read_only: bool,
     block_device: Option<&'static dyn BlockStorageDevice>,
@@ -244,6 +245,7 @@ pub struct QfsFileSystem {
 impl QfsFileSystem {
     pub const fn new(read_only: bool) -> Self {
         Self {
+            operation: SpinLock::new(()),
             state: SpinLock::new(QfsState::new()),
             read_only,
             block_device: None,
@@ -255,6 +257,7 @@ impl QfsFileSystem {
         block_device: &'static dyn BlockStorageDevice,
     ) -> Self {
         Self {
+            operation: SpinLock::new(()),
             state: SpinLock::new(QfsState::new()),
             read_only,
             block_device: Some(block_device),
@@ -1125,12 +1128,12 @@ impl QfsFileSystem {
     }
 }
 
-impl FileSystem for QfsFileSystem {
-    fn root_inode(&self) -> InodeId {
+impl QfsFileSystem {
+    fn root_inode_inner(&self) -> InodeId {
         InodeId::ROOT
     }
 
-    fn super_block(&self) -> SuperBlock {
+    fn super_block_inner(&self) -> SuperBlock {
         let state = self.state.lock();
         let mut super_block = SuperBlock::new(InodeId::new(state.superblock.root_inode));
         super_block.block_size = state.superblock.sector_size as u32;
@@ -1140,20 +1143,20 @@ impl FileSystem for QfsFileSystem {
         super_block
     }
 
-    fn lookup(&self, path: Path<'_>) -> Result<InodeMetadata, FsError> {
+    fn lookup_inner(&self, path: Path<'_>) -> Result<InodeMetadata, FsError> {
         Ok(self.state.lock().resolve_inode(path)?.metadata())
     }
 
-    fn open(&self, path: Path<'_>, flags: OpenFlags, credentials: Credentials) -> Result<File,FsError> {
-        self.open_with_mode(path,flags,Permissions::new(0o666,credentials.uid,credentials.gid),credentials)
+    fn open_inner(&self, path: Path<'_>, flags: OpenFlags, credentials: Credentials) -> Result<File,FsError> {
+        self.open_with_mode_inner(path,flags,Permissions::new(0o666,credentials.uid,credentials.gid),credentials)
     }
 
-    fn open_with_mode(&self,path: Path<'_>,flags: OpenFlags,mode: Permissions,credentials: Credentials) -> Result<File,FsError> {
+    fn open_with_mode_inner(&self,path: Path<'_>,flags: OpenFlags,mode: Permissions,credentials: Credentials) -> Result<File,FsError> {
         let writing = flags.access_mode().can_write();
         if self.read_only && (writing || flags.contains(OpenFlags::CREATE) || flags.contains(OpenFlags::TRUNCATE)) {
             return Err(FsError::ReadOnly);
         }
-        let existing = self.lookup(path);
+        let existing = self.lookup_inner(path);
         let inode = match existing {
             Ok(metadata) => {
                 if flags.contains(OpenFlags::CREATE) && flags.contains(OpenFlags::EXCLUSIVE) { return Err(FsError::AlreadyExists); }
@@ -1164,7 +1167,7 @@ impl FileSystem for QfsFileSystem {
                 if !metadata.permissions.allows(credentials,access) { return Err(FsError::PermissionDenied); }
                 if flags.contains(OpenFlags::TRUNCATE) {
                     if !writing { return Err(FsError::InvalidArgument); }
-                    self.truncate(path,0,credentials)?;
+                    self.truncate_inner(path,0,credentials)?;
                 }
                 metadata.id
             }
@@ -1186,7 +1189,7 @@ impl FileSystem for QfsFileSystem {
         Ok(File::with_flags(inode,flags).with_path(path))
     }
 
-    fn close(&self,file: File) -> Result<(),FsError> {
+    fn close_inner(&self,file: File) -> Result<(),FsError> {
         let inode = file.inode();
         let orphan = {
             let mut state = self.state.lock();
@@ -1207,7 +1210,7 @@ impl FileSystem for QfsFileSystem {
         Ok(())
     }
 
-    fn lookup_inode(&self, inode: InodeId) -> Result<InodeMetadata, FsError> {
+    fn lookup_inode_inner(&self, inode: InodeId) -> Result<InodeMetadata, FsError> {
         self.state
             .lock()
             .inode_by_id(inode)
@@ -1215,7 +1218,8 @@ impl FileSystem for QfsFileSystem {
             .ok_or(FsError::NotFound)
     }
 
-    fn pread(&self, file: &File, buffer: &mut [u8], offset: u64) -> Result<usize, FsError> {
+    fn pread_inner(&self, file: &File, buffer: &mut [u8], offset: u64) -> Result<usize, FsError> {
+        if !file.mode().can_read() { return Err(FsError::InvalidHandle); }
         let state = self.state.lock();
         let record = state.inode_by_id(file.inode()).ok_or(FsError::NotFound)?;
         if decode_inode_kind(record.kind) == InodeKind::Directory {
@@ -1279,7 +1283,8 @@ impl FileSystem for QfsFileSystem {
         Ok(read)
     }
 
-    fn pwrite(&self, file: &File, data: &[u8], offset: u64) -> Result<usize, FsError> {
+    fn pwrite_inner(&self, file: &File, data: &[u8], offset: u64) -> Result<usize, FsError> {
+        if !file.mode().can_write() { return Err(FsError::InvalidHandle); }
         if self.read_only {
             return Err(FsError::ReadOnly);
         }
@@ -1347,7 +1352,7 @@ impl FileSystem for QfsFileSystem {
         Ok(written)
     }
 
-    fn mkdir(
+    fn mkdir_inner(
         &self,
         path: Path<'_>,
         mode: Permissions,
@@ -1396,7 +1401,7 @@ impl FileSystem for QfsFileSystem {
         self.commit_inode_transaction(transaction_id)
     }
 
-    fn rmdir(&self, path: Path<'_>, credentials: Credentials) -> Result<(), FsError> {
+    fn rmdir_inner(&self, path: Path<'_>, credentials: Credentials) -> Result<(), FsError> {
         if self.read_only {
             return Err(FsError::ReadOnly);
         }
@@ -1439,7 +1444,7 @@ impl FileSystem for QfsFileSystem {
         self.commit_inode_transaction(transaction_id)
     }
 
-    fn unlink(&self, path: Path<'_>, credentials: Credentials) -> Result<(), FsError> {
+    fn unlink_inner(&self, path: Path<'_>, credentials: Credentials) -> Result<(), FsError> {
         if self.read_only {
             return Err(FsError::ReadOnly);
         }
@@ -1477,7 +1482,7 @@ impl FileSystem for QfsFileSystem {
         self.commit_inode_transaction(transaction_id)
     }
 
-    fn rename(
+    fn rename_inner(
         &self,
         old_path: Path<'_>,
         new_path: Path<'_>,
@@ -1525,7 +1530,7 @@ impl FileSystem for QfsFileSystem {
         self.commit_inode_transaction(transaction_id)
     }
 
-    fn link(
+    fn link_inner(
         &self,
         old_path: Path<'_>,
         new_path: Path<'_>,
@@ -1571,7 +1576,7 @@ impl FileSystem for QfsFileSystem {
         self.commit_inode_transaction(transaction_id)
     }
 
-    fn symlink(
+    fn symlink_inner(
         &self,
         target: &str,
         link_path: Path<'_>,
@@ -1638,7 +1643,7 @@ impl FileSystem for QfsFileSystem {
         self.commit_inode_transaction(transaction_id)
     }
 
-    fn readlink(&self, path: Path<'_>, buffer: &mut [u8]) -> Result<usize, FsError> {
+    fn readlink_inner(&self, path: Path<'_>, buffer: &mut [u8]) -> Result<usize, FsError> {
         let record = self.state.lock().resolve_inode(path)?;
         if decode_inode_kind(record.kind) != InodeKind::Symlink {
             return Err(FsError::InvalidArgument);
@@ -1647,10 +1652,10 @@ impl FileSystem for QfsFileSystem {
             InodeId::new(record.inode),
             crate::kernel::fs::file::FileMode::ReadOnly,
         );
-        self.pread(&file, buffer, 0)
+        self.pread_inner(&file, buffer, 0)
     }
 
-    fn chmod(&self, path: Path<'_>, mode: u16, credentials: Credentials) -> Result<(), FsError> {
+    fn chmod_inner(&self, path: Path<'_>, mode: u16, credentials: Credentials) -> Result<(), FsError> {
         if self.read_only {
             return Err(FsError::ReadOnly);
         }
@@ -1675,7 +1680,7 @@ impl FileSystem for QfsFileSystem {
         self.commit_inode_transaction(transaction_id)
     }
 
-    fn chown(
+    fn chown_inner(
         &self,
         path: Path<'_>,
         uid: u16,
@@ -1686,10 +1691,10 @@ impl FileSystem for QfsFileSystem {
             return Err(FsError::ReadOnly);
         }
         let record = self.state.lock().resolve_inode(path)?;
-        self.fchown(&File::new(InodeId::new(record.inode), crate::kernel::fs::file::FileMode::ReadOnly), uid, gid, credentials)
+        self.fchown_inner(&File::new(InodeId::new(record.inode), crate::kernel::fs::file::FileMode::ReadOnly), uid, gid, credentials)
     }
 
-    fn fchown(
+    fn fchown_inner(
         &self,
         file: &File,
         uid: u16,
@@ -1721,7 +1726,7 @@ impl FileSystem for QfsFileSystem {
         self.commit_inode_transaction(transaction_id)
     }
 
-    fn truncate(&self, path: Path<'_>, size: u64, credentials: Credentials) -> Result<(), FsError> {
+    fn truncate_inner(&self, path: Path<'_>, size: u64, credentials: Credentials) -> Result<(), FsError> {
         if self.read_only {
             return Err(FsError::ReadOnly);
         }
@@ -1755,7 +1760,7 @@ impl FileSystem for QfsFileSystem {
         self.commit_inode_transaction(transaction_id)
     }
 
-    fn ftruncate(&self, file: &File, size: u64, credentials: Credentials) -> Result<(), FsError> {
+    fn ftruncate_inner(&self, file: &File, size: u64, credentials: Credentials) -> Result<(), FsError> {
         if !file.mode().can_write(){return Err(FsError::InvalidHandle);}
         let record = self
             .state
@@ -1791,24 +1796,24 @@ impl FileSystem for QfsFileSystem {
         self.commit_inode_transaction(transaction_id)
     }
 
-    fn fsync(&self, _file: &File) -> Result<(), FsError> {
+    fn fsync_inner(&self, _file: &File) -> Result<(), FsError> {
         if let Some(device) = self.block_device {
             return device.flush().map_err(map_device_error);
         }
         Ok(())
     }
 
-    fn readdir(
+    fn readdir_inner(
         &self,
         path: Path<'_>,
         offset: usize,
         entries: &mut [DirEntry],
     ) -> Result<usize, FsError> {
         let inode = self.state.lock().resolve_inode(path)?.inode;
-        self.readdir_inode(InodeId::new(inode), offset, entries)
+        self.readdir_inode_inner(InodeId::new(inode), offset, entries)
     }
 
-    fn readdir_inode(
+    fn readdir_inode_inner(
         &self,
         inode: InodeId,
         offset: usize,
@@ -1853,6 +1858,183 @@ impl FileSystem for QfsFileSystem {
             idx += 1;
         }
         Ok(written)
+    }
+}
+
+// Lock order: operation -> state -> polled block device. No IRQ callback may
+// enter this VFS. This coarse gate deliberately serializes all VFS requests
+// until scheduler-backed per-inode/allocator locks are available.
+impl FileSystem for QfsFileSystem {
+    fn root_inode(&self) -> InodeId {
+        let _operation = self.operation.lock();
+        self.root_inode_inner()
+    }
+
+    fn super_block(&self) -> SuperBlock {
+        let _operation = self.operation.lock();
+        self.super_block_inner()
+    }
+
+    fn lookup(&self, path: Path<'_>) -> Result<InodeMetadata, FsError> {
+        let _operation = self.operation.lock();
+        self.lookup_inner(path)
+    }
+
+    fn open(&self, path: Path<'_>, flags: OpenFlags, credentials: Credentials) -> Result<File,FsError> {
+        let _operation = self.operation.lock();
+        self.open_inner(path, flags, credentials)
+    }
+
+    fn open_with_mode(&self,path: Path<'_>,flags: OpenFlags,mode: Permissions,credentials: Credentials) -> Result<File,FsError> {
+        let _operation = self.operation.lock();
+        self.open_with_mode_inner(path, flags, mode, credentials)
+    }
+
+    fn close(&self,file: File) -> Result<(),FsError> {
+        let _operation = self.operation.lock();
+        self.close_inner(file)
+    }
+
+    fn lookup_inode(&self, inode: InodeId) -> Result<InodeMetadata, FsError> {
+        let _operation = self.operation.lock();
+        self.lookup_inode_inner(inode)
+    }
+
+    fn pread(&self, file: &File, buffer: &mut [u8], offset: u64) -> Result<usize, FsError> {
+        let _operation = self.operation.lock();
+        self.pread_inner(file, buffer, offset)
+    }
+
+    fn pwrite(&self, file: &File, data: &[u8], offset: u64) -> Result<usize, FsError> {
+        let _operation = self.operation.lock();
+        self.pwrite_inner(file, data, offset)
+    }
+
+    fn mkdir(
+        &self,
+        path: Path<'_>,
+        mode: Permissions,
+        credentials: Credentials,
+    ) -> Result<(), FsError> {
+        let _operation = self.operation.lock();
+        self.mkdir_inner(path, mode, credentials)
+    }
+
+    fn rmdir(&self, path: Path<'_>, credentials: Credentials) -> Result<(), FsError> {
+        let _operation = self.operation.lock();
+        self.rmdir_inner(path, credentials)
+    }
+
+    fn unlink(&self, path: Path<'_>, credentials: Credentials) -> Result<(), FsError> {
+        let _operation = self.operation.lock();
+        self.unlink_inner(path, credentials)
+    }
+
+    fn rename(
+        &self,
+        old_path: Path<'_>,
+        new_path: Path<'_>,
+        credentials: Credentials,
+    ) -> Result<(), FsError> {
+        let _operation = self.operation.lock();
+        self.rename_inner(old_path, new_path, credentials)
+    }
+
+    fn link(
+        &self,
+        old_path: Path<'_>,
+        new_path: Path<'_>,
+        credentials: Credentials,
+    ) -> Result<(), FsError> {
+        let _operation = self.operation.lock();
+        self.link_inner(old_path, new_path, credentials)
+    }
+
+    fn symlink(
+        &self,
+        target: &str,
+        link_path: Path<'_>,
+        credentials: Credentials,
+    ) -> Result<(), FsError> {
+        let _operation = self.operation.lock();
+        self.symlink_inner(target, link_path, credentials)
+    }
+
+    fn readlink(&self, path: Path<'_>, buffer: &mut [u8]) -> Result<usize, FsError> {
+        let _operation = self.operation.lock();
+        self.readlink_inner(path, buffer)
+    }
+
+    fn chmod(&self, path: Path<'_>, mode: u16, credentials: Credentials) -> Result<(), FsError> {
+        let _operation = self.operation.lock();
+        self.chmod_inner(path, mode, credentials)
+    }
+
+    fn chown(
+        &self,
+        path: Path<'_>,
+        uid: u16,
+        gid: u16,
+        credentials: Credentials,
+    ) -> Result<(), FsError> {
+        let _operation = self.operation.lock();
+        self.chown_inner(path, uid, gid, credentials)
+    }
+
+    fn fchown(
+        &self,
+        file: &File,
+        uid: u16,
+        gid: u16,
+        credentials: Credentials,
+    ) -> Result<(), FsError> {
+        let _operation = self.operation.lock();
+        self.fchown_inner(file, uid, gid, credentials)
+    }
+
+    fn truncate(&self, path: Path<'_>, size: u64, credentials: Credentials) -> Result<(), FsError> {
+        let _operation = self.operation.lock();
+        self.truncate_inner(path, size, credentials)
+    }
+
+    fn ftruncate(&self, file: &File, size: u64, credentials: Credentials) -> Result<(), FsError> {
+        let _operation = self.operation.lock();
+        self.ftruncate_inner(file, size, credentials)
+    }
+
+    fn fsync(&self, _file: &File) -> Result<(), FsError> {
+        let _operation = self.operation.lock();
+        self.fsync_inner(_file)
+    }
+
+    fn readdir(
+        &self,
+        path: Path<'_>,
+        offset: usize,
+        entries: &mut [DirEntry],
+    ) -> Result<usize, FsError> {
+        let _operation = self.operation.lock();
+        self.readdir_inner(path, offset, entries)
+    }
+
+    fn readdir_inode(
+        &self,
+        inode: InodeId,
+        offset: usize,
+        entries: &mut [DirEntry],
+    ) -> Result<usize, FsError> {
+        let _operation = self.operation.lock();
+        self.readdir_inode_inner(inode, offset, entries)
+    }
+
+    // Serialize append offset selection with extent allocation and commit.
+    fn write(&self, file: &mut File, data: &[u8]) -> Result<usize, FsError> {
+        let _operation = self.operation.lock();
+        if !file.mode().can_write() { return Err(FsError::InvalidHandle); }
+        if file.is_append() { file.seek(self.lookup_inode_inner(file.inode())?.size); }
+        let bytes = self.pwrite_inner(file, data, file.cursor())?;
+        file.advance(bytes);
+        Ok(bytes)
     }
 }
 
