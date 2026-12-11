@@ -304,8 +304,10 @@ impl RootFileSystem {
         &mut self,
         read_only: bool,
         device: &'static dyn crate::kernel::device::BlockStorageDevice,
+        device_id: u16,
     ) -> Result<(), VfsError> {
-        let next = QfsFileSystem::new_on_block_device(read_only, device);
+        let mut next = QfsFileSystem::new_on_block_device(read_only, device);
+        next.set_device_id(device_id);
         next.refresh_from_block_device()?;
         *self = Self::Qfs(next);
         Ok(())
@@ -380,6 +382,12 @@ impl FileSystem for RootFileSystem {
         match self {
             Self::Qfs(fs) => fs.close(file),
             Self::Ext4(fs) => fs.close(file),
+        }
+    }
+    fn write(&self, file: &mut fs::File, data: &[u8]) -> Result<usize, VfsError> {
+        match self {
+            Self::Qfs(fs) => fs.write(file, data),
+            Self::Ext4(fs) => fs.write(file, data),
         }
     }
     fn pread(
@@ -1232,7 +1240,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             for descriptor in &descriptors[..count] {
                 if descriptor.kind==DeviceKind::BlockStorage && descriptor.name=="nvme0n1" {
                     let device=self.devices.block_storage_static(descriptor.id).map_err(|_|KernelError::Filesystem(VfsError::NoDevice))?;
-                    self.root_fs.mount_qfs(false,device).map_err(KernelError::Filesystem)?;
+                    self.root_fs.mount_qfs(false,device,descriptor.id.raw()).map_err(KernelError::Filesystem)?;
                     crate::kprintln!("[QFS] writable native root mounted on nvme0n1");
                     return Ok(RootMountSource::DiscoveredBlockQfs);
                 }
@@ -1247,7 +1255,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                         .configure(module.base.0 as *const u8, module.size as usize);
                     if self
                         .root_fs
-                        .mount_qfs(true, &BOOT_MODULE_BLOCK_DEVICE)
+                        .mount_qfs(true, &BOOT_MODULE_BLOCK_DEVICE, 0)
                         .is_ok()
                     {
                         return Ok(RootMountSource::BootModuleQfs { index });
@@ -1270,7 +1278,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                     if self.root_fs.mount_ext4(device).is_ok() {
                         return Ok(RootMountSource::DiscoveredBlockExt4);
                     }
-                    if self.root_fs.mount_qfs(false, device).is_ok() {
+                    if self.root_fs.mount_qfs(false, device, descriptor.id.raw()).is_ok() {
                         return Ok(RootMountSource::DiscoveredBlockQfs);
                     }
                 }
@@ -1282,7 +1290,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         if self.root_fs.mount_ext4(built_in).is_ok() {
             return Ok(RootMountSource::DiscoveredBlockExt4);
         }
-        if self.root_fs.mount_qfs(false, built_in).is_ok() {
+        if self.root_fs.mount_qfs(false, built_in, 0).is_ok() {
             return Ok(RootMountSource::DiscoveredBlockQfs);
         }
         Err(KernelError::Filesystem(VfsError::NotFound))
@@ -4244,14 +4252,20 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                 fs::console::stat()
             }else{
                 let file=self.open_files.get(description).map_err(map_file_table_error)?;
-                CStat::from_kernel(self.root_fs.fstat(&file).map_err(KernelError::Filesystem)?)
+                match &self.root_fs {
+                    RootFileSystem::Qfs(fs) => fs.c_fstat(&file).map_err(KernelError::Filesystem)?,
+                    RootFileSystem::Ext4(fs) => CStat::from_kernel(fs.fstat(&file).map_err(KernelError::Filesystem)?),
+                }
             }
         } else {
             let path_buf = self.resolve_user_path(context.caller, context.arg(0), path_ptr)?;
             let path=path_buf.as_path()?;
             if fs::null::matches(path.as_str()){fs::null::stat()}
             else if fs::console::matches(path.as_str()){fs::console::stat()}
-            else{CStat::from_kernel(self.root_fs.stat(path).map_err(KernelError::Filesystem)?)}
+            else { match &self.root_fs {
+                RootFileSystem::Qfs(fs) => fs.c_stat(path).map_err(KernelError::Filesystem)?,
+                RootFileSystem::Ext4(fs) => CStat::from_kernel(fs.stat(path).map_err(KernelError::Filesystem)?),
+            }}
         };
         unsafe { out.write(stat) };
         Ok(0)
