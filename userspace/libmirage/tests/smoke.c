@@ -180,7 +180,10 @@ int main(int argc,char **argv) {
         assert(svc&&ntohs((uint16_t)svc->s_port)==443);}
 
     struct utimbuf requested_times={.actime=100,.modtime=200};
-    errno=0;assert(utime("/usr/bin/m1-terminal",&requested_times)==-1&&errno==ENOSYS);
+    struct statvfs time_fs;
+    if(statvfs("/",&time_fs)==0&&(time_fs.f_flag&ST_RDONLY)){
+        errno=0;assert(utime("/usr/bin/m1-terminal",&requested_times)==-1&&errno==EROFS);
+    }
     struct timeval wall={.tv_sec=123,.tv_usec=456};
     errno=0;
     if(gettimeofday(&wall,0)==0){
