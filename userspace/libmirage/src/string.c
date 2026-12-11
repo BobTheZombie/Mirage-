@@ -1,4 +1,5 @@
 #include <string.h>
+#include <mirage/tls.h>
 #include <strings.h>
 #include <stdlib.h>
 #include <ctype.h>
@@ -65,8 +66,7 @@ char *strtok_r(char *s,const char *sep,char **save){
 /* ISO C strtok uses a saved cursor shared across calls. It is not
  * thread-safe or reentrant; callers needing independent cursors use strtok_r. */
 char *strtok(char *s,const char *sep){
-    static char *saved;
-    return strtok_r(s,sep,&saved);
+    return strtok_r(s,sep,&__mirage_tls_current()->strtok_cursor);
 }
 int strcoll(const char *a,const char *b){return strcmp(a,b);}
 size_t strxfrm(char *d,const char *s,size_t n){size_t len=strlen(s);if(n){size_t k=len<n?len+1:n;memcpy(d,s,k);}return len;}

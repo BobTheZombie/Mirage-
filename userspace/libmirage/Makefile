@@ -49,13 +49,16 @@ $(OBJDIR)/posix-process: tests/posix-process.c $(LIB)/libc.a $(LIB)/crt0.o
 	$(CC) $(CFLAGS) -nostdlib -static -no-pie -Wl,-e,_start -Wl,-z,noexecstack -Wl,--build-id=none -Wl,-T,$(ROOT)/linker/x86_64-user.ld $(LIB)/crt0.o $< $(LIB)/libc.a -o $@
 $(OBJDIR)/math-smoke: tests/math-smoke.c $(LIB)/libc.a $(LIB)/crt0.o
 	$(CC) $(FP_CFLAGS) -nostdlib -static -no-pie -Wl,-e,_start -Wl,-z,noexecstack -Wl,--build-id=none -Wl,-T,$(ROOT)/linker/x86_64-user.ld $(LIB)/crt0.o $< $(LIB)/libc.a -o $@
+$(OBJDIR)/pthread-smoke: tests/pthread-smoke.c $(LIB)/libc.a $(LIB)/crt0.o
+	$(CC) $(CFLAGS) -nostdlib -static -no-pie -Wl,-e,_start -Wl,-z,noexecstack -Wl,--build-id=none -Wl,-T,$(ROOT)/linker/x86_64-user.ld $(LIB)/crt0.o $< $(LIB)/libc.a -o $@
 # Model Gnulib's stdint -> time -> sys/types include interposition.
 # Put the wrappers before the installed native headers, as the GNU port does.
 header-order-check: headers
 	$(CC) -Itests/gnulib-headers $(CFLAGS) -fsyntax-only tests/header-order.c
 	$(CC) -Itests/gnulib-headers $(CFLAGS) -DMIRAGE_TIME_FIRST -fsyntax-only tests/header-order.c
 	$(CC) -Itests/gnulib-headers $(CFLAGS) -DMIRAGE_STDINT_FIRST -fsyntax-only tests/header-order.c
-check: all header-order-check $(OBJDIR)/gnu-smoke $(OBJDIR)/posix-process $(OBJDIR)/math-smoke
+check: all header-order-check $(OBJDIR)/gnu-smoke $(OBJDIR)/posix-process $(OBJDIR)/math-smoke $(OBJDIR)/pthread-smoke
+	test -z "$$($(NM) -u $(OBJDIR)/pthread-smoke)"
 	test -z "$$($(NM) -u $(OBJDIR)/math-smoke)"
 	$(READELF) -h $(OBJDIR)/gnu-smoke | grep -E 'Type:.*EXEC'
 	! $(READELF) -l $(OBJDIR)/gnu-smoke | grep -q INTERP

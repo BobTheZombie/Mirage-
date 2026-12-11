@@ -4,9 +4,14 @@
 #include <features.h>
 #include <mirage/signal-types.h>
 __BEGIN_DECLS
-/* Bootstrap process-private synchronization. Worker creation is not yet
- * available through libc: pthread_create returns EAGAIN. */
+/* Process-private synchronization; worker creation is opt-in until
+ * the guest acceptance tests pass. */
 typedef unsigned long pthread_t;
+typedef unsigned long pthread_key_t;
+typedef struct { unsigned int state; } pthread_once_t;
+#define PTHREAD_ONCE_INIT {0}
+#define PTHREAD_KEYS_MAX 32
+#define PTHREAD_DESTRUCTOR_ITERATIONS 4
 typedef unsigned int pthread_attr_t;
 typedef unsigned int pthread_mutexattr_t;
 typedef unsigned int pthread_condattr_t;
@@ -27,6 +32,16 @@ typedef struct { unsigned int sequence,waiters; } pthread_cond_t;
 int pthread_create(pthread_t *,const pthread_attr_t *,void *(*)(void *),void *);
 int pthread_join(pthread_t,void **);
 int pthread_detach(pthread_t);
+pthread_t pthread_self(void);
+int pthread_equal(pthread_t,pthread_t);
+void pthread_exit(void *) __MIRAGE_NORETURN;
+int pthread_key_create(pthread_key_t *,void (*)(void *));
+int pthread_key_delete(pthread_key_t);
+void *pthread_getspecific(pthread_key_t);
+int pthread_setspecific(pthread_key_t,const void *);
+int pthread_once(pthread_once_t *,void (*)(void));
+/* Mirage bring-up extension: initial thread only, before creating workers. */
+int mirage_pthread_enable(void);
 int pthread_attr_init(pthread_attr_t *);
 int pthread_attr_destroy(pthread_attr_t *);
 int pthread_attr_getdetachstate(const pthread_attr_t *,int *);

@@ -23,8 +23,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <limits.h>
-static int error_number;
-int *__errno_location(void) { return &error_number; }
+#include <mirage/tls.h>
+int *__errno_location(void) { return &__mirage_tls_current()->error_number; }
 unsigned long mirage_syscall6(unsigned long n,unsigned long a,unsigned long b,unsigned long c,unsigned long d,unsigned long e,unsigned long f) {
     register unsigned long r10 __asm__("r10")=d, r8 __asm__("r8")=e, r9 __asm__("r9")=f;
     __asm__ volatile("syscall" : "+a"(n) : "D"(a),"S"(b),"d"(c),"r"(r10),"r"(r8),"r"(r9) : "rcx","r11","memory","cc");
@@ -397,7 +397,7 @@ int gettimeofday(struct timeval *tv,void *tz){
 void _exit(int status){(void)C1(EXIT,status);for(;;)(void)C0(YIELD);}
 
 
-pid_t fork(void){return (pid_t)C0(FORK);}
+pid_t fork(void){int e=__mirage_pthread_fork_prepare();if(e){errno=e;return -1;}return (pid_t)C0(FORK);}
 pid_t waitpid(pid_t pid,int *status,int options){
     if(options & ~(WNOHANG|WUNTRACED|WCONTINUED)){errno=EINVAL;return -1;}
     for(;;){
@@ -519,8 +519,8 @@ int ttyname_r(int fd,char *buf,size_t size){
     return 0;
 }
 char *ttyname(int fd){
-    static char name[sizeof "/dev/console"];
-    int e=ttyname_r(fd,name,sizeof name);
+    char *name=__mirage_tls_current()->tty_name;
+    int e=ttyname_r(fd,name,sizeof "/dev/console");
     if(e){errno=e;return NULL;}
     return name;
 }

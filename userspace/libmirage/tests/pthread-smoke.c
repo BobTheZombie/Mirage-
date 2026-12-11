@@ -1,0 +1,70 @@
+/* Guest-only acceptance; opt-in native pthread lifecycle. */
+#include <assert.h>
+#include <errno.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <stdint.h>
+#define WORKERS 6
+#define ITERATIONS 2000
+static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t ready=PTHREAD_COND_INITIALIZER;
+static pthread_once_t once=PTHREAD_ONCE_INIT;
+static pthread_key_t key;
+static unsigned arrived,go,once_count,destructed;
+static unsigned long total;
+static int *error_slots[WORKERS];
+static void initialize(void){++once_count;}
+static void destroy_value(void *p){free(p);__atomic_add_fetch(&destructed,1,__ATOMIC_RELAXED);}
+static void *worker(void *arg){
+    unsigned n=(unsigned)(uintptr_t)arg;
+    assert(pthread_self()!=0);
+    assert(pthread_once(&once,initialize)==0);
+    unsigned *value=malloc(sizeof *value);assert(value);*value=n;
+    assert(pthread_setspecific(key,value)==0 && pthread_getspecific(key)==value);
+    errno=(int)n+40;error_slots[n]=&errno;
+    assert(pthread_mutex_lock(&lock)==0);
+    ++arrived;assert(pthread_cond_broadcast(&ready)==0);
+    while(!go)assert(pthread_cond_wait(&ready,&lock)==0);
+    assert(pthread_mutex_unlock(&lock)==0);
+    assert(errno==(int)n+40);
+    for(unsigned i=0;i<ITERATIONS;i++){
+        unsigned *p=malloc(sizeof *p);assert(p);*p=n+i;
+        assert(pthread_mutex_lock(&lock)==0);++total;assert(pthread_mutex_unlock(&lock)==0);
+        assert(*p==n+i);free(p);
+    }
+    assert(*(unsigned *)pthread_getspecific(key)==n);
+    if(n&1)pthread_exit((void *)(uintptr_t)(n+100));
+    return (void *)(uintptr_t)(n+100);
+}
+static void *short_worker(void *p){return p;}
+int main(void){
+    assert(mirage_pthread_enable()==0);
+    assert(pthread_key_create(&key,destroy_value)==0);
+    pthread_t workers[WORKERS];errno=99;
+    for(unsigned i=0;i<WORKERS;i++)assert(pthread_create(&workers[i],NULL,worker,(void *)(uintptr_t)i)==0);
+    assert(pthread_mutex_lock(&lock)==0);
+    while(arrived<WORKERS)assert(pthread_cond_wait(&ready,&lock)==0);
+    for(unsigned i=0;i<WORKERS;i++){
+        assert(error_slots[i]!=&errno);
+        for(unsigned j=0;j<i;j++)assert(error_slots[i]!=error_slots[j]);
+    }
+    go=1;assert(pthread_cond_broadcast(&ready)==0);
+    assert(pthread_mutex_unlock(&lock)==0);
+    for(unsigned i=0;i<WORKERS;i++){
+        void *result=NULL;assert(pthread_join(workers[i],&result)==0);
+        assert((uintptr_t)result==i+100);
+    }
+    assert(errno==99 && once_count==1 && destructed==WORKERS && total==WORKERS*ITERATIONS);
+    assert(pthread_key_delete(key)==0);
+    assert(pthread_join(pthread_self(),NULL)==EDEADLK);
+    for(unsigned i=0;i<270;i++){
+        pthread_t t;void *result=NULL;
+        assert(pthread_create(&t,NULL,short_worker,(void *)(uintptr_t)i)==0);
+        assert(pthread_join(t,&result)==0 && (uintptr_t)result==i);
+    }
+    puts("Mirage pthread lifecycle/TLS smoke passed");
+    return 0;
+}

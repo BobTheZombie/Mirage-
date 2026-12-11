@@ -2306,6 +2306,9 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         self.remove_thread_from_cores(thread);
         self.thread_table[index] = None;
         self.update_process_thread_count(context.caller, false);
+        if !self.has_runnable_thread(context.caller) {
+            let _ = self.set_process_blocked_via_mtss(context.caller, pindex);
+        }
         if self.pending_mtss_decision.is_some_and(|d| d.thread == thread) {
             self.pending_mtss_decision = None;
         }

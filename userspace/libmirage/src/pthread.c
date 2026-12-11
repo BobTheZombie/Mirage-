@@ -3,6 +3,11 @@
 #include <signal.h>
 #include <errno.h>
 #include <limits.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <sys/mman.h>
+#include <mirage/tls.h>
 #include <mirage/syscall.h>
 _Static_assert(sizeof(int)==4,"futex word ABI");
 _Static_assert(sizeof(sigset_t)==8,"signal mask ABI");
@@ -12,14 +17,222 @@ static int futex(void *word,unsigned long op,unsigned int value){
     return mirage_error_to_errno(raw);
 }
 
-/* Do not start raw clone workers until the SDK has thread exit/join, TLS
- * and thread-safe allocator/stdio state. Resource exhaustion is a
- * documented pthread_create failure; sort handles this by sorting serially. */
-int pthread_create(pthread_t *t,const pthread_attr_t *a,void *(*fn)(void *),void *p){
-    (void)t;(void)a;(void)fn;(void)p;return EAGAIN;
+/* The worker's mapped stack is reclaimed by a different thread only
+ * after the kernel publishes completion and removes the MTSS record. */
+#define WORKER_LIMIT 16
+#define WORKER_STACK (128UL*1024)
+#define CLONE_THREAD_FLAGS 0x90f00UL
+struct worker {
+    struct mirage_tls tls;
+    pthread_t tid;
+    void *stack, *arg, *result;
+    void *(*entry)(void *);
+    unsigned int done;
+    int used, detached, joining;
+};
+static struct worker workers[WORKER_LIMIT];
+static pthread_mutex_t registry=PTHREAD_MUTEX_INITIALIZER;
+static struct mirage_tls main_tls={.self=&main_tls};
+static unsigned int tls_active;
+
+struct mirage_tls *__mirage_tls_current(void){
+    if(!__atomic_load_n(&tls_active,__ATOMIC_ACQUIRE))return &main_tls;
+    struct mirage_tls *tls;
+    __asm__ volatile("mov %%fs:0,%0":"=r"(tls));
+    return tls;
 }
-int pthread_join(pthread_t t,void **p){(void)t;(void)p;return ESRCH;}
-int pthread_detach(pthread_t t){(void)t;return ESRCH;}
+int mirage_pthread_enable(void){
+    if(__atomic_load_n(&tls_active,__ATOMIC_ACQUIRE))return 0;
+    unsigned long raw=mirage_syscall6(MIRAGE_SYS_SET_THREAD_AREA,(unsigned long)&main_tls,0,0,0,0,0);
+    int e=mirage_error_to_errno(raw);
+    if(!e)__atomic_store_n(&tls_active,1,__ATOMIC_RELEASE);
+    return e;
+}
+pthread_t pthread_self(void){
+    unsigned long raw=mirage_syscall6(MIRAGE_SYS_GETTID,0,0,0,0,0,0);
+    return mirage_error_to_errno(raw)?0:raw;
+}
+int pthread_equal(pthread_t a,pthread_t b){return a==b;}
+static struct worker *find_worker(pthread_t t){
+    for(unsigned i=0;i<WORKER_LIMIT;i++)if(workers[i].used&&workers[i].tid==t)return &workers[i];
+    return NULL;
+}
+static int reclaim_worker(struct worker *w){
+    if(munmap(w->stack,WORKER_STACK)<0)return errno;
+    memset(w,0,sizeof *w);return 0;
+}
+static void reap_detached(void){
+    for(unsigned i=0;i<WORKER_LIMIT;i++){
+        struct worker *w=&workers[i];
+        if(w->used&&w->detached&&__atomic_load_n(&w->done,__ATOMIC_ACQUIRE))
+            (void)reclaim_worker(w);
+    }
+}
+static int registry_lock(void){return pthread_mutex_lock(&registry);}
+static void registry_unlock(void){if(pthread_mutex_unlock(&registry))abort();}
+
+extern void __mirage_pthread_start(void);
+__asm__(".text\n"
+        ".global __mirage_pthread_start\n"
+        ".type __mirage_pthread_start,@function\n"
+        "__mirage_pthread_start:\n"
+        "xor %ebp,%ebp\n"
+        "cld\n"
+        "and $-16,%rsp\n"
+        "call __mirage_pthread_run\n"
+        "ud2\n"
+        ".size __mirage_pthread_start,.-__mirage_pthread_start\n");
+void __mirage_pthread_run(void) __attribute__((noreturn));
+void __mirage_pthread_run(void){
+    struct worker *w=__mirage_tls_current()->worker;
+    /* The creator publishes the ID before the worker runs its callback. */
+    if(registry_lock())abort();
+    registry_unlock();
+    pthread_exit(w->entry(w->arg));
+}
+int pthread_create(pthread_t *t,const pthread_attr_t *a,void *(*fn)(void *),void *p){
+    int saved=errno,e=0;
+    if(!t||!fn||(a&&*a>PTHREAD_CREATE_DETACHED))return EINVAL;
+    if(!__atomic_load_n(&tls_active,__ATOMIC_ACQUIRE)){
+        const char *opt=getenv("MIRAGE_EXPERIMENTAL_PTHREAD");
+        if(!opt||strcmp(opt,"1"))return EAGAIN;
+        e=mirage_pthread_enable();if(e)return e;
+    }
+    e=registry_lock();if(e)return e;
+    reap_detached();
+    struct worker *w=NULL;
+    for(unsigned i=0;i<WORKER_LIMIT;i++)if(!workers[i].used){w=&workers[i];break;}
+    if(!w){e=EAGAIN;goto out;}
+    void *stack=mmap(NULL,WORKER_STACK,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    if(stack==MAP_FAILED){e=EAGAIN;goto out;}
+    *w=(struct worker){.stack=stack,.arg=p,.entry=fn,.used=1,.detached=a&&*a==PTHREAD_CREATE_DETACHED};
+    w->tls.self=&w->tls;w->tls.worker=w;
+    unsigned long raw=mirage_syscall6(MIRAGE_SYS_CLONE,(unsigned long)__mirage_pthread_start,
+        2,CLONE_THREAD_FLAGS,(unsigned long)&w->tls,(unsigned long)stack+WORKER_STACK,0);
+    e=mirage_error_to_errno(raw);
+    if(e){(void)reclaim_worker(w);e=(e==ENOMEM)?EAGAIN:e;goto out;}
+    w->tid=raw;*t=raw;
+out:
+    registry_unlock();errno=saved;return e;
+}
+int pthread_join(pthread_t t,void **p){
+    if(t==pthread_self())return EDEADLK;
+    int saved=errno,e=registry_lock();if(e)return e;
+    reap_detached();
+    struct worker *w=find_worker(t);
+    if(!w){registry_unlock();errno=saved;return ESRCH;}
+    if(w->detached||w->joining){registry_unlock();errno=saved;return EINVAL;}
+    w->joining=1;
+    registry_unlock();
+    while(!__atomic_load_n(&w->done,__ATOMIC_ACQUIRE)){
+        e=futex(&w->done,0,0);
+        if(e&&e!=EAGAIN&&e!=EINTR){
+            if(registry_lock())abort();
+            w->joining=0;registry_unlock();errno=saved;return e;
+        }
+    }
+    if(registry_lock())abort();
+    void *result=w->result;
+    e=reclaim_worker(w);
+    if(e)w->joining=0;
+    else if(p)*p=result;
+    registry_unlock();errno=saved;return e;
+}
+int pthread_detach(pthread_t t){
+    int saved=errno,e=registry_lock();if(e)return e;
+    struct worker *w=find_worker(t);
+    if(!w)e=ESRCH;
+    else if(w->detached||w->joining)e=EINVAL;
+    else {w->detached=1;reap_detached();}
+    registry_unlock();errno=saved;return e;
+}
+static struct key_record {unsigned long generation;int used;void (*destroy)(void *);} keys[PTHREAD_KEYS_MAX];
+static unsigned long key_generation=1;
+static int key_valid(pthread_key_t key){
+    unsigned i=(unsigned)(key%PTHREAD_KEYS_MAX);
+    return keys[i].used&&keys[i].generation==key/PTHREAD_KEYS_MAX;
+}
+int pthread_key_create(pthread_key_t *key,void (*destroy)(void *)){
+    if(!key)return EINVAL;
+    int e=registry_lock();if(e)return e;
+    e=EAGAIN;
+    for(unsigned i=0;i<PTHREAD_KEYS_MAX;i++)if(!keys[i].used){
+        if(key_generation>=ULONG_MAX/PTHREAD_KEYS_MAX)break;
+        keys[i]=(struct key_record){key_generation++,1,destroy};
+        *key=keys[i].generation*PTHREAD_KEYS_MAX+i;e=0;break;
+    }
+    registry_unlock();return e;
+}
+int pthread_key_delete(pthread_key_t key){
+    int e=registry_lock();if(e)return e;
+    if(!key_valid(key))e=EINVAL;
+    else keys[key%PTHREAD_KEYS_MAX].used=0;
+    registry_unlock();return e;
+}
+void *pthread_getspecific(pthread_key_t key){
+    if(registry_lock())return NULL;
+    struct mirage_tls *tls=__mirage_tls_current();
+    unsigned i=(unsigned)(key%PTHREAD_KEYS_MAX);
+    void *value=key_valid(key)&&tls->keys[i].key==key?tls->keys[i].value:NULL;
+    registry_unlock();return value;
+}
+int pthread_setspecific(pthread_key_t key,const void *value){
+    int e=registry_lock();if(e)return e;
+    if(!key_valid(key))e=EINVAL;
+    else {
+        struct mirage_tls *tls=__mirage_tls_current();
+        unsigned i=(unsigned)(key%PTHREAD_KEYS_MAX);
+        tls->keys[i].key=key;tls->keys[i].value=(void *)value;
+    }
+    registry_unlock();return e;
+}
+static void run_destructors(struct mirage_tls *tls){
+    for(unsigned pass=0;pass<PTHREAD_DESTRUCTOR_ITERATIONS;pass++){
+        int ran=0;
+        for(unsigned i=0;i<PTHREAD_KEYS_MAX;i++){
+            if(registry_lock())abort();
+            void *value=tls->keys[i].value;
+            void (*destroy)(void *)=NULL;
+            if(value&&key_valid(tls->keys[i].key))destroy=keys[i].destroy;
+            tls->keys[i].value=NULL;
+            registry_unlock();
+            if(destroy){ran=1;destroy(value);}
+        }
+        if(!ran)break;
+    }
+}
+void pthread_exit(void *result){
+    struct mirage_tls *tls=__mirage_tls_current();
+    run_destructors(tls);
+    struct worker *w=tls->worker;
+    if(w)w->result=result;
+    (void)mirage_syscall6(MIRAGE_SYS_THREAD_EXIT,0,w?(unsigned long)&w->done:0,0,0,0,0);
+    _exit(127); /* unreachable after successful thread exit */
+}
+int pthread_once(pthread_once_t *once,void (*init)(void)){
+    unsigned int expected=0;
+    if(__atomic_compare_exchange_n(&once->state,&expected,1,0,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)){
+        init();
+        __atomic_store_n(&once->state,2,__ATOMIC_RELEASE);
+        return futex(&once->state,1,INT_MAX);
+    }
+    while(__atomic_load_n(&once->state,__ATOMIC_ACQUIRE)!=2){
+        int e=futex(&once->state,0,1);
+        if(e&&e!=EAGAIN&&e!=EINTR)return e;
+    }
+    return 0;
+}
+/* Reject fork while any experimental worker remains registered.
+ * A proper multithreaded fork/atfork implementation is still required. */
+int __mirage_pthread_fork_prepare(void){
+    if(!__atomic_load_n(&tls_active,__ATOMIC_ACQUIRE))return 0;
+    int e=registry_lock();if(e)return e;
+    reap_detached();
+    for(unsigned i=0;i<WORKER_LIMIT;i++)if(workers[i].used){
+        registry_unlock();return ENOTSUP;
+    }
+    registry_unlock();return 0;
+}
 int pthread_attr_init(pthread_attr_t *a){*a=PTHREAD_CREATE_JOINABLE;return 0;}
 int pthread_attr_destroy(pthread_attr_t *a){(void)a;return 0;}
 int pthread_attr_getdetachstate(const pthread_attr_t *a,int *v){*v=(int)*a;return 0;}
