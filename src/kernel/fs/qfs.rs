@@ -39,6 +39,8 @@ use super::qfs_format::{
     serialize_journal_record, write_sector, QFS_BOOK_HEADER_SECTORS,
     QFS_JOURNAL_PAYLOAD_SECTOR_OFFSET, QFS_JOURNAL_SLOT_SECTORS, QFS_SUPERBLOCK_SECTOR,
     inode_table_sectors, QFS_INODES_PER_SECTOR, QFS_FULL_TABLE, QFS_LARGE_TABLE,
+    read_time_table, serialize_time_sector, QfsTimes, QfsTimestamp, QfsTimeChange,
+    QFS_POSIX_TIMES, QFS_TIMES_PAGE, QFS_TIMES_SECTORS, QFS_TIMES_PER_SECTOR,
 };
 
 #[derive(Clone, Copy)]
@@ -49,6 +51,8 @@ struct QfsState {
     book_index: [Option<QfsBookIndexEntry>; QFS_MAX_BOOK_INDEX_ENTRIES],
     chapter_index: [Option<QfsChapterIndexEntry>; QFS_MAX_CHAPTER_INDEX_ENTRIES],
     inodes: [Option<QfsInodeRecord>; QFS_MAX_INODE_RECORDS],
+    times: [QfsTimes; QFS_MAX_INODE_RECORDS],
+    time_dirty: [bool; QFS_TIMES_SECTORS],
     journal: [Option<QfsJournalRecord>; QFS_MAX_JOURNAL_RECORDS],
     next_transaction_id: QfsTransactionId,
     next_journal_slot: usize,
@@ -67,6 +71,8 @@ impl QfsState {
             book_index: [None; QFS_MAX_BOOK_INDEX_ENTRIES],
             chapter_index: [None; QFS_MAX_CHAPTER_INDEX_ENTRIES],
             inodes,
+            times: [QfsTimes::EMPTY; QFS_MAX_INODE_RECORDS],
+            time_dirty: [false; QFS_TIMES_SECTORS],
             journal: [None; QFS_MAX_JOURNAL_RECORDS],
             next_transaction_id: 1,
             next_journal_slot: 0,
@@ -75,6 +81,38 @@ impl QfsState {
         }
     }
 
+    fn set_time(&mut self,slot:usize,value:QfsTimes) {
+        if self.times[slot]!=value {
+            self.times[slot]=value;
+            self.time_dirty[slot/QFS_TIMES_PER_SECTOR]=true;
+        }
+    }
+    fn reconcile_times(&mut self) {
+        if self.superblock.flags&QFS_POSIX_TIMES==0 {return;}
+        let now=QfsTimestamp::now().unwrap_or(QfsTimestamp::ZERO);
+        for i in 0..QFS_MAX_INODE_RECORDS {
+            match self.inodes[i] {
+                None=>self.set_time(i,QfsTimes::EMPTY),
+                Some(r) if self.times[i].inode!=r.inode=>{
+                    let prior=self.times.iter().find(|t|t.inode==r.inode).copied().unwrap_or(QfsTimes::new(r.inode,now));
+                    self.set_time(i,prior);
+                }
+                _=>{}
+            }
+        }
+    }
+    fn stamp(&mut self,inode:u64,data:bool) {
+        if self.superblock.flags&QFS_POSIX_TIMES==0 {return;}
+        self.reconcile_times();
+        let Some(now)=QfsTimestamp::now() else{return;};
+        for i in 0..QFS_MAX_INODE_RECORDS {
+            if inode!=0&&self.times[i].inode==inode {
+                let mut t=self.times[i];t.ctime=now;
+                if data {t.mtime=now;}
+                self.set_time(i,t);
+            }
+        }
+    }
     fn normalize_object_metadata(&mut self) {
         let mut idx = 0usize;
         while idx < QFS_MAX_INODE_RECORDS {
@@ -286,6 +324,14 @@ impl QfsFileSystem {
 
     fn c_stat_record(&self, state: &QfsState, record: QfsInodeRecord) -> super::CStat {
         let mut stat = super::CStat::from_kernel(super::Stat::from_metadata(Self::posix_metadata(state, record)));
+        if state.superblock.flags&QFS_POSIX_TIMES!=0 {
+            if let Some(i)=state.inode_slot_by_id(InodeId::new(record.inode)) {
+                let t=state.times[i];
+                stat.st_atime=t.atime.sec;stat.st_atime_nsec=i64::from(t.atime.nsec);
+                stat.st_mtime=t.mtime.sec;stat.st_mtime_nsec=i64::from(t.mtime.nsec);
+                stat.st_ctime=t.ctime.sec;stat.st_ctime_nsec=i64::from(t.ctime.nsec);
+            }
+        }
         stat.st_dev = self.device_id;
         stat.st_blksize = (usize::from(QFS_PAGE_SECTORS) * QFS_SECTOR_SIZE) as i64;
         // Inline bytes live in the inode table, not allocated data blocks.
@@ -377,6 +423,8 @@ impl QfsFileSystem {
 
         let mut state = self.state.lock();
         read_inode_table(device, &superblock, &mut state.inodes)?;
+        read_time_table(device, &superblock, &mut state.times)?;
+        state.time_dirty.fill(false);
         state.normalize_object_metadata();
         if superblock.flags & QFS_FULL_TABLE == 0 && state.inode_by_id(InodeId::ROOT).is_none(){state.inodes[0]=Some(QfsInodeRecord::root());}
         if superblock.flags & QFS_FULL_TABLE != 0 {
@@ -609,11 +657,64 @@ impl QfsFileSystem {
         Ok(())
     }
 
+    fn persist_times(&self,tx:QfsTransactionId)->Result<(),FsError> {
+        let sb=self.state.lock().superblock;
+        if sb.flags&QFS_POSIX_TIMES==0{return Ok(());}
+        let first=page_location_sector(&sb,QfsPageLocation::new(0,QFS_TIMES_PAGE)).ok_or(FsError::CorruptFilesystem)?;
+        for i in 0..QFS_TIMES_SECTORS {
+            let mut sector=[0;QFS_SECTOR_SIZE];
+            {
+                let state=self.state.lock();
+                if !state.time_dirty[i]{continue;}
+                let off=i*QFS_TIMES_PER_SECTOR;
+                serialize_time_sector(&state.times[off..off+QFS_TIMES_PER_SECTOR],&mut sector)?;
+            }
+            self.journal_write(tx,QfsJournalRecordKind::MetadataWrite,0,first+i as u64,&sector)?;
+        }
+        Ok(())
+    }
+    pub fn set_times(&self,path:Option<Path<'_>>,inode:Option<InodeId>,changes:[QfsTimeChange;2],
+        nofollow:bool,credentials:Credentials)->Result<(),FsError> {
+        let _operation=self.operation.lock();
+        let record={
+            let state=self.state.lock();
+            if let Some(p)=path {state.resolve_inode(p)?}
+            else {state.inode_by_id(inode.ok_or(FsError::InvalidArgument)?).ok_or(FsError::NotFound)?}
+        };
+        if path.is_some()&&!nofollow&&decode_inode_kind(record.kind)==InodeKind::Symlink{return Err(FsError::Unsupported);}
+        if changes==[QfsTimeChange::Omit;2]{return Ok(());}
+        if self.read_only{return Err(FsError::ReadOnly);}
+        if self.state.lock().superblock.flags&QFS_POSIX_TIMES==0{return Err(FsError::Unsupported);}
+        let both_now=changes==[QfsTimeChange::Now;2];
+        if !credentials.is_kernel&&credentials.uid!=0&&credentials.uid!=record.uid
+            && (!both_now||!record.metadata().permissions.allows(credentials,AccessMode::Write)){return Err(FsError::PermissionDenied);}
+        for change in changes {
+            if let QfsTimeChange::Exact(t)=change {if t.nsec>=1_000_000_000{return Err(FsError::InvalidArgument);}}
+        }
+        let now=QfsTimestamp::now().ok_or(FsError::Unsupported)?;
+        let tx=self.begin_transaction()?;
+        {
+            let mut state=self.state.lock();
+            state.reconcile_times();
+            for i in 0..QFS_MAX_INODE_RECORDS {
+                if state.times[i].inode!=record.inode{continue;}
+                let mut t=state.times[i];
+                for (j,change) in changes.iter().enumerate(){
+                    let v=match change{QfsTimeChange::Omit=>continue,QfsTimeChange::Now=>now,QfsTimeChange::Exact(v)=>*v};
+                    if j==0{t.atime=v;}else{t.mtime=v;}
+                }
+                t.ctime=now;state.set_time(i,t);
+            }
+        }
+        self.commit_inode_transaction(tx)
+    }
     fn commit_inode_transaction(&self, transaction_id: QfsTransactionId) -> Result<(), FsError> {
         let extended = self.state.lock().superblock.flags & QFS_FULL_TABLE != 0;
         if extended { self.state.lock().mutation_pending=true; }
         else { self.state.lock().mark_all_inode_mutations(transaction_id); }
+        self.state.lock().reconcile_times();
         self.persist_inode_table(transaction_id)?;
+        self.persist_times(transaction_id)?;
         if extended {
             let mut state = self.state.lock();
             let free = Self::free_data_sectors(&state);
@@ -625,7 +726,9 @@ impl QfsFileSystem {
                 self.journal_write(transaction_id,QfsJournalRecordKind::MetadataWrite,0,QFS_SUPERBLOCK_SECTOR,&sector)?;
             }
         }
-        self.commit_transaction(transaction_id)
+        self.commit_transaction(transaction_id)?;
+        self.state.lock().time_dirty.fill(false);
+        Ok(())
     }
 
     /// V3 data-page numbering skips book zero and each later book header.
@@ -828,6 +931,7 @@ impl QfsFileSystem {
             entry.extent_map_version = record.extent_map_version;
             entry.extents = record.extents;
         }
+        state.stamp(record.inode,true);
     }
 
     fn extend_zeros(&self, record: &mut QfsInodeRecord, end: u64) -> Result<(), FsError> {
@@ -905,7 +1009,11 @@ impl QfsFileSystem {
         };
         record.refresh_path_identity();
         let tx = self.begin_transaction()?;
-        self.state.lock().inodes[slot] = Some(record);
+        {
+            let mut state=self.state.lock();
+            state.inodes[slot]=Some(record);
+            state.stamp(parent.raw(),true);
+        }
         self.commit_inode_transaction(tx)?;
         Ok(inode)
     }
@@ -1147,6 +1255,7 @@ impl QfsFileSystem {
         if let Some(inode_sector) = page_location_sector(&superblock, superblock.inode_table) {
             if inode_sector < device.sector_count() {
                 read_inode_table(device, &superblock, &mut next.inodes)?;
+                read_time_table(device, &superblock, &mut next.times)?;
                 next.normalize_object_metadata();
             }
         }
@@ -1443,6 +1552,7 @@ impl QfsFileSystem {
             };
             record.refresh_path_identity();
             state.inodes[slot] = Some(record);
+            state.stamp(parent.raw(),true);
         }
         self.commit_inode_transaction(transaction_id)
     }
@@ -1486,6 +1596,7 @@ impl QfsFileSystem {
                 .child_slot_by_name(InodeId::new(record.parent_inode), record.name())
                 .ok_or(FsError::NotFound)?;
             state.inodes[slot] = None;
+            state.stamp(record.parent_inode,true);
         }
         self.commit_inode_transaction(transaction_id)
     }
@@ -1524,6 +1635,8 @@ impl QfsFileSystem {
                 state.inodes[slot]=None;
                 state.set_link_count(inode,links);
             }
+            state.stamp(record.parent_inode,true);
+            state.stamp(record.inode,false);
         }
         self.commit_inode_transaction(transaction_id)
     }
@@ -1572,6 +1685,9 @@ impl QfsFileSystem {
             updated.name_len = new_name_len;
             updated.refresh_path_identity();
             state.inodes[slot] = Some(updated);
+            state.stamp(record.parent_inode,true);
+            state.stamp(new_parent.raw(),true);
+            state.stamp(record.inode,false);
         }
         self.commit_inode_transaction(transaction_id)
     }
@@ -1618,6 +1734,8 @@ impl QfsFileSystem {
                 .saturating_add(1);
             state.inodes[slot] = Some(entry);
             state.set_link_count(InodeId::new(source.inode), entry.links);
+            state.stamp(parent.raw(),true);
+            state.stamp(source.inode,false);
         }
         self.commit_inode_transaction(transaction_id)
     }
@@ -1676,6 +1794,7 @@ impl QfsFileSystem {
             };
             record.refresh_path_identity();
             state.inodes[slot] = Some(record);
+            state.stamp(parent.raw(),true);
             record
         };
         if target_bytes.len() > QFS_INLINE_DATA_BYTES {
@@ -1723,6 +1842,7 @@ impl QfsFileSystem {
                 idx += 1;
             }
         }
+        self.state.lock().stamp(record.inode,false);
         self.commit_inode_transaction(transaction_id)
     }
 
@@ -1769,6 +1889,7 @@ impl QfsFileSystem {
                 idx += 1;
             }
         }
+        self.state.lock().stamp(record.inode,false);
         self.commit_inode_transaction(transaction_id)
     }
 
@@ -1946,9 +2067,33 @@ impl FileSystem for QfsFileSystem {
         self.lookup_inode_inner(inode)
     }
 
-    fn pread(&self, file: &File, buffer: &mut [u8], offset: u64) -> Result<usize, FsError> {
-        let _operation = self.operation.lock();
-        self.pread_inner(file, buffer, offset)
+    fn pread(&self,file:&File,buffer:&mut [u8],offset:u64)->Result<usize,FsError>{
+        let _operation=self.operation.lock();
+        let n=self.pread_inner(file,buffer,offset)?;
+        // Relatime avoids a transaction for every read.
+        if n!=0&&!self.read_only {
+            if let Some(now)=QfsTimestamp::now(){
+                let due={
+                    let state=self.state.lock();
+                    state.superblock.flags&QFS_POSIX_TIMES!=0&&state.inode_slot_by_id(file.inode()).is_some_and(|i|{
+                        let t=state.times[i];t.atime<t.mtime||t.atime<t.ctime||now.sec.saturating_sub(t.atime.sec)>=86400
+                    })
+                };
+                if due{
+                    let tx=self.begin_transaction()?;
+                    {
+                        let mut state=self.state.lock();
+                        for i in 0..QFS_MAX_INODE_RECORDS {
+                            if state.times[i].inode==file.inode().raw(){
+                                let mut t=state.times[i];t.atime=now;state.set_time(i,t);
+                            }
+                        }
+                    }
+                    self.commit_inode_transaction(tx)?;
+                }
+            }
+        }
+        Ok(n)
     }
 
     fn pwrite(&self, file: &File, data: &[u8], offset: u64) -> Result<usize, FsError> {
@@ -2536,6 +2681,26 @@ mod tests {
         assert_eq!((stat.uid, stat.gid), (7, 8));
         let stat = fs.stat(path("/old")).unwrap();
         assert_eq!((stat.uid, stat.gid), (0, 0));
+    }
+
+    #[test]
+    fn v4_timestamps_round_trip_and_omit(){
+        let device=Box::leak(Box::new(MemBlockDevice::new(2049)));
+        initialize_image(device,2049).unwrap();
+        let fs=QfsFileSystem::new_on_block_device(false,device);
+        fs.refresh_from_block_device().unwrap();
+        let cred=Credentials::kernel();
+        let file=fs.open(path("/timed"),OpenFlags::RDWR.union(OpenFlags::CREATE),cred).unwrap();
+        let before=fs.c_fstat(&file).unwrap();
+        fs.set_times(None,Some(file.inode()),[QfsTimeChange::Omit,QfsTimeChange::Exact(QfsTimestamp{sec:-42,nsec:123456789})],false,cred).unwrap();
+        let after=fs.c_fstat(&file).unwrap();
+        assert_eq!((after.st_atime,after.st_atime_nsec),(before.st_atime,before.st_atime_nsec));
+        assert_eq!((after.st_mtime,after.st_mtime_nsec),(-42,123456789));
+        fs.close(file).unwrap();
+        let again=QfsFileSystem::new_on_block_device(false,device);
+        again.refresh_from_block_device().unwrap();
+        let stat=again.c_stat(path("/timed")).unwrap();
+        assert_eq!((stat.st_mtime,stat.st_mtime_nsec),(-42,123456789));
     }
 
     #[test]
