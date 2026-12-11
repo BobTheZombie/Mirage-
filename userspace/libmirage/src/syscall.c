@@ -105,6 +105,8 @@ ssize_t pread(int fd,void *p,size_t n,off_t o){if(o<0){errno=EINVAL;return -1;}r
 ssize_t pwrite(int fd,const void *p,size_t n,off_t o){if(o<0){errno=EINVAL;return -1;}return C4(PWRITE64,fd,p,n,o);}
 off_t lseek(int fd,off_t o,int w){return C3(LSEEK,fd,o,w);}
 int fsync(int fd){return (int)C1(FSYNC,fd);}
+int fdatasync(int fd){return fsync(fd);}
+void sync(void){(void)C0(SYNC);}
 int ftruncate(int fd,off_t o){if(o<0){errno=EINVAL;return -1;}return (int)C2(FTRUNCATE,fd,o);}
 int fstat(int fd,struct stat *s){return (int)C4(NEWFSTATAT,fd,0,s,0);}
 int fstatat(int fd,const char *p,struct stat *s,int flags){
