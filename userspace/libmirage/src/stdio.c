@@ -6,6 +6,8 @@
 #include <fcntl.h>
 #include <errno.h>
 #include <limits.h>
+#include <stdint.h>
+#include <stddef.h>
 enum { STREAM_IDLE, STREAM_READ, STREAM_WRITE };
 struct __mirage_FILE {
     int fd, eof, error, dynamic, pushback;
@@ -205,24 +207,122 @@ int fseek(FILE *f,long o,int w){return fseeko(f,o,w);}
 long ftell(FILE *f){return ftello(f);}
 void rewind(FILE *f){(void)fseek(f,0,SEEK_SET);clearerr(f);}
 void perror(const char *s){int e=errno;if(s&&*s){fputs(s,stderr);fputs(": ",stderr);}fputs(strerror(e),stderr);fputc('\n',stderr);errno=e;}
-/* Bootstrap formatter: strings, chars, integer bases, pointers, %% and l/ll/z.
- * Reject unsupported flags/width/precision/floats rather than misread varargs. */
+/* Shared integer/string formatter. Floating point and wide conversions
+ * remain explicit ENOTSUP until their ABI and locale support are ready. */
 struct sink{FILE *f;char *buf;size_t cap,count;int failed;};
 static void emit(struct sink *s,char c){if(s->failed)return;if(s->count>=INT_MAX){errno=EOVERFLOW;s->failed=1;return;}if(s->f){if(fputc(c,s->f)==EOF){s->failed=1;return;}}else if(s->cap&&s->count<s->cap-1)s->buf[s->count]=c;s->count++;}
-static void textout(struct sink *s,const char *p){while(*p)emit(s,*p++);}
-static void number(struct sink *s,unsigned long long n,unsigned base,int upper){char b[65];size_t k=0;const char *digits=upper?"0123456789ABCDEF":"0123456789abcdef";do{b[k++]=digits[n%base];n/=base;}while(n);while(k)emit(s,b[--k]);}
+static void repeat(struct sink *s,char c,size_t n){
+    if(s->failed)return;
+    if(n>(size_t)INT_MAX-s->count){errno=EOVERFLOW;s->failed=1;return;}
+    if(!s->f){
+        size_t room=s->cap&&s->count<s->cap-1?s->cap-1-s->count:0;
+        if(room>n)room=n;
+        if(room)memset(s->buf+s->count,c,room);
+        s->count+=n;return;
+    }
+    char block[64];memset(block,c,sizeof block);
+    while(n){size_t k=n<sizeof block?n:sizeof block;if(fwrite(block,1,k,s->f)!=k){s->failed=1;return;}s->count+=k;n-=k;}
+}
+static int decimal(const char **p){
+    int n=0;
+    while(**p>='0'&&**p<='9'){
+        int d=*(*p)++-'0';
+        if(n>(INT_MAX-d)/10){errno=EOVERFLOW;return -1;}
+        n=n*10+d;
+    }
+    return n;
+}
+enum { L_NONE,L_HH,L_H,L_L,L_LL,L_Z,L_J,L_T,L_CAP };
 static int format(struct sink *s,const char *fmt,va_list args){
     va_list a;va_copy(a,args);
-    while(*fmt&&!s->failed){char c=*fmt++;if(c!='%'){emit(s,c);continue;}
-        int len=0;if(*fmt=='l'){fmt++;len=1;if(*fmt=='l'){fmt++;len=2;}}else if(*fmt=='z'){fmt++;len=3;}else if(*fmt=='j'){fmt++;len=1;}
+    while(*fmt&&!s->failed){
+        char c=*fmt++;if(c!='%'){emit(s,c);continue;}
+        int left=0,plus=0,space=0,alt=0,zero=0;
+        for(;;){
+            if(*fmt=='-')left=1;
+            else if(*fmt=='+')plus=1;
+            else if(*fmt==' ')space=1;
+            else if(*fmt=='#')alt=1;
+            else if(*fmt=='0')zero=1;
+            else break;
+            fmt++;
+        }
+        int width=0,prec=-1,len=L_NONE;
+        if(*fmt=='*'){
+            fmt++;width=va_arg(a,int);
+            if(width==INT_MIN){errno=EOVERFLOW;s->failed=1;break;}
+            if(width<0){left=1;width=-width;}
+        }else if((width=decimal(&fmt))<0){s->failed=1;break;}
+        if(*fmt=='.'){
+            fmt++;
+            if(*fmt=='*'){fmt++;prec=va_arg(a,int);if(prec<0)prec=-1;}
+            else if((prec=decimal(&fmt))<0){s->failed=1;break;}
+        }
+        if(*fmt=='h'){fmt++;len=L_H;if(*fmt=='h'){fmt++;len=L_HH;}}
+        else if(*fmt=='l'){fmt++;len=L_L;if(*fmt=='l'){fmt++;len=L_LL;}}
+        else if(*fmt=='z'){fmt++;len=L_Z;}
+        else if(*fmt=='j'){fmt++;len=L_J;}
+        else if(*fmt=='t'){fmt++;len=L_T;}
+        else if(*fmt=='L'){fmt++;len=L_CAP;}
         c=*fmt;if(!c){errno=EINVAL;s->failed=1;break;}fmt++;
-        if(!len&&c=='%')emit(s,'%');
-        else if(!len&&c=='s'){const char *p=va_arg(a,const char*);textout(s,p?p:"(null)");}
-        else if(!len&&c=='c')emit(s,(char)va_arg(a,int));
-        else if(!len&&c=='p'){textout(s,"0x");number(s,(uintptr_t)va_arg(a,void*),16,0);}
-        else if(c=='d'||c=='i'){long long v=len==2?va_arg(a,long long):len==1?va_arg(a,long):len==3?va_arg(a,ssize_t):va_arg(a,int);if(v<0)emit(s,'-');number(s,v<0?0ULL-(unsigned long long)v:(unsigned long long)v,10,0);}
-        else if(c=='u'||c=='o'||c=='x'||c=='X'){unsigned long long v=len==2?va_arg(a,unsigned long long):len==1?va_arg(a,unsigned long):len==3?va_arg(a,size_t):va_arg(a,unsigned int);number(s,v,c=='o'?8:c=='u'?10:16,c=='X');}
-        else{errno=ENOTSUP;s->failed=1;}
+        if(c=='%'&&len==L_NONE){emit(s,'%');continue;}
+        if((c=='s'||c=='c')&&len==L_NONE){
+            char ch;const char *p;size_t n;
+            if(c=='c'){ch=(char)va_arg(a,int);p=&ch;n=1;}
+            else{p=va_arg(a,const char*);if(!p)p="(null)";n=0;while((prec<0||n<(size_t)prec)&&p[n])n++;}
+            size_t pad=(size_t)width>n?(size_t)width-n:0;
+            if(!left)repeat(s,' ',pad);
+            for(size_t i=0;i<n&&!s->failed;i++)emit(s,p[i]);
+            if(left)repeat(s,' ',pad);
+            continue;
+        }
+        int sign=c=='d'||c=='i',pointer=c=='p';
+        if(len==L_CAP|| (pointer&&len!=L_NONE) ||
+           (!sign&&!pointer&&c!='u'&&c!='o'&&c!='x'&&c!='X')){
+            errno=ENOTSUP;s->failed=1;break;
+        }
+        unsigned long long v;char prefix[3];size_t pn=0;
+        if(pointer){v=(uintptr_t)va_arg(a,void*);prefix[pn++]='0';prefix[pn++]='x';}
+        else if(sign){
+            long long x;
+            switch(len){
+            case L_HH:x=(signed char)va_arg(a,int);break;
+            case L_H:x=(short)va_arg(a,int);break;
+            case L_L:x=va_arg(a,long);break;
+            case L_LL:x=va_arg(a,long long);break;
+            case L_Z:x=va_arg(a,ssize_t);break;
+            case L_J:x=va_arg(a,intmax_t);break;
+            case L_T:x=va_arg(a,ptrdiff_t);break;
+            default:x=va_arg(a,int);break;
+            }
+            if(x<0)prefix[pn++]='-';else if(plus)prefix[pn++]='+';else if(space)prefix[pn++]=' ';
+            v=x<0?0ULL-(unsigned long long)x:(unsigned long long)x;
+        }else{
+            switch(len){
+            case L_HH:v=(unsigned char)va_arg(a,int);break;
+            case L_H:v=(unsigned short)va_arg(a,int);break;
+            case L_L:v=va_arg(a,unsigned long);break;
+            case L_LL:v=va_arg(a,unsigned long long);break;
+            case L_Z:v=va_arg(a,size_t);break;
+            case L_J:v=va_arg(a,uintmax_t);break;
+            case L_T:v=va_arg(a,size_t);break; /* AMD64 unsigned ptrdiff_t counterpart */
+            default:v=va_arg(a,unsigned int);break;
+            }
+        }
+        unsigned base=c=='o'?8:(pointer||c=='x'||c=='X')?16:10;
+        if(!pointer&&alt&&base==16&&v){prefix[pn++]='0';prefix[pn++]=c;}
+        char b[65];size_t k=0;
+        const char *digits=c=='X'?"0123456789ABCDEF":"0123456789abcdef";
+        if(v||prec!=0||pointer){do{b[k++]=digits[v%base];v/=base;}while(v);}
+        size_t zeros=prec>=0&&(size_t)prec>k?(size_t)prec-k:0;
+        if(alt&&base==8&&!zeros&&(!k||b[k-1]!='0'))zeros=1;
+        size_t total=pn+zeros+k,pad=(size_t)width>total?(size_t)width-total:0;
+        if(!left&&!(zero&&prec<0))repeat(s,' ',pad);
+        for(size_t i=0;i<pn;i++)emit(s,prefix[i]);
+        if(!left&&zero&&prec<0)repeat(s,'0',pad);
+        repeat(s,'0',zeros);
+        while(k&&!s->failed)emit(s,b[--k]);
+        if(left)repeat(s,' ',pad);
     }
     va_end(a);if(!s->f&&s->cap)s->buf[s->count<s->cap?s->count:s->cap-1]=0;return s->failed?-1:(int)s->count;
 }
