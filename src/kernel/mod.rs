@@ -5901,7 +5901,29 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                 }
                 let context =
                     SyscallContext::new(scheduled.process, Some(trap.thread), trap.args);
+                #[cfg(feature = "qfs-smp-trace")]
+                let trace = matches!(SyscallNumber::from_raw(trap.number),
+                    Some(SyscallNumber::OpenAt | SyscallNumber::Close |
+                        SyscallNumber::Read | SyscallNumber::Write |
+                        SyscallNumber::Pread64 | SyscallNumber::Pwrite64 |
+                        SyscallNumber::Lseek | SyscallNumber::NewFstatAt |
+                        SyscallNumber::Getdents64 | SyscallNumber::Ftruncate |
+                        SyscallNumber::Fsync | SyscallNumber::UnlinkAt |
+                        SyscallNumber::Clone | SyscallNumber::Futex |
+                        SyscallNumber::ThreadExit | SyscallNumber::Wait4 |
+                        SyscallNumber::Execve | SyscallNumber::Exit));
+                #[cfg(feature = "qfs-smp-trace")]
+                if trace {
+                    crate::kprintln!("[QFS-SMP] enter cpu={} pid={} tid={} nr={} a0={:#x} a1={:#x} a2={:#x}",
+                        core_index, scheduled.process.raw(), trap.thread.raw(), trap.number,
+                        context.arg(0), context.arg(1), context.arg(2));
+                }
                 let mut outcome = self.handle_syscall(trap.number, context);
+                #[cfg(feature = "qfs-smp-trace")]
+                if trace {
+                    crate::kprintln!("[QFS-SMP] exit cpu={} pid={} tid={} nr={} result={:?}",
+                        core_index, scheduled.process.raw(), trap.thread.raw(), trap.number, outcome);
+                }
                 if matches!(outcome,Err(KernelError::MessageQueueEmpty)) && matches!(SyscallNumber::from_raw(trap.number),Some(SyscallNumber::Read|SyscallNumber::Write)) {
                     if let Err(e)=self.register_io_wait(SyscallContext::new(scheduled.process,Some(trap.thread),trap.args),trap.number==SyscallNumber::Write.raw()){outcome=Err(e);}
                 }
