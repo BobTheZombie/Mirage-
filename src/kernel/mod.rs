@@ -4251,6 +4251,21 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                 fs::null::stat()
             }else if matches!(object,DescriptorObject::Console(_)){
                 fs::console::stat()
+            }else if let DescriptorObject::Pipe(endpoint)=object{
+                // Both ends and all duplicates of an anonymous pipe share
+                // an inode identity. Never interpret a pipe as a VFS file.
+                let id=endpoint.id().raw();
+                self.pipes.get(id).and_then(Option::as_ref)
+                    .ok_or(KernelError::Filesystem(VfsError::InvalidHandle))?;
+                let credentials=self.fs_credentials_for(context.caller)?;
+                CStat{
+                    st_dev:0, st_ino:0x8000_0000_0000_0000u64 | id as u64,
+                    st_mode:0o010600, st_nlink:1,
+                    st_uid:credentials.uid as _, st_gid:credentials.gid as _,
+                    st_rdev:0, st_size:0, st_blksize:PIPE_BUFFER_BYTES as _,
+                    st_blocks:0, st_atime:0, st_atime_nsec:0,
+                    st_mtime:0, st_mtime_nsec:0, st_ctime:0, st_ctime_nsec:0,
+                }
             }else{
                 let file=self.open_files.get(description).map_err(map_file_table_error)?;
                 match &self.root_fs {
@@ -7500,6 +7515,36 @@ mod tests {
                 .rip,
             0x400078
         );
+    }
+
+    #[test]
+    fn pipe_fstat_survives_dup2_and_close() {
+        let mut kernel = boot_kernel();
+        let pid = kernel.spawn_initial_process(Credentials::system()).unwrap();
+        let mut fds = [-1i32; 2];
+        kernel.handle_syscall(SyscallNumber::Pipe2.raw(),
+            SyscallContext::new(pid,None,[fds.as_mut_ptr() as u64,0,0,0,0,0])).unwrap();
+        let mut input = core::mem::MaybeUninit::<CStat>::uninit();
+        let mut output = core::mem::MaybeUninit::<CStat>::uninit();
+        kernel.handle_syscall(SyscallNumber::NewFstatAt.raw(),
+            SyscallContext::new(pid,None,[fds[0] as u64,0,input.as_mut_ptr() as u64,0,0,0])).unwrap();
+        kernel.handle_syscall(SyscallNumber::Dup2.raw(),
+            SyscallContext::new(pid,None,[fds[1] as u64,1,0,0,0,0])).unwrap();
+        kernel.handle_syscall(SyscallNumber::Close.raw(),
+            SyscallContext::new(pid,None,[fds[1] as u64,0,0,0,0,0])).unwrap();
+        kernel.handle_syscall(SyscallNumber::NewFstatAt.raw(),
+            SyscallContext::new(pid,None,[1,0,output.as_mut_ptr() as u64,0,0,0])).unwrap();
+        let (input,output) = unsafe { (input.assume_init(),output.assume_init()) };
+        assert_eq!(input.st_mode & 0o170000,0o010000);
+        assert_eq!(output.st_mode & 0o170000,0o010000);
+        assert_eq!(input.st_ino,output.st_ino);
+        let data=b"pipe metadata";
+        assert_eq!(kernel.handle_syscall(SyscallNumber::Write.raw(),
+            SyscallContext::new(pid,None,[1,data.as_ptr() as u64,data.len() as u64,0,0,0])).unwrap(),data.len() as u64);
+        let mut received=[0u8;13];
+        assert_eq!(kernel.handle_syscall(SyscallNumber::Read.raw(),
+            SyscallContext::new(pid,None,[fds[0] as u64,received.as_mut_ptr() as u64,received.len() as u64,0,0,0])).unwrap(),data.len() as u64);
+        assert_eq!(&received,data);
     }
 
     #[test]
