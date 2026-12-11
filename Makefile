@@ -441,6 +441,12 @@ qfs-root-image: boot-rootfs-image
 qemu-smp-qfs: qfs-root-image
 	+$(MAKE) qemu-smp-qfs-reuse
 
+# Build the real upstream Bash port together with GNU coreutils on QFS.
+.PHONY: qemu-smp-qfs-bash
+qemu-smp-qfs-bash:
+	+$(MAKE) qemu-smp-qfs GNU_FULL_PORTS="coreutils bash"
+
+
 qemu-smp-qfs-reuse:
 	test -f $(QFS_ROOT_IMAGE)
 	MIRAGE_REUSE_IMAGE=0 MIRAGE_FEATURES="full-boot hw-framebuffer hw-ps2-keyboard bootdiag-serial hw-smp-next qfs-root-nvme $(if $(filter 1,$(QFS_SMP_TRACE)),qfs-smp-trace)" MIRAGE_QEMU_EXTRA_ARGS="-smp 6 -drive file=$(QFS_ROOT_IMAGE),if=none,id=qfsroot,format=raw -device nvme,drive=qfsroot,serial=mirage-qfs-root" tools/run-qemu.sh
