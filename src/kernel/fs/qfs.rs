@@ -38,6 +38,7 @@ use super::qfs_format::{
     max_u16, max_u64, next_journal_slot, page_location_sector, parse_superblock, read_sector,
     serialize_journal_record, write_sector, QFS_BOOK_HEADER_SECTORS,
     QFS_JOURNAL_PAYLOAD_SECTOR_OFFSET, QFS_JOURNAL_SLOT_SECTORS, QFS_SUPERBLOCK_SECTOR,
+    inode_table_sectors, QFS_INODES_PER_SECTOR, QFS_FULL_TABLE,
 };
 
 #[derive(Clone, Copy)]
@@ -167,7 +168,8 @@ impl QfsState {
 
     fn free_inode_slot(&self) -> Option<usize> {
         let mut idx = 0usize;
-        while idx < QFS_MAX_INODE_RECORDS {
+        let limit = if self.mounted { inode_table_sectors(&self.superblock) * QFS_INODES_PER_SECTOR } else { QFS_MAX_INODE_RECORDS };
+        while idx < limit {
             if self.inodes[idx].is_none() {
                 return Some(idx);
             }
@@ -310,17 +312,19 @@ impl QfsFileSystem {
         if slot_count == 0 {
             return Ok(());
         }
+        if self.read_only {
+            // Read-only inspection cannot replay writes. Fresh/checkpointed
+            // full-table images contain no outstanding commit descriptors.
+            if superblock.flags & QFS_FULL_TABLE != 0 && records.iter().flatten().any(|r| r.kind() == Some(QfsJournalRecordKind::Commit)) {
+                return Err(FsError::JournalRequired);
+            }
+            return Ok(());
+        }
         replay_valid_journal_records(device, &superblock, &records, slot_count)?;
         device.flush().map_err(map_device_error)?;
 
         let mut replayed_inodes = [None; QFS_MAX_INODE_RECORDS];
-        if let Some(inode_sector) = page_location_sector(&superblock, superblock.inode_table) {
-            if inode_sector < device.sector_count() {
-                let mut sector = [0u8; QFS_SECTOR_SIZE];
-                read_sector(device, inode_sector, &mut sector)?;
-                parse_inode_records(&sector, &mut replayed_inodes)?;
-            }
-        }
+        read_inode_table(device, &superblock, &mut replayed_inodes)?;
 
         let mut state = self.state.lock();
         if replayed_inodes.iter().any(Option::is_some) {
@@ -333,12 +337,19 @@ impl QfsFileSystem {
             max_transaction_id.saturating_add(1),
         );
         state.next_journal_slot = next_journal_slot(&records, slot_count);
+        drop(state);
+        if superblock.flags & QFS_FULL_TABLE != 0 { self.checkpoint_journal()?; }
         Ok(())
     }
 
     pub fn begin_transaction(&self) -> Result<QfsTransactionId, VfsError> {
         if self.read_only {
             return Err(VfsError::ReadOnly);
+        }
+        if self.state.lock().superblock.flags & QFS_FULL_TABLE != 0 {
+            // A prior incomplete mutation must be recovered before reusing
+            // journal slots; never wrap over the current transaction.
+            if self.state.lock().journal.iter().any(Option::is_some) { return Err(VfsError::JournalRequired); }
         }
         let transaction_id = {
             let mut state = self.state.lock();
@@ -399,6 +410,7 @@ impl QfsFileSystem {
         if device.sector_size() != QFS_SECTOR_SIZE {
             return Err(VfsError::Unsupported);
         }
+        device.flush().map_err(map_device_error)?;
         self.append_journal_record(
             QfsJournalRecord {
                 sequence: transaction_id,
@@ -416,8 +428,36 @@ impl QfsFileSystem {
             .ok_or(VfsError::Unsupported)?;
         let records = state.journal;
         drop(state);
+        device.flush().map_err(map_device_error)?;
         apply_transaction_records(device, journal_start, &records, transaction_id)?;
-        device.flush().map_err(map_device_error)
+        device.flush().map_err(map_device_error)?;
+        if self.state.lock().superblock.flags & QFS_FULL_TABLE != 0 { self.checkpoint_journal()?; }
+        Ok(())
+    }
+
+    fn checkpoint_journal(&self) -> Result<(), FsError> {
+        let Some(device) = self.block_device else { return Ok(()); };
+        let mut state = self.state.lock();
+        let first = page_location_sector(&state.superblock, state.superblock.journal).ok_or(FsError::CorruptFilesystem)?;
+        let zero = [0u8; QFS_SECTOR_SIZE];
+        // Home writes are already durable. Clear commit descriptors first,
+        // flush, then clear other records before accepting another transaction.
+        let count = journal_slot_count(&state.superblock);
+        for slot in 0..count {
+            if state.journal[slot].is_some_and(|r| r.kind() == Some(QfsJournalRecordKind::Commit)) {
+                write_sector(device, first + slot as u64 * QFS_JOURNAL_SLOT_SECTORS, &zero)?;
+            }
+        }
+        device.flush().map_err(map_device_error)?;
+        for slot in 0..count {
+            if state.journal[slot].is_some() {
+                write_sector(device, first + slot as u64 * QFS_JOURNAL_SLOT_SECTORS, &zero)?;
+            }
+        }
+        device.flush().map_err(map_device_error)?;
+        state.journal.fill(None);
+        state.next_journal_slot = 0;
+        Ok(())
     }
 
     fn append_journal_record(
@@ -439,13 +479,16 @@ impl QfsFileSystem {
             return Err(VfsError::NoSpace);
         }
         let slot = state.next_journal_slot % slot_count;
+        if state.superblock.flags & QFS_FULL_TABLE != 0 && (state.journal[slot].is_some() ||
+            (record.kind() != Some(QfsJournalRecordKind::Commit) && state.journal[..slot_count].iter().filter(|r| r.is_some()).count() >= slot_count - 1)) {
+            return Err(FsError::NoSpace);
+        }
         let record_sector = journal_start + slot as u64 * QFS_JOURNAL_SLOT_SECTORS;
         if record_sector + QFS_JOURNAL_PAYLOAD_SECTOR_OFFSET >= device.sector_count() {
             return Err(VfsError::NoSpace);
         }
         let mut sector = [0u8; QFS_SECTOR_SIZE];
         serialize_journal_record(&record, &mut sector)?;
-        write_sector(device, record_sector, &sector)?;
         if let Some(payload) = payload {
             write_sector(
                 device,
@@ -453,6 +496,7 @@ impl QfsFileSystem {
                 payload,
             )?;
         }
+        write_sector(device, record_sector, &sector)?;
         state.journal[slot] = Some(record);
         state.next_journal_slot = (slot + 1) % slot_count;
         Ok(())
@@ -465,21 +509,23 @@ impl QfsFileSystem {
         if device.sector_size() != QFS_SECTOR_SIZE {
             return Err(FsError::Unsupported);
         }
-        let (superblock, inodes) = {
-            let state = self.state.lock();
-            (state.superblock, state.inodes)
-        };
-        let sector_number = page_location_sector(&superblock, superblock.inode_table)
-            .ok_or(FsError::Unsupported)?;
+        let superblock = self.state.lock().superblock;
+        let first = page_location_sector(&superblock, superblock.inode_table).ok_or(FsError::Unsupported)?;
+        let count = inode_table_sectors(&superblock);
         let mut sector = [0u8; QFS_SECTOR_SIZE];
-        serialize_inode_records(&inodes, &mut sector)?;
-        self.journal_write(
-            transaction_id,
-            QfsJournalRecordKind::MetadataWrite,
-            0,
-            sector_number,
-            &sector,
-        )
+        let mut previous = [0u8; QFS_SECTOR_SIZE];
+        for i in 0..count {
+            let offset = i * QFS_INODES_PER_SECTOR;
+            {
+                let state = self.state.lock();
+                serialize_inode_records(&state.inodes[offset..offset + QFS_INODES_PER_SECTOR], &mut sector)?;
+            }
+            read_sector(device, first + i as u64, &mut previous)?;
+            if sector != previous {
+                self.journal_write(transaction_id, QfsJournalRecordKind::MetadataWrite, 0, first + i as u64, &sector)?;
+            }
+        }
+        Ok(())
     }
 
     fn commit_inode_transaction(&self, transaction_id: QfsTransactionId) -> Result<(), FsError> {
@@ -685,6 +731,9 @@ impl QfsFileSystem {
         let mut sector = [0u8; QFS_SECTOR_SIZE];
         read_sector(device, QFS_SUPERBLOCK_SECTOR, &mut sector)?;
         let superblock = parse_superblock(&sector)?;
+        if superblock.flags & QFS_FULL_TABLE != 0 && (superblock.page_sectors != QFS_PAGE_SECTORS || superblock.book_pages != QFS_BOOK_PAGES || superblock.total_sectors > device.sector_count() || superblock.inode_table != QfsPageLocation::new(0,1) || superblock.journal != QfsPageLocation::new(0,8)) {
+            return Err(FsError::CorruptFilesystem);
+        }
         let mut next = QfsState::new();
         next.mounted = true;
         next.superblock = superblock;
@@ -720,13 +769,12 @@ impl QfsFileSystem {
 
         if let Some(inode_sector) = page_location_sector(&superblock, superblock.inode_table) {
             if inode_sector < device.sector_count() {
-                sector.fill(0);
-                read_sector(device, inode_sector, &mut sector)?;
-                parse_inode_records(&sector, &mut next.inodes)?;
+                read_inode_table(device, &superblock, &mut next.inodes)?;
                 next.normalize_object_metadata();
             }
         }
         if next.inode_by_id(InodeId::ROOT).is_none() {
+            if superblock.flags & QFS_FULL_TABLE != 0 { return Err(FsError::CorruptFilesystem); }
             next.inodes[0] = Some(QfsInodeRecord::root());
         }
 
