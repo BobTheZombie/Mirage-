@@ -404,6 +404,25 @@ int main(int argc,char **argv) {
     assert(!strcmp(msg,"/proc/self/fd/12/../fd"));
     assert(test_vsprintf(msg,"%s:%ld","fd",42L)==5);
     assert(!strcmp(msg,"fd:42"));
+    /* Formatter regression: native libc, not GNU printf's parser. */
+    assert(snprintf(msg,sizeof msg,"%8d",123)==8&&!strcmp(msg,"     123"));
+    assert(snprintf(msg,sizeof msg,"%-8d",123)==8&&!strcmp(msg,"123     "));
+    assert(snprintf(msg,sizeof msg,"%.8d",123)==8&&!strcmp(msg,"00000123"));
+    assert(snprintf(msg,sizeof msg,"%08x",255U)==8&&!strcmp(msg,"000000ff"));
+    assert(snprintf(msg,sizeof msg,"%*d",8,123)==8&&!strcmp(msg,"     123"));
+    assert(snprintf(msg,sizeof msg,"%*.*d",-8,4,12)==8&&!strcmp(msg,"0012    "));
+    assert(snprintf(msg,sizeof msg,"%8s","abc")==8&&!strcmp(msg,"     abc"));
+    assert(snprintf(msg,sizeof msg,"%-8.2s","abc")==8&&!strcmp(msg,"ab      "));
+    assert(snprintf(msg,sizeof msg,"%+08d",-123)==8&&!strcmp(msg,"-0000123"));
+    assert(snprintf(msg,sizeof msg,"%#08x",255U)==8&&!strcmp(msg,"0x0000ff"));
+    assert(snprintf(msg,sizeof msg,"%#.0o",0U)==1&&!strcmp(msg,"0"));
+    assert(snprintf(msg,sizeof msg,"%.0d",0)==0&&!strcmp(msg,""));
+    assert(snprintf(msg,sizeof msg,"%hhd %hu %jd %zu %td",(int)-1,(int)65535,(intmax_t)-42,(size_t)7,(ptrdiff_t)-8)==17&&!strcmp(msg,"-1 65535 -42 7 -8"));
+    assert(snprintf(msg,sizeof msg,"%lld",LLONG_MIN)==20&&!strcmp(msg,"-9223372036854775808"));
+    assert(snprintf(msg,4,"%08d",123)==8&&!strcmp(msg,"000"));
+    assert(snprintf(NULL,0,"%08d",123)==8);
+    assert(snprintf(msg,1,"%8s","abc")==8&&msg[0]==0);
+    assert(printf("formatter stream: [%8d] [%-8s]\n",123,"abc")==40);
     char *allocated=0;
     assert(asprintf(&allocated,"%s/%d","fd",12)==5);
     assert(allocated && !strcmp(allocated,"fd/12"));free(allocated);
