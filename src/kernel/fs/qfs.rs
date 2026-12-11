@@ -877,20 +877,22 @@ impl QfsFileSystem {
             });
             (state.superblock, extension.or_else(|| Self::find_free_run(&state, pages)).ok_or(FsError::NoSpace)?)
         };
-        let zero = [0u8; QFS_SECTOR_SIZE];
-        let mut sector = [0u8; QFS_SECTOR_SIZE];
-        for p in 0..pages {
-            if old == Some(start) && p < old_pages { continue; }
+        const PAGE_BYTES: usize = QFS_PAGE_SECTORS as usize * QFS_SECTOR_SIZE;
+        let mut page = [0u8; PAGE_BYTES];
+        let first = if old == Some(start) { old_pages } else { 0 };
+        for p in first..pages {
             let target = Self::page_sector(&sb, start + p).ok_or(FsError::NoSpace)?;
-            for s in 0..u64::from(QFS_PAGE_SECTORS) {
-                if p < old_pages {
-                    let source = Self::page_sector(&sb, old.ok_or(FsError::CorruptFilesystem)? + p)
-                        .ok_or(FsError::CorruptFilesystem)?;
-                    read_sector(device, source + s, &mut sector)?;
-                    write_sector(device, target + s, &sector)?;
-                } else {
-                    write_sector(device, target + s, &zero)?;
+            if p < old_pages {
+                let source = Self::page_sector(&sb, old.ok_or(FsError::CorruptFilesystem)? + p)
+                    .ok_or(FsError::CorruptFilesystem)?;
+                if device.read_sectors(source, &mut page).map_err(map_device_error)? != PAGE_BYTES {
+                    return Err(FsError::Unsupported);
                 }
+            } else {
+                page.fill(0);
+            }
+            if device.write_sectors(target, &page).map_err(map_device_error)? != PAGE_BYTES {
+                return Err(FsError::Unsupported);
             }
         }
         Self::set_extent(record, start, pages16);
@@ -913,12 +915,25 @@ impl QfsFileSystem {
             } else {
                 let device = self.block_device.ok_or(FsError::NoSpace)?;
                 let (target, at) = Self::extent_sector(&sb, *record, absolute).ok_or(FsError::NoSpace)?;
-                let n = min(data.len()-written, QFS_SECTOR_SIZE-at);
-                let mut sector = [0u8; QFS_SECTOR_SIZE];
-                if at != 0 || n != QFS_SECTOR_SIZE { read_sector(device,target,&mut sector)?; }
-                sector[at..at+n].copy_from_slice(&data[written..written+n]);
-                write_sector(device,target,&sector)?;
-                written += n;
+                // Coalesce aligned full sectors, never crossing a QFS page
+                // boundary (book headers make adjacent logical pages non-contiguous).
+                let page_bytes = QFS_PAGE_SECTORS as usize * QFS_SECTOR_SIZE;
+                let remaining = data.len() - written;
+                if at == 0 && remaining >= QFS_SECTOR_SIZE {
+                    let page_left = page_bytes - (absolute % page_bytes as u64) as usize;
+                    let n = min(remaining, page_left) / QFS_SECTOR_SIZE * QFS_SECTOR_SIZE;
+                    if device.write_sectors(target, &data[written..written+n]).map_err(map_device_error)? != n {
+                        return Err(FsError::Unsupported);
+                    }
+                    written += n;
+                } else {
+                    let n = min(remaining, QFS_SECTOR_SIZE-at);
+                    let mut sector = [0u8; QFS_SECTOR_SIZE];
+                    read_sector(device,target,&mut sector)?;
+                    sector[at..at+n].copy_from_slice(&data[written..written+n]);
+                    write_sector(device,target,&sector)?;
+                    written += n;
+                }
             }
         }
         Ok(())
@@ -942,10 +957,10 @@ impl QfsFileSystem {
     }
 
     fn extend_zeros(&self, record: &mut QfsInodeRecord, end: u64) -> Result<(), FsError> {
-        let zero = [0u8; QFS_SECTOR_SIZE];
+        let zero = [0u8; QFS_PAGE_SECTORS as usize * QFS_SECTOR_SIZE];
         let mut pos = record.size;
         while pos < end {
-            let n = min(end-pos, QFS_SECTOR_SIZE as u64) as usize;
+            let n = min(end-pos, zero.len() as u64) as usize;
             self.write_extent_bytes(record,pos,&zero[..n])?;
             pos += n as u64;
         }
@@ -1410,11 +1425,22 @@ impl QfsFileSystem {
                 } else {
                     let device = self.block_device.ok_or(FsError::CorruptFilesystem)?;
                     let (target,pos) = Self::extent_sector(&sb,record,at).ok_or(FsError::CorruptFilesystem)?;
-                    let mut sector = [0u8;QFS_SECTOR_SIZE];
-                    read_sector(device,target,&mut sector)?;
-                    let n = min(available-read,QFS_SECTOR_SIZE-pos);
-                    buffer[read..read+n].copy_from_slice(&sector[pos..pos+n]);
-                    read += n;
+                    let page_bytes = QFS_PAGE_SECTORS as usize * QFS_SECTOR_SIZE;
+                    let remaining = available - read;
+                    if pos == 0 && remaining >= QFS_SECTOR_SIZE {
+                        let page_left = page_bytes - (at % page_bytes as u64) as usize;
+                        let n = min(remaining,page_left) / QFS_SECTOR_SIZE * QFS_SECTOR_SIZE;
+                        if device.read_sectors(target,&mut buffer[read..read+n]).map_err(map_device_error)? != n {
+                            return Err(FsError::Unsupported);
+                        }
+                        read += n;
+                    } else {
+                        let mut sector = [0u8;QFS_SECTOR_SIZE];
+                        read_sector(device,target,&mut sector)?;
+                        let n = min(remaining,QFS_SECTOR_SIZE-pos);
+                        buffer[read..read+n].copy_from_slice(&sector[pos..pos+n]);
+                        read += n;
+                    }
                 }
             }
             return Ok(read);
