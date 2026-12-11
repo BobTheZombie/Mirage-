@@ -328,6 +328,7 @@ impl QfsFileSystem {
         let mut state = self.state.lock();
         read_inode_table(device, &superblock, &mut state.inodes)?;
         state.normalize_object_metadata();
+        if superblock.flags & QFS_FULL_TABLE == 0 && state.inode_by_id(InodeId::ROOT).is_none(){state.inodes[0]=Some(QfsInodeRecord::root());}
         if superblock.flags & QFS_FULL_TABLE != 0 {
             state.superblock = read_superblock(device)?;
         }
@@ -605,10 +606,26 @@ impl QfsFileSystem {
     fn validate_extents(&self) -> Result<(),FsError> {
         let state=self.state.lock();
         if state.superblock.flags & QFS_FULL_TABLE == 0 {return Ok(());}
+        let root=state.inode_by_id(InodeId::ROOT).ok_or(FsError::CorruptFilesystem)?;
+        if decode_inode_kind(root.kind)!=InodeKind::Directory || root.parent_inode!=root.inode {return Err(FsError::CorruptFilesystem);}
         let total=Self::data_pages(&state.superblock);
         let page_bytes=u64::from(QFS_PAGE_SECTORS)*QFS_SECTOR_SIZE as u64;
         for (i,record) in state.inodes.iter().enumerate() {
             let Some(r)=record else{continue;};
+            if r.inode!=InodeId::ROOT.raw() && r.links!=0 {
+                if r.name_len==0 || r.name_len as usize>QFS_NAME_BYTES || r.name().is_empty() || r.name().contains('/') || matches!(r.name(),"."|"..") {
+                    return Err(FsError::CorruptFilesystem);
+                }
+                let mut parent=r.parent_inode;
+                let mut depth=0;
+                while parent!=InodeId::ROOT.raw() {
+                    let p=state.inode_by_id(InodeId::new(parent)).ok_or(FsError::CorruptFilesystem)?;
+                    if decode_inode_kind(p.kind)!=InodeKind::Directory || p.links==0 || depth>=QFS_MAX_INODE_RECORDS {return Err(FsError::CorruptFilesystem);}
+                    parent=p.parent_inode;depth+=1;
+                }
+                if state.inodes[..i].iter().flatten().any(|other| other.links!=0 && other.parent_inode==r.parent_inode && other.name()==r.name()) {return Err(FsError::CorruptFilesystem);}
+                if state.link_count(InodeId::new(r.inode))!=r.links {return Err(FsError::CorruptFilesystem);}
+            }
             if r.extent_count==0 {
                 if r.size>QFS_INLINE_DATA_BYTES as u64 && decode_inode_kind(r.kind)==InodeKind::RegularFile {return Err(FsError::CorruptFilesystem);}
                 continue;
@@ -2435,6 +2452,46 @@ mod tests {
             Credentials::kernel(),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn qfs_v3_growing_files_survive_remount_and_unlink_open() {
+        let device=Box::leak(Box::new(MemBlockDevice::new(2049)));
+        initialize_image(device,2049).unwrap();
+        let fs=QfsFileSystem::new_on_block_device(false,device);
+        fs.refresh_from_block_device().unwrap();
+        let cred=Credentials::kernel();
+        let mode=Permissions::new(0o600,0,0);
+        let flags=OpenFlags::RDWR.union(OpenFlags::CREATE).union(OpenFlags::EXCLUSIVE);
+        fs.mkdir(path("/tmp"),Permissions::new(0o755,0,0),cred).unwrap();
+        for i in 0..40 {
+            let name=std::format!("/tmp/f{i}");
+            let f=fs.open_with_mode(path(&name),flags,mode,cred).unwrap();
+            fs.close(f).unwrap();
+        }
+        let file=fs.open_with_mode(path("/tmp/data"),flags,mode,cred).unwrap();
+        let payload=std::vec![0xa5u8;300*1024];
+        assert_eq!(fs.pwrite(&file,&payload,0).unwrap(),payload.len());
+        fs.close(file).unwrap();
+        let old_free=fs.usage().unwrap().1;
+        let remount=QfsFileSystem::new_on_block_device(false,device);
+        remount.refresh_from_block_device().unwrap();
+        assert!(remount.lookup(path("/tmp/f39")).is_ok());
+        let mut f=remount.open(path("/tmp/data"),OpenFlags::RDWR.union(OpenFlags::APPEND),cred).unwrap();
+        let mut data=std::vec![0;payload.len()];
+        assert_eq!(remount.pread(&f,&mut data,0).unwrap(),data.len());
+        assert_eq!(data,payload);
+        assert_eq!(remount.write(&mut f,b"tail").unwrap(),4);
+        remount.unlink(path("/tmp/data"),cred).unwrap();
+        assert_eq!(remount.lookup(path("/tmp/data")),Err(FsError::NotFound));
+        let mut tail=[0;4];
+        assert_eq!(remount.pread(&f,&mut tail,payload.len() as u64).unwrap(),4);
+        assert_eq!(&tail,b"tail");
+        remount.close(f).unwrap();
+        assert!(remount.usage().unwrap().1>old_free);
+        let again=QfsFileSystem::new_on_block_device(false,device);
+        again.refresh_from_block_device().unwrap();
+        assert_eq!(again.lookup(path("/tmp/data")),Err(FsError::NotFound));
     }
 
     #[cfg(feature = "qfs-std")]

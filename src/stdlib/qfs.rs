@@ -660,6 +660,70 @@ pub fn mkfs_image<P: AsRef<std::path::Path>>(
     })
 }
 
+/// Import a directory tree through the same QFS VFS operations used by
+/// the guest. Callers should populate a newly formatted staging image.
+pub fn populate_image<P: AsRef<std::path::Path>, Q: AsRef<std::path::Path>>(
+    image: P, source: Q,
+) -> Result<QfsImageReport,QfsToolError> {
+    use crate::kernel::fs::{FileSystem, OpenFlags, Path, Permissions, FsCredentials, VfsError};
+    use crate::kernel::fs::qfs::QfsFileSystem;
+    fn mode(meta:&std::fs::Metadata,default:u16)->u16 {
+        #[cfg(unix)] {
+            use std::os::unix::fs::PermissionsExt;
+            let _=default;
+            return (meta.permissions().mode() & 0o777) as u16;
+        }
+        #[cfg(not(unix))] { let _=meta; default }
+    }
+    fn import(fs:&QfsFileSystem,host:&std::path::Path,parent:&str)->Result<(),QfsToolError>{
+        let mut entries=std::fs::read_dir(host)?.collect::<Result<std::vec::Vec<_>,_>>()?;
+        entries.sort_by_key(|e|e.file_name());
+        let cred=FsCredentials::kernel();
+        for entry in entries {
+            let name=entry.file_name();
+            let name=name.to_str().ok_or(QfsToolError::InvalidArgument("QFS requires UTF-8 filenames"))?;
+            let raw=if parent=="/" {format!("/{name}")} else {format!("{parent}/{name}")};
+            let path=Path::new(&raw).map_err(VfsError::from)?;
+            let host=entry.path();
+            let meta=std::fs::symlink_metadata(&host)?;
+            if meta.is_dir() {
+                fs.mkdir(path,Permissions::new(mode(&meta,0o755),0,0),cred)?;
+                import(fs,&host,&raw)?;
+            } else if meta.is_file() {
+                let mut input=std::fs::File::open(&host)?;
+                let mut file=fs.open_with_mode(path,OpenFlags::WRONLY.union(OpenFlags::CREATE).union(OpenFlags::EXCLUSIVE),
+                    Permissions::new(mode(&meta,0o644),0,0),cred)?;
+                let mut buffer=vec![0u8;256*1024];
+                loop {
+                    let n=input.read(&mut buffer)?;
+                    if n==0{break;}
+                    let mut written=0;
+                    while written<n {
+                        let count=fs.write(&mut file,&buffer[written..n])?;
+                        if count==0{return Err(QfsToolError::Vfs(VfsError::Io));}
+                        written+=count;
+                    }
+                }
+                fs.fsync(&file)?;
+                fs.close(file)?;
+                let stat=fs.stat(path)?;
+                if stat.size!=meta.len(){return Err(QfsToolError::Vfs(VfsError::Io));}
+            } else if meta.file_type().is_symlink() {
+                let target=std::fs::read_link(&host)?;
+                fs.symlink(target.to_str().ok_or(QfsToolError::InvalidArgument("QFS requires UTF-8 symlink targets"))?,path,cred)?;
+            } else {
+                return Err(QfsToolError::InvalidArgument("unsupported special file in QFS staging tree"));
+            }
+        }
+        Ok(())
+    }
+    let fs=open_userspace_qfs(image,false)?;
+    if fs.usage().is_none(){return Err(QfsToolError::InvalidArgument("populate requires QFS v3"));}
+    if !source.as_ref().is_dir(){return Err(QfsToolError::InvalidArgument("source must be a directory"));}
+    import(&fs,source.as_ref(),"/")?;
+    image_report(&fs)
+}
+
 /// Opens, replays the journal for, and validates a host-backed QFS image.
 pub fn fsck_image<P: AsRef<std::path::Path>>(path: P) -> Result<QfsImageReport, QfsToolError> {
     let fs = open_userspace_qfs(path, false)?;

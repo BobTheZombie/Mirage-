@@ -1224,6 +1224,21 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         &mut self,
         modules: BootModules,
     ) -> KernelResult<RootMountSource> {
+        // Explicit QFS root build selects a named hardware namespace before
+        // the ISO's read-only recovery module. Never silently fall back.
+        if cfg!(feature="qfs-root-nvme") {
+            let mut descriptors=[EMPTY_DEVICE_DESCRIPTOR;MAX_DEVICES];
+            let count=self.devices.enumerate(&mut descriptors);
+            for descriptor in &descriptors[..count] {
+                if descriptor.kind==DeviceKind::BlockStorage && descriptor.name=="nvme0n1" {
+                    let device=self.devices.block_storage_static(descriptor.id).map_err(|_|KernelError::Filesystem(VfsError::NoDevice))?;
+                    self.root_fs.mount_qfs(false,device).map_err(KernelError::Filesystem)?;
+                    crate::kprintln!("[QFS] writable native root mounted on nvme0n1");
+                    return Ok(RootMountSource::DiscoveredBlockQfs);
+                }
+            }
+            return Err(KernelError::Filesystem(VfsError::NoDevice));
+        }
         let mut index = 0u64;
         while index < modules.len() {
             if let Some(module) = modules.module(index) {

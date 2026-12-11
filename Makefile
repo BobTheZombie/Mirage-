@@ -420,6 +420,31 @@ distclean: clean
 		echo "Preserved $(CONFIG_FILE) (use CONFIG_CLEAN=1 to remove it)"; \
 	fi
 
+# Build a NEW QFS root disk atomically; keep the ISO recovery module Ext4.
+# The explicit qfs-root-nvme kernel feature selects only nvme0n1.
+QFS_ROOT_SECTORS ?= 262657
+QFS_ROOT_IMAGE := $(BUILD_DIR)/qfs-root.img
+.PHONY: qfs-root-image qemu-smp-qfs qemu-smp-qfs-reuse
+qfs-root-image: boot-rootfs-image
+	rm -rf $(BUILD_DIR)/qfs-staging
+	mkdir -p $(BUILD_DIR)/qfs-staging
+	cp -a $(BUILD_DIR)/rootfs/. $(BUILD_DIR)/qfs-staging/
+	mkdir -p $(BUILD_DIR)/qfs-staging/tmp
+	chmod 0777 $(BUILD_DIR)/qfs-staging/tmp
+	printf '%s\n' '# Mirage native QFS root' 'nvme0n1 / qfs rw 0 0' > $(BUILD_DIR)/qfs-staging/etc/mtab
+	rm -f $(QFS_ROOT_IMAGE).new
+	+$(CARGO) run --features qfs-std --bin qfsprogs -- mkfs $(QFS_ROOT_IMAGE).new --sectors $(QFS_ROOT_SECTORS)
+	+$(CARGO) run --features qfs-std --bin qfsprogs -- populate $(QFS_ROOT_IMAGE).new $(BUILD_DIR)/qfs-staging
+	+$(CARGO) run --features qfs-std --bin qfsprogs -- fsck $(QFS_ROOT_IMAGE).new
+	mv $(QFS_ROOT_IMAGE).new $(QFS_ROOT_IMAGE)
+
+qemu-smp-qfs: qfs-root-image
+	+$(MAKE) qemu-smp-qfs-reuse
+
+qemu-smp-qfs-reuse:
+	test -f $(QFS_ROOT_IMAGE)
+	MIRAGE_REUSE_IMAGE=0 MIRAGE_FEATURES="full-boot hw-framebuffer hw-ps2-keyboard bootdiag-serial hw-smp-next qfs-root-nvme" MIRAGE_QEMU_EXTRA_ARGS="-smp 6 -drive file=$(QFS_ROOT_IMAGE),if=none,id=qfsroot,format=raw -device nvme,drive=qfsroot,serial=mirage-qfs-root" tools/run-qemu.sh
+
 qfs-image:
 	mkdir -p $(BUILD_DIR)
 	+$(CARGO) run --features qfs-std --bin qfsprogs -- mkfs $(BUILD_DIR)/qfs.img

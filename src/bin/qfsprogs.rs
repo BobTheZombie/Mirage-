@@ -2,11 +2,11 @@ use std::env;
 use std::process::ExitCode;
 
 use mirage::stdlib::qfs::{
-    dump_superblock, fsck_image, mkfs_image, stat_image, QfsImageReport, QfsSuperblock,
+    dump_superblock, fsck_image, mkfs_image, populate_image, stat_image, QfsImageReport, QfsSuperblock,
     QFS_BOOK_PAGES, QFS_PAGE_SECTORS,
 };
 
-const DEFAULT_SECTORS: u64 = 1 + QFS_BOOK_PAGES as u64 * QFS_PAGE_SECTORS as u64;
+const DEFAULT_SECTORS: u64 = 1 + 256 * QFS_BOOK_PAGES as u64 * QFS_PAGE_SECTORS as u64;
 
 fn main() -> ExitCode {
     match run() {
@@ -30,6 +30,13 @@ fn run() -> Result<(), String> {
                 "formatted {image}: sectors={} books={} free_sectors={}",
                 report.sector_count, report.total_books, report.free_sectors
             );
+        }
+        "populate" => {
+            let image=args.next().ok_or_else(usage)?;
+            let source=args.next().ok_or_else(usage)?;
+            if args.next().is_some(){return Err(usage());}
+            let report=populate_image(&image,&source).map_err(|e|e.to_string())?;
+            print_image_report(&image,&report);
         }
         "fsck" => {
             let image = single_image_arg(args)?;
@@ -143,5 +150,5 @@ fn print_superblock(superblock: &QfsSuperblock) {
 }
 
 fn usage() -> String {
-    "usage:\n  qfsprogs mkfs <image> [--sectors N]\n  qfsprogs fsck <image>\n  qfsprogs dump-super <image>\n  qfsprogs stat <image> [path]".to_string()
+    "usage:\n  qfsprogs mkfs <image> [--sectors N]\n  qfsprogs populate <image> <directory>\n  qfsprogs fsck <image>\n  qfsprogs dump-super <image>\n  qfsprogs stat <image> [path]".to_string()
 }
