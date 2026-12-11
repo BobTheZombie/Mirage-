@@ -6080,6 +6080,10 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         self.service_terminal_irq();
         self.service_io_waiters(false);
         let available=x86_64::executor_mask();
+        // Hardware admission, not workload occupancy, determines online CPUs.
+        for core in 0..cpu::MAX_CORES {
+            self.core_states[core].online = available.contains(core);
+        }
         #[cfg(feature="hw-smp-next")]
         self.mtss_scheduler.set_executor_set(available);
         let first=x86_64::next_dispatch_cpu();
@@ -6089,7 +6093,6 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         for offset in 0..cpu::MAX_CORES {
             let core=(first+offset)%cpu::MAX_CORES;
             if !available.contains(core) {continue;}
-            self.core_states[core].online();
             #[cfg(feature="hw-smp-next")]
             let next=self.pending_mtss_decision.take().or_else(||self.mtss_scheduler.pick_next_on(core).ok().flatten().and_then(|d|self.schedule_record_from_mtss(d)));
             #[cfg(not(feature="hw-smp-next"))]
