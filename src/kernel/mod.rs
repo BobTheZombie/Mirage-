@@ -5818,7 +5818,12 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
     fn finish_core_slice(&mut self, core_index:usize, scheduled:KernelThreadScheduleRecord,
         thread_index:usize, process_index:usize, run_outcome:ThreadRunOutcome, batch:bool) {
         if run_outcome == ThreadRunOutcome::UserEntryInvalid {
-            crate::kprintln!("[dispatch] user entry rejected pid={} thread={}", scheduled.process.raw(), scheduled.thread.raw());
+            crate::kprintln!("[dispatch] user entry rejected pid={} thread={} cpu={}", scheduled.process.raw(), scheduled.thread.raw(), core_index);
+            if let Some(t) = self.thread_table[thread_index].as_ref() {
+                let c = &t.context;
+                crate::kprintln!("[dispatch] rip={:#x} rsp={:#x} fsbase={:#x} gsbase={:#x} cs={:#x} ss={:#x} vector={} error={:#x}",
+                    c.rip,c.rsp,c.fs_base,c.gs_base,c.cs,c.ss,c.trap_vector,c.error_code);
+            }
             if scheduled.process.raw() == 1 {
                 crate::kernel::kso::kso_transition(crate::kernel::kso::KsoBootNode::Pid1,
                     crate::kernel::kso::KsoState::Failed, "user entry rejected");

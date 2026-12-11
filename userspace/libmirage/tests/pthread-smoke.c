@@ -90,10 +90,12 @@ int main(void){
         struct timespec delay={0,1000000};
         assert(nanosleep(&delay,NULL)==0);
     }
-    for(unsigned i=0;i<270;i++){
+    puts("pthread-smoke: six workers, TLS, joins and detached worker passed; testing ID rollover");
+    for(unsigned i=0;i<600;i++){
         pthread_t t;void *result=NULL;
         assert(pthread_create(&t,NULL,short_worker,(void *)(uintptr_t)i)==0);
         assert(pthread_join(t,&result)==0 && (uintptr_t)result==i);
+        if((i+1)%100==0)printf("pthread-smoke: reclaimed %u workers\n",i+1);
     }
     puts("Mirage pthread lifecycle/TLS smoke passed");
     return 0;
