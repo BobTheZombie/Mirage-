@@ -2210,6 +2210,8 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             SyscallNumber::StatvfsTyped => self.syscall_statvfs_typed(context),
             SyscallNumber::Uname => self.syscall_uname(context),
             SyscallNumber::Sethostname => self.syscall_sethostname(context),
+            SyscallNumber::Gettid => self.syscall_gettid(context),
+            SyscallNumber::ThreadExit => self.syscall_thread_exit(context),
             SyscallNumber::Umask => self.syscall_umask(context),
             SyscallNumber::Fchown => self.syscall_fchown(context),
         }
@@ -2271,6 +2273,51 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         );
 
         self.exec_task(request, context.thread)?;
+        Ok(0)
+    }
+
+    fn syscall_gettid(&self, context: SyscallContext) -> KernelResult<u64> {
+        let thread = context.thread.ok_or(KernelError::UnknownThread)?;
+        let tcb = self.thread_table[self.locate_thread(thread)?].ok_or(KernelError::UnknownThread)?;
+        if tcb.process != context.caller { return Err(KernelError::UnknownThread); }
+        Ok(thread.raw())
+    }
+
+    /// Exit only the calling thread. The optional aligned completion word
+    /// is published after MTSS removal, so a joiner cannot free a live stack.
+    /// All hardware executors have joined before the BSP handles syscalls.
+    fn syscall_thread_exit(&mut self, context: SyscallContext) -> KernelResult<u64> {
+        let thread = context.thread.ok_or(KernelError::UnknownThread)?;
+        let index = self.locate_thread(thread)?;
+        let tcb = self.thread_table[index].ok_or(KernelError::UnknownThread)?;
+        if tcb.process != context.caller { return Err(KernelError::UnknownThread); }
+        let pindex = self.locate_process(context.caller)?;
+        let last = self.process_table[pindex].ok_or(KernelError::UnknownProcess)?.thread_count <= 1;
+        let address = context.arg(1);
+        let key = if address == 0 { None } else { Some(self.futex_key(context.caller, address)?) };
+        if last {
+            self.exit_task(context.caller, ExitStatus::exited(context.arg(0) as i32));
+            return Ok(0);
+        }
+        let id = Self::mtss_thread_id(thread);
+        self.mtss_scheduler.exit_thread(id).map_err(map_mtss_error)?;
+        self.mtss_scheduler.reap_thread(id).map_err(map_mtss_error)?;
+        self.futexes.remove_thread(thread);
+        self.remove_thread_from_cores(thread);
+        self.thread_table[index] = None;
+        self.update_process_thread_count(context.caller, false);
+        if self.pending_mtss_decision.is_some_and(|d| d.thread == thread) {
+            self.pending_mtss_decision = None;
+        }
+        if let Some(key) = key {
+            // Release publication occurs after the last possible worker
+            // instruction and before the joiner can return to userspace.
+            core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+            write_user_value(address, 1u32)?;
+            let mut woken = [None; MAX_THREADS];
+            let count = self.futexes.wake(key, MAX_THREADS, &mut woken);
+            self.wake_futex_threads(&woken, count, 0)?;
+        }
         Ok(0)
     }
 

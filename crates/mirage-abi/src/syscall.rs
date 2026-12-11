@@ -266,6 +266,8 @@ pub enum SyscallNumber {
     StatvfsTyped = 265,
     Uname = 266,
     Sethostname = 267,
+    Gettid = 268,
+    ThreadExit = 269,
 }
 
 impl SyscallNumber {
@@ -377,6 +379,8 @@ impl SyscallNumber {
             265 => Some(Self::StatvfsTyped),
             266 => Some(Self::Uname),
             267 => Some(Self::Sethostname),
+            268 => Some(Self::Gettid),
+            269 => Some(Self::ThreadExit),
             _ => None,
         }
     }
@@ -478,6 +482,8 @@ pub const MIRAGE_SYSCALL_FCHOWN: u64 = SyscallNumber::Fchown.raw();
 pub const MIRAGE_SYSCALL_STATVFS_TYPED: u64 = SyscallNumber::StatvfsTyped.raw();
 pub const MIRAGE_SYSCALL_UNAME: u64 = SyscallNumber::Uname.raw();
 pub const MIRAGE_SYSCALL_SETHOSTNAME: u64 = SyscallNumber::Sethostname.raw();
+pub const MIRAGE_SYSCALL_GETTID: u64 = SyscallNumber::Gettid.raw();
+pub const MIRAGE_SYSCALL_THREAD_EXIT: u64 = SyscallNumber::ThreadExit.raw();
 
 // Userspace-friendly aliases. Keep these in the shared ABI crate so no_std
 // runtime code does not duplicate the kernel's table.

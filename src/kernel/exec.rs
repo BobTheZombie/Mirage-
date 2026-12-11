@@ -265,6 +265,26 @@ impl<const NPROC: usize, const MSG_DEPTH: usize> Kernel<NPROC, MSG_DEPTH> {
         }
 
         let source_context = self.clone_source_context(request)?;
+        if request.is_thread_group_clone() {
+            let root = self.process_table[self.locate_process(request.caller)?]
+                .ok_or(KernelError::UnknownProcess)?.address_space_root;
+            if root != 0 {
+                if !memory::find_user_mapping_protection(root, request.entry_point, 1).is_some_and(|p| p.execute) {
+                    return Err(KernelError::InvalidPointer);
+                }
+                if let Some(stack) = request.child_stack {
+                    let bottom = stack.checked_sub(16).ok_or(KernelError::InvalidPointer)?;
+                    if stack & 15 != 0 || !memory::validate_user_range(root, bottom, 16, true) {
+                        return Err(KernelError::InvalidPointer);
+                    }
+                }
+                if let Some(tls) = request.tls_base {
+                    if !memory::validate_user_range(root, tls, 8, true) {
+                        return Err(KernelError::InvalidPointer);
+                    }
+                }
+            }
+        }
         let created_process = !request.is_thread_group_clone();
         let pid = if created_process {
             let credentials = self.current_credentials(request.caller)?;

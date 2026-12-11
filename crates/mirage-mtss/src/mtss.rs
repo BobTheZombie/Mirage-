@@ -581,6 +581,21 @@ impl<
         Ok(())
     }
 
+    /// Reclaim a dead thread without reaping its still-live task.
+    /// Exit already removes queue entries and updates the task thread count.
+    pub fn reap_thread(&mut self, thread: ThreadId) -> Result<(), MtssError> {
+        let index = self.find_thread_index(thread).ok_or(MtssError::InvalidThread)?;
+        let entry = self.threads[index].ok_or(MtssError::InvalidThread)?;
+        if entry.state != ThreadState::Dead {
+            return Err(MtssError::InvalidThreadTransition {
+                from: entry.state, to: ThreadState::Dead,
+            });
+        }
+        self.unschedule_thread(thread);
+        self.threads[index] = None;
+        Ok(())
+    }
+
     /// Move a suspect task into containment and remove its runnable threads.
     pub fn contain_task(&mut self, task: TaskId) -> Result<(), MtssError> {
         {
