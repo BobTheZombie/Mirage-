@@ -1820,8 +1820,21 @@ impl FileSystem for QfsFileSystem {
             return Err(FsError::NotDirectory);
         }
 
-        let mut seen = 0usize;
+        // Directory stream cookies are logical entry indices. Include the
+        // POSIX self and parent entries before enumerating stored children.
+        let parent = state.inode_by_id(InodeId::new(directory.parent_inode))
+            .map(|record| InodeId::new(record.inode))
+            .unwrap_or(inode);
         let mut written = 0usize;
+        if offset == 0 && written < entries.len() {
+            entries[written] = DirEntry::new(inode, InodeKind::Directory, ".")?;
+            written += 1;
+        }
+        if offset <= 1 && written < entries.len() {
+            entries[written] = DirEntry::new(parent, InodeKind::Directory, "..")?;
+            written += 1;
+        }
+        let mut seen = 2usize;
         let mut idx = 0usize;
         while idx < QFS_MAX_INODE_RECORDS && written < entries.len() {
             if let Some(record) = state.inodes[idx] {
@@ -2295,6 +2308,21 @@ mod tests {
         assert_eq!((stat.uid, stat.gid), (7, 8));
         let stat = fs.stat(path("/old")).unwrap();
         assert_eq!((stat.uid, stat.gid), (0, 0));
+    }
+
+    #[test]
+    fn directory_stream_cookies_include_self_and_parent() {
+        let fs = QfsFileSystem::new(false);
+        fs.mkdir(path("/alpha"), Permissions::new(0o755, 0, 0), Credentials::kernel()).unwrap();
+        fs.mkdir(path("/alpha/beta"), Permissions::new(0o755, 0, 0), Credentials::kernel()).unwrap();
+        let alpha = fs.lookup(path("/alpha")).unwrap().id;
+        let mut entry = [DirEntry::empty(); 1];
+        for (offset, name) in [".", "..", "beta"].iter().enumerate() {
+            assert_eq!(fs.readdir_inode(alpha, offset, &mut entry).unwrap(), 1);
+            assert_eq!(entry[0].name(), *name);
+        }
+        assert_eq!(fs.readdir_inode(alpha, 3, &mut entry).unwrap(), 0);
+        assert_eq!(fs.readdir_inode(alpha, 0, &mut []).unwrap(), 0);
     }
 
     #[test]
