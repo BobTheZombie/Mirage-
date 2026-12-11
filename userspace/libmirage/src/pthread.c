@@ -26,6 +26,7 @@ struct worker {
     struct mirage_tls tls;
     pthread_t tid;
     void *stack, *arg, *result;
+    size_t stacksize;
     void *(*entry)(void *);
     unsigned int done;
     int used, detached, joining;
@@ -58,7 +59,7 @@ static struct worker *find_worker(pthread_t t){
     return NULL;
 }
 static int reclaim_worker(struct worker *w){
-    if(munmap(w->stack,WORKER_STACK)<0)return errno;
+    if(munmap(w->stack,w->stacksize)<0)return errno;
     memset(w,0,sizeof *w);return 0;
 }
 static void reap_detached(void){
@@ -92,7 +93,7 @@ void __mirage_pthread_run(void){
 }
 int pthread_create(pthread_t *t,const pthread_attr_t *a,void *(*fn)(void *),void *p){
     int saved=errno,e=0;
-    if(!t||!fn||(a&&*a>PTHREAD_CREATE_DETACHED))return EINVAL;
+    if(!t||!fn||(a&&(a->detachstate>PTHREAD_CREATE_DETACHED||a->stacksize<PTHREAD_STACK_MIN||a->stacksize>1024UL*1024)))return EINVAL;
     if(!__atomic_load_n(&tls_active,__ATOMIC_ACQUIRE)){
         const char *opt=getenv("MIRAGE_EXPERIMENTAL_PTHREAD");
         if(!opt||strcmp(opt,"1"))return EAGAIN;
@@ -103,14 +104,20 @@ int pthread_create(pthread_t *t,const pthread_attr_t *a,void *(*fn)(void *),void
     struct worker *w=NULL;
     for(unsigned i=0;i<WORKER_LIMIT;i++)if(!workers[i].used){w=&workers[i];break;}
     if(!w){e=EAGAIN;goto out;}
-    void *stack=mmap(NULL,WORKER_STACK,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    size_t stacksize=a?a->stacksize:WORKER_STACK;
+    stacksize=(stacksize+4095)&~4095UL;
+    void *stack=mmap(NULL,stacksize,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
     if(stack==MAP_FAILED){e=EAGAIN;goto out;}
-    *w=(struct worker){.stack=stack,.arg=p,.entry=fn,.used=1,.detached=a&&*a==PTHREAD_CREATE_DETACHED};
+    *w=(struct worker){.stack=stack,.stacksize=stacksize,.arg=p,.entry=fn,.used=1,.detached=a&&a->detachstate==PTHREAD_CREATE_DETACHED};
     w->tls.self=&w->tls;w->tls.worker=w;
     unsigned long raw=mirage_syscall6(MIRAGE_SYS_CLONE,(unsigned long)__mirage_pthread_start,
-        2,CLONE_THREAD_FLAGS,(unsigned long)&w->tls,(unsigned long)stack+WORKER_STACK,0);
+        2,CLONE_THREAD_FLAGS,(unsigned long)&w->tls,(unsigned long)stack+stacksize,0);
     e=mirage_error_to_errno(raw);
-    if(e){(void)reclaim_worker(w);e=(e==ENOMEM)?EAGAIN:e;goto out;}
+    if(e){
+        /* A failed clone has no live stack; make failed unmap retryable. */
+        w->detached=1;__atomic_store_n(&w->done,1,__ATOMIC_RELEASE);
+        (void)reclaim_worker(w);e=(e==ENOMEM)?EAGAIN:e;goto out;
+    }
     w->tid=raw;*t=raw;
 out:
     registry_unlock();errno=saved;return e;
@@ -233,12 +240,17 @@ int __mirage_pthread_fork_prepare(void){
     }
     registry_unlock();return 0;
 }
-int pthread_attr_init(pthread_attr_t *a){*a=PTHREAD_CREATE_JOINABLE;return 0;}
+int pthread_attr_init(pthread_attr_t *a){*a=(pthread_attr_t){PTHREAD_CREATE_JOINABLE,WORKER_STACK};return 0;}
 int pthread_attr_destroy(pthread_attr_t *a){(void)a;return 0;}
-int pthread_attr_getdetachstate(const pthread_attr_t *a,int *v){*v=(int)*a;return 0;}
+int pthread_attr_getdetachstate(const pthread_attr_t *a,int *v){*v=(int)a->detachstate;return 0;}
 int pthread_attr_setdetachstate(pthread_attr_t *a,int v){
     if(v!=PTHREAD_CREATE_JOINABLE&&v!=PTHREAD_CREATE_DETACHED)return EINVAL;
-    *a=(unsigned int)v;return 0;
+    a->detachstate=(unsigned int)v;return 0;
+}
+int pthread_attr_getstacksize(const pthread_attr_t *a,size_t *size){*size=a->stacksize;return 0;}
+int pthread_attr_setstacksize(pthread_attr_t *a,size_t size){
+    if(size<PTHREAD_STACK_MIN||size>1024UL*1024)return EINVAL;
+    a->stacksize=size;return 0;
 }
 int pthread_mutexattr_init(pthread_mutexattr_t *a){*a=0;return 0;}
 int pthread_mutexattr_destroy(pthread_mutexattr_t *a){(void)a;return 0;}

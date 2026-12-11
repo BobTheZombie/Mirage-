@@ -63,8 +63,8 @@ char *strtok_r(char *s,const char *sep,char **save){
     *save=end;
     return s;
 }
-/* ISO C strtok uses a saved cursor shared across calls. It is not
- * thread-safe or reentrant; callers needing independent cursors use strtok_r. */
+/* The native runtime keeps the saved cursor per thread; nested parsing
+ * in the same thread still requires strtok_r. */
 char *strtok(char *s,const char *sep){
     return strtok_r(s,sep,&__mirage_tls_current()->strtok_cursor);
 }

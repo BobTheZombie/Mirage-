@@ -1870,6 +1870,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                 let _ = self
                     .mtss_scheduler
                     .exit_thread(Self::mtss_thread_id(thread));
+                self.timers.release_thread(thread);
                 self.futexes.remove_thread(thread);
                 self.remove_thread_from_cores(thread);
                 self.thread_table[index] = None;
@@ -2302,6 +2303,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         let id = Self::mtss_thread_id(thread);
         self.mtss_scheduler.exit_thread(id).map_err(map_mtss_error)?;
         self.mtss_scheduler.reap_thread(id).map_err(map_mtss_error)?;
+        self.timers.release_thread(thread);
         self.futexes.remove_thread(thread);
         self.remove_thread_from_cores(thread);
         self.thread_table[index] = None;
@@ -2682,8 +2684,15 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         self.timers
             .add_sleep(context.caller, context.thread, wake_deadline)
             .map_err(map_timer_error)?;
-        let process_index = self.locate_process(context.caller)?;
-        self.block_process_at_index(context.caller, process_index);
+        if let Some(thread) = context.thread {
+            if let Err(error) = self.block_thread(thread) {
+                self.timers.release_thread(thread);
+                return Err(error);
+            }
+        } else {
+            let process_index = self.locate_process(context.caller)?;
+            self.block_process_at_index(context.caller, process_index);
+        }
 
         if context.arg(1) != 0 {
             write_user_value(
@@ -5566,8 +5575,15 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                     .add_sleep(pid, thread, wake_deadline)
                     .map_err(map_timer_error)?;
             }
-            let process_index = self.locate_process(pid)?;
-            self.block_process_at_index(pid, process_index);
+            if let Some(thread) = thread {
+                if let Err(error) = self.block_thread(thread) {
+                    self.timers.release_thread(thread);
+                    return Err(error);
+                }
+            } else {
+                let process_index = self.locate_process(pid)?;
+                self.block_process_at_index(pid, process_index);
+            }
         }
         Ok(ready)
     }
@@ -5678,7 +5694,12 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
 
     fn wake_expired_timeouts(&mut self, now_ns: u128) {
         while let Some(expired) = self.timers.expire_sleep(now_ns) {
-            let _ = self.wake_process_for_timeout(expired.process);
+            if let Some(thread) = expired.thread {
+                // Sleep and timed poll belong to one TCB, not all siblings.
+                let _ = self.wake_thread(thread);
+            } else {
+                let _ = self.wake_process_for_timeout(expired.process);
+            }
         }
 
         while let Some(expired) = self.timers.expire_timer(now_ns) {
@@ -8098,6 +8119,27 @@ mod tests {
             encode_syscall_error(KernelError::MessageQueueFull),
             MIRAGE_SYSCALL_ERROR_BIT | SyscallErrorCode::QueueFull.raw()
         );
+    }
+
+    #[test]
+    fn single_thread_exit_reclaims_mtss_slot_and_notifies_joiner() {
+        let mut kernel = boot_kernel();
+        let pid = kernel.spawn_initial_process(Credentials::system()).unwrap();
+        let main = first_thread(&kernel, pid);
+        for _ in 0..270 {
+            let worker = kernel.clone_thread(CloneTaskRequest::legacy_thread(
+                pid, Some(main), 0, ProcessPriority::Normal)).unwrap();
+            let mut completed = 0u32;
+            let ctx = SyscallContext::new(pid, Some(worker),
+                [0, &mut completed as *mut u32 as u64, 0, 0, 0, 0]);
+            assert_eq!(kernel.handle_syscall(SyscallNumber::Gettid.raw(), ctx).unwrap(), worker.raw());
+            kernel.handle_syscall(SyscallNumber::ThreadExit.raw(), ctx).unwrap();
+            assert_eq!(completed, 1);
+            assert!(kernel.locate_thread(worker).is_err());
+            assert!(kernel.locate_thread(main).is_ok());
+            assert_eq!(kernel.process_table[kernel.locate_process(pid).unwrap()].unwrap().thread_count, 1);
+            assert_ne!(process_state(&kernel, pid), ProcessState::Zombie);
+        }
     }
 
     #[test]

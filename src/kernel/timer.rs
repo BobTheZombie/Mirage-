@@ -159,6 +159,14 @@ impl<const SLEEP_CAP: usize, const TIMER_CAP: usize> TimerManager<SLEEP_CAP, TIM
         Ok(())
     }
 
+    pub fn release_thread(&mut self, thread: ThreadId) {
+        for entry in &mut self.sleeps {
+            if entry.is_some_and(|sleep| sleep.thread == Some(thread)) {
+                *entry = None;
+            }
+        }
+    }
+
     pub fn release_process(&mut self, owner: ProcessId) {
         let mut idx = 0usize;
         while idx < SLEEP_CAP {

@@ -7,6 +7,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <stdint.h>
+#include <time.h>
 #define WORKERS 6
 #define ITERATIONS 2000
 static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
@@ -40,6 +41,14 @@ static void *worker(void *arg){
     return (void *)(uintptr_t)(n+100);
 }
 static void *short_worker(void *p){return p;}
+static unsigned detached_done;
+static void *detached_worker(void *p){
+    (void)p;
+    struct timespec delay={0,1000000};
+    assert(nanosleep(&delay,NULL)==0);
+    __atomic_store_n(&detached_done,1,__ATOMIC_RELEASE);
+    return NULL;
+}
 int main(void){
     assert(mirage_pthread_enable()==0);
     assert(pthread_key_create(&key,destroy_value)==0);
@@ -60,6 +69,18 @@ int main(void){
     assert(errno==99 && once_count==1 && destructed==WORKERS && total==WORKERS*ITERATIONS);
     assert(pthread_key_delete(key)==0);
     assert(pthread_join(pthread_self(),NULL)==EDEADLK);
+    pthread_attr_t attr;pthread_t detached;
+    assert(pthread_attr_init(&attr)==0);
+    assert(pthread_attr_setstacksize(&attr,64*1024)==0);
+    assert(pthread_attr_setdetachstate(&attr,PTHREAD_CREATE_DETACHED)==0);
+    assert(pthread_create(&detached,&attr,detached_worker,NULL)==0);
+    assert(pthread_attr_destroy(&attr)==0);
+    /* A detached worker may be gone by join time; neither case is joinable. */
+    int e=pthread_join(detached,NULL);assert(e==EINVAL||e==ESRCH);
+    while(!__atomic_load_n(&detached_done,__ATOMIC_ACQUIRE)){
+        struct timespec delay={0,1000000};
+        assert(nanosleep(&delay,NULL)==0);
+    }
     for(unsigned i=0;i<270;i++){
         pthread_t t;void *result=NULL;
         assert(pthread_create(&t,NULL,short_worker,(void *)(uintptr_t)i)==0);

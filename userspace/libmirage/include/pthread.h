@@ -10,9 +10,10 @@ typedef unsigned long pthread_t;
 typedef unsigned long pthread_key_t;
 typedef struct { unsigned int state; } pthread_once_t;
 #define PTHREAD_ONCE_INIT {0}
-#define PTHREAD_KEYS_MAX 32
+#define PTHREAD_KEYS_MAX 128
 #define PTHREAD_DESTRUCTOR_ITERATIONS 4
-typedef unsigned int pthread_attr_t;
+typedef struct { unsigned int detachstate; size_t stacksize; } pthread_attr_t;
+#define PTHREAD_STACK_MIN 16384
 typedef unsigned int pthread_mutexattr_t;
 typedef unsigned int pthread_condattr_t;
 typedef struct { int state; } pthread_mutex_t;
@@ -46,6 +47,8 @@ int pthread_attr_init(pthread_attr_t *);
 int pthread_attr_destroy(pthread_attr_t *);
 int pthread_attr_getdetachstate(const pthread_attr_t *,int *);
 int pthread_attr_setdetachstate(pthread_attr_t *,int);
+int pthread_attr_getstacksize(const pthread_attr_t *,size_t *);
+int pthread_attr_setstacksize(pthread_attr_t *,size_t);
 int pthread_mutexattr_init(pthread_mutexattr_t *);
 int pthread_mutexattr_destroy(pthread_mutexattr_t *);
 int pthread_mutexattr_gettype(const pthread_mutexattr_t *,int *);
