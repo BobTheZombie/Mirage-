@@ -52,7 +52,7 @@ static long call(unsigned long n,unsigned long a,unsigned long b,unsigned long c
 static int do_open(int fd,const char *p,int flags,mode_t mode) {
     const int supported=O_ACCMODE|O_CREAT|O_EXCL|O_NOCTTY|O_TRUNC|O_APPEND|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK;
     if ((flags & ~supported) || (flags&O_ACCMODE)==O_ACCMODE) { errno=EINVAL; return -1; }
-    /* Kernel currently does not consume openat mode; avoid falsely promising it. */
+    /* Kernel applies process umask to the supplied mode for QFS creation. */
     /* Path opens never acquire a controlling terminal in Mirage. */
     return (int)C4(OPENAT,fd,p,flags&~O_NOCTTY,mode);
 }

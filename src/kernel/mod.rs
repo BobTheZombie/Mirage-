@@ -370,6 +370,12 @@ impl FileSystem for RootFileSystem {
             Self::Ext4(fs) => fs.open(path, flags, credentials),
         }
     }
+    fn open_with_mode(&self,path: Path<'_>,flags: fs::OpenFlags,mode: fs::Permissions,credentials: FsCredentials) -> Result<fs::File,VfsError> {
+        match self {
+            Self::Qfs(fs)=>fs.open_with_mode(path,flags,mode,credentials),
+            Self::Ext4(fs)=>fs.open_with_mode(path,flags,mode,credentials),
+        }
+    }
     fn close(&self, file: crate::kernel::fs::File) -> Result<(), VfsError> {
         match self {
             Self::Qfs(fs) => fs.close(file),
@@ -3813,9 +3819,14 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             };
             self.open_files.insert_object(DescriptorObject::Console(console)).map_err(map_file_table_error)?
         } else {
-            let file = self.root_fs.open(path, raw_flags.without_descriptor_flags(), credentials)
+            let mask = self.process_files(context.caller)?.umask().bits() as u32;
+            let mode = permissions_from_libc_mode(context.arg(3) as u32 & !mask,credentials.uid,credentials.gid);
+            let file = self.root_fs.open_with_mode(path,raw_flags.without_descriptor_flags(),mode,credentials)
                 .map_err(KernelError::Filesystem)?;
-            self.open_files.insert(file).map_err(map_file_table_error)?
+            match self.open_files.insert(file) {
+                Ok(id)=>id,
+                Err(error)=>{let _=self.root_fs.close(file);return Err(map_file_table_error(error));}
+            }
         };
         self.open_files.set_status_flags(description,context.arg(2) as u32).map_err(map_file_table_error)?;
         match self

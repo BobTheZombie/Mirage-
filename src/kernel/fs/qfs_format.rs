@@ -18,6 +18,8 @@ use crate::kernel::{
 pub const QFS_MAGIC: [u8; 8] = *b"MIRQFS\0\0";
 /// QFS wire-format version with explicit fixed-width object metadata.
 pub const QFS_VERSION: u16 = 2;
+/// Extended images deliberately reject old v2-only readers.
+pub const QFS_EXTENDED_VERSION: u16 = 3;
 /// QFS devices are addressed in 512-byte logical sectors.
 pub const QFS_SECTOR_SIZE: usize = 512;
 /// Number of sectors grouped into a QFS page.
@@ -695,6 +697,7 @@ pub fn initialize_image(
         free_space_bitmap: QfsPageLocation::new(0, 3),
         journal: QfsPageLocation::new(0, 8),
         flags: QFS_FULL_TABLE,
+        version: QFS_EXTENDED_VERSION,
         total_sectors: formatted_sectors,
         free_sectors: formatted_sectors.saturating_sub(reserved_sectors),
         ..QfsSuperblock::empty()
@@ -892,7 +895,10 @@ pub fn parse_superblock(sector: &[u8; QFS_SECTOR_SIZE]) -> Result<QfsSuperblock,
         return Err(FsError::InvalidArgument);
     }
     let version = cur.u16_at(8)?;
-    if version != QFS_VERSION {
+    if version != QFS_VERSION && version != QFS_EXTENDED_VERSION {
+        return Err(FsError::Unsupported);
+    }
+    if (version == QFS_EXTENDED_VERSION) != (cur.u16_at(46)? & QFS_FULL_TABLE != 0) {
         return Err(FsError::Unsupported);
     }
     let sector_size = cur.u16_at(10)?;
