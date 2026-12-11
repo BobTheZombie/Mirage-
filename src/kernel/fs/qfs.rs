@@ -281,10 +281,35 @@ impl QfsState {
     }
 }
 
+// Optional bounded writeback. Only overwrites inside an already allocated
+// linked regular file are eligible; growth and namespace changes stay ordered
+// and synchronous. The BSP drains the queue at dispatch boundaries, never IRQ.
+#[cfg(feature = "qfs-writeback")]
+const WRITEBACK_BYTES: usize = 16 * 1024;
+#[cfg(feature = "qfs-writeback")]
+const WRITEBACK_AGE_NS: u128 = 100_000_000;
+#[cfg(feature = "qfs-writeback")]
+struct PendingWrite {
+    file: Option<File>,
+    offset: u64,
+    len: usize,
+    queued_at: u128,
+    error: Option<FsError>,
+    bytes: [u8; WRITEBACK_BYTES],
+}
+#[cfg(feature = "qfs-writeback")]
+impl PendingWrite {
+    const fn new() -> Self {
+        Self { file: None, offset: 0, len: 0, queued_at: 0, error: None, bytes: [0; WRITEBACK_BYTES] }
+    }
+}
+
 /// Heap-free, block-backed QFS filesystem implementation.
 pub struct QfsFileSystem {
     device_id: u64,
     operation: SpinLock<()>,
+    #[cfg(feature = "qfs-writeback")]
+    pending: SpinLock<PendingWrite>,
     state: SpinLock<QfsState>,
     read_only: bool,
     block_device: Option<&'static dyn BlockStorageDevice>,
@@ -295,6 +320,8 @@ impl QfsFileSystem {
         Self {
             device_id: 0,
             operation: SpinLock::new(()),
+            #[cfg(feature = "qfs-writeback")]
+            pending: SpinLock::new(PendingWrite::new()),
             state: SpinLock::new(QfsState::new()),
             read_only,
             block_device: None,
@@ -308,10 +335,108 @@ impl QfsFileSystem {
         Self {
             device_id: 0,
             operation: SpinLock::new(()),
+            #[cfg(feature = "qfs-writeback")]
+            pending: SpinLock::new(PendingWrite::new()),
             state: SpinLock::new(QfsState::new()),
             read_only,
             block_device: Some(block_device),
         }
+    }
+
+    /// Caller holds operation lock. A failed writeback is sticky: retain
+    /// accepted bytes and report the error rather than silently dropping them.
+    fn drain_pending_inner(&self) -> Result<(), FsError> {
+        #[cfg(feature = "qfs-writeback")]
+        {
+            let mut pending = self.pending.lock();
+            if let Some(error) = pending.error { return Err(error); }
+            if let Some(file) = pending.file {
+                let result = self.pwrite_inner(&file, &pending.bytes[..pending.len], pending.offset);
+                match result {
+                    Ok(n) if n == pending.len => {
+                        pending.file = None;
+                        pending.len = 0;
+                    }
+                    other => {
+                        let error = other.err().unwrap_or(FsError::Io);
+                        pending.error = Some(error);
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn submit_write_inner(&self, file: &File, data: &[u8], offset: u64) -> Result<usize, FsError> {
+        #[cfg(feature = "qfs-writeback")]
+        {
+            if data.is_empty() { return Ok(0); }
+            if !file.mode().can_write() { return Err(FsError::InvalidHandle); }
+            self.ensure_clean_mutation()?;
+            let eligible = {
+                let state = self.state.lock();
+                state.superblock.flags & QFS_FULL_TABLE != 0 &&
+                state.inode_by_id(file.inode()).is_some_and(|r| {
+                    r.links != 0 && decode_inode_kind(r.kind) == InodeKind::RegularFile &&
+                    r.extent_count != 0 && offset >= QFS_INLINE_DATA_BYTES as u64 &&
+                    offset.checked_add(data.len() as u64).is_some_and(|end| end <= r.size)
+                })
+            };
+            if eligible && self.block_device.is_some() && data.len() <= WRITEBACK_BYTES {
+                {
+                    let mut pending = self.pending.lock();
+                    if let Some(error) = pending.error { return Err(error); }
+                    if pending.file.is_some_and(|f| f.inode() == file.inode())
+                        && pending.offset + pending.len as u64 == offset
+                        && data.len() <= WRITEBACK_BYTES - pending.len
+                    {
+                        let start = pending.len;
+                        pending.bytes[start..start+data.len()].copy_from_slice(data);
+                        pending.len += data.len();
+                        return Ok(data.len());
+                    }
+                }
+                self.drain_pending_inner()?;
+                let mut pending = self.pending.lock();
+                pending.file = Some(*file);
+                pending.offset = offset;
+                pending.len = data.len();
+                pending.queued_at = crate::kernel::time::KERNEL_TIME.now().as_nanos();
+                pending.bytes[..data.len()].copy_from_slice(data);
+                return Ok(data.len());
+            }
+        }
+        self.drain_pending_inner()?;
+        self.pwrite_inner(file, data, offset)
+    }
+
+    /// Drain delayed writes before dispatching the next user batch. This is
+    /// cooperative writeback, not a hardware IRQ handler or async DMA queue.
+    #[cfg(feature = "qfs-writeback")]
+    pub fn service_writeback(&self, now_ns: u128) {
+        let Some(_operation) = self.operation.try_lock() else { return; };
+        let due = {
+            let pending = self.pending.lock();
+            pending.file.is_some() && pending.error.is_none() &&
+                (pending.len == WRITEBACK_BYTES ||
+                 now_ns.saturating_sub(pending.queued_at) >= WRITEBACK_AGE_NS)
+        };
+        if due {
+            if let Err(error) = self.drain_pending_inner() {
+                crate::kprintln!("[QFS-WB] deferred write failed: {:?}", error);
+            }
+        }
+    }
+
+    /// Global durability barrier for the mounted QFS volume.
+    pub fn sync_volume(&self) -> Result<(), FsError> {
+        let _operation = self.operation.lock();
+        self.drain_pending_inner()?;
+        if let Some(device) = self.block_device {
+            if !self.read_only { device.flush().map_err(map_device_error)?; }
+        }
+        Ok(())
     }
 
     /// Native device registry ID, assigned by the mount path. Zero denotes
@@ -353,12 +478,14 @@ impl QfsFileSystem {
 
     pub fn c_stat(&self, path: Path<'_>) -> Result<super::CStat, FsError> {
         let _operation = self.operation.lock();
+        self.drain_pending_inner()?;
         let state = self.state.lock();
         Ok(self.c_stat_record(&state, state.resolve_inode(path)?))
     }
 
     pub fn c_fstat(&self, file: &File) -> Result<super::CStat, FsError> {
         let _operation = self.operation.lock();
+        self.drain_pending_inner()?;
         let state = self.state.lock();
         let record = state.inode_by_id(file.inode()).ok_or(FsError::NotFound)?;
         Ok(self.c_stat_record(&state, record))
@@ -678,6 +805,7 @@ impl QfsFileSystem {
     pub fn set_times(&self,path:Option<Path<'_>>,inode:Option<InodeId>,changes:[QfsTimeChange;2],
         nofollow:bool,credentials:Credentials)->Result<(),FsError> {
         let _operation=self.operation.lock();
+        self.drain_pending_inner()?;
         let record={
             let state=self.state.lock();
             if let Some(p)=path {state.resolve_inode(p)?}
@@ -2082,31 +2210,38 @@ impl FileSystem for QfsFileSystem {
 
     fn lookup(&self, path: Path<'_>) -> Result<InodeMetadata, FsError> {
         let _operation = self.operation.lock();
+        self.drain_pending_inner()?;
         self.lookup_inner(path)
     }
 
     fn open(&self, path: Path<'_>, flags: OpenFlags, credentials: Credentials) -> Result<File,FsError> {
         let _operation = self.operation.lock();
+        self.drain_pending_inner()?;
         self.open_inner(path, flags, credentials)
     }
 
     fn open_with_mode(&self,path: Path<'_>,flags: OpenFlags,mode: Permissions,credentials: Credentials) -> Result<File,FsError> {
         let _operation = self.operation.lock();
+        self.drain_pending_inner()?;
         self.open_with_mode_inner(path, flags, mode, credentials)
     }
 
     fn close(&self,file: File) -> Result<(),FsError> {
         let _operation = self.operation.lock();
-        self.close_inner(file)
+        let flushed = self.drain_pending_inner();
+        let closed = self.close_inner(file);
+        flushed.and(closed)
     }
 
     fn lookup_inode(&self, inode: InodeId) -> Result<InodeMetadata, FsError> {
         let _operation = self.operation.lock();
+        self.drain_pending_inner()?;
         self.lookup_inode_inner(inode)
     }
 
     fn pread(&self,file:&File,buffer:&mut [u8],offset:u64)->Result<usize,FsError>{
         let _operation=self.operation.lock();
+        self.drain_pending_inner()?;
         let n=self.pread_inner(file,buffer,offset)?;
         // Relatime avoids a transaction for every read.
         if n!=0&&!self.read_only {
@@ -2136,7 +2271,8 @@ impl FileSystem for QfsFileSystem {
 
     fn pwrite(&self, file: &File, data: &[u8], offset: u64) -> Result<usize, FsError> {
         let _operation = self.operation.lock();
-        self.pwrite_inner(file, data, offset)
+        self.drain_pending_inner()?;
+        self.submit_write_inner(file, data, offset)
     }
 
     fn mkdir(
@@ -2146,16 +2282,19 @@ impl FileSystem for QfsFileSystem {
         credentials: Credentials,
     ) -> Result<(), FsError> {
         let _operation = self.operation.lock();
+        self.drain_pending_inner()?;
         self.mkdir_inner(path, mode, credentials)
     }
 
     fn rmdir(&self, path: Path<'_>, credentials: Credentials) -> Result<(), FsError> {
         let _operation = self.operation.lock();
+        self.drain_pending_inner()?;
         self.rmdir_inner(path, credentials)
     }
 
     fn unlink(&self, path: Path<'_>, credentials: Credentials) -> Result<(), FsError> {
         let _operation = self.operation.lock();
+        self.drain_pending_inner()?;
         self.unlink_inner(path, credentials)
     }
 
@@ -2166,6 +2305,7 @@ impl FileSystem for QfsFileSystem {
         credentials: Credentials,
     ) -> Result<(), FsError> {
         let _operation = self.operation.lock();
+        self.drain_pending_inner()?;
         self.rename_inner(old_path, new_path, credentials)
     }
 
@@ -2176,6 +2316,7 @@ impl FileSystem for QfsFileSystem {
         credentials: Credentials,
     ) -> Result<(), FsError> {
         let _operation = self.operation.lock();
+        self.drain_pending_inner()?;
         self.link_inner(old_path, new_path, credentials)
     }
 
@@ -2186,16 +2327,19 @@ impl FileSystem for QfsFileSystem {
         credentials: Credentials,
     ) -> Result<(), FsError> {
         let _operation = self.operation.lock();
+        self.drain_pending_inner()?;
         self.symlink_inner(target, link_path, credentials)
     }
 
     fn readlink(&self, path: Path<'_>, buffer: &mut [u8]) -> Result<usize, FsError> {
         let _operation = self.operation.lock();
+        self.drain_pending_inner()?;
         self.readlink_inner(path, buffer)
     }
 
     fn chmod(&self, path: Path<'_>, mode: u16, credentials: Credentials) -> Result<(), FsError> {
         let _operation = self.operation.lock();
+        self.drain_pending_inner()?;
         self.chmod_inner(path, mode, credentials)
     }
 
@@ -2207,6 +2351,7 @@ impl FileSystem for QfsFileSystem {
         credentials: Credentials,
     ) -> Result<(), FsError> {
         let _operation = self.operation.lock();
+        self.drain_pending_inner()?;
         self.chown_inner(path, uid, gid, credentials)
     }
 
@@ -2218,21 +2363,25 @@ impl FileSystem for QfsFileSystem {
         credentials: Credentials,
     ) -> Result<(), FsError> {
         let _operation = self.operation.lock();
+        self.drain_pending_inner()?;
         self.fchown_inner(file, uid, gid, credentials)
     }
 
     fn truncate(&self, path: Path<'_>, size: u64, credentials: Credentials) -> Result<(), FsError> {
         let _operation = self.operation.lock();
+        self.drain_pending_inner()?;
         self.truncate_inner(path, size, credentials)
     }
 
     fn ftruncate(&self, file: &File, size: u64, credentials: Credentials) -> Result<(), FsError> {
         let _operation = self.operation.lock();
+        self.drain_pending_inner()?;
         self.ftruncate_inner(file, size, credentials)
     }
 
     fn fsync(&self, _file: &File) -> Result<(), FsError> {
         let _operation = self.operation.lock();
+        self.drain_pending_inner()?;
         self.fsync_inner(_file)
     }
 
@@ -2243,6 +2392,7 @@ impl FileSystem for QfsFileSystem {
         entries: &mut [DirEntry],
     ) -> Result<usize, FsError> {
         let _operation = self.operation.lock();
+        self.drain_pending_inner()?;
         self.readdir_inner(path, offset, entries)
     }
 
@@ -2253,6 +2403,7 @@ impl FileSystem for QfsFileSystem {
         entries: &mut [DirEntry],
     ) -> Result<usize, FsError> {
         let _operation = self.operation.lock();
+        self.drain_pending_inner()?;
         self.readdir_inode_inner(inode, offset, entries)
     }
 
@@ -2261,7 +2412,7 @@ impl FileSystem for QfsFileSystem {
         let _operation = self.operation.lock();
         if !file.mode().can_write() { return Err(FsError::InvalidHandle); }
         if file.is_append() { file.seek(self.lookup_inode_inner(file.inode())?.size); }
-        let bytes = self.pwrite_inner(file, data, file.cursor())?;
+        let bytes = self.submit_write_inner(file, data, file.cursor())?;
         file.advance(bytes);
         Ok(bytes)
     }
@@ -2728,6 +2879,38 @@ mod tests {
         assert_eq!((stat.uid, stat.gid), (7, 8));
         let stat = fs.stat(path("/old")).unwrap();
         assert_eq!((stat.uid, stat.gid), (0, 0));
+    }
+
+    #[cfg(feature = "qfs-writeback")]
+    #[test]
+    fn deferred_overwrite_coalesces_and_drains_at_barriers() {
+        let device=Box::leak(Box::new(MemBlockDevice::new(2049)));
+        initialize_image(device,2049).unwrap();
+        let fs=QfsFileSystem::new_on_block_device(false,device);
+        fs.refresh_from_block_device().unwrap();
+        let cred=Credentials::kernel();
+        let f=fs.open(path("/deferred"),OpenFlags::RDWR.union(OpenFlags::CREATE),cred).unwrap();
+        let bytes=vec![0x55;8192];
+        fs.pwrite(&f,&bytes,0).unwrap(); // growth is synchronous
+        fs.pwrite(&f,b"AB",512).unwrap();
+        fs.pwrite(&f,b"CD",514).unwrap();
+        assert_eq!(fs.pending.lock().len,4);
+        fs.fsync(&f).unwrap();
+        assert_eq!(fs.pending.lock().len,0);
+        let mut read=[0;4];
+        fs.pread(&f,&mut read,512).unwrap();
+        assert_eq!(&read,b"ABCD");
+        fs.pwrite(&f,b"EF",4096).unwrap();
+        fs.service_writeback(u128::MAX);
+        assert_eq!(fs.pending.lock().len,0);
+        fs.pwrite(&f,b"GH",4098).unwrap();
+        fs.sync_volume().unwrap();
+        fs.close(f).unwrap();
+        let again=QfsFileSystem::new_on_block_device(false,device);
+        again.refresh_from_block_device().unwrap();
+        let f=again.open(path("/deferred"),OpenFlags::RDONLY,cred).unwrap();
+        again.pread(&f,&mut read,4096).unwrap();
+        assert_eq!(&read,b"EFGH");
     }
 
     #[test]
