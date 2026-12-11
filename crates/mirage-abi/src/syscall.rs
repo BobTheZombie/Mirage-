@@ -269,6 +269,7 @@ pub enum SyscallNumber {
     Gettid = 268,
     ThreadExit = 269,
     Utimensat = 270,
+    Sync = 271,
 }
 
 impl SyscallNumber {
@@ -383,6 +384,7 @@ impl SyscallNumber {
             268 => Some(Self::Gettid),
             269 => Some(Self::ThreadExit),
             270 => Some(Self::Utimensat),
+            271 => Some(Self::Sync),
             _ => None,
         }
     }
@@ -412,6 +414,7 @@ pub const MIRAGE_SYSCALL_UNLINKAT: u64 = SyscallNumber::UnlinkAt.raw();
 pub const MIRAGE_SYSCALL_RENAMEAT2: u64 = SyscallNumber::RenameAt2.raw();
 pub const MIRAGE_SYSCALL_FTRUNCATE: u64 = SyscallNumber::Ftruncate.raw();
 pub const MIRAGE_SYSCALL_FSYNC: u64 = SyscallNumber::Fsync.raw();
+pub const MIRAGE_SYSCALL_SYNC: u64 = SyscallNumber::Sync.raw();
 pub const MIRAGE_SYSCALL_MOUNT: u64 = SyscallNumber::Mount.raw();
 pub const MIRAGE_SYSCALL_CHDIR: u64 = SyscallNumber::Chdir.raw();
 pub const MIRAGE_SYSCALL_FCHDIR: u64 = SyscallNumber::Fchdir.raw();
