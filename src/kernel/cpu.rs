@@ -3,7 +3,7 @@
 
 use crate::kernel::thread::ThreadId;
 
-pub const MAX_CORES: usize = 8;
+pub const MAX_CORES: usize = mirage_mtss::mtss::MAX_EXECUTORS;
 
 #[derive(Clone, Copy, Debug)]
 pub struct CpuCoreState {
