@@ -1,4 +1,5 @@
 #include <math.h>
+#include <stdio.h>
 #include <assert.h>
 #include <errno.h>
 #include <stdlib.h>
@@ -41,5 +42,21 @@ int main(void){
     errno=0;assert(strtof("0x1p-149",&end)==0x1p-149f && errno==ERANGE);
     errno=0;assert(isfinite(strtold("1e4000",&end)) && errno==0);
     errno=0;assert(isinf(strtold("1e5000",&end)) && errno==ERANGE);
+    char buf[128];
+    assert(snprintf(buf,sizeof buf,"%.2f",1.25)==4&&!strcmp(buf,"1.25"));
+    assert(snprintf(buf,sizeof buf,"%+09.2f",-1.25)==9&&!strcmp(buf,"-00001.25"));
+    assert(snprintf(buf,sizeof buf,"%.0f %.0f",2.5,3.5)==3&&!strcmp(buf,"2 4"));
+    assert(snprintf(buf,sizeof buf,"%.2e",12.5)==8&&!strcmp(buf,"1.25e+01"));
+    assert(snprintf(buf,sizeof buf,"%.4g",12345.0)==9&&!strcmp(buf,"1.234e+04"));
+    assert(snprintf(buf,sizeof buf,"%.4g",0.000125)==8&&!strcmp(buf,"0.000125"));
+    assert(snprintf(buf,sizeof buf,"%#.4g",1.25)==5&&!strcmp(buf,"1.250"));
+    assert(snprintf(buf,sizeof buf,"%a",1.5)==8&&!strcmp(buf,"0x1.8p+0"));
+    assert(snprintf(buf,sizeof buf,"%.2La",0x1.8p+2L)==9&&!strcmp(buf,"0x1.80p+2"));
+    assert(snprintf(buf,sizeof buf,"%f",-0.0)==9&&!strcmp(buf,"-0.000000"));
+    assert(snprintf(buf,sizeof buf,"%F",INFINITY)==3&&!strcmp(buf,"INF"));
+    assert(snprintf(buf,sizeof buf,"%f",NAN)==3&&!strcmp(buf,"nan"));
+    assert(snprintf(buf,4,"%.2f",123.5)==6&&!strcmp(buf,"123"));
+    assert(snprintf(NULL,0,"%.3f",1.25)==5);
+    assert(printf("math and floating formatter smoke passed: %.2f\n",1.25)>0);
     return 0;
 }
