@@ -507,8 +507,12 @@ int main(int argc,char **argv) {
     reopen_fd=fileno(probe);
     errno=0;assert(freopen("/no-mirage-such-file","r",probe)==NULL && errno==ENOENT);
     errno=0;assert(fcntl(reopen_fd,F_GETFD)==-1 && errno==EBADF);
-    assert(setvbuf(stdout,0,_IONBF,0)==0);
-    errno=0;assert(setvbuf(stderr,0,_IOLBF,BUFSIZ)!=0&&errno==ENOTSUP);
+    assert(fflush(stdout)==0);
+    FILE *buffered_null=fopen("/dev/null","w");assert(buffered_null);
+    assert(setvbuf(buffered_null,0,_IOLBF,BUFSIZ)==0);
+    assert(fputc('x',buffered_null)=='x'&&__fpending(buffered_null)==1);
+    assert(fputc('\n',buffered_null)=='\n'&&__fpending(buffered_null)==0);
+    assert(fclose(buffered_null)==0);
     FILE *unit=fopen("/etc/spider/units/default.target","r");assert(unit);
     char *line=0;size_t cap=0;ssize_t count=getline(&line,&cap,unit);
     assert(count>0 && line[count]==0 && (size_t)count<cap);
