@@ -25,10 +25,13 @@ $(INC)/mirage/abi-numbers.h: gen-abi.py $(ABI)
 $(OBJDIR)/%.o: src/%.c $(addprefix $(INC)/,$(patsubst include/%,%,$(HEADERS))) $(INC)/mirage/abi-numbers.h
 	mkdir -p $(OBJDIR)
 	$(CC) $(CFLAGS) -c $< -o $@
-# Only floating-point code uses the x87/SSE2 userspace ABI. Kernel code
-# and other bootstrap libc objects remain unchanged.
+# Floating-point and variadic stdio use the x87/SSE2 userspace ABI.
+# Kernel code and other bootstrap libc objects remain unchanged.
 FP_CFLAGS = $(filter-out -mgeneral-regs-only,$(CFLAGS)) -msse2 -mno-avx
 $(OBJDIR)/math.o: src/math.c $(addprefix $(INC)/,$(patsubst include/%,%,$(HEADERS))) $(INC)/mirage/abi-numbers.h
+	mkdir -p $(OBJDIR)
+	$(CC) $(FP_CFLAGS) -c $< -o $@
+$(OBJDIR)/stdio.o: src/stdio.c $(addprefix $(INC)/,$(patsubst include/%,%,$(HEADERS))) $(INC)/mirage/abi-numbers.h
 	mkdir -p $(OBJDIR)
 	$(CC) $(FP_CFLAGS) -c $< -o $@
 $(OBJDIR)/setjmp.o: src/setjmp.S
