@@ -299,13 +299,13 @@ pub fn run_thread_slice_with_fpu(run_context: ThreadSliceRunContext<'_>, fpu: &m
 pub fn next_dispatch_cpu() -> usize { smp_probe::next_dispatch_cpu() }
 
 #[cfg(all(feature="hw-smp-mtss",target_os="none",not(feature="emergency-boot"),not(test)))]
-pub(crate) fn executor_mask()->u64 {smp_probe::executor_mask()}
+pub(crate) fn executor_mask()->mirage_mtss::mtss::CpuSet {smp_probe::executor_mask()}
 #[cfg(all(feature="hw-smp-mtss",target_os="none",not(feature="emergency-boot"),not(test)))]
 pub(crate) fn stage_dispatch(core:usize,thread:ThreadId,process:ProcessId,root:u64,context:CpuContext,fpu:FpuState){
     smp_probe::stage_dispatch(core,thread,process,root,context,fpu);
 }
 #[cfg(all(feature="hw-smp-mtss",target_os="none",not(feature="emergency-boot"),not(test)))]
-pub(crate) fn execute_dispatch_batch(mask:u64){smp_probe::execute_dispatch_batch(mask);}
+pub(crate) fn execute_dispatch_batch(mask:mirage_mtss::mtss::CpuSet){smp_probe::execute_dispatch_batch(mask);}
 #[cfg(all(feature="hw-smp-mtss",target_os="none",not(feature="emergency-boot"),not(test)))]
 pub(crate) fn collect_dispatch(core:usize)->(CpuContext,FpuState,ThreadRunOutcome){smp_probe::collect_dispatch(core)}
 
