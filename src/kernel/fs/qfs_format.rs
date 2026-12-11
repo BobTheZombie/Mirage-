@@ -20,6 +20,12 @@ pub const QFS_MAGIC: [u8; 8] = *b"MIRQFS\0\0";
 pub const QFS_VERSION: u16 = 2;
 /// Extended images deliberately reject old v2-only readers.
 pub const QFS_EXTENDED_VERSION: u16 = 3;
+/// Version 4 adds a journaled, separate POSIX timestamp table in book zero.
+pub const QFS_POSIX_VERSION: u16 = 4;
+pub const QFS_POSIX_TIMES: u16 = 0x2000;
+pub const QFS_TIMES_PAGE: u16 = 18;
+pub const QFS_TIMES_PER_SECTOR: usize = 8;
+pub const QFS_TIMES_SECTORS: usize = QFS_MAX_INODE_RECORDS / QFS_TIMES_PER_SECTOR;
 /// QFS devices are addressed in 512-byte logical sectors.
 pub const QFS_SECTOR_SIZE: usize = 512;
 /// Number of sectors grouped into a QFS page.
@@ -429,6 +435,79 @@ impl QfsInodeRecord {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct QfsTimestamp { pub sec: i64, pub nsec: u32 }
+impl QfsTimestamp {
+    pub const ZERO: Self = Self { sec: 0, nsec: 0 };
+    pub fn now() -> Option<Self> {
+        #[cfg(target_os = "none")]
+        {
+            let ns = crate::kernel::time::KERNEL_TIME.realtime_nanos()?;
+            Some(Self { sec: i64::try_from(ns / 1_000_000_000).ok()?, nsec: (ns % 1_000_000_000) as u32 })
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?;
+            Some(Self { sec: i64::try_from(now.as_secs()).ok()?, nsec: now.subsec_nanos() })
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QfsTimeChange { Now, Omit, Exact(QfsTimestamp) }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QfsTimes {
+    pub inode: u64,
+    pub atime: QfsTimestamp,
+    pub mtime: QfsTimestamp,
+    pub ctime: QfsTimestamp,
+    pub birth: QfsTimestamp,
+}
+impl QfsTimes {
+    pub const EMPTY: Self = Self { inode: 0, atime: QfsTimestamp::ZERO, mtime: QfsTimestamp::ZERO, ctime: QfsTimestamp::ZERO, birth: QfsTimestamp::ZERO };
+    pub const fn new(inode: u64, now: QfsTimestamp) -> Self { Self { inode, atime: now, mtime: now, ctime: now, birth: now } }
+}
+pub fn serialize_time_sector(records: &[QfsTimes], sector: &mut [u8; QFS_SECTOR_SIZE]) -> Result<(), FsError> {
+    if records.len() != QFS_TIMES_PER_SECTOR { return Err(FsError::InvalidArgument); }
+    sector.fill(0);
+    for (i,r) in records.iter().enumerate() {
+        let off = i * 64;
+        put_u64(sector,off,r.inode)?;
+        for (j,t) in [r.atime,r.mtime,r.ctime,r.birth].iter().enumerate() {
+            if t.nsec >= 1_000_000_000 { return Err(FsError::InvalidArgument); }
+            put_u64(sector,off+8+j*12,t.sec as u64)?;
+            put_u32(sector,off+16+j*12,t.nsec)?;
+        }
+    }
+    Ok(())
+}
+pub fn parse_time_sector(sector: &[u8; QFS_SECTOR_SIZE], records: &mut [QfsTimes]) -> Result<(), FsError> {
+    if records.len() != QFS_TIMES_PER_SECTOR { return Err(FsError::InvalidArgument); }
+    let cur=LeCursor::new(sector);
+    for (i,r) in records.iter_mut().enumerate() {
+        let off=i*64;
+        let mut times=[QfsTimestamp::ZERO;4];
+        for (j,t) in times.iter_mut().enumerate() {
+            let nsec=cur.u32_at(off+16+j*12)?;
+            if nsec>=1_000_000_000 { return Err(FsError::CorruptFilesystem); }
+            *t=QfsTimestamp{sec:cur.u64_at(off+8+j*12)? as i64,nsec};
+        }
+        *r=QfsTimes{inode:cur.u64_at(off)?,atime:times[0],mtime:times[1],ctime:times[2],birth:times[3]};
+    }
+    Ok(())
+}
+pub fn read_time_table(device: &dyn BlockStorageDevice, sb: &QfsSuperblock, records: &mut [QfsTimes; QFS_MAX_INODE_RECORDS]) -> Result<(), FsError> {
+    records.fill(QfsTimes::EMPTY);
+    if sb.flags & QFS_POSIX_TIMES == 0 { return Ok(()); }
+    let first=page_location_sector(sb,QfsPageLocation::new(0,QFS_TIMES_PAGE)).ok_or(FsError::CorruptFilesystem)?;
+    let mut sector=[0;QFS_SECTOR_SIZE];
+    for i in 0..QFS_TIMES_SECTORS {
+        read_sector(device,first+i as u64,&mut sector)?;
+        let off=i*QFS_TIMES_PER_SECTOR;
+        parse_time_sector(&sector,&mut records[off..off+QFS_TIMES_PER_SECTOR])?;
+    }
+    Ok(())
+}
+
 pub fn qfs_path_identity(parent_inode: u64, name: &[u8; QFS_NAME_BYTES], name_len: u8) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325u64 ^ parent_inode;
     let len = min(name_len as usize, QFS_NAME_BYTES);
@@ -700,8 +779,8 @@ pub fn initialize_image(
         inode_table: QfsPageLocation::new(0, 1),
         free_space_bitmap: QfsPageLocation::new(0, 17),
         journal: QfsPageLocation::new(0, 24),
-        flags: QFS_FULL_TABLE | QFS_LARGE_TABLE,
-        version: QFS_EXTENDED_VERSION,
+        flags: QFS_FULL_TABLE | QFS_LARGE_TABLE | QFS_POSIX_TIMES,
+        version: QFS_POSIX_VERSION,
         total_sectors: formatted_sectors,
         free_sectors: formatted_sectors.saturating_sub(reserved_sectors),
         ..QfsSuperblock::empty()
@@ -711,8 +790,8 @@ pub fn initialize_image(
 
     let mut header = QfsBookHeader::empty();
     header.book_id = 0;
-    header.chapter_count = 3;
-    header.index_entry_count = 3;
+    header.chapter_count = 4;
+    header.index_entry_count = 4;
     write_book_header(device, &superblock, &header)?;
 
     let mut sector = [0u8; QFS_SECTOR_SIZE];
@@ -752,6 +831,10 @@ pub fn initialize_image(
         &mut sector,
         QFS_BOOK_INDEX_ENTRY_BYTES * 2,
     )?;
+    serialize_book_index_entry(&QfsBookIndexEntry {
+        chapter_id:4, first_page:QFS_TIMES_PAGE, page_count:(QFS_TIMES_SECTORS as u16)/QFS_PAGE_SECTORS,
+        role:QfsBookRole::Inode, flags:0, reserved:[0;6],
+    },&mut sector,QFS_BOOK_INDEX_ENTRY_BYTES*3)?;
     write_sector(
         device,
         book_start_sector(&superblock, 0) + QFS_BOOK_HEADER_SECTORS,
@@ -781,6 +864,13 @@ pub fn initialize_image(
     for i in 1..inode_table_sectors(&superblock) {
         write_sector(device,first+i as u64,&sector)?;
     }
+    let time_first=page_location_sector(&superblock,QfsPageLocation::new(0,QFS_TIMES_PAGE)).ok_or(FsError::CorruptFilesystem)?;
+    let mut times=[QfsTimes::EMPTY;QFS_TIMES_PER_SECTOR];
+    times[0]=QfsTimes::new(InodeId::ROOT.raw(),QfsTimestamp::now().unwrap_or(QfsTimestamp::ZERO));
+    serialize_time_sector(&times,&mut sector)?;
+    write_sector(device,time_first,&sector)?;
+    sector.fill(0);
+    for i in 1..QFS_TIMES_SECTORS { write_sector(device,time_first+i as u64,&sector)?; }
     // Reformatting an existing device must never replay an old transaction.
     let zero = [0u8; QFS_SECTOR_SIZE];
     let journal = page_location_sector(&superblock, superblock.journal).ok_or(FsError::CorruptFilesystem)?;
@@ -919,10 +1009,11 @@ pub fn parse_superblock(sector: &[u8; QFS_SECTOR_SIZE]) -> Result<QfsSuperblock,
         return Err(FsError::InvalidArgument);
     }
     let version = cur.u16_at(8)?;
-    if version != QFS_VERSION && version != QFS_EXTENDED_VERSION {
-        return Err(FsError::Unsupported);
-    }
-    if (version == QFS_EXTENDED_VERSION) != (cur.u16_at(46)? & QFS_FULL_TABLE != 0) {
+    let flags=cur.u16_at(46)?;
+    if !matches!(version,QFS_VERSION|QFS_EXTENDED_VERSION|QFS_POSIX_VERSION)
+        || (version!=QFS_VERSION)!=(flags&QFS_FULL_TABLE!=0)
+        || (version==QFS_POSIX_VERSION)!=(flags&QFS_POSIX_TIMES!=0)
+        || (version==QFS_POSIX_VERSION && flags&QFS_LARGE_TABLE==0) {
         return Err(FsError::Unsupported);
     }
     let sector_size = cur.u16_at(10)?;
