@@ -181,8 +181,8 @@ int fflush(FILE *f){
             if(errno==ESPIPE){errno=saved;return 0;}
             return EOF;
         }
-        discard_input(f);
     }
+    discard_input(f);
     f->direction=STREAM_IDLE;
     return 0;
 }
@@ -250,7 +250,7 @@ size_t fwrite(const void *p,size_t s,size_t n,FILE *f){
     if(!s||!n)return 0;
     if(f->fd<0||!__fwritable(f)){errno=EBADF;f->error=1;return 0;}
     if(n>SIZE_MAX/s){errno=EOVERFLOW;f->error=1;return 0;}
-    if(f->direction==STREAM_READ&&unread(f)){
+    if(f->direction==STREAM_READ){
         if(fflush(f)==EOF){f->error=1;return 0;}
         if(unread(f)){errno=ESPIPE;f->error=1;return 0;}
     }
@@ -277,8 +277,10 @@ size_t fwrite(const void *p,size_t s,size_t n,FILE *f){
         memcpy(f->buffer+f->end,data+k,take);
         f->end+=take;k+=take;
         if((line||f->end==f->capacity)&&flush_output(f)==EOF){
-            /* Report only elements completed before the failed chunk. */
-            k-=take;break;
+            /* Preserve earlier accepted bytes, but do not retain new
+             * unwritten bytes that the caller may retry. */
+            size_t unsent=f->end<take?f->end:take;
+            f->end-=unsent;k-=unsent;break;
         }
     }
     return k/s;
