@@ -70,6 +70,8 @@ hw-nvme = ["hw-pci"]
 qfs-root-nvme = ["hw-nvme"]
 # Opt-in syscall entry/exit breadcrumbs for QFS/pthread bring-up.
 qfs-smp-trace = []
+# Experimental cooperative deferred overwrites; ordered allocation remains synchronous.
+qfs-writeback = []
 hw-ahci = ["hw-pci"]
 hw-xhci = ["hw-pci"]
 hw-i8042 = []
