@@ -268,6 +268,7 @@ pub enum SyscallNumber {
     Sethostname = 267,
     Gettid = 268,
     ThreadExit = 269,
+    Utimensat = 270,
 }
 
 impl SyscallNumber {
@@ -381,6 +382,7 @@ impl SyscallNumber {
             267 => Some(Self::Sethostname),
             268 => Some(Self::Gettid),
             269 => Some(Self::ThreadExit),
+            270 => Some(Self::Utimensat),
             _ => None,
         }
     }
@@ -479,6 +481,7 @@ pub const MIRAGE_SYSCALL_USER_UNMAP: u64 = SyscallNumber::UserUnmap.raw();
 pub const MIRAGE_SYSCALL_STATVFS: u64 = SyscallNumber::Statvfs.raw();
 pub const MIRAGE_SYSCALL_UMASK: u64 = SyscallNumber::Umask.raw();
 pub const MIRAGE_SYSCALL_FCHOWN: u64 = SyscallNumber::Fchown.raw();
+pub const MIRAGE_SYSCALL_UTIMENSAT: u64 = SyscallNumber::Utimensat.raw();
 pub const MIRAGE_SYSCALL_STATVFS_TYPED: u64 = SyscallNumber::StatvfsTyped.raw();
 pub const MIRAGE_SYSCALL_UNAME: u64 = SyscallNumber::Uname.raw();
 pub const MIRAGE_SYSCALL_SETHOSTNAME: u64 = SyscallNumber::Sethostname.raw();
