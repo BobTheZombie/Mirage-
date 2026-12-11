@@ -2271,7 +2271,6 @@ impl FileSystem for QfsFileSystem {
 
     fn pwrite(&self, file: &File, data: &[u8], offset: u64) -> Result<usize, FsError> {
         let _operation = self.operation.lock();
-        self.drain_pending_inner()?;
         self.submit_write_inner(file, data, offset)
     }
 
