@@ -52,6 +52,7 @@ struct QfsState {
     journal: [Option<QfsJournalRecord>; QFS_MAX_JOURNAL_RECORDS],
     next_transaction_id: QfsTransactionId,
     next_journal_slot: usize,
+    mutation_pending: bool,
     open_refs: [Option<(InodeId, u16)>; QFS_MAX_INODE_RECORDS],
 }
 
@@ -69,6 +70,7 @@ impl QfsState {
             journal: [None; QFS_MAX_JOURNAL_RECORDS],
             next_transaction_id: 1,
             next_journal_slot: 0,
+            mutation_pending: false,
             open_refs: [None; QFS_MAX_INODE_RECORDS],
         }
     }
@@ -343,7 +345,7 @@ impl QfsFileSystem {
         Ok(())
     }
 
-    pub fn begin_transaction(&self) -> Result<QfsTransactionId, VfsError> {
+    fn ensure_clean_mutation(&self) -> Result<(),FsError> {
         if self.read_only {
             return Err(VfsError::ReadOnly);
         }
@@ -352,8 +354,8 @@ impl QfsFileSystem {
             // journal slots; never wrap over the current transaction.
             let (pending, begin_only) = {
                 let state = self.state.lock();
-                (state.journal.iter().any(Option::is_some),
-                 state.journal.iter().flatten().all(|r| r.kind() == Some(QfsJournalRecordKind::Begin)))
+                (state.journal.iter().any(Option::is_some) || state.mutation_pending,
+                 !state.mutation_pending && state.journal.iter().flatten().all(|r| r.kind() == Some(QfsJournalRecordKind::Begin)))
             };
             // Earlier metadata operations may reject an argument after Begin,
             // before altering any inode. Discard these empty transactions.
@@ -362,6 +364,11 @@ impl QfsFileSystem {
                 self.checkpoint_journal()?;
             }
         }
+        Ok(())
+    }
+
+    pub fn begin_transaction(&self) -> Result<QfsTransactionId, VfsError> {
+        self.ensure_clean_mutation()?;
         let transaction_id = {
             let mut state = self.state.lock();
             let id = state.next_transaction_id;
@@ -468,6 +475,7 @@ impl QfsFileSystem {
         device.flush().map_err(map_device_error)?;
         state.journal.fill(None);
         state.next_journal_slot = 0;
+        state.mutation_pending = false;
         Ok(())
     }
 
@@ -555,7 +563,8 @@ impl QfsFileSystem {
 
     fn commit_inode_transaction(&self, transaction_id: QfsTransactionId) -> Result<(), FsError> {
         let extended = self.state.lock().superblock.flags & QFS_FULL_TABLE != 0;
-        if !extended { self.state.lock().mark_all_inode_mutations(transaction_id); }
+        if extended { self.state.lock().mutation_pending=true; }
+        else { self.state.lock().mark_all_inode_mutations(transaction_id); }
         self.persist_inode_table(transaction_id)?;
         if extended {
             let mut state = self.state.lock();
@@ -785,6 +794,8 @@ impl QfsFileSystem {
     }
 
     fn write_v3(&self, file: &File, data: &[u8], offset: u64) -> Result<usize, FsError> {
+        self.ensure_clean_mutation()?;
+        if !file.mode().can_write(){return Err(FsError::PermissionDenied);}
         let mut record = self.lookup_inode_record(file.inode())?;
         if decode_inode_kind(record.kind) != InodeKind::RegularFile { return Err(FsError::InvalidArgument); }
         let end = offset.checked_add(data.len() as u64).ok_or(FsError::NoSpace)?;
@@ -800,6 +811,7 @@ impl QfsFileSystem {
     }
 
     fn truncate_v3(&self, mut record: QfsInodeRecord, size: u64) -> Result<(), FsError> {
+        self.ensure_clean_mutation()?;
         if decode_inode_kind(record.kind) != InodeKind::RegularFile { return Err(FsError::InvalidArgument); }
         if size > record.size {
             self.reserve_extent(&mut record,size)?;
@@ -1395,6 +1407,9 @@ impl FileSystem for QfsFileSystem {
         if decode_inode_kind(record.kind) != InodeKind::Directory {
             return Err(FsError::NotDirectory);
         }
+        // Open-directory lifetime is not implemented yet: fail closed
+        // instead of reusing a still-referenced directory inode.
+        if self.state.lock().open_refs.iter().flatten().any(|(id,_)|id.raw()==record.inode){return Err(FsError::Busy);}
         let transaction_id = self.begin_transaction()?;
         {
             let mut state = self.state.lock();
@@ -1741,6 +1756,7 @@ impl FileSystem for QfsFileSystem {
     }
 
     fn ftruncate(&self, file: &File, size: u64, credentials: Credentials) -> Result<(), FsError> {
+        if !file.mode().can_write(){return Err(FsError::InvalidHandle);}
         let record = self
             .state
             .lock()

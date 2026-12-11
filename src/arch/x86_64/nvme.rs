@@ -1,4 +1,4 @@
-//! Early, polling-only NVMe transport. One controller, one active namespace,
+//! Polling NVMe read/write transport. One controller, one active namespace,
 //! one command outstanding. DMA frames remain pinned until controller teardown.
 //! Requires identity DMA addressing (no translated IOMMU domain).
 use core::ptr::{read_volatile, write_volatile};
@@ -142,6 +142,22 @@ impl Controller {
         self.submit(1, command(2, self.namespace.nsid, self.data.phys,
             lba as u32, (lba >> 32) as u32, 0)).map(|_| ())
     }
+    unsafe fn write_one(&mut self,lba:u64,data:&[u8])->Result<()> {
+        if data.len()!=self.namespace.block_size as usize || data.len()>PAGE {
+            return Err("NVMe invalid write length");
+        }
+        for (i,byte) in data.iter().enumerate() {
+            write_volatile((self.data.virt as *mut u8).add(i),*byte);
+        }
+        // submit orders the bounce buffer and SQ before ringing the doorbell.
+        self.submit(1,command(1,self.namespace.nsid,self.data.phys,
+            lba as u32,(lba>>32) as u32,0)).map(|_|())
+    }
+    unsafe fn flush_namespace(&mut self)->Result<()> {
+        // NVM Flush has no PRP or transfer length. Completion is the
+        // durability barrier for QFS ordered-data and journal publication.
+        self.submit(1,command(0,self.namespace.nsid,0,0,0,0)).map(|_|())
+    }
     unsafe fn quiesce(&mut self) {
         write32(self.mmio, 0x14, read32(self.mmio, 0x14) & !1);
         let _ = wait_ready(self.mmio, false);
@@ -270,8 +286,41 @@ impl BlockStorageDevice for NvmeBlockDriver {
         }
         Ok(buffer.len())
     }
-    fn write_sectors(&self, _: u64, _: &[u8]) -> core::result::Result<usize, DeviceError> { Err(DeviceError::Unsupported) }
-    fn flush(&self) -> core::result::Result<(), DeviceError> { Ok(()) }
+    fn write_sectors(&self,first:u64,data:&[u8])->core::result::Result<usize,DeviceError> {
+        // Do not enable hardware writes for ordinary read-only probe builds.
+        if !cfg!(feature="qfs-root-nvme"){return Err(DeviceError::Unsupported);}
+        let mut state=DEVICE.lock();
+        let c=state.as_mut().filter(|c|!c.failed).ok_or(DeviceError::NotFound)?;
+        let size=c.namespace.block_size as usize;
+        if size==0 || data.is_empty() || data.len()%size!=0 {return Err(DeviceError::BufferTooSmall);}
+        let count=(data.len()/size) as u64;
+        if first.checked_add(count).is_none_or(|end|end>c.namespace.block_count){
+            return Err(DeviceError::Unsupported);
+        }
+        for (i,chunk) in data.chunks_exact(size).enumerate(){
+            unsafe {
+                if c.write_one(first+i as u64,chunk).is_err(){
+                    // Quiesce after timeout or identity mismatch; the pinned
+                    // DMA page must not be reused by an outstanding command.
+                    if c.failed{c.quiesce();}
+                    return Err(DeviceError::Unsupported);
+                }
+            }
+        }
+        Ok(data.len())
+    }
+    fn flush(&self)->core::result::Result<(),DeviceError>{
+        if !cfg!(feature="qfs-root-nvme"){return Ok(());}
+        let mut state=DEVICE.lock();
+        let c=state.as_mut().filter(|c|!c.failed).ok_or(DeviceError::NotFound)?;
+        unsafe{
+            if c.flush_namespace().is_err(){
+                if c.failed{c.quiesce();}
+                return Err(DeviceError::Unsupported);
+            }
+        }
+        Ok(())
+    }
     fn discard(&self, _: u64, _: u64) -> core::result::Result<(), DeviceError> { Err(DeviceError::Unsupported) }
 }
 
@@ -282,6 +331,15 @@ mod tests {
     fn command_encodes_prp_and_lba() {
         let c = command(2, 3, 0x1234_5678_9000, 7, 8, 0);
         assert_eq!((c[0], c[1], c[6], c[7], c[10], c[11]), (2,3,0x56789000,0x1234,7,8));
+    }
+    #[test]
+    fn nvm_write_and_flush_command_layouts() {
+        let write=command(1,3,0x1234_5678_9000,0x7654_3210,0xfedc_ba98,0);
+        assert_eq!((write[0],write[1],write[6],write[7],write[10],write[11],write[12]),
+            (1,3,0x5678_9000,0x1234,0x7654_3210,0xfedc_ba98,0));
+        let flush=command(0,3,0,0,0,0);
+        assert_eq!(flush[1],3);
+        assert!(flush.iter().enumerate().all(|(i,v)|i==1||*v==0));
     }
     #[test]
     fn geometry_rejects_metadata_and_invalid_formats() {

@@ -52,3 +52,8 @@ special files; the VFS still limits components to 32 bytes and paths to
 128 bytes. The importer does not preserve host ownership or hard-link
 identity. Use a disposable QEMU disk; validate host tests and remount
 behavior before using real data.
+
+The NVMe root build enables bounded NVM Write and Flush commands through the
+existing pinned DMA bounce buffer and serialized I/O queue. Other NVMe builds
+remain read-only. SATA/AHCI writes are still disabled; the QFS boot target is
+NVMe-only until the ATA write transport is separately validated.
