@@ -2296,12 +2296,16 @@ mod tests {
 
     struct MemBlockDevice {
         sectors: Mutex<Vec<[u8; QFS_SECTOR_SIZE]>>,
+        inode_reads: std::sync::atomic::AtomicUsize,
+        multi_writes: std::sync::atomic::AtomicUsize,
     }
 
     impl MemBlockDevice {
         fn new(sector_count: usize) -> Self {
             Self {
                 sectors: Mutex::new(vec![[0; QFS_SECTOR_SIZE]; sector_count]),
+                inode_reads: std::sync::atomic::AtomicUsize::new(0),
+                multi_writes: std::sync::atomic::AtomicUsize::new(0),
             }
         }
 
@@ -2328,6 +2332,10 @@ mod tests {
                 return Err(DeviceError::BufferTooSmall);
             }
             let sectors = buffer.len() / QFS_SECTOR_SIZE;
+            // Extended inode table occupies sectors 9 through 136.
+            if first_sector < 137 && first_sector.saturating_add(sectors as u64) > 9 {
+                self.inode_reads.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+            }
             let guard = self.sectors.lock().unwrap();
             if first_sector as usize + sectors > guard.len() {
                 return Err(DeviceError::NotFound);
@@ -2347,6 +2355,7 @@ mod tests {
                 return Err(DeviceError::BufferTooSmall);
             }
             let sectors = data.len() / QFS_SECTOR_SIZE;
+            if sectors>1 { self.multi_writes.fetch_add(1,std::sync::atomic::Ordering::Relaxed); }
             let mut guard = self.sectors.lock().unwrap();
             if first_sector as usize + sectors > guard.len() {
                 return Err(DeviceError::NotFound);
@@ -2719,6 +2728,39 @@ mod tests {
         assert_eq!((stat.uid, stat.gid), (7, 8));
         let stat = fs.stat(path("/old")).unwrap();
         assert_eq!((stat.uid, stat.gid), (0, 0));
+    }
+
+    #[test]
+    fn cached_inode_sectors_and_page_io_survive_remount() {
+        use std::sync::atomic::Ordering;
+        let device=Box::leak(Box::new(MemBlockDevice::new(2049)));
+        initialize_image(device,2049).unwrap();
+        let fs=QfsFileSystem::new_on_block_device(false,device);
+        fs.refresh_from_block_device().unwrap();
+        let cred=Credentials::kernel();
+        let f=fs.open(path("/batch"),OpenFlags::RDWR.union(OpenFlags::CREATE),cred).unwrap();
+        let neighbour=fs.open(path("/neighbour"),OpenFlags::RDWR.union(OpenFlags::CREATE),cred).unwrap();
+        fs.pwrite(&neighbour,b"untouched",0).unwrap();
+        device.inode_reads.store(0,Ordering::Relaxed);
+        device.multi_writes.store(0,Ordering::Relaxed);
+        // Cross page and book boundaries, including the inline prefix.
+        let bytes:Vec<u8>=(0..(300*1024)).map(|i|(i%251) as u8).collect();
+        assert_eq!(fs.pwrite(&f,&bytes,0).unwrap(),bytes.len());
+        assert_eq!(device.inode_reads.load(Ordering::Relaxed),0);
+        assert!(device.multi_writes.load(Ordering::Relaxed)>0);
+        let mut result=vec![0;bytes.len()];
+        assert_eq!(fs.pread(&f,&mut result,0).unwrap(),bytes.len());
+        assert_eq!(result,bytes);
+        fs.close(f).unwrap();fs.close(neighbour).unwrap();
+        let again=QfsFileSystem::new_on_block_device(false,device);
+        again.refresh_from_block_device().unwrap();
+        let f=again.open(path("/batch"),OpenFlags::RDONLY,cred).unwrap();
+        assert_eq!(again.pread(&f,&mut result,0).unwrap(),bytes.len());
+        assert_eq!(result,bytes);
+        let other=again.open(path("/neighbour"),OpenFlags::RDONLY,cred).unwrap();
+        let mut unchanged=[0;9];
+        assert_eq!(again.pread(&other,&mut unchanged,0).unwrap(),9);
+        assert_eq!(&unchanged,b"untouched");
     }
 
     #[test]
