@@ -544,7 +544,9 @@ pub(super) fn dispatch_remote(run:ThreadSliceRunContext<'_>,fpu:&mut FpuState)->
     let cpu=run.core_index;
     if cpu==0 || cpu>=MAX_CORES || !DISPATCH_READY[cpu].load(Ordering::Acquire){return ThreadRunOutcome::UserEntryInvalid;}
     stage_dispatch(cpu,run.thread,run.process,run.address_space_root,*run.context,*fpu);
-    execute_dispatch_batch(1u64<<cpu);
+    let mut mask=CpuSet::EMPTY;
+    mask.insert(cpu);
+    execute_dispatch_batch(mask);
     let (context,fx,outcome)=collect_dispatch(cpu);
     *run.context=context;*fpu=fx;
     if paging::switch_address_space(run.address_space_root).is_none(){return ThreadRunOutcome::UserEntryInvalid;}
