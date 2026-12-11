@@ -34,16 +34,20 @@ pub const QFS_MAX_BOOK_INDEX_ENTRIES: usize = 16;
 /// Maximum number of chapter index entries cached by the in-kernel QFS mount state.
 pub const QFS_MAX_CHAPTER_INDEX_ENTRIES: usize = 32;
 /// Maximum number of inode records cached by the in-kernel QFS mount state.
-pub const QFS_MAX_INODE_RECORDS: usize = 32;
+pub const QFS_MAX_INODE_RECORDS: usize = 256;
 /// Maximum number of journal records cached by the in-kernel QFS mount state.
-pub const QFS_MAX_JOURNAL_RECORDS: usize = 32;
+pub const QFS_MAX_JOURNAL_RECORDS: usize = 160;
 /// Feature bit for the full, two-page inode table and ordered journal.
 /// Old v2 images without this bit retain their original two-record layout.
 pub const QFS_FULL_TABLE: u16 = 0x8000;
+/// 256-record metadata layout, distinct from the initial 32-record v3 layout.
+pub const QFS_LARGE_TABLE: u16 = 0x4000;
 pub const QFS_INODES_PER_SECTOR: usize = QFS_SECTOR_SIZE / QFS_INODE_RECORD_BYTES;
 pub const QFS_TABLE_SECTORS: usize = QFS_MAX_INODE_RECORDS / QFS_INODES_PER_SECTOR;
 pub const fn inode_table_sectors(sb: &QfsSuperblock) -> usize {
-    if sb.flags & QFS_FULL_TABLE != 0 { QFS_TABLE_SECTORS } else { 1 }
+    if sb.flags & QFS_FULL_TABLE == 0 { 1 }
+    else if sb.flags & QFS_LARGE_TABLE != 0 { QFS_TABLE_SECTORS }
+    else { 16 }
 }
 /// Maximum number of bytes stored inline in one cached QFS inode record.
 pub const QFS_INLINE_DATA_BYTES: usize = 76;
@@ -694,9 +698,9 @@ pub fn initialize_image(
         total_books,
         root_inode: InodeId::ROOT.raw(),
         inode_table: QfsPageLocation::new(0, 1),
-        free_space_bitmap: QfsPageLocation::new(0, 3),
-        journal: QfsPageLocation::new(0, 8),
-        flags: QFS_FULL_TABLE,
+        free_space_bitmap: QfsPageLocation::new(0, 17),
+        journal: QfsPageLocation::new(0, 24),
+        flags: QFS_FULL_TABLE | QFS_LARGE_TABLE,
         version: QFS_EXTENDED_VERSION,
         total_sectors: formatted_sectors,
         free_sectors: formatted_sectors.saturating_sub(reserved_sectors),
@@ -716,7 +720,7 @@ pub fn initialize_image(
         &QfsBookIndexEntry {
             chapter_id: 1,
             first_page: 1,
-            page_count: 2,
+            page_count: 16,
             role: QfsBookRole::Inode,
             flags: 0,
             reserved: [0; 6],
@@ -727,7 +731,7 @@ pub fn initialize_image(
     serialize_book_index_entry(
         &QfsBookIndexEntry {
             chapter_id: 2,
-            first_page: 3,
+            first_page: 17,
             page_count: 1,
             role: QfsBookRole::FreeMap,
             flags: 0,
@@ -739,8 +743,8 @@ pub fn initialize_image(
     serialize_book_index_entry(
         &QfsBookIndexEntry {
             chapter_id: 3,
-            first_page: 8,
-            page_count: QFS_BOOK_PAGES - 8,
+            first_page: 24,
+            page_count: QFS_BOOK_PAGES - 24,
             role: QfsBookRole::Journal,
             flags: 0,
             reserved: [0; 6],
@@ -754,9 +758,29 @@ pub fn initialize_image(
         &sector,
     )?;
 
-    let mut inodes = [None; QFS_MAX_INODE_RECORDS];
-    inodes[0] = Some(QfsInodeRecord::root());
-    write_inode_table(device, &superblock, &inodes)?;
+    // Initialize every book's header and index. Data pages are zeroed
+    // on allocation, not by formatting the entire volume.
+    for book in 1..total_books {
+        let mut header = QfsBookHeader::empty();
+        header.book_id = book;
+        header.chapter_count = 1;
+        header.index_entry_count = 1;
+        write_book_header(device,&superblock,&header)?;
+        sector.fill(0);
+        serialize_book_index_entry(&QfsBookIndexEntry {
+            chapter_id: 1, first_page: 1, page_count: QFS_BOOK_PAGES-1,
+            role: QfsBookRole::Data, flags: 0, reserved: [0;6],
+        }, &mut sector, 0)?;
+        write_sector(device,book_start_sector(&superblock,book)+QFS_BOOK_HEADER_SECTORS,&sector)?;
+    }
+    let first = page_location_sector(&superblock,superblock.inode_table).ok_or(FsError::CorruptFilesystem)?;
+    sector.fill(0);
+    serialize_inode_records(&[Some(QfsInodeRecord::root()),None],&mut sector)?;
+    write_sector(device,first,&sector)?;
+    sector.fill(0);
+    for i in 1..inode_table_sectors(&superblock) {
+        write_sector(device,first+i as u64,&sector)?;
+    }
     // Reformatting an existing device must never replay an old transaction.
     let zero = [0u8; QFS_SECTOR_SIZE];
     let journal = page_location_sector(&superblock, superblock.journal).ok_or(FsError::CorruptFilesystem)?;
@@ -1223,7 +1247,9 @@ pub fn journal_slot_count(superblock: &QfsSuperblock) -> usize {
     let sectors_from_journal_page =
         (superblock.book_pages - superblock.journal.page) as u64 * superblock.page_sectors as u64;
     min(
-        if superblock.flags & QFS_FULL_TABLE != 0 { QFS_MAX_JOURNAL_RECORDS } else { 16 },
+        if superblock.flags & QFS_FULL_TABLE == 0 { 16 }
+        else if superblock.flags & QFS_LARGE_TABLE != 0 { QFS_MAX_JOURNAL_RECORDS }
+        else { 32 },
         (sectors_from_journal_page / QFS_JOURNAL_SLOT_SECTORS) as usize,
     )
 }

@@ -4174,8 +4174,18 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                 self.root_fs.stat(path.as_path()?).map_err(KernelError::Filesystem)?;
             }
         }
+        if let RootFileSystem::Qfs(fs)=&self.root_fs {
+            let (blocks,free,files,free_files)=fs.usage().ok_or(KernelError::Filesystem(VfsError::Unsupported))?;
+            let sb=fs.super_block();
+            let usage=MirageStatvfs {
+                bsize: u64::from(sb.block_size), frsize: u64::from(sb.block_size), blocks,
+                bfree:free,bavail:free,files,ffree:free_files,favail:free_files,
+                fsid:sb.device,flag:if sb.read_only{1}else{0},namemax:fs::QFS_NAME_BYTES as u64,
+            };
+            let mut basetype=[0u8;16];basetype[..3].copy_from_slice(b"qfs");
+            return Ok(MirageStatvfsTyped{usage,fs_type:0x514653,basetype});
+        }
         let RootFileSystem::Ext4(fs) = &self.root_fs else {
-            // QFS does not yet expose complete inode/reservation counters.
             return Err(KernelError::Filesystem(VfsError::Unsupported));
         };
         let sb = &fs.superblock;
