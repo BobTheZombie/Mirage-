@@ -2171,6 +2171,10 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             SyscallNumber::RenameAt2 => self.syscall_renameat2(context),
             SyscallNumber::Ftruncate => self.syscall_ftruncate(context),
             SyscallNumber::Fsync => self.syscall_fsync(context),
+            SyscallNumber::Sync => match &self.root_fs {
+                RootFileSystem::Qfs(fs) => fs.sync_volume().map(|_|0).map_err(KernelError::Filesystem),
+                RootFileSystem::Ext4(_) => Ok(0),
+            },
             SyscallNumber::Mount => self.syscall_mount(context),
             SyscallNumber::Chdir => self.syscall_chdir(context),
             SyscallNumber::Fchdir => self.syscall_fchdir(context),
@@ -5755,6 +5759,10 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         if !self.mtss_initialized || !self.core_states[0].online {
             return false;
         }
+        #[cfg(feature = "qfs-writeback")]
+        if let RootFileSystem::Qfs(fs) = &self.root_fs {
+            fs.service_writeback(KERNEL_TIME.now().as_nanos());
+        }
         #[cfg(all(feature="hw-smp-mtss",target_os="none",not(feature="emergency-boot"),not(test)))]
         { self.run_batch() }
         #[cfg(not(all(feature="hw-smp-mtss",target_os="none",not(feature="emergency-boot"),not(test))))]
@@ -5772,6 +5780,8 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         device::system_timer().tick();
         let timestamp = KERNEL_TIME.tick();
         let now_ns = timestamp.as_nanos();
+        #[cfg(feature = "qfs-writeback")]
+        if let RootFileSystem::Qfs(fs) = &self.root_fs { fs.service_writeback(now_ns); }
         self.wake_expired_timeouts(now_ns);
         self.wake_expired_futexes(now_ns);
         self.pump_terminal_input(now_ns);
