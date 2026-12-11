@@ -68,6 +68,8 @@ hw-amd-telemetry = ["hw-ryzen", "mirage-platform/hw-amd-telemetry"]
 hw-intel-wifi = ["hw-pci"]
 hw-nvme = ["hw-pci"]
 qfs-root-nvme = ["hw-nvme"]
+# Opt-in syscall entry/exit breadcrumbs for QFS/pthread bring-up.
+qfs-smp-trace = []
 hw-ahci = ["hw-pci"]
 hw-xhci = ["hw-pci"]
 hw-i8042 = []
