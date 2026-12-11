@@ -8,7 +8,7 @@
 
 use crate::{
     lifecycle::{LifecycleReason, MtssEvent, MtssEventKind, MtssEventSink},
-    run_queue::{MtssThreadScheduleRecord, RunQueue},
+    run_queue::MtssThreadScheduleRecord,
     scheduler::ScheduleDecision,
     stats::MtssStats,
     types::{
@@ -16,6 +16,84 @@ use crate::{
         ThreadState, Timeslice, Timestamp,
     },
 };
+
+/// Dense logical processor slots, independent of physical APIC IDs.
+pub const MAX_EXECUTORS: usize = 196;
+const CPU_WORDS: usize = (MAX_EXECUTORS + 63) / 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CpuSet([u64; CPU_WORDS]);
+impl CpuSet {
+    pub const EMPTY: Self = Self([0; CPU_WORDS]);
+    pub const BSP: Self = Self([1, 0, 0, 0]);
+    pub fn insert(&mut self, cpu: usize) -> bool {
+        if cpu >= MAX_EXECUTORS { return false; }
+        self.0[cpu / 64] |= 1u64 << (cpu % 64);
+        true
+    }
+    pub fn contains(self, cpu: usize) -> bool {
+        cpu < MAX_EXECUTORS && self.0[cpu / 64] & (1u64 << (cpu % 64)) != 0
+    }
+    pub fn is_empty(self) -> bool { self.0.iter().all(|w| *w == 0) }
+    pub fn is_subset(self, other: Self) -> bool {
+        self.0.iter().zip(other.0.iter()).all(|(a,b)| *a & !*b == 0)
+    }
+    pub fn count(self) -> usize { self.0.iter().map(|w| w.count_ones() as usize).sum() }
+}
+impl core::fmt::LowerHex for CpuSet {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        if f.alternate() { f.write_str("0x")?; }
+        let highest=self.0.iter().rposition(|w| *w != 0).unwrap_or(0);
+        write!(f,"{:x}",self.0[highest])?;
+        for i in (0..highest).rev() { write!(f,"{:016x}",self.0[i])?; }
+        Ok(())
+    }
+}
+
+type ScheduleRecord = MtssThreadScheduleRecord<ThreadId, TaskId, Priority>;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct QueuedThread { cpu: usize, record: ScheduleRecord }
+
+/// Per-CPU logical FIFO queues share a bounded pool of runnable records.
+/// Storage is O(threads + CPUs), not O(threads * CPUs). The BSP alone mutates it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SharedRunQueues<const N: usize> {
+    entries: [Option<QueuedThread>; N],
+    len: usize,
+    counts: [usize; MAX_EXECUTORS],
+}
+impl<const N: usize> SharedRunQueues<N> {
+    const fn new() -> Self { Self { entries:[None;N], len:0, counts:[0;MAX_EXECUTORS] } }
+    fn enqueue(&mut self, cpu:usize, record:ScheduleRecord)->Result<(),MtssError> {
+        if self.len==N { return Err(MtssError::RunQueueFull); }
+        self.entries[self.len]=Some(QueuedThread{cpu,record});
+        self.len+=1;self.counts[cpu]+=1;Ok(())
+    }
+    fn remove_at(&mut self, i:usize)->ScheduleRecord {
+        let item=self.entries[i].take().expect("runnable pool entry");
+        self.entries.copy_within(i+1..self.len,i);
+        self.len-=1;self.entries[self.len]=None;self.counts[item.cpu]-=1;
+        item.record
+    }
+    fn next(&mut self,cpu:usize)->Option<ScheduleRecord> {
+        if self.counts[cpu]==0 { return None; }
+        let i=self.entries[..self.len].iter().position(|e|e.is_some_and(|r|r.cpu==cpu))?;
+        Some(self.remove_at(i))
+    }
+    fn contains_thread(&self,thread:ThreadId)->bool {
+        self.entries[..self.len].iter().flatten().any(|e|e.record.thread==thread)
+    }
+    fn remove_thread(&mut self,thread:ThreadId) {
+        while let Some(i)=self.entries[..self.len].iter().position(|e|e.is_some_and(|r|r.record.thread==thread)) {
+            self.remove_at(i);
+        }
+    }
+    fn reclaim_disabled(&mut self,mask:CpuSet) {
+        for e in self.entries[..self.len].iter_mut().flatten() {
+            if !mask.contains(e.cpu) { self.counts[e.cpu]-=1;e.cpu=0;self.counts[0]+=1; }
+        }
+    }
+}
 
 /// Default number of task slots retained by [`Mtss`].
 pub const DEFAULT_MAX_TASKS: usize = 64;
@@ -98,11 +176,11 @@ pub struct Mtss<
     now: Timestamp,
     current: Option<ThreadId>,
     // BSP-owned reservations for physical execution; no concurrent mutation.
-    reserved: [Option<ThreadId>; 8],
+    reserved: [Option<ThreadId>; MAX_EXECUTORS],
     tasks: [Option<Task>; MAX_TASKS],
     threads: [Option<Thread>; MAX_THREADS],
-    run_queues: [RunQueue<MtssThreadScheduleRecord<ThreadId, TaskId, Priority>, RUN_QUEUE_DEPTH>;8],
-    cpu_mask: u8,
+    run_queues: SharedRunQueues<RUN_QUEUE_DEPTH>,
+    cpu_mask: CpuSet,
     admission_cursor: usize,
     current_cpu: usize,
     steals: u64,
@@ -127,11 +205,11 @@ impl<
             config,
             now: config.initial_time,
             current: None,
-            reserved: [None; 8],
+            reserved: [None; MAX_EXECUTORS],
             tasks: [None; MAX_TASKS],
             threads: [None; MAX_THREADS],
-            run_queues: [RunQueue::new();8],
-            cpu_mask: 1,
+            run_queues: SharedRunQueues::new(),
+            cpu_mask: CpuSet::BSP,
             admission_cursor: 0,
             current_cpu: 0,
             steals: 0,
@@ -288,7 +366,7 @@ impl<
         self.ensure_run_queue_capacity()?;
         if self.current==Some(thread) || self.reserved.contains(&Some(thread)) {return Err(MtssError::AlreadyCurrent);}
         // An already queued Ready thread needs no duplicate admission.
-        if self.run_queues.iter().any(|q|q.contains_thread(thread)){return Ok(());}
+        if self.run_queues.contains_thread(thread){return Ok(());}
         let (record, task) = {
             let thread = self.thread_mut(thread)?;
             let previous = thread.state;
@@ -298,7 +376,7 @@ impl<
             (Self::schedule_record(*thread), thread.task)
         };
         let cpu=self.admission_cpu();
-        self.run_queues[cpu].enqueue(record)?;
+        self.run_queues.enqueue(cpu,record)?;
         self.stats = self.stats.with_admission();
         self.emit(MtssEvent::thread(
             MtssEventKind::ThreadRunnable,
@@ -318,23 +396,22 @@ impl<
     /// Enable physical queues without losing work on a disabled CPU.
     /// Caller retains exclusive scheduler ownership across this operation.
     pub fn set_executor_mask(&mut self, mask:u8) {
-        let mask=mask|1;
+        let mut cpus=CpuSet::BSP;
+        for cpu in 1..8 { if mask & (1u8<<cpu)!=0 { cpus.insert(cpu); } }
+        self.set_executor_set(cpus);
+    }
+    pub fn set_executor_set(&mut self, mut mask:CpuSet) {
+        mask.insert(0);
         if self.cpu_mask==mask {return;}
         self.cpu_mask=mask;
-        for cpu in 1..8 {
-            if mask&(1<<cpu)==0 {
-                while let Some(record)=self.run_queues[cpu].next(){
-                    self.run_queues[0].enqueue(record).expect("global run queue capacity");
-                }
-            }
-        }
+        self.run_queues.reclaim_disabled(mask);
     }
 
     fn admission_cpu(&mut self)->usize {
-        for _ in 0..8 {
-            let cpu=self.admission_cursor%8;
+        for _ in 0..MAX_EXECUTORS {
+            let cpu=self.admission_cursor%MAX_EXECUTORS;
             self.admission_cursor=self.admission_cursor.wrapping_add(1);
-            if self.cpu_mask&(1<<cpu)!=0 {return cpu;}
+            if self.cpu_mask.contains(cpu) {return cpu;}
         }
         0
     }
@@ -344,14 +421,14 @@ impl<
     /// Prefer the local queue; steal a runnable record from the busiest
     /// other enabled queue when empty. The BSP owns queue transitions.
     pub fn pick_next_on(&mut self,cpu:usize)->Result<Option<ScheduleDecision>,MtssError>{
-        if cpu>=8 || self.cpu_mask&(1<<cpu)==0 {return Ok(None);}
-        if self.cpu_mask!=1 && self.current.is_some(){return Err(MtssError::AlreadyCurrent);}
-        let record=if let Some(record)=self.run_queues[cpu].next(){record}
+        if !self.cpu_mask.contains(cpu) {return Ok(None);}
+        if self.cpu_mask!=CpuSet::BSP && self.current.is_some(){return Err(MtssError::AlreadyCurrent);}
+        let record=if let Some(record)=self.run_queues.next(cpu){record}
         else {
-            let Some(victim)=(0..8).filter(|&n|n!=cpu && self.cpu_mask&(1<<n)!=0 && !self.run_queues[n].is_empty())
-                .max_by_key(|&n|self.run_queues[n].len()) else{return Ok(None);};
+            let Some(victim)=(0..MAX_EXECUTORS).filter(|&n|n!=cpu && self.cpu_mask.contains(n) && self.run_queues.counts[n]!=0)
+                .max_by_key(|&n|self.run_queues.counts[n]) else{return Ok(None);};
             self.steals=self.steals.saturating_add(1);
-            self.run_queues[victim].next().expect("nonempty victim")
+            self.run_queues.next(victim).expect("nonempty victim")
         };
         self.current_cpu=cpu;
         self.dispatch(record.thread,LifecycleReason::Scheduled).map(Some)
@@ -696,7 +773,7 @@ impl<
             self.now,
         ));
         Ok(ScheduleDecision::new(
-            if self.cpu_mask==1 {self.config.cpu}else{CpuId::new(self.current_cpu as u32)},
+            if self.cpu_mask==CpuSet::BSP {self.config.cpu}else{CpuId::new(self.current_cpu as u32)},
             previous,
             thread,
             self.now,
@@ -716,8 +793,8 @@ impl<
             thread.reset_timeslice(default_timeslice);
             (Self::schedule_record(*thread), thread.task)
         };
-        let cpu=if self.cpu_mask&(1<<self.current_cpu)!=0 {self.current_cpu}else{0};
-        self.run_queues[cpu].requeue(record)?;
+        let cpu=if self.cpu_mask.contains(self.current_cpu) {self.current_cpu}else{0};
+        self.run_queues.enqueue(cpu,record)?;
         self.emit(MtssEvent::thread(
             MtssEventKind::ThreadRunnable,
             task,
@@ -779,7 +856,7 @@ impl<
     }
 
     fn ensure_run_queue_capacity(&self) -> Result<(), MtssError> {
-        if self.run_queues.iter().map(|q|q.len()).sum::<usize>() >= RUN_QUEUE_DEPTH {
+        if self.run_queues.len >= RUN_QUEUE_DEPTH {
             Err(MtssError::RunQueueFull)
         } else {
             Ok(())
@@ -805,7 +882,7 @@ impl<
     }
 
     fn unschedule_thread(&mut self, thread: ThreadId) {
-        for queue in &mut self.run_queues {queue.remove_thread(thread);}
+        self.run_queues.remove_thread(thread);
         if self.current == Some(thread) {
             self.current = None;
         }
@@ -943,6 +1020,44 @@ mod physical_reservation_tests {
             s.exit_thread(t).unwrap();
         }
         assert!(s.pick_next_on(0).unwrap().is_none());
+    }
+
+    #[test]
+    fn all_196_executors_reserve_distinct_threads_and_reclaim() {
+        let mut scheduler=Mtss::<2,256,256,256>::new(MtssConfig::new(CpuId::new(0)));
+        let mut mask=CpuSet::EMPTY;
+        for cpu in 0..MAX_EXECUTORS { assert!(mask.insert(cpu)); }
+        assert_eq!(mask.count(),196);
+        assert!(!mask.insert(196));
+        assert!(!mask.contains(256));
+        scheduler.set_executor_set(mask);
+        let task=TaskId::new(1);
+        scheduler.create_task(task,None,AddressSpaceId::new(1),Priority::NORMAL).unwrap();
+        for cpu in 0..MAX_EXECUTORS {
+            let tid=ThreadId::new((cpu+1) as u64);
+            scheduler.create_thread(task,tid,Priority::NORMAL).unwrap();
+            scheduler.enqueue_thread(tid).unwrap();
+        }
+        for cpu in 0..MAX_EXECUTORS {
+            let tid=scheduler.pick_next_on(cpu).unwrap().unwrap().next;
+            assert_eq!(tid.raw(),(cpu+1) as u64);
+            scheduler.reserve_current_on(cpu,tid).unwrap();
+        }
+        for cpu in (0..MAX_EXECUTORS).rev() {
+            let tid=scheduler.reserved_on(cpu).unwrap();
+            scheduler.resume_reserved_on(cpu,tid).unwrap();
+            scheduler.requeue_current().unwrap();
+        }
+        scheduler.set_executor_set(CpuSet::BSP);
+        let mut seen=[false;MAX_EXECUTORS];
+        for _ in 0..MAX_EXECUTORS {
+            let tid=scheduler.pick_next().unwrap().unwrap().next;
+            let slot=tid.raw() as usize-1;
+            assert!(!seen[slot]);seen[slot]=true;
+            scheduler.exit_thread(tid).unwrap();
+        }
+        assert!(seen.iter().all(|v|*v));
+        assert!(scheduler.pick_next().unwrap().is_none());
     }
 
     #[test]
