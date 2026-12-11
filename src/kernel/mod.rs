@@ -2244,6 +2244,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             SyscallNumber::ThreadExit => self.syscall_thread_exit(context),
             SyscallNumber::Umask => self.syscall_umask(context),
             SyscallNumber::Fchown => self.syscall_fchown(context),
+            SyscallNumber::Utimensat => self.syscall_utimensat(context),
         }
     }
 
@@ -4271,6 +4272,38 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         Ok(0)
     }
 
+    fn syscall_utimensat(&self,context:SyscallContext)->KernelResult<u64>{
+        use fs::qfs_format::{QfsTimeChange,QfsTimestamp};
+        const NOFOLLOW:u64=0x100;
+        let flags=context.arg(3);
+        if flags&!NOFOLLOW!=0||(context.arg(1)==0&&flags!=0){return Err(KernelError::InvalidArgument);}
+        let mut changes=[QfsTimeChange::Now;2];
+        if context.arg(2)!=0{
+            let values=user_slice_typed::<MirageTimespec>(context.arg(2),2)?;
+            for i in 0..2{
+                changes[i]=match values[i].tv_nsec{
+                    1073741823=>QfsTimeChange::Now,
+                    1073741822=>QfsTimeChange::Omit,
+                    n if (0..1_000_000_000).contains(&n)=>QfsTimeChange::Exact(QfsTimestamp{sec:values[i].tv_sec,nsec:n as u32}),
+                    _=>return Err(KernelError::InvalidArgument),
+                };
+            }
+        }
+        let credentials=self.fs_credentials_for(context.caller)?;
+        let path_buf;
+        let (path,inode)=if context.arg(1)==0{
+            let desc=self.fd_description(context.caller,context.arg(0) as usize)?;
+            let file=self.open_files.get(desc).map_err(map_file_table_error)?;
+            (None,Some(file.inode()))
+        }else{
+            path_buf=self.resolve_user_path(context.caller,context.arg(0),context.arg(1))?;
+            (Some(path_buf.as_path()?),None)
+        };
+        match &self.root_fs{
+            RootFileSystem::Qfs(qfs)=>qfs.set_times(path,inode,changes,flags&NOFOLLOW!=0,credentials).map(|_|0).map_err(KernelError::Filesystem),
+            RootFileSystem::Ext4(_)=>Err(KernelError::Filesystem(VfsError::ReadOnly)),
+        }
+    }
     fn syscall_getdents64(&mut self, context: SyscallContext) -> KernelResult<u64> {
         let entries = user_slice_mut_typed::<CDirEntry>(context.arg(1), context.arg(2) as usize)?;
         let fd = context.arg(0) as usize;
