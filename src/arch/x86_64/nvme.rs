@@ -25,7 +25,7 @@ pub(crate) fn notify_completion_irq(){
 }
 #[cfg(feature="nvme-msix")]
 pub(crate) fn completion_epoch()->u64{COMPLETION_EPOCH.load(Ordering::Acquire)}
-#[cfg(all(feature="nvme-msix",feature="qfs-smp-trace"))]
+#[cfg(feature="nvme-msix")]
 pub(crate) fn report_completion_irq(){
     static REPORTED:core::sync::atomic::AtomicBool=core::sync::atomic::AtomicBool::new(false);
     let n=completion_epoch();
