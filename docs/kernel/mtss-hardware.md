@@ -94,3 +94,9 @@ histogram, then repeat the existing restart and QFS checksum checks.
 The independent per-CPU mutable scheduler and preemptible kernel workers
 are still outstanding; no shared mutable kernel state is allowed to cross
 the existing completion boundary.
+
+I/O readiness and positional storage waits now maintain bounded active-slot
+bitsets, avoiding full TCB scans in the scheduler hot path. Terminal input IRQ
+epochs use the indexed waiters; periodic reference ticks still cover polling
+hardware and timeouts. TCB records and descriptor generations remain the
+source of truth. These changes do not make arbitrary kernel code preemptible.

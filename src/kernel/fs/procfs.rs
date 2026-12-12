@@ -261,6 +261,9 @@ fn render<const P:usize,const M:usize>(kernel:&Kernel<P,M>,node:Node,out:&mut Sn
             writeln!(out,"threads: {}",kernel.thread_table.iter().flatten().count())?;
             writeln!(out,"work_steals: {}",kernel.mtss_scheduler.work_steals())?;
             writeln!(out,"queued_runnable: {}",kernel.mtss_scheduler.runnable_count())?;
+            writeln!(out,"io_wait_slots: {}",kernel.io_wait_slots.count())?;
+            #[cfg(feature="qfs-mtss-workers")]
+            writeln!(out,"storage_wait_slots: {}",kernel.storage_wait_slots.count())?;
             #[cfg(all(feature="hw-smp-mtss",target_os="none",not(feature="emergency-boot"),not(test)))]
             {
                 let (migrations,peak)=x86_64::diagnostic_smp_totals();

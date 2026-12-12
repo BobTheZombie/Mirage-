@@ -955,6 +955,27 @@ const EMPTY_DEVICE_DESCRIPTOR: DeviceDescriptor = DeviceDescriptor::new(
     DeviceSecurity::new(SecurityClass::Public, false),
 );
 
+// A bounded active-wait index, not a second source of thread ownership.
+// TCB wait records remain authoritative. Stale slots are lazily discarded
+// when a thread exits or its slot is reused; registration sets the bit again.
+#[derive(Clone,Copy)]
+struct WaitSlots{bits:[u64;(MAX_THREADS+63)/64]}
+impl WaitSlots{
+    const fn new()->Self{Self{bits:[0;(MAX_THREADS+63)/64]}}
+    fn insert(&mut self,i:usize){self.bits[i/64]|=1u64<<(i%64);}
+    fn remove(&mut self,i:usize){self.bits[i/64]&=!(1u64<<(i%64));}
+    fn count(&self)->usize{self.bits.iter().map(|v|v.count_ones() as usize).sum()}
+    fn pop_first(&mut self)->Option<usize>{
+        for (word,bits) in self.bits.iter_mut().enumerate(){
+            if *bits==0{continue;}
+            let bit=bits.trailing_zeros() as usize;
+            *bits&=*bits-1;
+            return Some(word*64+bit);
+        }
+        None
+    }
+}
+
 pub struct Kernel<const MAX_PROC: usize, const MSG_DEPTH: usize> {
     process_table: [Option<ProcessControlBlock<MAX_OPEN_FILES>>; MAX_PROC],
     ipc_queues: [MessageQueue<MSG_DEPTH>; MAX_PROC],
@@ -975,6 +996,9 @@ pub struct Kernel<const MAX_PROC: usize, const MSG_DEPTH: usize> {
     terminal_controller: Option<ProcessId>,
     terminal_line: tty_line::TerminalLine,
     terminal_input_epoch:u64,
+    io_wait_slots:WaitSlots,
+    #[cfg(feature="qfs-mtss-workers")]
+    storage_wait_slots:WaitSlots,
     boot_dispatcher_pid: Option<ProcessId>,
     boot_m1_pid: Option<ProcessId>,
     pid1_syscall_seen: bool,
@@ -1152,6 +1176,9 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             terminal_controller: None,
             terminal_line: tty_line::TerminalLine::new(),
             terminal_input_epoch:0,
+            io_wait_slots:WaitSlots::new(),
+            #[cfg(feature="qfs-mtss-workers")]
+            storage_wait_slots:WaitSlots::new(),
             boot_dispatcher_pid: None,
             boot_m1_pid: None,
             pid1_syscall_seen: false,
@@ -1205,6 +1232,9 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         self.service_registry.reset();
         self.open_files.clear();
         self.timers.reset();
+        self.io_wait_slots=WaitSlots::new();
+        #[cfg(feature="qfs-mtss-workers")]
+        {self.storage_wait_slots=WaitSlots::new();}
         self.pipes = [None; MAX_KERNEL_PIPES];
         self.eventfds = [None; MAX_KERNEL_EVENTFDS];
         self.futexes.reset();
@@ -1349,6 +1379,9 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         self.service_registry.reset();
         self.open_files.clear();
         self.timers.reset();
+        self.io_wait_slots=WaitSlots::new();
+        #[cfg(feature="qfs-mtss-workers")]
+        {self.storage_wait_slots=WaitSlots::new();}
         self.futexes.reset();
         self.pipes=[None;MAX_KERNEL_PIPES];
         self.eventfds=[None;MAX_KERNEL_EVENTFDS];
@@ -5442,11 +5475,13 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                     #[cfg(feature="qfs-mtss-workers")]
                     if t.process==pid && t.storage_wait.is_some() && !t.signal_mask.contains(signal) {
                         if let Some(tcb)=self.thread_table[i].as_mut(){tcb.storage_wait=None;}
+                        self.storage_wait_slots.remove(i);
                         self.write_thread_syscall_result(t.id,encode_syscall_error(KernelError::Interrupted));
                         self.wake_thread(t.id)?;
                     }
                     if t.process==pid && t.io_wait.is_some() && (signal==SIGKILL||!t.signal_mask.contains(signal)) {
                         if let Some(tcb)=self.thread_table[i].as_mut(){tcb.io_wait=None;}
+                        self.io_wait_slots.remove(i);
                         self.write_thread_syscall_result(t.id,encode_syscall_error(KernelError::Interrupted));
                         self.wake_thread(t.id)?;
                     }
@@ -6110,7 +6145,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             let _=self.wake_thread(thread);
             return Err(error);
         }
-        if let Some(t)=self.thread_table[index].as_mut(){t.storage_wait=Some(wait);}
+        if let Some(t)=self.thread_table[index].as_mut(){t.storage_wait=Some(wait);self.storage_wait_slots.insert(index);}
         #[cfg(feature="qfs-verbose-trace")]
         crate::kprintln!("[QFS-MTSS] storage wait tid={} bytes={}",thread.raw(),wait.bytes);
         Ok(true)
@@ -6119,7 +6154,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
     #[cfg(all(feature="qfs-mtss-workers",target_os="none",not(feature="emergency-boot"),not(test)))]
     fn service_storage_waiters(&mut self) {
         use crate::arch::x86_64::paging;
-        for index in 0..Self::THREAD_CAPACITY {
+        while let Some(index)=self.storage_wait_slots.pop_first(){
             let Some(t)=self.thread_table[index].as_ref() else{continue;};
             let Some(wait)=t.storage_wait else{continue;};
             let (tid,pid,state)=(t.id,t.process,t.state);
@@ -6176,19 +6211,22 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         let event_increment=if write && matches!(object,DescriptorObject::EventFd(_)){let data=user_slice(ctx.arg(1),8)?;u64::from_ne_bytes(data.try_into().map_err(|_|KernelError::InvalidArgument)?)}else{0};
         let generation=self.open_files.generation(id).map_err(map_file_table_error)?;
         self.block_thread(thread)?;
-        if let Some(t)=self.thread_table[i].as_mut(){t.io_wait=Some(crate::kernel::thread::IoWait{fd:ctx.arg(0) as usize,write,bytes:ctx.arg(2) as usize,description:id.raw(),generation,event_increment});}
+        if let Some(t)=self.thread_table[i].as_mut(){t.io_wait=Some(crate::kernel::thread::IoWait{fd:ctx.arg(0) as usize,write,bytes:ctx.arg(2) as usize,description:id.raw(),generation,event_increment});self.io_wait_slots.insert(i);}
         Ok(())
     }
 
     fn service_io_waiters(&mut self,console_tick:bool) {
-        for i in 0..Self::THREAD_CAPACITY {
-            let Some(t)=self.thread_table[i] else{continue;};
-            let Some(wait)=t.io_wait else{continue;};
+        let mut pending=self.io_wait_slots;
+        while let Some(i)=pending.pop_first(){
+            // Recheck the authoritative TCB and its current description.
+            let Some(t)=self.thread_table[i].as_ref() else{self.io_wait_slots.remove(i);continue;};
+            let Some(wait)=t.io_wait else{self.io_wait_slots.remove(i);continue;};
+            let (tid,pid,state)=(t.id,t.process,t.state);
             let (fd,write,n)=(wait.fd,wait.write,wait.bytes);
-            if self.locate_process(t.process).ok().and_then(|i|self.process_table[i]).is_some_and(|p|p.job_stopped){continue;}
-            let valid=self.fd_description(t.process,fd).ok().is_some_and(|id|id.raw()==wait.description && self.open_files.generation(id).ok()==Some(wait.generation));
-            let ready=if !valid || t.state!=ThreadState::Blocked {true} else {
-                match self.fd_object(t.process,fd){
+            if self.locate_process(pid).ok().and_then(|i|self.process_table[i]).is_some_and(|p|p.job_stopped){continue;}
+            let valid=self.fd_description(pid,fd).ok().is_some_and(|id|id.raw()==wait.description && self.open_files.generation(id).ok()==Some(wait.generation));
+            let ready=if !valid || state!=ThreadState::Blocked {true} else {
+                match self.fd_object(pid,fd){
                     Ok(DescriptorObject::Pipe(e))=>self.pipes.get(e.id().raw()).and_then(|p|*p).map(|p|{
                         if write {p.readers==0 || (PIPE_BUFFER_BYTES-p.len)>=core::cmp::min(n,PIPE_BUFFER_BYTES) || (n>PIPE_BUFFER_BYTES && p.len<PIPE_BUFFER_BYTES)}
                         else {p.is_readable()}
@@ -6196,15 +6234,16 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                     Ok(DescriptorObject::EventFd(e))=>self.eventfds.get(e.raw()).and_then(|p|*p).map(|p|if write{p.counter.checked_add(wait.event_increment).is_some_and(|v|v!=u64::MAX)}else{p.is_readable()}).unwrap_or(true),
                     // Input is buffered on the tick; no runnable console
                     // waiter until data, EOF, timeout or foreground change.
-                    Ok(DescriptorObject::Console(_))=>!self.terminal_can_read(t.process) || (console_tick && if self.terminal_line.canonical(){self.terminal_line.ready()}else{self.terminal_line.raw_ready(n,KERNEL_TIME.now().as_nanos())}),
+                    Ok(DescriptorObject::Console(_))=>!self.terminal_can_read(pid) || (console_tick && if self.terminal_line.canonical(){self.terminal_line.ready()}else{self.terminal_line.raw_ready(n,KERNEL_TIME.now().as_nanos())}),
                     Ok(DescriptorObject::Device(_))=>console_tick, // explicit Busy; bounded retry on tick
                     _=>true,
                 }
             };
             if ready {
                 if let Some(tcb)=self.thread_table[i].as_mut(){tcb.io_wait=None;}
-                if !valid{self.write_thread_syscall_result(t.id,encode_syscall_error(KernelError::Filesystem(VfsError::InvalidHandle)));}
-                if self.wake_thread(t.id).is_err(){if let Some(tcb)=self.thread_table[i].as_mut(){tcb.io_wait=Some(wait);}}
+                self.io_wait_slots.remove(i);
+                if !valid{self.write_thread_syscall_result(tid,encode_syscall_error(KernelError::Filesystem(VfsError::InvalidHandle)));}
+                if self.wake_thread(tid).is_err(){if let Some(tcb)=self.thread_table[i].as_mut(){tcb.io_wait=Some(wait);self.io_wait_slots.insert(i);}}
             }
         }
     }
@@ -9573,5 +9612,24 @@ fn map_core_mtss_error(error: CoreMtssError) -> KernelError {
         | CoreMtssError::InvalidStack => KernelError::InvalidArgument,
         CoreMtssError::UnknownTask => KernelError::UnknownProcess,
         CoreMtssError::UnknownThread | CoreMtssError::ReadyQueueEmpty => KernelError::UnknownThread,
+    }
+}
+
+#[cfg(test)]
+mod wait_slot_tests{
+    use super::*;
+    #[test]
+    fn wait_index_coalesces_and_reuses_slots(){
+        let mut slots=WaitSlots::new();
+        slots.insert(0);slots.insert(0);slots.insert(MAX_THREADS-1);
+        assert_eq!(slots.count(),2);
+        let mut snapshot=slots;
+        assert_eq!(snapshot.pop_first(),Some(0));
+        assert_eq!(snapshot.pop_first(),Some(MAX_THREADS-1));
+        assert_eq!(snapshot.pop_first(),None);
+        assert_eq!(slots.count(),2);
+        slots.remove(0);slots.insert(0);
+        assert_eq!(slots.pop_first(),Some(0));
+        assert_eq!(slots.pop_first(),Some(MAX_THREADS-1));
     }
 }
