@@ -265,6 +265,8 @@ pub struct ThreadControlBlock {
     pub fpu: FpuState,
     pub cpu_time: u128,
     pub signal_mask: SignalMask,
+    /// Original mask for a suspended thread; consumed by the first caught signal.
+    pub suspend_mask: Option<SignalMask>,
     pub active_signal: Option<u8>,
     pub signal_frames: [Option<(CpuContext,SignalMask,u8)>;4],
     pub signal_depth: usize,
@@ -303,6 +305,7 @@ impl ThreadControlBlock {
             fpu: FpuState::new(),
             cpu_time: 0,
             signal_mask: SignalMask::EMPTY,
+            suspend_mask: None,
             active_signal: None,
             signal_frames:[None;4],signal_depth:0,signal_alt_base:0,signal_alt_size:0,
             thread_group: process,
@@ -362,6 +365,7 @@ impl ThreadControlBlock {
         self.gs_base = 0;
         self.state = ThreadState::Ready;
         self.active_signal = None;
+        self.suspend_mask = None;
         self.signal_frames=[None;4];self.signal_depth=0;self.signal_alt_base=0;self.signal_alt_size=0;
         self.io_wait=None;
         self.job_resume_ready=false;

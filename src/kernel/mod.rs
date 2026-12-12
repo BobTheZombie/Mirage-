@@ -2215,6 +2215,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             SyscallNumber::SetGroups => self.syscall_setgroups(context),
             SyscallNumber::RtSigaction => self.syscall_rt_sigaction(context),
             SyscallNumber::RtSigprocmask => self.syscall_rt_sigprocmask(context),
+            SyscallNumber::RtSigsuspend => self.syscall_rt_sigsuspend(context),
             SyscallNumber::Kill => self.syscall_kill(context),
             SyscallNumber::RtSigreturn => self.syscall_rt_sigreturn(context),
             SyscallNumber::Siglongjmp => self.syscall_siglongjmp(context),
@@ -2659,6 +2660,33 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         if context.arg(2) != 0 { write_user_value(context.arg(2), old)?; }
         if let Some(mask) = requested { tcb.set_signal_mask(mask); }
         Ok(0)
+    }
+
+    fn syscall_rt_sigsuspend(&mut self, context: SyscallContext) -> KernelResult<u64> {
+        let thread=context.thread.ok_or(KernelError::UnknownThread)?;
+        let ti=self.locate_thread(thread)?;
+        let t=self.thread_table[ti].ok_or(KernelError::UnknownThread)?;
+        if t.process!=context.caller || t.suspend_mask.is_some(){return Err(KernelError::InvalidArgument);}
+        if context.arg(0)==0{return Err(KernelError::InvalidPointer);}
+        let mut temporary=read_user_value::<SignalMask>(context.arg(0))?;
+        temporary.remove(SIGKILL);temporary.remove(19);
+        let pi=self.locate_process(context.caller)?;
+        let p=self.process_table[pi].ok_or(KernelError::UnknownProcess)?;
+        let pending=p.pending_signals.any_unmasked(temporary,|_|true);
+        // BSP owns both signal queue and scheduling transitions, so no
+        // signal can be inserted between the mask update and blocking.
+        let tcb=self.thread_table[ti].as_mut().ok_or(KernelError::UnknownThread)?;
+        tcb.suspend_mask=Some(tcb.signal_mask);
+        tcb.signal_mask=temporary;
+        if !pending{
+            if let Err(e)=self.block_thread(thread){
+                if let Some(t)=self.thread_table[ti].as_mut(){t.signal_mask=t.suspend_mask.take().unwrap_or(t.signal_mask);}
+                return Err(e);
+            }
+        }
+        // The saved return value is exposed only after a handler runs.
+        // Signal return restores the pre-suspend mask from its saved frame.
+        Err(KernelError::Interrupted)
     }
 
     fn syscall_kill(&mut self, context: SyscallContext) -> KernelResult<u64> {
@@ -5133,6 +5161,13 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         }
         self.process_table[index].as_mut().ok_or(KernelError::UnknownProcess)?
             .queue_signal(signal).map_err(|_| KernelError::InvalidArgument)?;
+        // Make one eligible suspend waiter runnable. The pending signal
+        // stays process-owned until a checkpoint consumes it. If a sibling
+        // consumes it first, the waiter reblocks rather than returning early.
+        let waiter=self.thread_table.iter().flatten().find(|t|
+            t.process==pid && t.state==ThreadState::Blocked && t.suspend_mask.is_some()
+            && t.signal_depth<t.signal_frames.len() && !t.signal_mask.contains(signal)).map(|t|t.id);
+        if let Some(tid)=waiter{self.wake_thread(tid)?;}
         if !pcb.job_stopped && !(pcb.signal_actions[signal as usize].handler==0 && matches!(signal,SIGCHLD|18|23|28)) {
             for i in 0..Self::THREAD_CAPACITY {
                 if let Some(t)=self.thread_table[i] {
@@ -5180,14 +5215,30 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         // Defer catchable signals only at the bounded nesting limit.
         let mask = if tcb.signal_depth==tcb.signal_frames.len() { SignalMask::from_bits(u64::MAX) } else { tcb.signal_mask };
         let Some(signal) = self.process_table[process_index].as_mut()
-            .ok_or(KernelError::UnknownProcess)?.take_deliverable_signal(mask) else { return Ok(()); };
+            .ok_or(KernelError::UnknownProcess)?.take_deliverable_signal(mask) else {
+                if tcb.suspend_mask.is_some() && tcb.state!=ThreadState::Blocked{self.block_thread(thread)?;}
+                return Ok(());
+            };
         let pcb = self.process_table[process_index].ok_or(KernelError::UnknownProcess)?;
         let action = pcb.signal_actions[signal as usize];
         if signal == SIGKILL {
             self.exit_process(pid, ExitStatus::signaled(signal)); return Ok(());
         }
-        if action.handler == 1 || (action.handler == 0 && matches!(signal, SIGCHLD | 18 | 23 | 28)) { return Ok(()); }
-        if action.handler==0 && matches!(signal,19..=22){if signal!=19 && self.group_orphaned(pcb.session,pcb.process_group){return Ok(());}return self.stop_job(pid,signal);}
+        if action.handler == 1 || (action.handler == 0 && matches!(signal, SIGCHLD | 18 | 23 | 28)) {
+            if tcb.suspend_mask.is_some(){
+                let pending=pcb.pending_signals.any_unmasked(mask,|_|true);
+                if !pending && tcb.state!=ThreadState::Blocked{self.block_thread(thread)?;}
+                else if pending && tcb.state==ThreadState::Blocked{self.wake_thread(thread)?;}
+            }
+            return Ok(());
+        }
+        if action.handler==0 && matches!(signal,19..=22){
+            if signal!=19 && self.group_orphaned(pcb.session,pcb.process_group){
+                if tcb.suspend_mask.is_some() && tcb.state!=ThreadState::Blocked && !pcb.pending_signals.any_unmasked(mask,|_|true){self.block_thread(thread)?;}
+                return Ok(());
+            }
+            return self.stop_job(pid,signal);
+        }
         if action.handler == 0 {
             self.exit_process(pid, ExitStatus::signaled(signal)); return Ok(());
         }
@@ -5210,7 +5261,8 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         }
         if action.flags&0x80000000!=0 {if let Some(p)=self.process_table[process_index].as_mut(){p.signal_actions[signal as usize]=SignalAction::DEFAULT;p.signal_restorers[signal as usize]=0;}}
         if let Some(tcb) = self.thread_table[thread_index].as_mut() {
-            tcb.signal_frames[tcb.signal_depth]=Some((tcb.context,tcb.signal_mask,signal));
+            let restore_mask=tcb.suspend_mask.take().unwrap_or(tcb.signal_mask);
+            tcb.signal_frames[tcb.signal_depth]=Some((tcb.context,restore_mask,signal));
             tcb.signal_depth+=1;
             let mut mask = SignalMask::from_bits(tcb.signal_mask.bits() | action.mask.bits());
             if action.flags&0x40000000==0{mask.insert(signal);} mask.remove(SIGKILL);mask.remove(19);
@@ -5219,6 +5271,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             tcb.context.clear_trap();
             tcb.deliver_signal(signal, action.handler);
         }
+        if tcb.suspend_mask.is_some() && tcb.state==ThreadState::Blocked{self.wake_thread(thread)?;}
         Ok(())
     }
 
@@ -5933,7 +5986,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             }
 
             let _ = self.deliver_signal_checkpoint(scheduled.process, scheduled.thread);
-            if self.locate_thread(scheduled.thread).is_err() || self.process_table[process_index].is_some_and(|p|p.job_stopped) {
+            if self.locate_thread(scheduled.thread).ok().and_then(|i|self.thread_table[i]).is_none_or(|t|t.state==ThreadState::Blocked) || self.process_table[process_index].is_some_and(|p|p.job_stopped) {
                 self.core_states[core_index].idle_cycle();
                 return;
             }
@@ -6189,7 +6242,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             let Some(p)=self.process_table[pi] else{let _=self.mtss_scheduler.exit_thread(tid);continue;};
             if p.pid!=scheduled.process || p.state==ProcessState::Zombie
                 || self.locate_thread(scheduled.thread).is_err(){let _=self.mtss_scheduler.exit_thread(tid);continue;}
-            if p.job_stopped{let _=self.mtss_scheduler.block_thread(tid);continue;}
+            if p.job_stopped || self.locate_thread(scheduled.thread).ok().and_then(|i|self.thread_table[i]).is_some_and(|t|t.state==ThreadState::Blocked){let _=self.mtss_scheduler.block_thread(tid);continue;}
             let root=p.address_space_root;
             if root==0 {self.handle_isolation_fault(scheduled.process,IsolationError::PolicyViolation);continue;}
             // The next backend permits distinct threads on the same root:

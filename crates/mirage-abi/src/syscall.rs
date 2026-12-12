@@ -275,6 +275,7 @@ pub enum SyscallNumber {
     SchedGetcpu = 274,
     Times = 275,
     Alarm = 276,
+    RtSigsuspend = 277,
 }
 
 impl SyscallNumber {
@@ -395,6 +396,7 @@ impl SyscallNumber {
             274 => Some(Self::SchedGetcpu),
             275 => Some(Self::Times),
             276 => Some(Self::Alarm),
+            277 => Some(Self::RtSigsuspend),
             _ => None,
         }
     }
@@ -430,6 +432,7 @@ pub const MIRAGE_SYSCALL_SCHED_GETAFFINITY: u64 = SyscallNumber::SchedGetaffinit
 pub const MIRAGE_SYSCALL_SCHED_GETCPU: u64 = SyscallNumber::SchedGetcpu.raw();
 pub const MIRAGE_SYSCALL_TIMES: u64 = SyscallNumber::Times.raw();
 pub const MIRAGE_SYSCALL_ALARM: u64 = SyscallNumber::Alarm.raw();
+pub const MIRAGE_SYSCALL_RT_SIGSUSPEND: u64 = SyscallNumber::RtSigsuspend.raw();
 pub const MIRAGE_SYSCALL_MOUNT: u64 = SyscallNumber::Mount.raw();
 pub const MIRAGE_SYSCALL_CHDIR: u64 = SyscallNumber::Chdir.raw();
 pub const MIRAGE_SYSCALL_FCHDIR: u64 = SyscallNumber::Fchdir.raw();

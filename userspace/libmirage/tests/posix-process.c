@@ -144,6 +144,23 @@ int main(int argc,char **argv){
     assert(pthread_sigmask(SIG_SETMASK,NULL,&observed)==0 && sigismember(&observed,SIGUSR1)==1);
     assert(pthread_sigmask(SIG_SETMASK,&before,NULL)==0);
     errno=0;assert(pthread_sigmask(-1,&block,NULL)==EINVAL && errno==0);
+    /* Exercise both a pending signal and a signal arriving while blocked.
+       Returning from the handler must restore the original blocked mask. */
+    struct sigaction suspend_action={caught,0,0},saved_suspend_action,saved_alarm_action;
+    assert(sigaction(SIGUSR1,&suspend_action,&saved_suspend_action)==0);
+    assert(sigaction(SIGALRM,&suspend_action,&saved_alarm_action)==0);
+    assert(sigprocmask(SIG_BLOCK,&block,&before)==0);
+    sigset_t temporary=before;assert(sigdelset(&temporary,SIGUSR1)==0);
+    seen=0;assert(raise(SIGUSR1)==0 && seen==0);
+    assert(sigsuspend(&temporary)==-1 && errno==EINTR && seen==SIGUSR1);
+    assert(sigprocmask(SIG_SETMASK,0,&observed)==0 && sigismember(&observed,SIGUSR1)==1);
+    assert(sigdelset(&temporary,SIGALRM)==0);
+    seen=0;assert(alarm(1)==0);
+    assert(sigsuspend(&temporary)==-1 && errno==EINTR && seen==SIGALRM);
+    assert(sigprocmask(SIG_SETMASK,0,&observed)==0 && sigismember(&observed,SIGUSR1)==1);
+    assert(sigprocmask(SIG_SETMASK,&before,0)==0);
+    assert(sigaction(SIGUSR1,&saved_suspend_action,0)==0);
+    assert(sigaction(SIGALRM,&saved_alarm_action,0)==0);
     struct sigaction child_action={child_notice,0,SA_NOCLDSTOP},old_child_action;
     assert(sigaction(SIGCHLD,&child_action,&old_child_action)==0);
     int gate[2];assert(pipe(gate)==0);

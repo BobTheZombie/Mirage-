@@ -45,6 +45,7 @@ int sigaltstack(const stack_t *,stack_t *);
 struct sigaction { sighandler_t sa_handler; sigset_t sa_mask; unsigned long sa_flags; };
 int sigaction(int,const struct sigaction *,struct sigaction *);
 int sigprocmask(int,const sigset_t *,sigset_t *);
+int sigsuspend(const sigset_t *);
 int pthread_sigmask(int,const sigset_t *,sigset_t *);
 int sigemptyset(sigset_t *);
 int sigfillset(sigset_t *);

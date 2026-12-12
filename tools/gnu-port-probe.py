@@ -138,6 +138,11 @@ if package == "bash":
     # Native wait status encodes normal exit in bits 8..15. Cross configure
     # otherwise guesses zero without executing the target ELF.
     env["bash_cv_wexitstatus_offset"] = "8"
+    # The native sigsetjmp/siglongjmp implementation saves and restores
+    # masks and unwinds kernel signal frames. The run probe cannot execute
+    # a Mirage ELF on the build host. Leave signal-vintage link detection
+    # enabled so missing signal functions remain actual build failures.
+    env["bash_cv_func_sigsetjmp"] = "present"
     # Initial native shell: isolate parsing, fork/exec, pipelines and redirection
     # from termcap/Readline and unvalidated interactive job control.
     args += ["--without-bash-malloc","--disable-readline","--disable-job-control",

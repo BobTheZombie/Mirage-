@@ -529,6 +529,7 @@ int sigaction(int sig,const struct sigaction *act,struct sigaction *old){
     return (int)C4(RT_SIGACTION,sig,act,old,__mirage_signal_restorer);
 }
 int sigprocmask(int how,const sigset_t *set,sigset_t *old){return (int)C3(RT_SIGPROCMASK,how,set,old);}
+int sigsuspend(const sigset_t *mask){if(!mask){errno=EFAULT;return -1;}return (int)C1(RT_SIGSUSPEND,mask);}
 int sigemptyset(sigset_t *set){if(!set){errno=EINVAL;return -1;}*set=0;return 0;}
 int sigfillset(sigset_t *set){if(!set){errno=EINVAL;return -1;}*set=~0UL;return 0;}
 int sigaddset(sigset_t *set,int sig){if(!set||sig<1||sig>64){errno=EINVAL;return -1;}*set|=1UL<<(sig-1);return 0;}
