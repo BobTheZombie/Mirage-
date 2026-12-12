@@ -230,6 +230,15 @@ impl CpuContext {
 #[derive(Clone,Copy,Debug)]
 pub struct IoWait {pub fd:usize,pub write:bool,pub bytes:usize,pub description:usize,pub generation:u64,pub event_increment:u64}
 
+/// A scheduler-owned positional storage read, not a borrowed user slice.
+/// All identity and address checks are repeated before completion.
+#[cfg(feature="qfs-mtss-workers")]
+#[derive(Clone,Copy,Debug)]
+pub struct StorageWait {
+    pub root:u64, pub fd:usize, pub description:usize, pub generation:u64,
+    pub address:u64, pub bytes:usize, pub offset:u64,
+}
+
 /// Standard-format x87/SSE image; opt-in AVX adds the XSAVE header
 /// and YMM upper halves. CPUID layout is validated before enabling AVX.
 #[cfg(feature="hw-smp-avx")]
@@ -281,6 +290,8 @@ pub struct ThreadControlBlock {
     pub child_wait: Option<ChildWaitSelector>,
     // Stable description identity, direction and lengths; no user pointers retained.
     pub io_wait: Option<IoWait>,
+    #[cfg(feature="qfs-mtss-workers")]
+    pub storage_wait: Option<StorageWait>,
     pub job_resume_ready: bool,
 }
 
@@ -316,6 +327,8 @@ impl ThreadControlBlock {
             shares_descriptor_table: false,
             child_wait: None,
             io_wait: None,
+            #[cfg(feature="qfs-mtss-workers")]
+            storage_wait: None,
             job_resume_ready:false,
         }
     }
@@ -368,6 +381,8 @@ impl ThreadControlBlock {
         self.suspend_mask = None;
         self.signal_frames=[None;4];self.signal_depth=0;self.signal_alt_base=0;self.signal_alt_size=0;
         self.io_wait=None;
+        #[cfg(feature="qfs-mtss-workers")]
+        {self.storage_wait=None;}
         self.job_resume_ready=false;
     }
 
