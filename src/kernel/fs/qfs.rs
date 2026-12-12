@@ -746,6 +746,21 @@ impl QfsFileSystem {
         Ok(())
     }
 
+    /// Runtime restart must not discard a partially committed transaction.
+    /// This is stricter than an ordinary sync: incomplete metadata mutations
+    /// require recovery, not a userspace/scheduler reset.
+    pub fn sync_for_runtime_restart(&self)->Result<(),FsError>{
+        let _operation=self.operation.lock();
+        self.drain_pending_inner()?;
+        if !self.read_only {
+            self.ensure_clean_mutation()?;
+            if let Some(device)=self.block_device{device.flush().map_err(map_device_error)?;}
+        }
+        #[cfg(feature="qfs-performance")]
+        self.data_cache.lock().clear();
+        Ok(())
+    }
+
     /// Native device registry ID, assigned by the mount path. Zero denotes
     /// an anonymous or host-backed image.
     pub fn set_device_id(&mut self, id: u16) { self.device_id = u64::from(id); }
