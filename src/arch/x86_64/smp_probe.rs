@@ -625,6 +625,85 @@ pub(super) fn ack_dispatch_timer(){
     if base!=0 {lapic_write(base,0xb0,0);}
 }
 
+// Scoped kernel work is published only by the BSP at a syscall/dispatch
+// boundary. APs use the shared kernel root, never a borrowed user mapping.
+// A separate mailbox prevents confusion with MTSS user-context ownership.
+#[cfg(feature="qfs-mtss-workers")]
+struct StorageMailbox {
+    state: AtomicU64,
+    job: core::cell::UnsafeCell<core::mem::MaybeUninit<StorageJob>>,
+}
+#[cfg(feature="qfs-mtss-workers")]
+#[derive(Clone,Copy)]
+struct StorageJob {
+    context: usize,
+    index: usize,
+    call: unsafe fn(usize,usize),
+}
+#[cfg(feature="qfs-mtss-workers")]
+unsafe impl Sync for StorageMailbox {}
+#[cfg(feature="qfs-mtss-workers")]
+static STORAGE_WORK:[StorageMailbox;MAX_CORES]=[const{
+    StorageMailbox{state:AtomicU64::new(0),job:core::cell::UnsafeCell::new(core::mem::MaybeUninit::uninit())}
+};MAX_CORES];
+#[cfg(feature="qfs-mtss-workers")]
+static STORAGE_ACTIVE:AtomicBool=AtomicBool::new(false);
+#[cfg(feature="qfs-mtss-workers")]
+static STORAGE_REPORTED:AtomicBool=AtomicBool::new(false);
+
+#[cfg(feature="qfs-mtss-workers")]
+pub(super) fn run_storage_workers<F:Fn(usize)+Sync>(count:usize,work:&F)->bool {
+    if count==0 || count>=MAX_CORES ||
+        STORAGE_ACTIVE.compare_exchange(false,true,Ordering::AcqRel,Ordering::Relaxed).is_err(){
+        return false;
+    }
+    let mut cpus=[0usize;MAX_CORES];
+    let mut found=0;
+    for cpu in 1..MAX_CORES {
+        if DISPATCH_READY[cpu].load(Ordering::Acquire) &&
+            DISPATCH[cpu].state.load(Ordering::Acquire)==0 &&
+            STORAGE_WORK[cpu].state.load(Ordering::Acquire)==0 {
+            cpus[found]=cpu;found+=1;
+            if found==count{break;}
+        }
+    }
+    if found!=count{
+        STORAGE_ACTIVE.store(false,Ordering::Release);return false;
+    }
+    unsafe fn invoke<F:Fn(usize)+Sync>(context:usize,index:usize){
+        // The BSP cannot return until every published worker has joined.
+        let work=unsafe{&*(context as *const F)};
+        work(index);
+    }
+    for index in 0..count{
+        let slot=&STORAGE_WORK[cpus[index]];
+        unsafe{(*slot.job.get()).write(StorageJob{context:work as *const F as usize,index,call:invoke::<F>});}
+        slot.state.store(1,Ordering::Release);
+    }
+    // Existing periodic AP timer wakes parked executors. Do not timeout
+    // after publishing borrowed work: that would invalidate live pointers.
+    for &cpu in &cpus[..count]{
+        let slot=&STORAGE_WORK[cpu];
+        while slot.state.load(Ordering::Acquire)!=2{core::hint::spin_loop();}
+        slot.state.store(0,Ordering::Release);
+    }
+    STORAGE_ACTIVE.store(false,Ordering::Release);
+    if !STORAGE_REPORTED.swap(true,Ordering::Relaxed){
+        crate::kprintln!("[QFS-MTSS] joined kernel storage workers cpus={:?}",&cpus[..count]);
+    }
+    true
+}
+#[cfg(feature="qfs-mtss-workers")]
+fn service_storage_slot(cpu:usize)->bool{
+    let slot=&STORAGE_WORK[cpu];
+    if slot.state.load(Ordering::Acquire)!=1{return false;}
+    let job=unsafe{(*slot.job.get()).assume_init_read()};
+    // No VM edits or user execution while the BSP is joining this job.
+    unsafe{(job.call)(job.context,job.index);}
+    slot.state.store(2,Ordering::Release);
+    true
+}
+
 #[cfg(feature="hw-smp-mtss")]
 fn run_ap_workers(cpu:usize)->! {
     let base=AP_WORKER_LAPIC.load(Ordering::Acquire);
@@ -651,6 +730,8 @@ fn run_ap_workers(cpu:usize)->! {
     loop {
         // The periodic timer guarantees another wake even if publication
         // happens between the mailbox test and HLT.
+        #[cfg(feature="qfs-mtss-workers")]
+        if service_storage_slot(cpu){continue;}
         if slot.state.load(Ordering::Acquire)!=1 {
             unsafe{core::arch::asm!("sti","hlt","cli",options(nostack));}
             continue;
