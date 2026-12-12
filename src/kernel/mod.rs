@@ -6294,6 +6294,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
     }
 
     fn wake_expired_futexes(&mut self, now_ns: u128) {
+        if !self.futexes.diagnostic_deadlines().1.is_some_and(|deadline|deadline<=now_ns){return;}
         let mut expired_threads = [None; MAX_THREADS];
         let count = self.futexes.expire(now_ns, &mut expired_threads);
         let _ = self.wake_futex_threads(

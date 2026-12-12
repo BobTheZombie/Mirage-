@@ -16,10 +16,10 @@ allocation failure returns ENOSPC. No kernel addresses or raw memory exposed.
 | Path | Data |
 | --- | --- |
 | /proc/meminfo | Allocator frames, boot usable/reserved bytes, heap committed/reserved/allocated/peak; MemAvailable is a conservative free-frame lower bound |
-| /proc/uptime | Monotonic PIT-based seconds on hardware; second Linux-compatible field is 0.00 (idle elapsed CPU time not accounted yet) |
+| /proc/uptime | Monotonic PIT-based seconds and aggregate elapsed HLT idle time (excludes busy polling and barrier spinning) |
 | /proc/cpuinfo | MTSS online logical CPUs, CPUID vendor/family/model/stepping/brand sampled on BSP; not per-AP CPUID validation |
-| /proc/interrupts | Common Rust IDT aggregate vector counters, PIT ticks and external IRQ count; assembly-only fast paths are not included |
-| /proc/mtss | Runtime scheduler ticks, CPU/process/thread counts, work steals, per-core dispatch/idle cycles; hardware-feature builds additionally expose lifetime dispatch/preemption/migration/local syscall counters |
+| /proc/interrupts | Common Rust IDT aggregate and per-CPU vector counters, PIT ticks and external IRQ count; early unattributed and assembly-only fast paths are not included in per-CPU totals |
+| /proc/mtss | Runtime scheduler ticks, CPU/process/thread counts, work steals, per-core dispatch/idle cycles and 1 kHz deadline heap occupancy; hardware builds expose lifetime dispatch, preemption, migration, local syscall, wake IPI, LAPIC reload and optional storage worker counters |
 | /proc/qfs | Root volume geometry, live extended-QFS capacity and cached table counts, pending writeback/sequential bytes and error state when enabled; ext4 reports QFS unavailable |
 | /proc/kernel/restart | Runtime generation, pending flag, mode, build/runtime availability, PID1 first-syscall state and monotonic uptime |
 

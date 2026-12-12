@@ -533,35 +533,41 @@ fn execute_slot(cpu:usize){
     let active=ACTIVE_COUNT.fetch_add(1,Ordering::AcqRel)+1;
     PEAK_ACTIVE.fetch_max(active,Ordering::AcqRel);
     let start=crate::kernel::time::KERNEL_TIME.now().as_nanos();
-    #[allow(unused_mut)]
-    let mut outcome=super::run_local_thread_slice(ThreadSliceRunContext{
-        core_index:cpu,thread:ThreadId::new(work.thread),process:ProcessId::new(work.process),
-        address_space_root:work.root,kernel_stack_top:gdt::kernel_stack_top(cpu),
-        context:&mut work.context,
-    },&mut work.fpu);
-    work.elapsed_ns=crate::kernel::time::KERNEL_TIME.now().as_nanos().saturating_sub(start);
-    if outcome!=ThreadRunOutcome::UserEntryInvalid{super::account_user(cpu,work.elapsed_ns);}
-    // Only immutable identity lookup is safe without the BSP Kernel owner.
-    // PID is taken from the already-authorized dispatch packet, not user args.
+    // Keep immutable identity queries on the same hardware executor.
+    // Bound consecutive fast returns so the BSP can service signals, VM
+    // edits and other tasks even if a user loop generates only syscalls.
     #[cfg(feature="hw-smp-next")]
-    if let ThreadRunOutcome::Syscall(trap)=outcome{
-        use crate::kernel::syscall::SyscallNumber;
-        let local=match SyscallNumber::from_raw(trap.number){
-            Some(SyscallNumber::GetPid)=>Some(work.process),
-            Some(SyscallNumber::Gettid)=>Some(work.thread),
-            Some(SyscallNumber::SchedGetcpu)=>Some(cpu as u64),
-            Some(number)=>work.identity.and_then(|id|id.query(number,trap.args[0],work.process)),
-            None=>None,
-        };
-        if let Some(value)=local.filter(|_|work.process!=1){
-            work.context.rax=value;
-            work.context.clear_trap();
-            outcome=ThreadRunOutcome::TimeSliceComplete;
-            if LOCAL_SYSCALLS[cpu].fetch_add(1,Ordering::Relaxed)==0{
-                // BSP prints telemetry after joining, never from AP here.
+    let mut local_returns=0u32;
+    let outcome=loop {
+        let outcome=super::run_local_thread_slice(ThreadSliceRunContext{
+            core_index:cpu,thread:ThreadId::new(work.thread),process:ProcessId::new(work.process),
+            address_space_root:work.root,kernel_stack_top:gdt::kernel_stack_top(cpu),
+            context:&mut work.context,
+        },&mut work.fpu);
+        #[cfg(feature="hw-smp-next")]
+        if let ThreadRunOutcome::Syscall(trap)=outcome {
+            use crate::kernel::syscall::SyscallNumber;
+            let local=match SyscallNumber::from_raw(trap.number){
+                Some(SyscallNumber::GetPid)=>Some(work.process),
+                Some(SyscallNumber::Gettid)=>Some(work.thread),
+                Some(SyscallNumber::SchedGetcpu)=>Some(cpu as u64),
+                Some(number)=>work.identity.and_then(|id|id.query(number,trap.args[0],work.process)),
+                None=>None,
+            };
+            if let Some(value)=local.filter(|_|work.process!=1){
+                work.context.write_syscall_result(value);
+                LOCAL_SYSCALLS[cpu].fetch_add(1,Ordering::Relaxed);
+                local_returns+=1;
+                if local_returns<32 && crate::kernel::time::KERNEL_TIME.now().as_nanos().saturating_sub(start)<1_000_000{
+                    continue;
+                }
+                break ThreadRunOutcome::TimeSliceComplete;
             }
         }
-    }
+        break outcome;
+    };
+    work.elapsed_ns=crate::kernel::time::KERNEL_TIME.now().as_nanos().saturating_sub(start);
+    if outcome!=ThreadRunOutcome::UserEntryInvalid{super::account_user(cpu,work.elapsed_ns);}
     ACTIVE_COUNT.fetch_sub(1,Ordering::AcqRel);
     // Return to the shared kernel root before acknowledging quiescence.
     assert!(paging::switch_address_space(0).is_some());
@@ -645,13 +651,14 @@ pub(super) fn collect_dispatch(cpu:usize)->(CpuContext,FpuState,ThreadRunOutcome
             crate::kprintln!("[MTSS-SMP] cpu={} first hardware user timer preemption",cpu);
         }
         // Tagged telemetry (collisions replace old samples, never admit work).
-        if work.thread<=u64::MAX>>8{
-            let tag=(work.thread<<8)|(cpu as u64+1);
+        // Nine bits are required for the 1-based identity of executor 255.
+        if work.thread<=u64::MAX>>9{
+            let tag=(work.thread<<9)|(cpu as u64+1);
             let old=LAST_EXECUTOR[work.thread as usize%LAST_EXECUTOR.len()].swap(tag,Ordering::Relaxed);
-            if old>>8==work.thread && old&255!=0 && old&255!=cpu as u64+1{
+            if old>>9==work.thread && old&511!=0 && old&511!=cpu as u64+1{
                 let n=MIGRATIONS.fetch_add(1,Ordering::Relaxed)+1;
                 // Counters remain live, but do not spam the interactive shell.
-                if n==1{crate::kprintln!("[MTSS-SMP] migrations={} thread={} from={} to={}",n,work.thread,(old&255)-1,cpu);}
+                if n==1{crate::kprintln!("[MTSS-SMP] migrations={} thread={} from={} to={}",n,work.thread,(old&511)-1,cpu);}
             }
         }
     }
@@ -714,6 +721,16 @@ static STORAGE_WORK:[StorageMailbox;MAX_CORES]=[const{
 static STORAGE_ACTIVE:AtomicBool=AtomicBool::new(false);
 #[cfg(feature="qfs-mtss-workers")]
 static STORAGE_REPORTED:AtomicBool=AtomicBool::new(false);
+#[cfg(feature="qfs-mtss-workers")]
+static STORAGE_CURSOR:AtomicU64=AtomicU64::new(0);
+#[cfg(feature="qfs-mtss-workers")]
+static STORAGE_COMPLETED:[AtomicU64;MAX_CORES]=[const{AtomicU64::new(0)};MAX_CORES];
+#[cfg(feature="qfs-mtss-workers")]
+static STORAGE_NS:[AtomicU64;MAX_CORES]=[const{AtomicU64::new(0)};MAX_CORES];
+#[cfg(feature="qfs-mtss-workers")]
+pub(super) fn diagnostic_storage_work(cpu:usize)->(u64,u64){
+    (STORAGE_COMPLETED[cpu].load(Ordering::Relaxed),STORAGE_NS[cpu].load(Ordering::Relaxed))
+}
 
 #[cfg(feature="qfs-mtss-workers")]
 pub(super) fn run_storage_workers<F:Fn(usize)+Sync>(count:usize,work:&F)->bool {
@@ -723,7 +740,9 @@ pub(super) fn run_storage_workers<F:Fn(usize)+Sync>(count:usize,work:&F)->bool {
     }
     let mut cpus=[0usize;MAX_CORES];
     let mut found=0;
-    for cpu in 1..MAX_CORES {
+    let first=(STORAGE_CURSOR.load(Ordering::Relaxed) as usize)%(MAX_CORES-1);
+    for offset in 0..MAX_CORES-1 {
+        let cpu=1+(first+offset)%(MAX_CORES-1);
         if DISPATCH_READY[cpu].load(Ordering::Acquire) &&
             DISPATCH[cpu].state.load(Ordering::Acquire)==0 &&
             STORAGE_WORK[cpu].state.load(Ordering::Acquire)==0 {
@@ -734,6 +753,7 @@ pub(super) fn run_storage_workers<F:Fn(usize)+Sync>(count:usize,work:&F)->bool {
     if found!=count{
         STORAGE_ACTIVE.store(false,Ordering::Release);return false;
     }
+    STORAGE_CURSOR.store(cpus[count-1] as u64,Ordering::Relaxed);
     unsafe fn invoke<F:Fn(usize)+Sync>(context:usize,index:usize){
         // The BSP cannot return until every published worker has joined.
         let work=unsafe{&*(context as *const F)};
@@ -764,7 +784,11 @@ fn service_storage_slot(cpu:usize)->bool{
     if slot.state.load(Ordering::Acquire)!=1{return false;}
     let job=unsafe{(*slot.job.get()).assume_init_read()};
     // No VM edits or user execution while the BSP is joining this job.
+    let start=crate::kernel::time::KERNEL_TIME.now().as_nanos();
     unsafe{(job.call)(job.context,job.index);}
+    STORAGE_COMPLETED[cpu].fetch_add(1,Ordering::Relaxed);
+    let elapsed=crate::kernel::time::KERNEL_TIME.now().as_nanos().saturating_sub(start);
+    STORAGE_NS[cpu].fetch_add(elapsed.min(u64::MAX as u128) as u64,Ordering::Relaxed);
     slot.state.store(2,Ordering::Release);
     true
 }

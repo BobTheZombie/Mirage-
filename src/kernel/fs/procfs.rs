@@ -246,6 +246,7 @@ fn render<const P:usize,const M:usize>(kernel:&Kernel<P,M>,node:Node,out:&mut Sn
             writeln!(out,"scheduler_ticks: {}",kernel.mtss_ticks)?;
             writeln!(out,"timer_target_hz: {}",x86_64::clock::MTSS_TIMER_HZ)?;
             writeln!(out,"pit_divisor: {}",x86_64::clock::PIT_DIVISOR)?;
+            writeln!(out,"xstate_mask: {:#x}",x86_64::diagnostic_xstate_mask())?;
             let (sleeps,timers,next)=kernel.timers.diagnostic_deadlines();
             let (futexes,futex_next)=kernel.futexes.diagnostic_deadlines();
             writeln!(out,"sleep_deadlines: {}\nprocess_timer_deadlines: {}\nfutex_deadlines: {}",sleeps,timers,futexes)?;
@@ -273,6 +274,11 @@ fn render<const P:usize,const M:usize>(kernel:&Kernel<P,M>,node:Node,out:&mut Sn
                     if id!=0{write!(out," lapic_reload={}",x86_64::diagnostic_timer_reload(id))?;}
                     write!(out," hw_lifetime_dispatches={} hw_lifetime_preemptions={}",dispatch,preempt)?;
                     if let Some(local)=local {write!(out," hw_lifetime_local_syscalls={}",local)?;}
+                }
+                #[cfg(all(feature="qfs-mtss-workers",target_os="none",not(feature="emergency-boot"),not(test)))]
+                {
+                    let (jobs,ns)=x86_64::diagnostic_storage_work(id);
+                    write!(out," storage_jobs={} storage_ns={}",jobs,ns)?;
                 }
                 writeln!(out)?;
             }

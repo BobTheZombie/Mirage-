@@ -448,6 +448,7 @@ pub extern "Rust" fn kernel_main(boot_info: BootInfo) -> ! {
         drop(spider_image);
         let mut observed_timer_ticks = x86_64::timer_ticks();
         let mut reported_user_timer=false;
+        let mut reference_seen=false;
         // A cooperative task must be dispatched again after every syscall or
         // yield, even when no hardware timer is delivering interrupts.
         loop {
@@ -475,6 +476,7 @@ pub extern "Rust" fn kernel_main(boot_info: BootInfo) -> ! {
             }
             let elapsed=x86_64::timer_ticks_elapsed(&mut observed_timer_ticks);
             if elapsed!=0 {
+                reference_seen=true;
                 kernel.tick_elapsed(elapsed);
                 continue;
             } else if boot_deps.pid1_runnable && kernel.dispatch_cooperative() {
@@ -482,7 +484,8 @@ pub extern "Rust" fn kernel_main(boot_info: BootInfo) -> ! {
             }
             // No runnable work was dispatched. A 1 kHz reference IRQ
             // wakes the BSP for polling input, timers and deferred work.
-            x86_64::idle_halt();
+            if reference_seen && x86_64::interrupts::are_enabled(){x86_64::idle_halt();}
+            else{x86_64::cpu_relax();}
         }
     }
 }

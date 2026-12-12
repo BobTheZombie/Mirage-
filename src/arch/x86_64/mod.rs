@@ -315,6 +315,9 @@ pub(crate) fn diagnostic_smp_totals() -> (u64,u64) { smp_probe::diagnostic_total
 pub(crate) fn diagnostic_wakes()->(u64,u64){smp_probe::diagnostic_wakes()}
 #[cfg(all(feature="hw-smp-mtss",target_os="none",not(feature="emergency-boot"),not(test)))]
 pub(crate) fn diagnostic_timer_reload(cpu:usize)->u64{smp_probe::diagnostic_timer_reload(cpu)}
+#[cfg(all(feature="qfs-mtss-workers",target_os="none",not(feature="emergency-boot"),not(test)))]
+pub(crate) fn diagnostic_storage_work(cpu:usize)->(u64,u64){smp_probe::diagnostic_storage_work(cpu)}
+pub(crate) fn diagnostic_xstate_mask()->u64{__mirage_xstate_mask.load(Ordering::Acquire)}
 
 #[cfg(all(feature="qfs-mtss-workers",target_os="none",not(feature="emergency-boot"),not(test)))]
 pub(crate) fn run_storage_workers<F:Fn(usize)+Sync>(count:usize,work:&F)->bool {
