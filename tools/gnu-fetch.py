@@ -17,6 +17,8 @@ PACKAGES = {
     "grep": ("grep-3.11", ".tar.xz", GNU+"grep/", "1db2aedde89d0dea42b16d9528f894c8d15dae4e190b59aecc78f5a951276eab"),
     "sed": ("sed-4.9", ".tar.xz", GNU+"sed/", "6e226b732e1cd739464ad6862bd1a1aba42d7982922da7a53519631d24975181"),
     "bash": ("bash-5.2", ".tar.gz", GNU+"bash/", "a139c166df7ff4471c5e0733051642ee5556c1cc8a4a78f145583c5c81ab32fb"),
+    "binutils": ("binutils-2.41", ".tar.xz", GNU+"binutils/", "ae9a5789e23459e59606e6714723f2d3ffc31c03174191ef0d015bdf06007450"),
+    "gcc": ("gcc-14.2.0", ".tar.xz", GNU+"gcc/gcc-14.2.0/", "a7b39bc69cbf9e25826c5a60ab26477001f7c08d85cec04bc0e29cabed6f3cc9"),
     "python": ("Python-3.12.10", ".tar.xz", "https://www.python.org/ftp/python/3.12.10/", "07ab697474595e06f06647417d3c7fa97ded07afc1a7e4454c5639919b46eaea"),
 }
 def digest(path):
