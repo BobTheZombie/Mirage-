@@ -1,4 +1,5 @@
 #include <stdio.h>
+#include <ctype.h>
 #include <stdio_ext.h>
 #include <stdlib.h>
 #include <string.h>
@@ -654,4 +655,208 @@ int vasprintf(char **out,const char *fmt,va_list ap){
 }
 int asprintf(char **out,const char *fmt,...){
     va_list ap;va_start(ap,fmt);int n=vasprintf(out,fmt,ap);va_end(ap);return n;
+}
+
+
+/* Integer and byte-oriented scanf engine for the C/POSIX locale.
+ * One character of lookahead preserves the first unmatched stream byte.
+ * Floating-point and wide-character conversions are not implemented yet. */
+struct scan_input {
+    FILE *file;
+    const unsigned char *str;
+    size_t consumed;
+    int look;
+};
+static int scan_peek(struct scan_input *in) {
+    if(in->look==-2)
+        in->look=in->file?fgetc(in->file):(*in->str?*in->str:EOF);
+    return in->look;
+}
+static int scan_take(struct scan_input *in) {
+    int c=scan_peek(in);
+    if(c!=EOF){
+        if(!in->file)in->str++;
+        in->consumed++;
+        in->look=-2;
+    }
+    return c;
+}
+static void scan_space(struct scan_input *in) {
+    while(isspace(scan_peek(in)))scan_take(in);
+}
+static int scan_digit(int c) {
+    if(c>='0'&&c<='9')return c-'0';
+    if(c>='a'&&c<='f')return c-'a'+10;
+    if(c>='A'&&c<='F')return c-'A'+10;
+    return -1;
+}
+enum scan_length { SC_DEF, SC_HH, SC_H, SC_L, SC_LL, SC_J, SC_Z, SC_T, SC_CAP };
+static int scan_format(struct scan_input *in,const char *fmt,va_list ap) {
+    va_list a;va_copy(a,ap);
+    int assigned=0,completed=0,input_failure=0;
+    while(*fmt){
+        if(isspace((unsigned char)*fmt)){
+            do{fmt++;}while(isspace((unsigned char)*fmt));
+            scan_space(in);continue;
+        }
+        if(*fmt!='%'||fmt[1]=='%'){
+            int expected=(unsigned char)*fmt++;
+            if(expected=='%')fmt++;
+            int c=scan_peek(in);
+            if(c==EOF){input_failure=1;break;}
+            if(c!=expected)break;
+            scan_take(in);continue;
+        }
+        fmt++;
+        int suppress=*fmt=='*';if(suppress)fmt++;
+        size_t width=0;int has_width=0;
+        while(*fmt>='0'&&*fmt<='9'){
+            unsigned d=(unsigned)(*fmt++-'0');has_width=1;
+            width=width>(SIZE_MAX-d)/10?SIZE_MAX:width*10+d;
+        }
+        if(has_width&&!width){errno=EINVAL;break;}
+        if(!has_width)width=SIZE_MAX;
+        enum scan_length len=SC_DEF;
+        switch(*fmt){
+        case 'h':fmt++;len=SC_H;if(*fmt=='h'){fmt++;len=SC_HH;}break;
+        case 'l':fmt++;len=SC_L;if(*fmt=='l'){fmt++;len=SC_LL;}break;
+        case 'j':fmt++;len=SC_J;break;
+        case 'z':fmt++;len=SC_Z;break;
+        case 't':fmt++;len=SC_T;break;
+        case 'L':fmt++;len=SC_CAP;break;
+        default:break;
+        }
+        int conv=(unsigned char)*fmt;
+        if(!conv){errno=EINVAL;break;}
+        fmt++;
+        if(conv=='n'){
+            if(!suppress){
+                switch(len){
+                case SC_HH:*va_arg(a,signed char*)=(signed char)in->consumed;break;
+                case SC_H:*va_arg(a,short*)=(short)in->consumed;break;
+                case SC_L:*va_arg(a,long*)=(long)in->consumed;break;
+                case SC_LL:*va_arg(a,long long*)=(long long)in->consumed;break;
+                case SC_J:*va_arg(a,intmax_t*)=(intmax_t)in->consumed;break;
+                case SC_Z:*va_arg(a,ssize_t*)=(ssize_t)in->consumed;break;
+                case SC_T:*va_arg(a,ptrdiff_t*)=(ptrdiff_t)in->consumed;break;
+                default:*va_arg(a,int*)=(int)in->consumed;break;
+                }
+            }
+            completed++;continue;
+        }
+        if(conv=='c'||conv=='s'||conv=='['){
+            if(len!=SC_DEF){errno=ENOSYS;break;}
+            unsigned char set[256]={0};
+            int invert=0;
+            if(conv=='['){
+                if(*fmt=='^'){invert=1;fmt++;}
+                if(*fmt==']'){set[(unsigned char)*fmt++]=1;}
+                while(*fmt&&*fmt!=']'){
+                    unsigned lo=(unsigned char)*fmt++;
+                    set[lo]=1;
+                    if(*fmt=='-'&&fmt[1]&&fmt[1]!=']'&&
+                       (unsigned char)fmt[1]>=lo){
+                        unsigned hi=(unsigned char)fmt[1];fmt+=2;
+                        for(unsigned j=lo;j<=hi;j++)set[j]=1;
+                    }
+                }
+                if(*fmt!=']'){errno=EINVAL;break;}
+                fmt++;
+            }
+            if(conv=='s')scan_space(in);
+            if(conv=='c'&&!has_width)width=1;
+            char *dest=suppress?0:va_arg(a,char*);
+            size_t count=0;
+            while(count<width){
+                int c=scan_peek(in);
+                if(c==EOF)break;
+                if(conv=='s'&&isspace(c))break;
+                if(conv=='['&&(!!set[c]==invert))break;
+                scan_take(in);
+                if(dest)dest[count]=(char)c;
+                count++;
+            }
+            if(!count||(conv=='c'&&count<width)){
+                if(scan_peek(in)==EOF)input_failure=1;
+                break;
+            }
+            if(dest&&conv!='c')dest[count]=0;
+            if(!suppress)assigned++;
+            completed++;continue;
+        }
+        if(conv!='d'&&conv!='i'&&conv!='u'&&conv!='o'&&
+           conv!='x'&&conv!='X'&&conv!='p'){
+            errno=ENOSYS;break;
+        }
+        if(len==SC_CAP){errno=EINVAL;break;}
+        scan_space(in);
+        int c=scan_peek(in);
+        if(c==EOF){input_failure=1;break;}
+        int negative=c=='-';
+        if(c=='+'||c=='-'){scan_take(in);width--;}
+        unsigned base=conv=='o'?8:(conv=='x'||conv=='X'||conv=='p')?16:conv=='i'?0:10;
+        uintmax_t value=0;int digits=0;
+        if(width&&scan_peek(in)=='0'&&(base==0||base==16)){
+            scan_take(in);width--;digits=1;
+            if(width&&(scan_peek(in)=='x'||scan_peek(in)=='X')){
+                scan_take(in);width--;base=16;digits=0;
+            }else if(!base)base=8;
+        }
+        if(!base)base=10;
+        while(width){
+            int d=scan_digit(scan_peek(in));
+            if(d<0||(unsigned)d>=base)break;
+            scan_take(in);width--;digits=1;
+            value=value*base+(unsigned)d;
+        }
+        if(!digits)break;
+        if(negative)value=(uintmax_t)0-value;
+        if(!suppress){
+            if(conv=='p')*va_arg(a,void**)=(void*)(uintptr_t)value;
+            else if(conv=='d'||conv=='i'){
+                switch(len){
+                case SC_HH:*va_arg(a,signed char*)=(signed char)value;break;
+                case SC_H:*va_arg(a,short*)=(short)value;break;
+                case SC_L:*va_arg(a,long*)=(long)value;break;
+                case SC_LL:*va_arg(a,long long*)=(long long)value;break;
+                case SC_J:*va_arg(a,intmax_t*)=(intmax_t)value;break;
+                case SC_Z:*va_arg(a,ssize_t*)=(ssize_t)value;break;
+                case SC_T:*va_arg(a,ptrdiff_t*)=(ptrdiff_t)value;break;
+                default:*va_arg(a,int*)=(int)value;break;
+                }
+            }else{
+                switch(len){
+                case SC_HH:*va_arg(a,unsigned char*)=(unsigned char)value;break;
+                case SC_H:*va_arg(a,unsigned short*)=(unsigned short)value;break;
+                case SC_L:*va_arg(a,unsigned long*)=(unsigned long)value;break;
+                case SC_LL:*va_arg(a,unsigned long long*)=(unsigned long long)value;break;
+                case SC_J:*va_arg(a,uintmax_t*)=value;break;
+                case SC_Z:case SC_T:*va_arg(a,size_t*)=(size_t)value;break;
+                default:*va_arg(a,unsigned int*)=(unsigned int)value;break;
+                }
+            }
+            assigned++;
+        }
+        completed++;
+    }
+    if(in->file&&in->look>=0)(void)ungetc(in->look,in->file);
+    va_end(a);
+    return input_failure&&!completed?EOF:assigned;
+}
+int vsscanf(const char *s,const char *fmt,va_list a){
+    struct scan_input in={.str=(const unsigned char*)s,.look=-2};
+    return scan_format(&in,fmt,a);
+}
+int vfscanf(FILE *f,const char *fmt,va_list a){
+    struct scan_input in={.file=f,.look=-2};return scan_format(&in,fmt,a);
+}
+int vscanf(const char *fmt,va_list a){return vfscanf(stdin,fmt,a);}
+int sscanf(const char *s,const char *fmt,...){
+    va_list a;va_start(a,fmt);int r=vsscanf(s,fmt,a);va_end(a);return r;
+}
+int fscanf(FILE *f,const char *fmt,...){
+    va_list a;va_start(a,fmt);int r=vfscanf(f,fmt,a);va_end(a);return r;
+}
+int scanf(const char *fmt,...){
+    va_list a;va_start(a,fmt);int r=vscanf(fmt,a);va_end(a);return r;
 }
