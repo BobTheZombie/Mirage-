@@ -258,6 +258,18 @@ int main(int argc,char **argv) {
     assert(gmtime_r(&pre,&calendar) && calendar.tm_year==69 && calendar.tm_mon==11 &&
            calendar.tm_mday==31 && calendar.tm_sec==59);
     assert(timegm(&calendar)==pre);
+    char calendar_buf[26], independent_buf[26];
+    assert(ctime_r(&epoch,calendar_buf)==calendar_buf);
+    assert(!strcmp(calendar_buf,"Thu Jan  1 00:00:00 1970\n"));
+    assert(ctime_r(&pre,independent_buf)==independent_buf);
+    assert(!strcmp(independent_buf,"Wed Dec 31 23:59:59 1969\n"));
+    assert(!strcmp(calendar_buf,"Thu Jan  1 00:00:00 1970\n"));
+    assert(!strcmp(ctime(&epoch),calendar_buf));
+    assert(asctime_r(&calendar,independent_buf)==independent_buf);
+    assert(!strcmp(independent_buf,"Wed Dec 31 23:59:59 1969\n"));
+    assert(!strcmp(asctime(&calendar),independent_buf));
+    struct tm too_late=calendar;too_late.tm_year=8100;
+    errno=0;assert(!asctime_r(&too_late,independent_buf)&&errno==EOVERFLOW);
     assert(gmtime_r(&leap,&calendar) && calendar.tm_mon==1 && calendar.tm_mday==29);
     assert(timegm(&calendar)==leap);
     calendar.tm_mon=12;calendar.tm_mday=1;
