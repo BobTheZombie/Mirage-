@@ -474,6 +474,23 @@ qfs-perf-check:
 	+RUST_MIN_STACK=67108864 $(CARGO) test --features qfs-std,qfs-mtss-workers,qfs-performance,nvme-parallel-io,nvme-msix --lib qfs
 	+RUST_MIN_STACK=67108864 $(CARGO) test --features qfs-std,nvme-parallel-io,nvme-msix --lib arch::x86_64::nvme::
 
+# Offline installation into a copy of the existing QFS image. The guest
+# must be stopped. Populate is exclusive and refuses an existing pathname.
+.PHONY: qfs-install-kernel-restart kernel-restart-check
+qfs-install-kernel-restart:
+	+$(MAKE) -C userspace/libmirage SYSROOT=$(abspath $(BUILD_DIR)/sysroot) OBJDIR=$(abspath $(BUILD_DIR)/libmirage) kernel-restart
+	test -f "$(QFS_ROOT_IMAGE)"
+	@set -eu; stage=$$(mktemp -d "$(BUILD_DIR)/restart-stage.XXXXXX"); image=$$(mktemp "$(QFS_ROOT_IMAGE).restart.XXXXXX"); \
+	trap 'rm -rf "$$stage"; rm -f "$$image"' EXIT; \
+	install -m755 "$(BUILD_DIR)/libmirage/kernel-restart" "$$stage/kernel-restart"; \
+	cp --reflink=auto --sparse=always "$(QFS_ROOT_IMAGE)" "$$image"; \
+	$(CARGO) run --features qfs-std --bin qfsprogs -- populate "$$image" "$$stage"; \
+	$(CARGO) run --features qfs-std --bin qfsprogs -- fsck "$$image"; \
+	mv "$$image" "$(QFS_ROOT_IMAGE)"
+kernel-restart-check:
+	+RUST_MIN_STACK=67108864 $(CARGO) test --features full-boot --lib kernel::tests::runtime_restart_
+	+$(MAKE) -C userspace/libmirage SYSROOT=$(abspath $(BUILD_DIR)/sysroot) OBJDIR=$(abspath $(BUILD_DIR)/libmirage) kernel-restart
+
 qfs-mtss-check:
 	+$(CARGO) test -p mirage-mtss deferred_work
 	+$(CARGO) test --features qfs-std,qfs-mtss-workers,nvme-msix --lib qfs
@@ -610,7 +627,7 @@ gnu-programs: gnu-sysroot-check gnu-sources
 install-gnu-programs: gnu-programs
 	python3 tools/gnu-port-stage.py --clean "$(abspath $(BUILD_DIR))"
 	mkdir -p $(BUILD_DIR)/rootfs/usr/bin
-	install -m755 $(BUILD_DIR)/libmirage/gnu-smoke $(BUILD_DIR)/libmirage/posix-process $(BUILD_DIR)/libmirage/pthread-smoke $(BUILD_DIR)/libmirage/math-smoke $(BUILD_DIR)/libmirage/stdio-buffer-smoke $(BUILD_DIR)/libmirage/smp-scale-smoke $(BUILD_DIR)/gnu/bin/hello $(BUILD_DIR)/gnu/bin/true $(BUILD_DIR)/gnu/bin/false $(addprefix $(BUILD_DIR)/gnu/bin/,echo printenv basename dirname) $(BUILD_DIR)/rootfs/usr/bin/
+	install -m755 $(BUILD_DIR)/libmirage/gnu-smoke $(BUILD_DIR)/libmirage/posix-process $(BUILD_DIR)/libmirage/pthread-smoke $(BUILD_DIR)/libmirage/math-smoke $(BUILD_DIR)/libmirage/stdio-buffer-smoke $(BUILD_DIR)/libmirage/smp-scale-smoke $(BUILD_DIR)/libmirage/kernel-restart $(BUILD_DIR)/gnu/bin/hello $(BUILD_DIR)/gnu/bin/true $(BUILD_DIR)/gnu/bin/false $(addprefix $(BUILD_DIR)/gnu/bin/,echo printenv basename dirname) $(BUILD_DIR)/rootfs/usr/bin/
 	+@set -e; $(foreach port,$(GNU_FULL_PORTS),echo "Installing GNU port: $(port)"; $(MAKE) gnu-port-install GNU_PORT="$(port)";) :
 	+@case "$(GNU_TOOLCHAIN)" in "" ) ;; binutils) $(MAKE) gnu-binutils ;; gcc) $(MAKE) gnu-gcc ;; *) echo "invalid GNU_TOOLCHAIN" >&2; exit 1 ;; esac
 
