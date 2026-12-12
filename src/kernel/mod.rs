@@ -5871,7 +5871,10 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             generation:self.open_files.generation(id).map_err(map_file_table_error)?,
             address:ctx.arg(1),bytes:ctx.arg(2) as usize,offset:ctx.arg(3),
         };
-        self.block_thread(thread)?;
+        if let Err(error)=self.block_thread(thread){
+            let _=self.wake_thread(thread);
+            return Err(error);
+        }
         if let Some(t)=self.thread_table[index].as_mut(){t.storage_wait=Some(wait);}
         #[cfg(feature="qfs-smp-trace")]
         crate::kprintln!("[QFS-MTSS] storage wait tid={} bytes={}",thread.raw(),wait.bytes);
@@ -5887,12 +5890,13 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             let (tid,pid,state)=(t.id,t.process,t.state);
             if let Some(t)=self.thread_table[index].as_mut(){t.storage_wait=None;}
             if state!=ThreadState::Blocked{continue;}
-            let live=self.locate_process(pid).ok().and_then(|i|self.process_table[i])
-                .is_some_and(|p|p.state!=ProcessState::Zombie && p.address_space_root==wait.root);
-            if !live {continue;}
+            let Some(p)=self.locate_process(pid).ok().and_then(|i|self.process_table[i]) else{continue;};
+            if p.state==ProcessState::Zombie{continue;}
             let valid=self.fd_description(pid,wait.fd).ok().is_some_and(|id|
                 id.raw()==wait.description && self.open_files.generation(id).ok()==Some(wait.generation));
-            let outcome=if !valid {
+            let outcome=if p.address_space_root!=wait.root {
+                Err(KernelError::InvalidPointer)
+            } else if !valid {
                 Err(KernelError::Filesystem(VfsError::InvalidHandle))
             } else if paging::switch_address_space(wait.root).is_none() {
                 Err(KernelError::InvalidPointer)
@@ -8646,6 +8650,30 @@ mod tests {
             )
             .unwrap();
         assert_eq!(out, 0x9000);
+    }
+
+    #[cfg(feature="qfs-mtss-workers")]
+    #[test]
+    fn storage_wait_admission_and_signal_cancellation() {
+        let mut kernel=boot_kernel();
+        let pid=kernel.spawn_initial_process(Credentials::system()).unwrap();
+        let thread=first_thread(&kernel,pid);
+        use_in_memory_qfs(&mut kernel);
+        create_root_file(&mut kernel,"storage-wait",crate::kernel::fs::Permissions::read_write(),b"data");
+        let path=b"/storage-wait\0";
+        let fd=kernel.handle_syscall(SyscallNumber::OpenAt.raw(),
+            SyscallContext::new(pid,Some(thread),[AT_FDCWD as u64,path.as_ptr() as u64,0,0,0,0])).unwrap();
+        let mut data=[0u8;4];
+        assert!(kernel.defer_storage_read(SyscallContext::new(pid,Some(thread),
+            [fd,data.as_mut_ptr() as u64,4,0,0,0])).unwrap());
+        let index=kernel.locate_thread(thread).unwrap();
+        assert_eq!(kernel.thread_table[index].as_ref().unwrap().state,ThreadState::Blocked);
+        assert_eq!(kernel.thread_table[index].as_ref().unwrap().storage_wait.unwrap().bytes,4);
+        kernel.queue_signal(pid,10).unwrap();
+        let t=kernel.thread_table[index].as_ref().unwrap();
+        assert!(t.storage_wait.is_none());
+        assert_eq!(t.state,ThreadState::Ready);
+        assert_eq!(t.context.rax,encode_syscall_error(KernelError::Interrupted));
     }
 
     #[test]
