@@ -619,6 +619,17 @@ pub(super) fn dispatch_remote(run:ThreadSliceRunContext<'_>,fpu:&mut FpuState)->
     outcome
 }
 
+#[cfg(feature="nvme-msix")]
+pub(super) fn nvme_irq_target()->Option<u32>{
+    // Start with physical xAPIC MSI-X addressing (no interrupt remapper).
+    if local_x2apic(){return None;}
+    (1..MAX_CORES).rev().find_map(|cpu|{
+        if !DISPATCH_READY[cpu].load(Ordering::Acquire){return None;}
+        let apic=EXPECTED[cpu].load(Ordering::Acquire);
+        (apic<255).then_some(apic as u32)
+    })
+}
+
 #[cfg(feature="hw-smp-mtss")]
 pub(super) fn ack_dispatch_timer(){
     let base=AP_WORKER_LAPIC.load(Ordering::Acquire);
