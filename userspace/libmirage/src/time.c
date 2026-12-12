@@ -1,5 +1,5 @@
-/* Gregorian calendar and C-locale formatting. The current kernel provides
- * monotonic ticks, not wall time. Local calendar policy is UTC only. */
+/* Gregorian calendar and C-locale formatting. Wall time comes from
+ * CLOCK_REALTIME; local calendar policy is UTC only. */
 #include <time.h>
 #include <stdint.h>
 #include <errno.h>
@@ -140,3 +140,32 @@ size_t strftime(char *s,size_t n,const char *f,const struct tm *t){
     if(w.failed){s[0]=0;return 0;}
     s[w.n]=0;return w.n;
 }
+
+
+/* Traditional C calendar text: exactly 25 characters plus NUL.
+ * Local time is currently UTC. Reject years that cannot fit the legacy
+ * fixed-size buffer rather than overflowing the caller's storage. */
+char *asctime_r(const struct tm *t,char *buf){
+    if(!t||!buf){errno=EINVAL;return 0;}
+    long year=(long)t->tm_year+1900;
+    if(year<0||year>9999){errno=EOVERFLOW;return 0;}
+    if(t->tm_wday<0||t->tm_wday>6||t->tm_mon<0||t->tm_mon>11||
+       t->tm_mday<1||t->tm_mday>31||t->tm_hour<0||t->tm_hour>23||
+       t->tm_min<0||t->tm_min>59||t->tm_sec<0||t->tm_sec>60){
+        errno=EINVAL;return 0;
+    }
+    struct writer w={buf,0,26,0};
+    fmt(&w,"%a %b %e %T %Y\n",t);
+    if(w.failed||w.n!=25){errno=EOVERFLOW;return 0;}
+    buf[w.n]=0;
+    return buf;
+}
+char *ctime_r(const time_t *t,char *buf){
+    struct tm calendar;
+    if(!localtime_r(t,&calendar))return 0;
+    return asctime_r(&calendar,buf);
+}
+/* The non-reentrant interfaces share the traditional static buffer. */
+static char calendar_text[26];
+char *asctime(const struct tm *t){return asctime_r(t,calendar_text);}
+char *ctime(const time_t *t){return ctime_r(t,calendar_text);}
