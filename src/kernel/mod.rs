@@ -5214,31 +5214,29 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         let process_index = self.locate_process(pid)?;
         // Defer catchable signals only at the bounded nesting limit.
         let mask = if tcb.signal_depth==tcb.signal_frames.len() { SignalMask::from_bits(u64::MAX) } else { tcb.signal_mask };
-        let Some(signal) = self.process_table[process_index].as_mut()
-            .ok_or(KernelError::UnknownProcess)?.take_deliverable_signal(mask) else {
-                if tcb.suspend_mask.is_some() && tcb.state!=ThreadState::Blocked{self.block_thread(thread)?;}
-                return Ok(());
-            };
-        let pcb = self.process_table[process_index].ok_or(KernelError::UnknownProcess)?;
-        let action = pcb.signal_actions[signal as usize];
-        if signal == SIGKILL {
-            self.exit_process(pid, ExitStatus::signaled(signal)); return Ok(());
-        }
-        if action.handler == 1 || (action.handler == 0 && matches!(signal, SIGCHLD | 18 | 23 | 28)) {
-            if tcb.suspend_mask.is_some(){
-                let pending=pcb.pending_signals.any_unmasked(mask,|_|true);
-                if !pending && tcb.state!=ThreadState::Blocked{self.block_thread(thread)?;}
-                else if pending && tcb.state==ThreadState::Blocked{self.wake_thread(thread)?;}
+        // When suspended, discard ignored signals and continue checking
+        // the queue before returning to userspace. An ignored signal must
+        // not complete sigsuspend, even if another signal is pending.
+        let (signal,pcb,action)=loop {
+            let Some(signal)=self.process_table[process_index].as_mut()
+                .ok_or(KernelError::UnknownProcess)?.take_deliverable_signal(mask) else {
+                    if tcb.suspend_mask.is_some() && tcb.state!=ThreadState::Blocked{self.block_thread(thread)?;}
+                    return Ok(());
+                };
+            let pcb=self.process_table[process_index].ok_or(KernelError::UnknownProcess)?;
+            let action=pcb.signal_actions[signal as usize];
+            if signal==SIGKILL{
+                self.exit_process(pid,ExitStatus::signaled(signal));return Ok(());
             }
-            return Ok(());
-        }
-        if action.handler==0 && matches!(signal,19..=22){
-            if signal!=19 && self.group_orphaned(pcb.session,pcb.process_group){
-                if tcb.suspend_mask.is_some() && tcb.state!=ThreadState::Blocked && !pcb.pending_signals.any_unmasked(mask,|_|true){self.block_thread(thread)?;}
+            let ignored=action.handler==1 || (action.handler==0 && matches!(signal,SIGCHLD|18|23|28))
+                || (action.handler==0 && matches!(signal,20..=22) && self.group_orphaned(pcb.session,pcb.process_group));
+            if ignored{
+                if tcb.suspend_mask.is_some(){continue;}
                 return Ok(());
             }
-            return self.stop_job(pid,signal);
-        }
+            if action.handler==0 && matches!(signal,19..=22){return self.stop_job(pid,signal);}
+            break (signal,pcb,action);
+        };
         if action.handler == 0 {
             self.exit_process(pid, ExitStatus::signaled(signal)); return Ok(());
         }
@@ -8632,6 +8630,38 @@ mod tests {
             Err(KernelError::InvalidArgument)
         ));
         assert_eq!(process_state(&kernel, pid), ProcessState::Ready);
+    }
+
+    #[test]
+    fn sigsuspend_blocks_and_unmasked_signal_wakes_waiter() {
+        let mut kernel=boot_kernel();
+        let pid=kernel.spawn_initial_process(Credentials::system()).unwrap();
+        let tid=kernel.first_thread_for_process(pid).unwrap();
+        let ti=kernel.locate_thread(tid).unwrap();
+        let pi=kernel.locate_process(pid).unwrap();
+        let mut original=SignalMask::EMPTY;
+        original.insert(10);
+        kernel.thread_table[ti].as_mut().unwrap().signal_mask=original;
+        let mut temporary=SignalMask::EMPTY;
+        temporary.insert(12);
+        temporary.insert(9);
+        let ctx=SyscallContext::new(pid,Some(tid),[&temporary as *const SignalMask as u64,0,0,0,0,0]);
+        assert!(matches!(kernel.handle_syscall(SyscallNumber::RtSigsuspend.raw(),ctx),Err(KernelError::Interrupted)));
+        let t=kernel.thread_table[ti].unwrap();
+        assert_eq!(t.suspend_mask,Some(original));
+        assert!(t.signal_mask.contains(12));
+        assert!(!t.signal_mask.contains(9));
+        assert_eq!(t.state,ThreadState::Blocked);
+        kernel.queue_signal(pid,12).unwrap();
+        assert_eq!(kernel.thread_table[ti].unwrap().state,ThreadState::Blocked);
+        kernel.queue_signal(pid,10).unwrap();
+        assert_eq!(kernel.thread_table[ti].unwrap().state,ThreadState::Ready);
+        // Simulate another eligible thread consuming that process signal.
+        let mask=kernel.thread_table[ti].unwrap().signal_mask;
+        assert_eq!(kernel.process_table[pi].as_mut().unwrap().take_deliverable_signal(mask),Some(10));
+        kernel.deliver_signal_checkpoint(pid,tid).unwrap();
+        assert_eq!(kernel.thread_table[ti].unwrap().state,ThreadState::Blocked);
+        assert_eq!(kernel.thread_table[ti].unwrap().suspend_mask,Some(original));
     }
 
     #[test]
