@@ -96,6 +96,14 @@ int main(void) {
     assert(fflush(f)==0 && fsync(fileno(f))==0 && fclose(f)==0);
     sync();
     fd=open(path,O_RDONLY);assert(fd>=0);
+    /* Aligned multi-page positional reads exercise MTSS storage waiters
+       and the AP extent path when the experimental kernel feature is on. */
+    static unsigned char parallel[16384];
+    memset(parallel,0,sizeof parallel);
+    assert(pread(fd,parallel,sizeof parallel,4096)==sizeof parallel);
+    assert(!memcmp(parallel,payload+4096,sizeof parallel));
+    assert(lseek(fd,0,SEEK_CUR)==0);
+    puts("Mirage positional QFS read smoke passed");
     unsigned char chunk[4096];
     for(unsigned off=0;off<sizeof payload;off+=sizeof chunk) {
         assert(read(fd,chunk,sizeof chunk)==sizeof chunk);
