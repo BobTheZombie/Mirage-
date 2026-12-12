@@ -53,6 +53,7 @@ static long call(unsigned long n,unsigned long a,unsigned long b,unsigned long c
 int sched_setaffinity(pid_t tid,size_t size,const cpu_set_t *set){return (int)C3(SCHED_SETAFFINITY,tid,size,set);}
 int sched_getaffinity(pid_t tid,size_t size,cpu_set_t *set){return (int)C3(SCHED_GETAFFINITY,tid,size,set);}
 int sched_getcpu(void){return (int)C0(SCHED_GETCPU);}
+int sched_yield(void){return (int)C0(YIELD);}
 static int do_open(int fd,const char *p,int flags,mode_t mode) {
     const int supported=O_ACCMODE|O_CREAT|O_EXCL|O_NOCTTY|O_TRUNC|O_APPEND|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK;
     if ((flags & ~supported) || (flags&O_ACCMODE)==O_ACCMODE) { errno=EINVAL; return -1; }

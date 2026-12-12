@@ -4759,6 +4759,8 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         address_space_root: u64,
     ) -> KernelResult<()> {
         let index = self.locate_process(pid)?;
+        let retained_affinity=current_thread.or_else(||self.first_thread_for_process(pid))
+            .and_then(|t|self.mtss_scheduler.thread_affinity(Self::mtss_thread_id(t)).ok());
         if let Some(pcb) = self.process_table[index].as_mut() {
             pcb.set_exec_image(entry_point, address_space_root);
             pcb.thread_count = 0;
@@ -4825,9 +4827,10 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             .ok_or(KernelError::UnknownProcess)?;
         let priority = pcb.priority;
         let parent = pcb.parent;
-        self.mtss_create_task(pid, parent, address_space_root, priority)
-            .and_then(|_| self.mtss_create_thread(pid, thread_id, priority))
-            .and_then(|_| self.mtss_enqueue_thread(thread_id))?;
+        self.mtss_create_task(pid, parent, address_space_root, priority)?;
+        self.mtss_create_thread(pid, thread_id, priority)?;
+        if let Some(mask)=retained_affinity {self.mtss_scheduler.set_thread_affinity(Self::mtss_thread_id(thread_id),mask).map_err(map_mtss_error)?;}
+        self.mtss_enqueue_thread(thread_id)?;
         self.set_process_ready_via_mtss(pid, index)
     }
 
@@ -6193,7 +6196,9 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                 selected[core]=None;continue;
             }
             let t=self.thread_table[ti.unwrap()].as_ref().unwrap();
-            x86_64::stage_dispatch(core,s.thread,s.process,root,t.context,t.fpu);
+            let p=self.process_table[pi.unwrap()].as_ref().unwrap();
+            let identity=x86_64::DispatchIdentity{parent:p.parent.map(|v|v.raw()).unwrap_or(0),group:p.process_group.raw(),uid:p.credentials.uid,euid:p.credentials.euid,gid:p.credentials.gid};
+            x86_64::stage_dispatch(core,s.thread,s.process,root,t.context,t.fpu,identity);
             self.core_states[core].set_kernel_stack_top(x86_64::kernel_stack_top(core));
             self.core_states[core].start_thread(s.thread);
             mask.insert(core);

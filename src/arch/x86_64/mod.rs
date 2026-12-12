@@ -309,8 +309,21 @@ pub(crate) fn executor_mask()->mirage_mtss::mtss::CpuSet {smp_probe::executor_ma
 #[cfg(all(feature="hw-smp-mtss",target_os="none",not(feature="emergency-boot"),not(test)))]
 pub(crate) fn executor_node(cpu:usize)->u32{smp_probe::executor_node(cpu)}
 #[cfg(all(feature="hw-smp-mtss",target_os="none",not(feature="emergency-boot"),not(test)))]
-pub(crate) fn stage_dispatch(core:usize,thread:ThreadId,process:ProcessId,root:u64,context:CpuContext,fpu:FpuState){
-    smp_probe::stage_dispatch(core,thread,process,root,context,fpu);
+pub(crate) fn stage_dispatch(core:usize,thread:ThreadId,process:ProcessId,root:u64,context:CpuContext,fpu:FpuState,identity:DispatchIdentity){
+    smp_probe::stage_dispatch(core,thread,process,root,context,fpu,Some(identity));
+}
+
+/// Immutable, BSP-authorized snapshot. No live kernel borrow crosses a CPU.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) struct DispatchIdentity {pub parent:u64,pub group:u64,pub uid:u16,pub euid:u16,pub gid:u16}
+impl DispatchIdentity {
+    pub(crate) fn query(self,number:crate::kernel::syscall::SyscallNumber,arg0:u64,pid:u64)->Option<u64>{
+        use crate::kernel::syscall::SyscallNumber::*;
+        match number{
+            GetPpid=>Some(self.parent),GetUid=>Some(self.uid as u64),GetEuid=>Some(self.euid as u64),GetGid=>Some(self.gid as u64),
+            GetPgid if arg0==0||arg0==pid=>Some(self.group),_=>None,
+        }
+    }
 }
 #[cfg(all(feature="hw-smp-mtss",target_os="none",not(feature="emergency-boot"),not(test)))]
 pub(crate) fn execute_dispatch_batch(mask:mirage_mtss::mtss::CpuSet){smp_probe::execute_dispatch_batch(mask);}

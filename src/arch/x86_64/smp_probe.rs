@@ -448,7 +448,7 @@ static MIGRATIONS:AtomicU64=AtomicU64::new(0);
 // Stage on BSP, publish, arm, start together, join, then collect.
 #[cfg(feature="hw-smp-mtss")]
 #[derive(Clone,Copy)]
-struct DispatchWork { thread:u64, process:u64, root:u64, context:CpuContext, fpu:FpuState }
+struct DispatchWork { thread:u64, process:u64, root:u64, context:CpuContext, fpu:FpuState, identity:Option<super::DispatchIdentity> }
 #[cfg(feature="hw-smp-mtss")]
 struct DispatchMailbox {
     state:AtomicU64,
@@ -491,11 +491,11 @@ pub(super) fn executor_mask()->CpuSet {
 }
 
 #[cfg(feature="hw-smp-mtss")]
-pub(super) fn stage_dispatch(cpu:usize,thread:ThreadId,process:ProcessId,root:u64,context:CpuContext,fpu:FpuState){
+pub(super) fn stage_dispatch(cpu:usize,thread:ThreadId,process:ProcessId,root:u64,context:CpuContext,fpu:FpuState,identity:Option<super::DispatchIdentity>){
     assert!(cpu<MAX_CORES && executor_mask().contains(cpu));
     let slot=&DISPATCH[cpu];
     assert_eq!(slot.state.load(Ordering::Acquire),0);
-    unsafe{(*slot.work.get()).write(DispatchWork{thread:thread.raw(),process:process.raw(),root,context,fpu});}
+    unsafe{(*slot.work.get()).write(DispatchWork{thread:thread.raw(),process:process.raw(),root,context,fpu,identity});}
 }
 
 #[cfg(feature="hw-smp-mtss")]
@@ -519,7 +519,8 @@ fn execute_slot(cpu:usize){
             Some(SyscallNumber::GetPid)=>Some(work.process),
             Some(SyscallNumber::Gettid)=>Some(work.thread),
             Some(SyscallNumber::SchedGetcpu)=>Some(cpu as u64),
-            _=>None,
+            Some(number)=>work.identity.and_then(|id|id.query(number,trap.args[0],work.process)),
+            None=>None,
         };
         if let Some(value)=local.filter(|_|work.process!=1){
             work.context.rax=value;
@@ -606,7 +607,7 @@ pub(super) fn collect_dispatch(cpu:usize)->(CpuContext,FpuState,ThreadRunOutcome
 pub(super) fn dispatch_remote(run:ThreadSliceRunContext<'_>,fpu:&mut FpuState)->ThreadRunOutcome{
     let cpu=run.core_index;
     if cpu==0 || cpu>=MAX_CORES || !DISPATCH_READY[cpu].load(Ordering::Acquire){return ThreadRunOutcome::UserEntryInvalid;}
-    stage_dispatch(cpu,run.thread,run.process,run.address_space_root,*run.context,*fpu);
+    stage_dispatch(cpu,run.thread,run.process,run.address_space_root,*run.context,*fpu,None);
     let mut mask=CpuSet::EMPTY;
     mask.insert(cpu);
     execute_dispatch_batch(mask);

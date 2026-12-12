@@ -91,8 +91,8 @@ pthread_t pthread_self(void){
     return mirage_error_to_errno(raw)?0:raw;
 }
 int pthread_equal(pthread_t a,pthread_t b){return a==b;}
-int pthread_setaffinity_np(pthread_t t,size_t n,const cpu_set_t *set){int saved=errno;int e=sched_setaffinity((pid_t)t,n,set)<0?errno:0;errno=saved;return e;}
-int pthread_getaffinity_np(pthread_t t,size_t n,cpu_set_t *set){int saved=errno;int e=sched_getaffinity((pid_t)t,n,set)<0?errno:0;errno=saved;return e;}
+int pthread_setaffinity_np(pthread_t t,size_t n,const cpu_set_t *set){if(!t)return ESRCH;return mirage_error_to_errno(mirage_syscall6(MIRAGE_SYS_SCHED_SETAFFINITY,t,n,(unsigned long)set,0,0,0));}
+int pthread_getaffinity_np(pthread_t t,size_t n,cpu_set_t *set){if(!t)return ESRCH;return mirage_error_to_errno(mirage_syscall6(MIRAGE_SYS_SCHED_GETAFFINITY,t,n,(unsigned long)set,0,0,0));}
 static struct worker *find_worker(pthread_t t){
     for(unsigned i=0;i<WORKER_LIMIT;i++)if(workers[i].used&&workers[i].tid==t)return &workers[i];
     return NULL;

@@ -190,6 +190,9 @@ impl<const NPROC: usize, const MSG_DEPTH: usize> Kernel<NPROC, MSG_DEPTH> {
             Some(template),
         )?;
         if let Some(child_thread) = self.first_thread_for_process(child) {
+            if let Some(mask)=source_thread.and_then(|t|self.mtss_scheduler.thread_affinity(Self::mtss_thread_id(t)).ok()){
+                self.mtss_scheduler.set_thread_affinity(Self::mtss_thread_id(child_thread),mask).map_err(super::map_mtss_error)?;
+            }
             self.write_thread_syscall_result(child_thread, 0);
             if let (Some(src), Ok(i)) = (source, self.locate_thread(child_thread)) {
                 if let Some(tcb) = self.thread_table[i].as_mut() {
