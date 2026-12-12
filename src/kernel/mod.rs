@@ -501,6 +501,12 @@ impl FileSystem for RootFileSystem {
             Self::Ext4(fs) => fs.chmod(path, mode, credentials),
         }
     }
+    fn fchmod(&self, file: &crate::kernel::fs::File, mode: u16, credentials: FsCredentials) -> Result<(), VfsError> {
+        match self {
+            Self::Qfs(fs) => fs.fchmod(file, mode, credentials),
+            Self::Ext4(fs) => fs.fchmod(file, mode, credentials),
+        }
+    }
     fn fchown(
         &self,
         file: &crate::kernel::fs::File,
@@ -2190,6 +2196,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             SyscallNumber::Getcwd => self.syscall_getcwd(context),
             SyscallNumber::Faccessat => self.syscall_faccessat(context),
             SyscallNumber::Fchmodat => self.syscall_fchmodat(context),
+            SyscallNumber::Fchmod => self.syscall_fchmod(context),
             SyscallNumber::Fchownat => self.syscall_fchownat(context),
             SyscallNumber::Symlinkat => self.syscall_symlinkat(context),
             SyscallNumber::Readlinkat => self.syscall_readlinkat(context),
@@ -4649,6 +4656,19 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             )
             .map(|_| 0)
             .map_err(KernelError::Filesystem)
+    }
+
+    fn syscall_fchmod(&self, context: SyscallContext) -> KernelResult<u64> {
+        let description=self.fd_description(context.caller,context.arg(0) as usize)?;
+        let object=self.open_files.get_object(description).map_err(map_file_table_error)?;
+        let file=match object {
+            DescriptorObject::Regular(file)=>file,
+            DescriptorObject::Device(h) if h.is_null()=>return Err(KernelError::Filesystem(VfsError::ReadOnly)),
+            DescriptorObject::Console(_)=>return Err(KernelError::Filesystem(VfsError::ReadOnly)),
+            _=>return Err(KernelError::Filesystem(VfsError::Unsupported)),
+        };
+        self.root_fs.fchmod(&file,context.arg(1) as u16,self.fs_credentials_for(context.caller)?)
+            .map(|_|0).map_err(KernelError::Filesystem)
     }
 
     fn syscall_fchown(&self, context: SyscallContext) -> KernelResult<u64> {

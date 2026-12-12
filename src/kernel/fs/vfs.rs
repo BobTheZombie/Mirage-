@@ -254,6 +254,10 @@ pub trait FileSystem {
         Err(VfsError::Unsupported)
     }
 
+    fn fchmod(&self, _file: &File, _mode: u16, _credentials: Credentials) -> Result<(), VfsError> {
+        Err(VfsError::Unsupported)
+    }
+
     fn fchown(
         &self,
         _file: &File,

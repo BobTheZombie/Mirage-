@@ -1998,11 +1998,19 @@ impl QfsFileSystem {
     }
 
     fn chmod_inner(&self, path: Path<'_>, mode: u16, credentials: Credentials) -> Result<(), FsError> {
-        if self.read_only {
-            return Err(FsError::ReadOnly);
-        }
+        if self.read_only { return Err(FsError::ReadOnly); }
         let record = self.state.lock().resolve_inode(path)?;
-        if !credentials.is_kernel && credentials.uid != record.uid {
+        self.chmod_record_inner(record,mode,credentials)
+    }
+
+    fn fchmod_inner(&self,file:&File,mode:u16,credentials:Credentials)->Result<(),FsError>{
+        if self.read_only{return Err(FsError::ReadOnly);}
+        let record=self.lookup_inode_record(file.inode())?;
+        self.chmod_record_inner(record,mode,credentials)
+    }
+
+    fn chmod_record_inner(&self,record:QfsInodeRecord,mode:u16,credentials:Credentials)->Result<(),FsError>{
+        if !credentials.is_kernel && credentials.uid != 0 && credentials.uid != record.uid {
             return Err(FsError::PermissionDenied);
         }
         let transaction_id = self.begin_transaction()?;
@@ -2363,6 +2371,12 @@ impl FileSystem for QfsFileSystem {
         let _operation = self.operation.lock();
         self.drain_pending_inner()?;
         self.chown_inner(path, uid, gid, credentials)
+    }
+
+    fn fchmod(&self,file:&File,mode:u16,credentials:Credentials)->Result<(),FsError>{
+        let _operation=self.operation.lock();
+        self.drain_pending_inner()?;
+        self.fchmod_inner(file,mode,credentials)
     }
 
     fn fchown(
@@ -2873,6 +2887,20 @@ mod tests {
         assert_eq!(fs.lookup_inode(docs.id).unwrap().id, docs.id);
         assert!(docs.id.raw() > InodeId::ROOT.raw());
         assert!(link.id.raw() > docs.id.raw());
+    }
+
+    #[test]
+    fn descriptor_chmod_targets_inode_after_rename() {
+        let fs=QfsFileSystem::new(false);
+        let root=Credentials::kernel();
+        fs.mkdir(path("/old"),Permissions::new(0o755,0,0),root).unwrap();
+        let file=fs.open(path("/old"),OpenFlags::RDONLY,root).unwrap();
+        fs.rename(path("/old"),path("/new"),root).unwrap();
+        fs.mkdir(path("/old"),Permissions::new(0o755,0,0),root).unwrap();
+        assert_eq!(fs.fchmod(&file,0o700,Credentials::user(7,8)),Err(FsError::PermissionDenied));
+        fs.fchmod(&file,0o700,root).unwrap();
+        assert_eq!(fs.stat(path("/new")).unwrap().mode&0o777,0o700);
+        assert_eq!(fs.stat(path("/old")).unwrap().mode&0o777,0o755);
     }
 
     #[test]

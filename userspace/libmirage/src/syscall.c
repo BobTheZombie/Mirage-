@@ -153,6 +153,7 @@ int fchmodat(int fd,const char *p,mode_t m,int flags){
     return (int)C4(FCHMODAT,fd,p,m,0);
 }
 int chmod(const char *p,mode_t m){return fchmodat(AT_FDCWD,p,m,0);}
+int fchmod(int fd,mode_t m){return (int)C2(FCHMOD,fd,m);}
 int fchown(int fd,uid_t uid,gid_t gid){
     if((uid>UINT16_MAX && uid!=(uid_t)-1)||(gid>UINT16_MAX && gid!=(gid_t)-1)){
         errno=EINVAL;return -1;

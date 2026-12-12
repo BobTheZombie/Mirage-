@@ -124,7 +124,9 @@ const char *getprogname(void){return program_invocation_short_name;}
 void __mirage_init_progname(long argc,char **argv){
     setprogname(argc>0&&argv?argv[0]:0);
 }
-char *getenv(const char *name){if(!name||!*name||strchr(name,'='))return 0;size_t n=strlen(name);if(environ)for(char **p=environ;*p;p++)if(!strncmp(*p,name,n)&&(*p)[n]=='=')return *p+n+1;return 0;}
+/* Permit a shell to supply its own environment backend while retaining
+ * libc's other functions from this archive member. */
+__attribute__((weak)) char *getenv(const char *name){if(!name||!*name||strchr(name,'='))return 0;size_t n=strlen(name);if(environ)for(char **p=environ;*p;p++)if(!strncmp(*p,name,n)&&(*p)[n]=='=')return *p+n+1;return 0;}
 static unsigned long parse(const char *s,char **end,int base,int *neg,int *overflow,unsigned long limit_pos,unsigned long limit_neg){
     const char *original=s;while(isspace((unsigned char)*s))s++;
     *neg=(*s=='-');if(*s=='+'||*s=='-')s++;
@@ -163,7 +165,7 @@ static int env_prepare(void){
     size_t n=0; if(environ){while(environ[n]){if(n==64){errno=ENOMEM;return -1;}env_vector[n]=environ[n];++n;}}
     env_vector[n]=0;environ=env_vector;return 0;
 }
-int setenv(const char *key,const char *value,int overwrite){
+__attribute__((weak)) int setenv(const char *key,const char *value,int overwrite){
     if(!key||!*key||strchr(key,'=')||!value){errno=EINVAL;return -1;}
     if(env_prepare())return -1;
     size_t k=strlen(key),v=strlen(value),i=0;
@@ -175,7 +177,7 @@ int setenv(const char *key,const char *value,int overwrite){
     if(env_owned[i])free(env_vector[i]);
     env_vector[i]=entry;env_owned[i]=1;return 0;
 }
-int unsetenv(const char *key){
+__attribute__((weak)) int unsetenv(const char *key){
     if(!key||!*key||strchr(key,'=')){errno=EINVAL;return -1;}
     if(env_prepare())return -1;
     size_t n=strlen(key),i=0;

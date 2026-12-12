@@ -60,6 +60,7 @@ int mkdir(const char *, mode_t);
 int mkdirat(int, const char *, mode_t);
 mode_t umask(mode_t);
 int chmod(const char *, mode_t);
+int fchmod(int, mode_t);
 int fchmodat(int,const char *,mode_t,int);
 int utimensat(int,const char *,const struct timespec [2],int);
 int futimens(int,const struct timespec [2]);

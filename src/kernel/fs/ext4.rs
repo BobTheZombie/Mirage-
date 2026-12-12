@@ -1871,6 +1871,10 @@ impl<'a> FileSystem for Ext4Backend<'a> {
         Err(VfsError::ReadOnly)
     }
 
+    fn fchmod(&self, _file: &File, _mode: u16, _credentials: Credentials) -> Result<(), VfsError> {
+        Err(VfsError::ReadOnly)
+    }
+
     fn fchown(
         &self,
         _file: &File,

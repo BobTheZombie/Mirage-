@@ -75,7 +75,11 @@ int main(int argc,char **argv) {
     char temporary[]="/tmp/mirage-sdk-XXXXXX";
     int temporary_fd=mkstemp(temporary);
     assert(temporary_fd>=0&&strcmp(temporary+sizeof temporary-7,"XXXXXX"));
+    struct stat temporary_stat;
+    assert(fchmod(temporary_fd,0640)==0);
+    assert(fstat(temporary_fd,&temporary_stat)==0&&(temporary_stat.st_mode&0777)==0640);
     assert(write(temporary_fd,"x",1)==1&&close(temporary_fd)==0);
+    assert(fchmod(-1,0600)==-1&&errno==EBADF);
     assert(unlink(temporary)==0);
     char directory[]="/tmp/mirage-sdk-dir-XXXXXX";
     assert(mkdtemp(directory)==directory&&rmdir(directory)==0);

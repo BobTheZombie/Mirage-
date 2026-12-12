@@ -139,6 +139,27 @@ if package == "bash":
     # Native wait status encodes normal exit in bits 8..15. Cross configure
     # otherwise guesses zero without executing the target ELF.
     env["bash_cv_wexitstatus_offset"] = "8"
+    # Native getcwd(NULL, 0) is implemented and covered by posix-process.
+    # The cross-run probe otherwise adds a duplicate replacement object.
+    env["bash_cv_getcwd_malloc"] = "yes"
+    # Confirm the real target functions link before seeding cache answers.
+    # No target executable is run on the Linux build host.
+    abi_probe = out / ".mirage-bash-abi.c"
+    abi_elf = out / ".mirage-bash-abi"
+    abi_probe.write_text(
+        '#include <unistd.h>\n#include <inttypes.h>\n'
+        'int main(int argc, char **argv) { char *end; '
+        'return getcwd(0, 0) == 0 || strtoimax(argv[0], &end, argc) == 0; }\n')
+    try:
+        subprocess.run([str(wrapper), str(abi_probe), "-o", str(abi_elf)], check=True)
+    finally:
+        abi_probe.unlink(missing_ok=True)
+        abi_elf.unlink(missing_ok=True)
+    env["ac_cv_func_getcwd"] = "yes"
+    env["ac_cv_func_strtoimax"] = "yes"
+    # Bash supplies strong getenv/setenv/unsetenv definitions backed by
+    # shell variables; libmirage provides intentionally weak defaults.
+    env["bash_cv_getenv_redef"] = "yes"
     # The native sigsetjmp/siglongjmp implementation saves and restores
     # masks and unwinds kernel signal frames. The run probe cannot execute
     # a Mirage ELF on the build host. Leave signal-vintage link detection
