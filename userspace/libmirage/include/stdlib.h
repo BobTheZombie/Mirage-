@@ -31,6 +31,8 @@ int atexit(void (*)(void));
 void qsort(void *,size_t,size_t,int (*)(const void *,const void *));
 long strtol(const char *,char **,int);
 unsigned long strtoul(const char *,char **,int);
+long long strtoll(const char *,char **,int);
+unsigned long long strtoull(const char *,char **,int);
 float strtof(const char *,char **);
 double strtod(const char *,char **);
 long double strtold(const char *,char **);
