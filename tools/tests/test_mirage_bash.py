@@ -2,7 +2,7 @@ import pathlib
 import sys
 import unittest
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
-from mirage_bash import guard_alias_end, declare_nojobs_count
+from mirage_bash import guard_alias_end, declare_nojobs_count, declare_parser_nojobs_count
 
 class BashPortTests(unittest.TestCase):
     def test_guard_keeps_alias_return_unconditional(self):
@@ -22,6 +22,13 @@ class BashPortTests(unittest.TestCase):
         self.assertIn("#endif /* HANDLE_MULTIBYTE */\n      return", result)
         with self.assertRaises(ValueError):
             guard_alias_end("unexpected source")
+
+    def test_parser_nojobs_prototype(self):
+        source = '#if defined (JOB_CONTROL)\n#  include "jobs.h"\n#else\nextern int cleanup_dead_jobs PARAMS((void));\n#endif /* JOB_CONTROL */\n'
+        result = declare_parser_nojobs_count(source)
+        self.assertIn("extern int cleanup_dead_jobs PARAMS((void));\nextern int count_all_jobs (void);\n#endif", result)
+        with self.assertRaises(ValueError):
+            declare_parser_nojobs_count("unexpected source")
 
     def test_nojobs_prototype(self):
         header = "#ifndef JOBS_H\n#define JOBS_H\n#if defined(JOB_CONTROL)\nextern int count_all_jobs PARAMS((void));\n#endif\n#endif\n"

@@ -29,6 +29,16 @@ def guard_alias_end(source):
             block + "#endif /* HANDLE_MULTIBYTE */\n" + source[finish:])
 
 
+def declare_parser_nojobs_count(source):
+    # The no-job-control parser never includes jobs.h. Declare the existing
+    # backend function next to cleanup_dead_jobs, in both parser sources.
+    anchor = re.compile(r"(?m)^(extern int cleanup_dead_jobs[^\n]*;[ \t]*)$")
+    matches = list(anchor.finditer(source))
+    if len(matches) != 1:
+        raise ValueError("Bash 5.2 parser nojobs declaration anchor changed")
+    return anchor.sub(r"\1\nextern int count_all_jobs (void);", source, count=1)
+
+
 def declare_nojobs_count(header, implementation):
     # The shipped nojobs backend provides count_all_jobs even though
     # jobs.h declares it only inside JOB_CONTROL. Expose the real function.
@@ -48,7 +58,7 @@ def declare_nojobs_count(header, implementation):
 
 def prepare_bash(pristine, private):
     pristine, private = pathlib.Path(pristine), pathlib.Path(private)
-    patches = {name: guard_alias_end((pristine / name).read_text())
+    patches = {name: declare_parser_nojobs_count(guard_alias_end((pristine / name).read_text()))
                for name in ("parse.y", "y.tab.c")}
     patches["jobs.h"] = declare_nojobs_count(
         (pristine / "jobs.h").read_text(), (pristine / "nojobs.c").read_text())
