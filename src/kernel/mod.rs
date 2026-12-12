@@ -8116,6 +8116,48 @@ mod tests {
     }
 
     #[test]
+    fn runtime_restart_rejects_unprivileged_and_missing_runtime(){
+        let mut kernel=boot_kernel();
+        let pid=kernel.spawn_initial_process(Credentials::system()).unwrap();
+        let args=[0x4d49524147455253,0,0,0,0,0];
+        kernel.process_credentials_mut(pid).unwrap().euid=1000;
+        assert!(matches!(kernel.handle_syscall(SyscallNumber::KernelRestart.raw(),
+            SyscallContext::new(pid,None,args)),Err(KernelError::Filesystem(VfsError::PermissionDenied))));
+        kernel.process_credentials_mut(pid).unwrap().euid=0;
+        assert!(matches!(kernel.handle_syscall(SyscallNumber::KernelRestart.raw(),
+            SyscallContext::new(pid,None,[0;6])),Err(KernelError::InvalidArgument)));
+        assert!(kernel.handle_syscall(SyscallNumber::KernelRestart.raw(),
+            SyscallContext::new(pid,None,args)).is_err());
+        assert!(!kernel.runtime_restart_pending());
+        assert!(kernel.locate_process(pid).is_ok());
+    }
+
+    #[test]
+    fn runtime_restart_teardown_preserves_qfs_and_releases_descriptors(){
+        let mut kernel=boot_kernel();
+        use_in_memory_qfs(&mut kernel);
+        let pid=kernel.spawn_initial_process(Credentials::system()).unwrap();
+        create_root_file(&mut kernel,"restart-proof",crate::kernel::fs::Permissions::read_write(),b"persistent");
+        let path=b"/restart-proof\0";
+        let fd=kernel.handle_syscall(SyscallNumber::OpenAt.raw(),
+            SyscallContext::new(pid,None,[AT_FDCWD as u64,path.as_ptr() as u64,fs::O_RDWR as u64,0,0,0])).unwrap();
+        let description=kernel.fd_description(pid,fd as usize).unwrap();
+        let next_thread=kernel.next_thread;
+        kernel.reset_runtime_state().unwrap();
+        assert!(kernel.process_table.iter().all(Option::is_none));
+        assert!(kernel.thread_table.iter().all(Option::is_none));
+        assert!(kernel.open_files.ref_count(description).is_err());
+        assert_eq!(kernel.next_thread,next_thread);
+        assert_eq!(kernel.next_pid,1);
+        assert_eq!(kernel.root_fs.stat(Path::new("/restart-proof").unwrap()).unwrap().size,10);
+        assert!(!kernel.mtss_initialized);
+        kernel.reserve_boot_pid1().unwrap();
+        kernel.kernel_mtss_init().unwrap();
+        assert!(kernel.mtss_initialized);
+        assert_eq!(kernel.next_pid,2);
+    }
+
+    #[test]
     fn dev_zero_native_descriptor_semantics() {
         let mut kernel=boot_kernel();
         let pid=kernel.spawn_initial_process(Credentials::system()).unwrap();
