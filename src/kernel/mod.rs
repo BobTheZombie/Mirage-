@@ -5876,7 +5876,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             return Err(error);
         }
         if let Some(t)=self.thread_table[index].as_mut(){t.storage_wait=Some(wait);}
-        #[cfg(feature="qfs-smp-trace")]
+        #[cfg(feature="qfs-verbose-trace")]
         crate::kprintln!("[QFS-MTSS] storage wait tid={} bytes={}",thread.raw(),wait.bytes);
         Ok(true)
     }
@@ -5909,8 +5909,16 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             let _=paging::switch_address_space(0);
             self.write_thread_syscall_result(tid,outcome.unwrap_or_else(encode_syscall_error));
             let _=self.wake_thread(tid);
-            #[cfg(feature="qfs-smp-trace")]
+            #[cfg(feature="qfs-verbose-trace")]
             crate::kprintln!("[QFS-MTSS] storage wake tid={} result={:?}",tid.raw(),outcome);
+            #[cfg(not(feature="qfs-verbose-trace"))]
+            if outcome.is_ok() {
+                use core::sync::atomic::{AtomicBool,Ordering};
+                static REPORTED:AtomicBool=AtomicBool::new(false);
+                if !REPORTED.swap(true,Ordering::Relaxed){
+                    crate::kprintln!("[QFS-MTSS] first storage wait completed and thread woken");
+                }
+            }
         }
     }
 
@@ -6190,7 +6198,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                 }
                 let context =
                     SyscallContext::new(scheduled.process, Some(trap.thread), trap.args);
-                #[cfg(feature = "qfs-smp-trace")]
+                #[cfg(feature = "qfs-verbose-trace")]
                 let trace = matches!(SyscallNumber::from_raw(trap.number),
                     Some(SyscallNumber::OpenAt | SyscallNumber::Close |
                         SyscallNumber::Read | SyscallNumber::Write |
@@ -6201,7 +6209,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                         SyscallNumber::Clone | SyscallNumber::Futex |
                         SyscallNumber::ThreadExit | SyscallNumber::Wait4 |
                         SyscallNumber::Execve | SyscallNumber::Exit));
-                #[cfg(feature = "qfs-smp-trace")]
+                #[cfg(feature = "qfs-verbose-trace")]
                 if trace {
                     crate::kprintln!("[QFS-SMP] enter cpu={} pid={} tid={} nr={} a0={:#x} a1={:#x} a2={:#x}",
                         core_index, scheduled.process.raw(), trap.thread.raw(), trap.number,
@@ -6221,7 +6229,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                     Ok(false)=>self.handle_syscall(trap.number,context),
                     Err(error)=>Err(error),
                 };
-                #[cfg(feature = "qfs-smp-trace")]
+                #[cfg(feature = "qfs-verbose-trace")]
                 if trace {
                     crate::kprintln!("[QFS-SMP] exit cpu={} pid={} tid={} nr={} result={:?}",
                         core_index, scheduled.process.raw(), trap.thread.raw(), trap.number, outcome);
@@ -6482,7 +6490,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         }
         #[cfg(feature="qfs-mtss-workers")]
         self.service_storage_waiters();
-        #[cfg(all(feature="nvme-msix",feature="qfs-smp-trace"))]
+        #[cfg(feature="nvme-msix")]
         x86_64::nvme::report_completion_irq();
         true
     }
