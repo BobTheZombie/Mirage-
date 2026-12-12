@@ -451,6 +451,20 @@ pub extern "Rust" fn kernel_main(boot_info: BootInfo) -> ! {
         // A cooperative task must be dispatched again after every syscall or
         // yield, even when no hardware timer is delivering interrupts.
         loop {
+            if kernel.runtime_restart_pending(){
+                match kernel.service_runtime_restart(&supervisor){
+                    Ok(true)=>{
+                        boot_deps.pid1_runnable=true;
+                        observed_timer_ticks=x86_64::timer_ticks();
+                        continue;
+                    }
+                    Ok(false)=>{},
+                    Err(error)=>{
+                        mirage::kprintln!("[restart] fatal after teardown: {:?}",error);
+                        x86_64::panic_halt();
+                    }
+                }
+            }
             kernel.service_terminal_irq();
             if !reported_user_timer && x86_64::user_timer_traps()!=0 {
                 reported_user_timer=true;
