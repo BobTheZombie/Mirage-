@@ -41,6 +41,18 @@ class BashPortTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             adapt_input_avail("unexpected source")
 
+    def test_select_guard_variants(self):
+        for condition in ("defined(HAVE_SELECT)",
+                          "defined(HAVE_SELECT) || defined (HAVE_PSELECT)",
+                          "defined (HAVE_PSELECT) || defined(HAVE_SELECT)"):
+            with self.subTest(condition=condition):
+                source = ("#if defined (HAVE_PSELECT)\n#  include <signal.h>\n#endif\n"
+                          "#if " + condition + "\n\tsigset_t set, oset;\n#endif\n"
+                          "sigprocmask (SIG_BLOCK, &oset, (sigset_t *)NULL);")
+                result = adapt_input_avail(source)
+                self.assertEqual(result.count("defined (HAVE_SELECT) || defined (HAVE_PSELECT)"), 2)
+                self.assertEqual(adapt_input_avail(result), result)
+
     def test_optional_backends(self):
         self.assertIn("#include <bashintl.h>", adapt_netopen("#else /* !HAVE_NETWORK */"))
         self.assertIn("#undef USE_MKTEMP", adapt_tmpfile("#include <config.h>"))

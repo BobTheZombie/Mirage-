@@ -57,18 +57,28 @@ def declare_nojobs_count(header, implementation):
 
 
 def adapt_input_avail(source):
-    # The select-only path also uses sigset_t and sigprocmask.
-    for old, new in (
-        ("#if defined (HAVE_PSELECT)\n#  include <signal.h>",
-         "#if defined (HAVE_SELECT) || defined (HAVE_PSELECT)\n#  include <signal.h>"),
-        ("#if defined (HAVE_PSELECT)\n  sigset_t set, oset;",
-         "#if defined (HAVE_SELECT) || defined (HAVE_PSELECT)\n  sigset_t set, oset;"),
-        ("sigprocmask (SIG_BLOCK, &oset, (sigset_t *)NULL);",
-         "sigprocmask (SIG_SETMASK, &oset, (sigset_t *)NULL);"),
-    ):
-        if source.count(old) != 1:
-            raise ValueError("Bash 5.2 input availability anchor changed: " + old)
-        source = source.replace(old, new, 1)
+    # Normalize only the two known signal-related guards. The release
+    # tarball and later upstream revisions differ in spacing and whether
+    # the declaration already covers select.
+    guard = r"(?m)^#[ \t]*if[ \t]+([^\n]+)\n"
+    canonical = "#if defined (HAVE_SELECT) || defined (HAVE_PSELECT)\n"
+    for body in (r"#[ \t]*include[ \t]+<signal\.h>",
+                 r"[ \t]*sigset_t[ \t]+set[ \t]*,[ \t]*oset[ \t]*;"):
+        pattern = re.compile(guard + r"(?=" + body + r"[ \t]*$)")
+        matches = list(pattern.finditer(source))
+        if len(matches) != 1:
+            raise ValueError("Bash 5.2 signal guard missing: " + body)
+        m = matches[0]
+        condition = re.sub(r"\s+", "", m.group(1))
+        if condition not in ("defined(HAVE_PSELECT)", "defined(HAVE_SELECT)",
+                             "defined(HAVE_SELECT)||defined(HAVE_PSELECT)",
+                             "defined(HAVE_PSELECT)||defined(HAVE_SELECT)"):
+            raise ValueError("Unexpected Bash input signal guard: " + m.group(1))
+        source = source[:m.start()] + canonical + source[m.end():]
+    restore = re.compile(r"sigprocmask\s*\(\s*SIG_(?:BLOCK|SETMASK)\s*,\s*&oset\s*,\s*\(sigset_t\s*\*\)\s*NULL\s*\)\s*;")
+    source, count = restore.subn("sigprocmask (SIG_SETMASK, &oset, (sigset_t *)NULL);", source)
+    if count != 1:
+        raise ValueError("Bash 5.2 input mask restore anchor changed")
     return source
 
 
