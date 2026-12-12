@@ -306,6 +306,11 @@ pub fn next_dispatch_cpu() -> usize { smp_probe::next_dispatch_cpu() }
 
 #[cfg(all(feature="hw-smp-mtss",target_os="none",not(feature="emergency-boot"),not(test)))]
 pub(crate) fn executor_mask()->mirage_mtss::mtss::CpuSet {smp_probe::executor_mask()}
+
+#[cfg(all(feature="qfs-mtss-workers",target_os="none",not(feature="emergency-boot"),not(test)))]
+pub(crate) fn run_storage_workers<F:Fn(usize)+Sync>(count:usize,work:&F)->bool {
+    smp_probe::run_storage_workers(count,work)
+}
 #[cfg(all(feature="hw-smp-mtss",target_os="none",not(feature="emergency-boot"),not(test)))]
 pub(crate) fn executor_node(cpu:usize)->u32{smp_probe::executor_node(cpu)}
 #[cfg(all(feature="hw-smp-mtss",target_os="none",not(feature="emergency-boot"),not(test)))]
