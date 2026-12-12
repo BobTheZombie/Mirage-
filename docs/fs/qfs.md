@@ -66,8 +66,8 @@ boot its existing disposable QFS root with:
 
 ```sh
 make qemu-smp-qfs-mtss
-# Optional syscall and writeback service trace:
-make qemu-smp-qfs-mtss QFS_SMP_TRACE=1
+# Optional detailed syscall and writeback service trace:
+make qemu-smp-qfs-mtss QFS_VERBOSE_TRACE=1
 ```
 
 The QFS writeback feature uses `mirage_mtss::deferred_work::DeferredWorkQueue`
@@ -99,11 +99,11 @@ geometry/MSI-X table bounds. It does not exercise hardware interrupts.
 
 ```sh
 # Build the updated guest smoke and a fresh disposable image:
-make qemu-smp-qfs-binutils QFS_MTSS_WORKERS=1 QFS_SMP_TRACE=1
+make qemu-smp-qfs-binutils QFS_MTSS_WORKERS=1
 # Reuse that image (after shutting down the guest):
-make qemu-smp-qfs-workers QFS_SMP_TRACE=1
+make qemu-smp-qfs-workers
 # Then enable MSI-X and multi-queue:
-make qemu-smp-qfs-workers-irq QFS_SMP_TRACE=1
+make qemu-smp-qfs-workers-irq
 ```
 
 The first target recreates the root disk; the latter two preserve it.
@@ -142,7 +142,11 @@ existing global lock still serializes independent driver calls; the
 multi-queue transport can issue multiple commands within a group.
 
 Guest checks: run stdio-buffer-smoke and look for its positional-read
-success line. With tracing enabled look for QFS-MTSS storage wait/wake,
+success line. Look for the one-shot QFS-MTSS storage wait completion,
 joined kernel storage workers, and NVMe-MTSS MSI-X completion notification.
+Routine storage requests and syscall entry/exit do not print by default.
+QFS_SMP_TRACE=1 is retained for compatibility; use QFS_VERBOSE_TRACE=1
+only for detailed per-operation debugging. Faults and sticky writeback
+errors remain visible regardless of tracing.
 A configured MSI-X mode without a positive interrupt epoch is not
 evidence of delivered interrupts. No disk-format changes are made.
