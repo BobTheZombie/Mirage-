@@ -5206,6 +5206,12 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         if !pcb.job_stopped && !(pcb.signal_actions[signal as usize].handler==0 && matches!(signal,SIGCHLD|18|23|28)) {
             for i in 0..Self::THREAD_CAPACITY {
                 if let Some(t)=self.thread_table[i] {
+                    #[cfg(feature="qfs-mtss-workers")]
+                    if t.process==pid && t.storage_wait.is_some() && !t.signal_mask.contains(signal) {
+                        if let Some(tcb)=self.thread_table[i].as_mut(){tcb.storage_wait=None;}
+                        self.write_thread_syscall_result(t.id,encode_syscall_error(KernelError::Interrupted));
+                        self.wake_thread(t.id)?;
+                    }
                     if t.process==pid && t.io_wait.is_some() && (signal==SIGKILL||!t.signal_mask.contains(signal)) {
                         if let Some(tcb)=self.thread_table[i].as_mut(){tcb.io_wait=None;}
                         self.write_thread_syscall_result(t.id,encode_syscall_error(KernelError::Interrupted));
@@ -5839,6 +5845,71 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         Ok(ready)
     }
 
+    // Admit only bounded positional reads. Sequential reads share an
+    // open-description cursor and must retain the original BSP ordering.
+    // Requests are completed at the joined-batch boundary, before dispatch.
+    #[cfg(feature="qfs-mtss-workers")]
+    fn defer_storage_read(&mut self,ctx:SyscallContext)->KernelResult<bool> {
+        if !matches!(&self.root_fs,RootFileSystem::Qfs(_)) ||
+            ctx.arg(2)==0 || ctx.arg(2)>64*1024 {return Ok(false);}
+        let Some(thread)=ctx.thread else{return Ok(false);};
+        let id=self.fd_description(ctx.caller,ctx.arg(0) as usize)?;
+        if !matches!(self.open_files.get_object(id).map_err(map_file_table_error)?,DescriptorObject::Regular(_)){
+            return Ok(false);
+        }
+        let index=self.locate_thread(thread)?;
+        let t=self.thread_table[index].as_ref().ok_or(KernelError::UnknownThread)?;
+        if t.storage_wait.is_some(){return Err(KernelError::InvalidArgument);}
+        let p=self.process_table[self.locate_process(ctx.caller)?].as_ref().ok_or(KernelError::UnknownProcess)?;
+        if p.pending_signals.any_unmasked(t.signal_mask,|s|{
+            let h=p.signal_actions[s as usize].handler;
+            h!=1 && !(h==0 && matches!(s,SIGCHLD|18|23|28))
+        }) {return Err(KernelError::Interrupted);}
+        validate_user_access(ctx.arg(1),ctx.arg(2) as usize,true)?;
+        let wait=crate::kernel::thread::StorageWait{
+            root:p.address_space_root,fd:ctx.arg(0) as usize,description:id.raw(),
+            generation:self.open_files.generation(id).map_err(map_file_table_error)?,
+            address:ctx.arg(1),bytes:ctx.arg(2) as usize,offset:ctx.arg(3),
+        };
+        self.block_thread(thread)?;
+        if let Some(t)=self.thread_table[index].as_mut(){t.storage_wait=Some(wait);}
+        #[cfg(feature="qfs-smp-trace")]
+        crate::kprintln!("[QFS-MTSS] storage wait tid={} bytes={}",thread.raw(),wait.bytes);
+        Ok(true)
+    }
+
+    #[cfg(all(feature="qfs-mtss-workers",target_os="none",not(feature="emergency-boot"),not(test)))]
+    fn service_storage_waiters(&mut self) {
+        use crate::arch::x86_64::paging;
+        for index in 0..Self::THREAD_CAPACITY {
+            let Some(t)=self.thread_table[index].as_ref() else{continue;};
+            let Some(wait)=t.storage_wait else{continue;};
+            let (tid,pid,state)=(t.id,t.process,t.state);
+            if let Some(t)=self.thread_table[index].as_mut(){t.storage_wait=None;}
+            if state!=ThreadState::Blocked{continue;}
+            let live=self.locate_process(pid).ok().and_then(|i|self.process_table[i])
+                .is_some_and(|p|p.state!=ProcessState::Zombie && p.address_space_root==wait.root);
+            if !live {continue;}
+            let valid=self.fd_description(pid,wait.fd).ok().is_some_and(|id|
+                id.raw()==wait.description && self.open_files.generation(id).ok()==Some(wait.generation));
+            let outcome=if !valid {
+                Err(KernelError::Filesystem(VfsError::InvalidHandle))
+            } else if paging::switch_address_space(wait.root).is_none() {
+                Err(KernelError::InvalidPointer)
+            } else {
+                // Revalidate user pages through the ordinary syscall path.
+                // AP workers use only kernel bounce buffers, never this CR3.
+                self.syscall_pread64(SyscallContext::new(pid,Some(tid),
+                    [wait.fd as u64,wait.address,wait.bytes as u64,wait.offset,0,0]))
+            };
+            let _=paging::switch_address_space(0);
+            self.write_thread_syscall_result(tid,outcome.unwrap_or_else(encode_syscall_error));
+            let _=self.wake_thread(tid);
+            #[cfg(feature="qfs-smp-trace")]
+            crate::kprintln!("[QFS-MTSS] storage wake tid={} result={:?}",tid.raw(),outcome);
+        }
+    }
+
     // Wait records are owned by TCBs. A blocked syscall returns EAGAIN only
     // after readiness changes, at which point libc revalidates the user buffer.
     fn register_io_wait(&mut self,ctx:SyscallContext,write:bool)->KernelResult<()> {
@@ -6132,7 +6203,20 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                         core_index, scheduled.process.raw(), trap.thread.raw(), trap.number,
                         context.arg(0), context.arg(1), context.arg(2));
                 }
-                let mut outcome = self.handle_syscall(trap.number, context);
+                #[cfg(feature="qfs-mtss-workers")]
+                let deferred=if batch && trap.number==SyscallNumber::Pread64.raw(){
+                    self.defer_storage_read(context)
+                }else{Ok(false)};
+                #[cfg(not(feature="qfs-mtss-workers"))]
+                let deferred:KernelResult<bool>=Ok(false);
+                let mut outcome=match deferred {
+                    Ok(true)=>{
+                        self.core_states[core_index].finish_cycle();
+                        return;
+                    }
+                    Ok(false)=>self.handle_syscall(trap.number,context),
+                    Err(error)=>Err(error),
+                };
                 #[cfg(feature = "qfs-smp-trace")]
                 if trace {
                     crate::kprintln!("[QFS-SMP] exit cpu={} pid={} tid={} nr={} result={:?}",
@@ -6392,6 +6476,8 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             }
             let _=paging::switch_address_space(0);
         }
+        #[cfg(feature="qfs-mtss-workers")]
+        self.service_storage_waiters();
         true
     }
 
