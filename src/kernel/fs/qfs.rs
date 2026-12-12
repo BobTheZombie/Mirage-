@@ -319,6 +319,20 @@ impl PendingWrites {
     }
 }
 
+// Bounded sequential append staging. Only one inode is admitted at a time,
+// so uncommitted extent allocation never becomes visible to another writer.
+#[cfg(feature="qfs-performance")]
+const SEQUENTIAL_BYTES:usize=64*1024;
+#[cfg(feature="qfs-performance")]
+struct SequentialWrite {
+    file:Option<File>, offset:u64, len:usize, admitted_at:u128,
+    error:Option<FsError>, bytes:[u8;SEQUENTIAL_BYTES],
+}
+#[cfg(feature="qfs-performance")]
+impl SequentialWrite {
+    const fn new()->Self{Self{file:None,offset:0,len:0,admitted_at:0,error:None,bytes:[0;SEQUENTIAL_BYTES]}}
+}
+
 // Fixed inode lock stripes: aliases use the stable inode ID, not path.
 // Namespace, allocation and journal operations still hold the volume gate.
 // AP extent readers share the stripe; mutation takes it exclusively.
@@ -383,6 +397,8 @@ pub struct QfsFileSystem {
     operation: SpinLock<()>,
     #[cfg(feature="qfs-performance")]
     data_cache: SpinLock<super::qfs_cache::PageCache>,
+    #[cfg(feature="qfs-performance")]
+    sequential:SpinLock<SequentialWrite>,
     #[cfg(feature = "qfs-mtss-workers")]
     inode_gates: [InodeGate;INODE_GATES],
     #[cfg(feature = "qfs-writeback")]
@@ -399,6 +415,8 @@ impl QfsFileSystem {
             operation: SpinLock::new(()),
             #[cfg(feature="qfs-performance")]
             data_cache:SpinLock::new(super::qfs_cache::PageCache::new()),
+            #[cfg(feature="qfs-performance")]
+            sequential:SpinLock::new(SequentialWrite::new()),
             #[cfg(feature = "qfs-mtss-workers")]
             inode_gates: [const{InodeGate::new()};INODE_GATES],
             #[cfg(feature = "qfs-writeback")]
@@ -418,6 +436,8 @@ impl QfsFileSystem {
             operation: SpinLock::new(()),
             #[cfg(feature="qfs-performance")]
             data_cache:SpinLock::new(super::qfs_cache::PageCache::new()),
+            #[cfg(feature="qfs-performance")]
+            sequential:SpinLock::new(SequentialWrite::new()),
             #[cfg(feature = "qfs-mtss-workers")]
             inode_gates: [const{InodeGate::new()};INODE_GATES],
             #[cfg(feature = "qfs-writeback")]
@@ -520,9 +540,93 @@ impl QfsFileSystem {
         }
     }
 
+    #[cfg(feature="qfs-performance")]
+    fn drain_sequential_inner(&self)->Result<bool,FsError>{
+        let mut staged=self.sequential.lock();
+        if let Some(e)=staged.error{return Err(e);}
+        let Some(file)=staged.file else{return Ok(false);};
+        match self.pwrite_inner(&file,&staged.bytes[..staged.len],staged.offset){
+            Ok(n) if n==staged.len=>{staged.file=None;staged.len=0;Ok(true)}
+            other=>{
+                let e=other.err().unwrap_or(FsError::Io);
+                staged.error=Some(e);Err(e)
+            }
+        }
+    }
+
+    // Check allocation against the still-committed inode map before
+    // acknowledging a buffered append. The volume gate excludes competing
+    // allocations until this batch commits or reports a sticky error.
+    #[cfg(feature="qfs-performance")]
+    fn can_stage_extent(&self,record:QfsInodeRecord,end:u64)->bool{
+        if end<=QFS_INLINE_DATA_BYTES as u64{return true;}
+        let page_bytes=u64::from(QFS_PAGE_SECTORS)*QFS_SECTOR_SIZE as u64;
+        let Some(pages)=end.checked_add(page_bytes-1).map(|n|n/page_bytes) else{return false;};
+        if pages>u16::MAX as u64{return false;}
+        let old_pages=if record.extent_count==0{0}else{u64::from(record.extents[0].page_count)};
+        if old_pages>=pages{return true;}
+        let state=self.state.lock();
+        let extension=Self::extent_start(record).is_some_and(|start|{
+            let end=start+pages;
+            end<=Self::data_pages(&state.superblock) &&
+                !state.inodes.iter().flatten().any(|r|r.inode!=record.inode &&
+                    Self::extent_start(*r).is_some_and(|s|s<end && start<s+u64::from(r.extents[0].page_count)))
+        });
+        extension || Self::find_free_run(&state,pages).is_some()
+    }
+
+    #[cfg(feature="qfs-performance")]
+    fn stage_sequential_inner(&self,file:&File,data:&[u8],offset:u64)->Result<Option<usize>,FsError>{
+        let end=offset.checked_add(data.len() as u64).ok_or(FsError::NoSpace)?;
+        {
+            let staged=self.sequential.lock();
+            if let Some(e)=staged.error{return Err(e);}
+        }
+        let record={
+            let state=self.state.lock();
+            if state.superblock.flags&QFS_FULL_TABLE!=0{
+                state.inode_by_id(file.inode())
+            }else{None}
+        };
+        let eligible=data.len()>=8192 && data.len()<=SEQUENTIAL_BYTES &&
+            self.block_device.is_some() && record.is_some_and(|r|
+                r.links!=0 && decode_inode_kind(r.kind)==InodeKind::RegularFile);
+        if eligible {
+            let record=record.unwrap();
+            let append_to_batch={
+                let staged=self.sequential.lock();
+                staged.file.is_some_and(|f|f.inode()==file.inode()) &&
+                    staged.offset.checked_add(staged.len as u64)==Some(offset) &&
+                    data.len()<=SEQUENTIAL_BYTES-staged.len
+            };
+            if append_to_batch && self.can_stage_extent(record,end){
+                let mut staged=self.sequential.lock();
+                let start=staged.len;
+                staged.bytes[start..start+data.len()].copy_from_slice(data);
+                staged.len+=data.len();
+                return Ok(Some(data.len()));
+            }
+        }
+        // A non-contiguous request or a full batch is an ordering boundary.
+        self.drain_sequential_inner()?;
+        if !eligible{return Ok(None);}
+        let record=self.lookup_inode_record(file.inode())?;
+        if offset!=record.size || !self.can_stage_extent(record,end){return Ok(None);}
+        self.ensure_clean_mutation()?;
+        // Older FIFO overwrites must commit before an append is accepted.
+        while self.drain_one_pending_inner()?{}
+        let mut staged=self.sequential.lock();
+        staged.file=Some(*file);staged.offset=offset;staged.len=data.len();
+        staged.admitted_at=crate::kernel::time::KERNEL_TIME.now().as_nanos();
+        staged.bytes[..data.len()].copy_from_slice(data);
+        Ok(Some(data.len()))
+    }
+
     /// Full ordering barrier; all accepted overwrites precede the next
     /// read, close, namespace change, extent mutation or durability request.
     fn drain_pending_inner(&self) -> Result<(), FsError> {
+        #[cfg(feature="qfs-performance")]
+        self.drain_sequential_inner()?;
         #[cfg(feature = "qfs-writeback")]
         while self.drain_one_pending_inner()? {}
         Ok(())
@@ -531,6 +635,11 @@ impl QfsFileSystem {
     fn submit_write_inner(&self, file: &File, data: &[u8], offset: u64) -> Result<usize, FsError> {
         if !file.mode().can_write() { return Err(FsError::InvalidHandle); }
         if self.read_only { return Err(FsError::ReadOnly); }
+        #[cfg(feature="qfs-performance")]
+        {
+            if data.is_empty(){return Ok(0);}
+            if let Some(n)=self.stage_sequential_inner(file,data,offset)?{return Ok(n);}
+        }
         #[cfg(feature = "qfs-writeback")]
         {
             if data.is_empty() { return Ok(0); }
@@ -588,6 +697,20 @@ impl QfsFileSystem {
     #[cfg(feature = "qfs-writeback")]
     pub fn service_writeback(&self, now_ns: u128) {
         let Some(_operation) = self.operation.try_lock() else { return; };
+        #[cfg(feature="qfs-performance")]
+        {
+            let due={
+                let staged=self.sequential.lock();
+                staged.error.is_none() && staged.file.is_some() &&
+                    (staged.len==SEQUENTIAL_BYTES || now_ns.saturating_sub(staged.admitted_at)>=WRITEBACK_AGE_NS)
+            };
+            if due{
+                if let Err(e)=self.drain_sequential_inner(){
+                    crate::kprintln!("[QFS-MTSS] sequential writeback failed: {:?}",e);
+                }
+                return;
+            }
+        }
         let due = {
             let pending = self.pending.lock();
             pending.error.is_none() && (pending.schedule.due(now_ns, WRITEBACK_AGE_NS)
@@ -2702,7 +2825,17 @@ impl FileSystem for QfsFileSystem {
     fn write(&self, file: &mut File, data: &[u8]) -> Result<usize, FsError> {
         let _operation = self.operation.lock();
         if !file.mode().can_write() { return Err(FsError::InvalidHandle); }
-        if file.is_append() { file.seek(self.lookup_inode_inner(file.inode())?.size); }
+        if file.is_append() {
+            let end=self.lookup_inode_inner(file.inode())?.size;
+            #[cfg(feature="qfs-performance")]
+            let end={
+                let staged=self.sequential.lock();
+                if staged.file.is_some_and(|f|f.inode()==file.inode()){
+                    end.max(staged.offset.saturating_add(staged.len as u64))
+                }else{end}
+            };
+            file.seek(end);
+        }
         let bytes = self.submit_write_inner(file, data, file.cursor())?;
         file.advance(bytes);
         Ok(bytes)
