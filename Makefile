@@ -566,12 +566,14 @@ GNU_OFFLINE ?= 0
 gnu-sources:
 	python3 tools/gnu-fetch.py --directory "$(abspath $(GNU_SOURCE_DIR))" --offline $(GNU_OFFLINE) hello coreutils
 gnu-sources-all:
-	python3 tools/gnu-fetch.py --directory "$(abspath $(GNU_SOURCE_DIR))" --offline $(GNU_OFFLINE) --extract hello coreutils grep sed bash python
+	python3 tools/gnu-fetch.py --directory "$(abspath $(GNU_SOURCE_DIR))" --offline $(GNU_OFFLINE) --extract hello coreutils grep sed bash python binutils gcc
 gnu-port-source:
 	@test -n "$(strip $(GNU_PORT))" || { echo "error: GNU_PORT must name a package" >&2; exit 1; }
 	python3 tools/gnu-fetch.py --directory "$(abspath $(GNU_SOURCE_DIR))" --offline $(GNU_OFFLINE) --extract "$(GNU_PORT)"
 # Optional full upstream ports; failed configure/build/ELF validation aborts ISO creation.
 GNU_FULL_PORTS ?=
+# Optional native toolchain staging: binutils or gcc (which includes binutils).
+GNU_TOOLCHAIN ?=
 .PHONY: gnu-programs install-gnu-programs
 gnu-programs: gnu-sysroot-check gnu-sources
 	$(MAKE) -C userspace/gnu ROOT=$(CURDIR) BUILD=$(abspath $(BUILD_DIR)) SOURCE_DIR=$(abspath $(GNU_SOURCE_DIR)) all
@@ -579,7 +581,8 @@ install-gnu-programs: gnu-programs
 	python3 tools/gnu-port-stage.py --clean "$(abspath $(BUILD_DIR))"
 	mkdir -p $(BUILD_DIR)/rootfs/usr/bin
 	install -m755 $(BUILD_DIR)/libmirage/gnu-smoke $(BUILD_DIR)/libmirage/posix-process $(BUILD_DIR)/libmirage/pthread-smoke $(BUILD_DIR)/libmirage/math-smoke $(BUILD_DIR)/libmirage/stdio-buffer-smoke $(BUILD_DIR)/libmirage/smp-scale-smoke $(BUILD_DIR)/gnu/bin/hello $(BUILD_DIR)/gnu/bin/true $(BUILD_DIR)/gnu/bin/false $(addprefix $(BUILD_DIR)/gnu/bin/,echo printenv basename dirname) $(BUILD_DIR)/rootfs/usr/bin/
-	@set -e; for p in $(GNU_FULL_PORTS); do $(MAKE) gnu-port-install GNU_PORT="$$p"; done
+	@set -e; for p in $(GNU_FULL_PORTS); do $(MAKE) gnu-port-install GNU_PORT="$p"; done
+	+@case "$(GNU_TOOLCHAIN)" in "" ) ;; binutils) $(MAKE) gnu-binutils ;; gcc) $(MAKE) gnu-gcc ;; *) echo "invalid GNU_TOOLCHAIN" >&2; exit 1 ;; esac
 
 # Experimental cross-configure probe for upstream packages (not an ISO dependency).
 GNU_PORT ?= coreutils
@@ -651,3 +654,21 @@ gnu-full-userspace:
 	$(MAKE) gnu-bash
 qemu-gnu-full:
 	$(MAKE) qemu-smp-next GNU_FULL_PORTS="coreutils bash"
+
+# Experimental GNU development tools. Keep build-host cross executables out
+# of rootfs; the native staging script verifies Mirage CRT identity.
+.PHONY: gnu-binutils-source gnu-toolchain-sources gnu-cross-toolchain gnu-binutils gnu-gcc qemu-smp-qfs-binutils qemu-smp-qfs-gcc
+gnu-binutils-source:
+	python3 tools/gnu-fetch.py --directory "$(abspath $(GNU_SOURCE_DIR))" --offline $(GNU_OFFLINE) --extract binutils
+gnu-toolchain-sources:
+	python3 tools/gnu-fetch.py --directory "$(abspath $(GNU_SOURCE_DIR))" --offline $(GNU_OFFLINE) --extract binutils gcc
+gnu-cross-toolchain: gnu-sysroot gnu-toolchain-sources
+	python3 tools/gnu-toolchain.py bootstrap "$(abspath $(GNU_SOURCE_DIR))" "$(abspath $(BUILD_DIR))"
+gnu-binutils: gnu-sysroot gnu-binutils-source
+	python3 tools/gnu-toolchain.py binutils "$(abspath $(GNU_SOURCE_DIR))" "$(abspath $(BUILD_DIR))" --stage
+gnu-gcc: gnu-binutils gnu-toolchain-sources
+	python3 tools/gnu-toolchain.py gcc "$(abspath $(GNU_SOURCE_DIR))" "$(abspath $(BUILD_DIR))" --stage
+qemu-smp-qfs-binutils:
+	+$(MAKE) qemu-smp-qfs GNU_FULL_PORTS="coreutils bash" GNU_TOOLCHAIN=binutils
+qemu-smp-qfs-gcc:
+	+$(MAKE) qemu-smp-qfs GNU_FULL_PORTS="coreutils bash" GNU_TOOLCHAIN=gcc
