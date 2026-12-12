@@ -262,3 +262,24 @@ impl<const SLEEP_CAP: usize, const TIMER_CAP: usize> TimerManager<SLEEP_CAP, TIM
         }
     }
 }
+
+#[cfg(test)]
+mod alarm_tests {
+    use super::*;
+    #[test]
+    fn alarm_replaces_cancels_and_expires_once_per_process() {
+        let mut t=TimerManager::<4,4>::new();
+        let a=ProcessId::new(2);
+        let b=ProcessId::new(3);
+        assert_eq!(t.set_alarm(a,0,5),Ok(0));
+        assert_eq!(t.set_alarm(b,0,1),Ok(0));
+        assert_eq!(t.set_alarm(a,1_500_000_000,2),Ok(4));
+        assert_eq!(t.expire_timer(1_500_000_000),Some(ExpiredTimer{owner:b,id:0}));
+        assert_eq!(t.expire_timer(1_500_000_000),None);
+        assert_eq!(t.set_alarm(a,2_500_000_000,0),Ok(1));
+        assert_eq!(t.expire_timer(5_000_000_000),None);
+        assert_eq!(t.set_alarm(a,5_000_000_000,1),Ok(0));
+        assert_eq!(t.expire_timer(6_000_000_000),Some(ExpiredTimer{owner:a,id:0}));
+        assert_eq!(t.expire_timer(6_000_000_000),None);
+    }
+}

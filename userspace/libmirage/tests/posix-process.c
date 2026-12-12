@@ -13,6 +13,7 @@
 #include <termios.h>
 #include <setjmp.h>
 #include <sys/wait.h>
+#include <sys/times.h>
 #include <unistd.h>
 static volatile sig_atomic_t seen;
 static volatile sig_atomic_t child_notices;
@@ -42,6 +43,15 @@ int main(int argc,char **argv){
         assert(!getenv("MIRAGE_EXEC_PARENT_ONLY"));
         return 24;
     }
+    struct tms accounting;
+    clock_t elapsed=times(&accounting);
+    assert(elapsed>=0 && sysconf(_SC_CLK_TCK)==100);
+    assert(sleep(0)==0);
+    assert(alarm(0)==0);
+    assert(alarm(10)==0);
+    unsigned remaining_alarm=alarm(0);
+    assert(remaining_alarm>0 && remaining_alarm<=10);
+    assert(times(&accounting)>=elapsed);
     char *cwd=getcwd(0,0);assert(cwd&&cwd[0]=='/');free(cwd);
     assert(getgroups(0,0)>=0);
     FILE *input=fopen("/usr/bin/true","r");assert(input);

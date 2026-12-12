@@ -8582,6 +8582,26 @@ mod tests {
     }
 
     #[test]
+    fn times_reports_user_and_reaped_child_ticks() {
+        let mut kernel=boot_kernel();
+        let parent=kernel.spawn_initial_process(Credentials::system()).unwrap();
+        let child=kernel.spawn_child_process(parent,0,ProcessPriority::Normal,Credentials::user()).unwrap();
+        let pi=kernel.locate_process(parent).unwrap();
+        let ci=kernel.locate_process(child).unwrap();
+        kernel.process_table[pi].as_mut().unwrap().user_time_ns=25_000_000;
+        kernel.process_table[ci].as_mut().unwrap().user_time_ns=40_000_000;
+        kernel.process_table[ci].as_mut().unwrap().waited_user_time_ns=10_000_000;
+        let mut values=[-1i64;4];
+        let call=SyscallContext::new(parent,None,[values.as_mut_ptr() as u64,0,0,0,0,0]);
+        kernel.handle_syscall(SyscallNumber::Times.raw(),call).unwrap();
+        assert_eq!(values,[2,0,0,0]);
+        kernel.exit_process(child,ExitStatus::exited(23)).unwrap();
+        assert_eq!(kernel.wait_for_child(parent,None,child.raw() as i64,0,0).unwrap(),child.raw());
+        kernel.handle_syscall(SyscallNumber::Times.raw(),SyscallContext::new(parent,None,[values.as_mut_ptr() as u64,0,0,0,0,0])).unwrap();
+        assert_eq!(values,[2,0,5,0]);
+    }
+
+    #[test]
     fn process_timers_are_owned_and_reject_bad_ids() {
         let mut kernel = boot_kernel();
         let owner = kernel.spawn_initial_process(Credentials::system()).unwrap();
