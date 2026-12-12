@@ -468,8 +468,10 @@ qemu-smp-qfs-workers-irq:
 qfs-mtss-check:
 	+$(CARGO) test -p mirage-mtss deferred_work
 	+$(CARGO) test --features qfs-std,qfs-mtss-workers,nvme-msix --lib qfs
-	+$(CARGO) test --features qfs-std,qfs-mtss-workers,nvme-msix --lib storage_wait
-	+$(CARGO) test --features qfs-std,qfs-mtss-workers,nvme-msix --lib nvme
+	# Kernel integration tests are excluded by qfs-std; enable the real host kernel fixtures.
+	# Large fixed-capacity Kernel fixtures need more than libtest's default stack.
+	+RUST_MIN_STACK=67108864 $(CARGO) test --features qfs-mtss-workers,nvme-msix --lib kernel::tests::storage_wait_admission_and_signal_cancellation -- --exact
+	+$(CARGO) test --features qfs-std,qfs-mtss-workers,nvme-msix --lib arch::x86_64::nvme::tests::
 
 qfs-image:
 	mkdir -p $(BUILD_DIR)
