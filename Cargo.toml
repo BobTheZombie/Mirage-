@@ -90,6 +90,7 @@ hw-smp-next = ["hw-smp-mtss"]
 mtss-large = []
 # Let Limine select x2APIC; retain xAPIC fallback if unsupported.
 hw-x2apic = ["hw-smp-next"]
+hw-numa = ["hw-smp-next"]
 # Isolate the experimental extended-state path from scheduler/VM changes.
 hw-smp-avx = ["hw-smp-next"]
 emergency-boot = []

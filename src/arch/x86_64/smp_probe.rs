@@ -16,6 +16,9 @@ static ACK:[AtomicBool;MAX_CORES]=[const{AtomicBool::new(false)};MAX_CORES];
 static DONE:[AtomicBool;MAX_CORES]=[const{AtomicBool::new(false)};MAX_CORES];
 static EXPECTED:[AtomicU64;MAX_CORES]=[const{AtomicU64::new(u64::MAX)};MAX_CORES];
 static START:AtomicBool=AtomicBool::new(false);
+static CPU_NODES:[AtomicU64;MAX_CORES]=[const{AtomicU64::new(0)};MAX_CORES];
+#[cfg(feature="hw-smp-mtss")]
+pub(super) fn executor_node(cpu:usize)->u32{CPU_NODES.get(cpu).map(|v|v.load(Ordering::Acquire) as u32).unwrap_or(0)}
 static COUNTER:AtomicU64=AtomicU64::new(0);
 
 core::arch::global_asm!(r#"
@@ -104,6 +107,8 @@ pub(super) fn run(){
         crate::kprintln!("[SMP-PROBE] local APIC unavailable");return;
     }
     crate::kprintln!("[MTSS-APIC] transport={} bsp_id={}",if x2{"x2APIC"}else{"xAPIC"},mp.bsp_lapic_id);
+    #[cfg(feature="hw-numa")]
+    CPU_NODES[0].store(super::numa::node_for_apic(mp.bsp_lapic_id) as u64,Ordering::Relaxed);
     let mut requested=0usize;
     for n in 0..mp.cpu_count as usize {
         if requested>=MAX_CORES-1{break;}
@@ -111,6 +116,8 @@ pub(super) fn run(){
         if info.lapic_id==mp.bsp_lapic_id || (!x2 && info.lapic_id>=255) || info.goto_address.load(Ordering::Acquire)!=0{continue;}
         let slot=requested+1;
         EXPECTED[slot].store(info.lapic_id as u64,Ordering::Relaxed);
+        #[cfg(feature="hw-numa")]
+        CPU_NODES[slot].store(super::numa::node_for_apic(info.lapic_id) as u64,Ordering::Relaxed);
         #[cfg(not(feature="hw-smp-mtss"))]
         __mirage_ap_probe_stacks[slot].store(gdt::kernel_stack_top(slot),Ordering::Relaxed);
         #[cfg(feature="hw-smp-mtss")]

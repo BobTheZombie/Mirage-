@@ -1377,6 +1377,15 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             .init_with_idle(kernel_stack)
             .map_err(map_core_mtss_error)?;
 
+        #[cfg(all(feature="hw-smp-mtss",target_os="none",not(feature="emergency-boot"),not(test)))]
+        {
+            let online=x86_64::executor_mask();
+            self.mtss_scheduler.set_executor_set(online);
+            for cpu in 0..cpu::MAX_CORES {
+                self.core_states[cpu].online=online.contains(cpu);
+                self.mtss_scheduler.set_cpu_node(cpu,x86_64::executor_node(cpu));
+            }
+        }
         self.mtss_initialized = true;
 
         Ok(MtssInitReport {

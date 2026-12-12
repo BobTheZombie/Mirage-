@@ -30,6 +30,8 @@ use crate::kernel::thread::{CpuContext, FpuState, ThreadId, SYSCALL_TRAP_VECTOR,
 #[cfg(feature = "hw-laptop-hotkeys")]
 pub mod acpi_ec;
 pub mod acpi_madt;
+#[cfg(any(test,feature="hw-numa"))]
+mod numa;
 #[cfg(feature = "hw-ahci")]
 pub mod ahci;
 #[cfg(feature = "hw-nvme")]
@@ -228,7 +230,11 @@ pub fn init_architecture(boot_info: &BootInfo) {
         initialize_framebuffer_console(boot_info);
         configure_interrupts(boot_info);
         #[cfg(all(feature="hw-smp-probe",target_os="none",not(test)))]
-        smp_probe::run();
+        {
+            #[cfg(feature="hw-numa")]
+            numa::discover(boot_info);
+            smp_probe::run();
+        }
         let mut platform_registry = initialize_platform_probes(boot_info);
         initialize_storage_hardware(boot_info, &platform_registry);
         initialize_input_hardware(boot_info, &mut platform_registry);
@@ -300,6 +306,8 @@ pub fn next_dispatch_cpu() -> usize { smp_probe::next_dispatch_cpu() }
 
 #[cfg(all(feature="hw-smp-mtss",target_os="none",not(feature="emergency-boot"),not(test)))]
 pub(crate) fn executor_mask()->mirage_mtss::mtss::CpuSet {smp_probe::executor_mask()}
+#[cfg(all(feature="hw-smp-mtss",target_os="none",not(feature="emergency-boot"),not(test)))]
+pub(crate) fn executor_node(cpu:usize)->u32{smp_probe::executor_node(cpu)}
 #[cfg(all(feature="hw-smp-mtss",target_os="none",not(feature="emergency-boot"),not(test)))]
 pub(crate) fn stage_dispatch(core:usize,thread:ThreadId,process:ProcessId,root:u64,context:CpuContext,fpu:FpuState){
     smp_probe::stage_dispatch(core,thread,process,root,context,fpu);
