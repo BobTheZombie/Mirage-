@@ -2994,8 +2994,8 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         let request = context.arg(1);
         let arg = context.arg(2);
         let object = self.fd_object(context.caller, fd)?;
-        if matches!(object,DescriptorObject::Device(h) if h.is_null()){
-            if request==FIONREAD{write_user_value(arg,0i32)?;return Ok(0);}
+        if matches!(object,DescriptorObject::Device(h) if h.is_pseudo()){
+            if request==FIONREAD && matches!(object,DescriptorObject::Device(h) if h.is_null()){write_user_value(arg,0i32)?;return Ok(0);}
             return Err(KernelError::InvalidArgument);
         }
         match request {
@@ -3932,7 +3932,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         let raw_flags = open_flags_from_libc(context.arg(2) as u32);
         let descriptor_flags = DescriptorFlags::from_open_flags(raw_flags);
         let credentials = self.fs_credentials_for(context.caller)?;
-        let description = if fs::null::matches(path.as_str()) {
+        let description = if fs::null::matches(path.as_str()) || fs::zero::matches(path.as_str()) {
             let flags=context.arg(2) as u32;
             if flags & 0o200000 != 0 {return Err(KernelError::Filesystem(VfsError::NotDirectory));}
             if flags & 0o300 == 0o300 {return Err(KernelError::Filesystem(VfsError::AlreadyExists));}
@@ -3940,7 +3940,8 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                 0=>fs::FileMode::ReadOnly,1=>fs::FileMode::WriteOnly,2=>fs::FileMode::ReadWrite,
                 _=>return Err(KernelError::InvalidArgument),
             };
-            self.open_files.insert_object(DescriptorObject::Device(fs::DeviceHandle::null(mode)))
+            let handle=if fs::zero::matches(path.as_str()){fs::DeviceHandle::zero(mode)}else{fs::DeviceHandle::null(mode)};
+            self.open_files.insert_object(DescriptorObject::Device(handle))
                 .map_err(map_file_table_error)?
         } else if fs::console::matches(path.as_str()) {
             let flags=context.arg(2) as u32;
@@ -3988,10 +3989,14 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
     fn syscall_read(&mut self, context: SyscallContext) -> KernelResult<u64> {
         let description = self.fd_description(context.caller, context.arg(0) as usize)?;
         if let DescriptorObject::Device(handle)=self.open_files.get_object(description).map_err(map_file_table_error)? {
-            if let Some(mode)=handle.null_mode(){
+            if let Some(mode)=handle.pseudo_mode(){
                 if !mode.can_read(){return Err(KernelError::Filesystem(VfsError::InvalidHandle));}
                 
                 if context.arg(2)>isize::MAX as u64{return Err(KernelError::InvalidArgument);}
+                if handle.is_zero(){
+                    let buffer=user_slice_mut(context.arg(1),context.arg(2) as usize)?;
+                    return Ok(fs::zero::read(buffer) as u64);
+                }
                 validate_user_access(context.arg(1),context.arg(2) as usize,true)?;
                 return Ok(0);
             }
@@ -4097,7 +4102,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
     fn syscall_write(&mut self, context: SyscallContext) -> KernelResult<u64> {
         let description = self.fd_description(context.caller, context.arg(0) as usize)?;
         if let DescriptorObject::Device(handle)=self.open_files.get_object(description).map_err(map_file_table_error)? {
-            if let Some(mode)=handle.null_mode(){
+            if let Some(mode)=handle.pseudo_mode(){
                 if !mode.can_write(){return Err(KernelError::Filesystem(VfsError::InvalidHandle));}
                 
                 if context.arg(2)>isize::MAX as u64{return Err(KernelError::InvalidArgument);}
@@ -4210,10 +4215,14 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
     fn syscall_pread64(&self, context: SyscallContext) -> KernelResult<u64> {
         let description = self.fd_description(context.caller, context.arg(0) as usize)?;
         if let DescriptorObject::Device(handle)=self.open_files.get_object(description).map_err(map_file_table_error)? {
-            if let Some(mode)=handle.null_mode(){
+            if let Some(mode)=handle.pseudo_mode(){
                 if !mode.can_read(){return Err(KernelError::Filesystem(VfsError::InvalidHandle));}
                 if context.arg(3)>i64::MAX as u64{return Err(KernelError::InvalidArgument);}
                 if context.arg(2)>isize::MAX as u64{return Err(KernelError::InvalidArgument);}
+                if handle.is_zero(){
+                    let buffer=user_slice_mut(context.arg(1),context.arg(2) as usize)?;
+                    return Ok(fs::zero::read(buffer) as u64);
+                }
                 validate_user_access(context.arg(1),context.arg(2) as usize,true)?;
                 return Ok(0);
             }
@@ -4232,7 +4241,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
     fn syscall_pwrite64(&self, context: SyscallContext) -> KernelResult<u64> {
         let description = self.fd_description(context.caller, context.arg(0) as usize)?;
         if let DescriptorObject::Device(handle)=self.open_files.get_object(description).map_err(map_file_table_error)? {
-            if let Some(mode)=handle.null_mode(){
+            if let Some(mode)=handle.pseudo_mode(){
                 if !mode.can_write(){return Err(KernelError::Filesystem(VfsError::InvalidHandle));}
                 if context.arg(3)>i64::MAX as u64{return Err(KernelError::InvalidArgument);}
                 if context.arg(2)>isize::MAX as u64{return Err(KernelError::InvalidArgument);}
@@ -4256,7 +4265,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         let offset = context.arg(1) as i64;
         let whence = context.arg(2);
         let description = self.fd_description(context.caller, fd)?;
-        if matches!(self.open_files.get_object(description).map_err(map_file_table_error)?,DescriptorObject::Device(h) if h.is_null()){
+        if matches!(self.open_files.get_object(description).map_err(map_file_table_error)?,DescriptorObject::Device(h) if h.is_pseudo()){
             return if matches!(whence,SEEK_SET|SEEK_CUR|SEEK_END){Ok(0)}else{Err(KernelError::InvalidArgument)};
         }
         let file = self
@@ -4299,7 +4308,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         if context.arg(1) == 0 {
             let description = self.fd_description(context.caller, context.arg(0) as usize)?;
             let object=self.open_files.get_object(description).map_err(map_file_table_error)?;
-            if !matches!(object, DescriptorObject::Device(h) if h.is_null()) && !matches!(object,DescriptorObject::Console(_)) {
+            if !matches!(object, DescriptorObject::Device(h) if h.is_pseudo()) && !matches!(object,DescriptorObject::Console(_)) {
                 let file = self.open_files.get(description).map_err(map_file_table_error)?;
                 self.root_fs.fstat(&file).map_err(KernelError::Filesystem)?;
             }
@@ -4358,7 +4367,9 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         let stat = if path_ptr == 0 {
             let description = self.fd_description(context.caller, context.arg(0) as usize)?;
             let object=self.open_files.get_object(description).map_err(map_file_table_error)?;
-            if matches!(object,DescriptorObject::Device(h) if h.is_null()){
+            if matches!(object,DescriptorObject::Device(h) if h.is_zero()){
+                fs::zero::stat()
+            }else if matches!(object,DescriptorObject::Device(h) if h.is_null()){
                 fs::null::stat()
             }else if matches!(object,DescriptorObject::Console(_)){
                 fs::console::stat()
@@ -4388,6 +4399,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             let path_buf = self.resolve_user_path(context.caller, context.arg(0), path_ptr)?;
             let path=path_buf.as_path()?;
             if fs::null::matches(path.as_str()){fs::null::stat()}
+            else if fs::zero::matches(path.as_str()){fs::zero::stat()}
             else if fs::console::matches(path.as_str()){fs::console::stat()}
             else { match &self.root_fs {
                 RootFileSystem::Qfs(fs) => fs.c_stat(path).map_err(KernelError::Filesystem)?,
@@ -4442,18 +4454,18 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         let virtual_dev=file.path()=="/dev";
         let mut written = 0usize;
         while written < entries.len() {
-            if virtual_dev&&cursor<2 {
-                entries[written]=if cursor==0{fs::null::dirent()}else{fs::console::dirent()};
+            if virtual_dev&&cursor<3 {
+                entries[written]=match cursor{0=>fs::null::dirent(),1=>fs::console::dirent(),_=>fs::zero::dirent()};
                 cursor+=1;written+=1;continue;
             }
             let mut kernel_entry = [DirEntry::empty(); 1];
             let count = self
                 .root_fs
-                .readdir_inode(file.inode(), cursor-if virtual_dev{2}else{0}, &mut kernel_entry)
+                .readdir_inode(file.inode(), cursor-if virtual_dev{3}else{0}, &mut kernel_entry)
                 .map_err(KernelError::Filesystem)?;
             if count == 0 {break;}
             cursor += count;
-            if virtual_dev&&matches!(kernel_entry[0].name(),"null"|"console"){continue;}
+            if virtual_dev&&matches!(kernel_entry[0].name(),"null"|"console"|"zero"){continue;}
             entries[written] = CDirEntry::from_kernel(&kernel_entry[0], cursor);
             written += 1;
         }
@@ -4678,7 +4690,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         let object=self.open_files.get_object(description).map_err(map_file_table_error)?;
         let file=match object {
             DescriptorObject::Regular(file)=>file,
-            DescriptorObject::Device(h) if h.is_null()=>return Err(KernelError::Filesystem(VfsError::ReadOnly)),
+            DescriptorObject::Device(h) if h.is_pseudo()=>return Err(KernelError::Filesystem(VfsError::ReadOnly)),
             DescriptorObject::Console(_)=>return Err(KernelError::Filesystem(VfsError::ReadOnly)),
             _=>return Err(KernelError::Filesystem(VfsError::Unsupported)),
         };
@@ -4691,7 +4703,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         let object = self.open_files.get_object(description).map_err(map_file_table_error)?;
         let file = match object {
             DescriptorObject::Regular(file) => file,
-            DescriptorObject::Device(h) if h.is_null() => return Err(KernelError::Filesystem(VfsError::ReadOnly)),
+            DescriptorObject::Device(h) if h.is_pseudo() => return Err(KernelError::Filesystem(VfsError::ReadOnly)),
             DescriptorObject::Console(_) => return Err(KernelError::Filesystem(VfsError::ReadOnly)),
             _ => return Err(KernelError::Filesystem(VfsError::Unsupported)),
         };
@@ -5790,7 +5802,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                 }
             }
             DescriptorObject::Console(_) => {revents|=events&POLLOUT;}
-            DescriptorObject::Device(h) if h.is_null() => {revents|=events&(POLLIN|POLLOUT);}
+            DescriptorObject::Device(h) if h.is_pseudo() => {revents|=events&(POLLIN|POLLOUT);}
             // No device/socket readiness contract yet. Do not report readiness
             // just because an asynchronous service handle exists.
             DescriptorObject::Device(_) | DescriptorObject::Socket(_) => {revents|=POLLERR;}
@@ -7942,6 +7954,43 @@ mod tests {
                 .unwrap(),
             0
         );
+    }
+
+    #[test]
+    fn dev_zero_native_descriptor_semantics() {
+        let mut kernel=boot_kernel();
+        let pid=kernel.spawn_initial_process(Credentials::system()).unwrap();
+        let path=b"/dev/zero\0";
+        let fd=kernel.handle_syscall(SyscallNumber::OpenAt.raw(),
+            SyscallContext::new(pid,None,[AT_FDCWD as u64,path.as_ptr() as u64,fs::O_RDWR as u64,0,0,0])).unwrap();
+        let mut bytes=[0xa5u8;8193];
+        let args=[fd,bytes.as_mut_ptr() as u64,bytes.len() as u64,0,0,0];
+        assert_eq!(kernel.handle_syscall(SyscallNumber::Read.raw(),SyscallContext::new(pid,None,args)).unwrap(),bytes.len() as u64);
+        assert!(bytes.iter().all(|&b|b==0));
+        bytes.fill(0x5a);
+        let mut positional=args;positional[3]=4096;
+        assert_eq!(kernel.handle_syscall(SyscallNumber::Pread64.raw(),SyscallContext::new(pid,None,positional)).unwrap(),bytes.len() as u64);
+        assert!(bytes.iter().all(|&b|b==0));
+        bytes.fill(0x5a);
+        assert_eq!(kernel.handle_syscall(SyscallNumber::Write.raw(),SyscallContext::new(pid,None,args)).unwrap(),bytes.len() as u64);
+        assert_eq!(kernel.handle_syscall(SyscallNumber::Pwrite64.raw(),SyscallContext::new(pid,None,positional)).unwrap(),bytes.len() as u64);
+        assert!(bytes.iter().all(|&b|b==0x5a));
+        assert_eq!(kernel.handle_syscall(SyscallNumber::Read.raw(),SyscallContext::new(pid,None,[fd,0,0,0,0,0])).unwrap(),0);
+        assert!(matches!(kernel.handle_syscall(SyscallNumber::Read.raw(),SyscallContext::new(pid,None,[fd,0,1,0,0,0])),Err(KernelError::InvalidPointer)));
+        assert_eq!(kernel.handle_syscall(SyscallNumber::Lseek.raw(),SyscallContext::new(pid,None,[fd,123,SEEK_SET,0,0,0])).unwrap(),0);
+        let mut stat=core::mem::MaybeUninit::<CStat>::uninit();
+        kernel.handle_syscall(SyscallNumber::NewFstatAt.raw(),SyscallContext::new(pid,None,[fd,0,stat.as_mut_ptr() as u64,0,0,0])).unwrap();
+        let stat=unsafe{stat.assume_init()};
+        assert_eq!(stat.st_mode,0o20666);
+        assert_eq!(stat.st_rdev,0x105);
+        assert_eq!(kernel.descriptor_readiness(kernel.fd_object(pid,fd as usize).unwrap(),POLLIN|POLLOUT),POLLIN|POLLOUT);
+        let ro=kernel.handle_syscall(SyscallNumber::OpenAt.raw(),SyscallContext::new(pid,None,[AT_FDCWD as u64,path.as_ptr() as u64,fs::O_RDONLY as u64,0,0,0])).unwrap();
+        let wo=kernel.handle_syscall(SyscallNumber::OpenAt.raw(),SyscallContext::new(pid,None,[AT_FDCWD as u64,path.as_ptr() as u64,fs::O_WRONLY as u64,0,0,0])).unwrap();
+        assert!(matches!(kernel.handle_syscall(SyscallNumber::Write.raw(),SyscallContext::new(pid,None,[ro,0,0,0,0,0])),Err(KernelError::Filesystem(VfsError::InvalidHandle))));
+        assert!(matches!(kernel.handle_syscall(SyscallNumber::Read.raw(),SyscallContext::new(pid,None,[wo,0,0,0,0,0])),Err(KernelError::Filesystem(VfsError::InvalidHandle))));
+        for desc in [fd,ro,wo]{
+            kernel.handle_syscall(SyscallNumber::Close.raw(),SyscallContext::new(pid,None,[desc,0,0,0,0,0])).unwrap();
+        }
     }
 
     #[test]
