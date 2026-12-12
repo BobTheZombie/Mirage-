@@ -8180,6 +8180,43 @@ mod tests {
     }
 
     #[test]
+    fn procfs_syscall_snapshots_and_restart_teardown() {
+        let mut kernel=boot_kernel();
+        use_in_memory_qfs(&mut kernel);
+        let pid=kernel.spawn_initial_process(Credentials::system()).unwrap();
+        let paths: [&[u8];7]=[
+            b"/proc/meminfo\0", b"/proc/uptime\0", b"/proc/cpuinfo\0",
+            b"/proc/interrupts\0", b"/proc/mtss\0", b"/proc/qfs\0",
+            b"/proc/kernel/restart\0",
+        ];
+        for path in paths {
+            let open=[AT_FDCWD as u64,path.as_ptr() as u64,fs::O_RDONLY as u64,0,0,0];
+            let fd=kernel.handle_syscall(SyscallNumber::OpenAt.raw(),SyscallContext::new(pid,None,open)).unwrap();
+            let description=kernel.fd_description(pid,fd as usize).unwrap();
+            assert!(kernel.open_files.proc_snapshot(description).is_some());
+            let mut bytes=[0u8;4];
+            let read=[fd,bytes.as_mut_ptr() as u64,bytes.len() as u64,0,0,0];
+            let n=kernel.handle_syscall(SyscallNumber::Read.raw(),SyscallContext::new(pid,None,read)).unwrap();
+            assert!(n>0);
+            let first=bytes;
+            let again=[fd,bytes.as_mut_ptr() as u64,bytes.len() as u64,0,0,0];
+            let n2=kernel.handle_syscall(SyscallNumber::Pread64.raw(),SyscallContext::new(pid,None,again)).unwrap();
+            assert_eq!(n,n2);
+            assert_eq!(bytes,first);
+            assert_eq!(kernel.open_files.get(description).unwrap().cursor(),n);
+            kernel.handle_syscall(SyscallNumber::Close.raw(),SyscallContext::new(pid,None,[fd,0,0,0,0,0])).unwrap();
+            assert!(kernel.open_files.proc_snapshot(description).is_none());
+        }
+        let path=b"/proc/kernel/restart\0";
+        let args=[AT_FDCWD as u64,path.as_ptr() as u64,fs::O_WRONLY as u64,0,0,0];
+        assert!(matches!(kernel.handle_syscall(SyscallNumber::OpenAt.raw(),SyscallContext::new(pid,None,args)),Err(KernelError::Filesystem(VfsError::ReadOnly))));
+        let fd=kernel.handle_syscall(SyscallNumber::OpenAt.raw(),SyscallContext::new(pid,None,[AT_FDCWD as u64,path.as_ptr() as u64,fs::O_RDONLY as u64,0,0,0])).unwrap();
+        let description=kernel.fd_description(pid,fd as usize).unwrap();
+        kernel.reset_runtime_state().unwrap();
+        assert!(kernel.open_files.proc_snapshot(description).is_none());
+    }
+
+    #[test]
     fn runtime_restart_rejects_unprivileged_and_missing_runtime(){
         let mut kernel=boot_kernel();
         let pid=kernel.spawn_initial_process(Credentials::system()).unwrap();
