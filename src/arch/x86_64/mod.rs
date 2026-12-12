@@ -544,7 +544,39 @@ pub fn poll_debug_shell_hotkey() -> bool {
 /// Halt the CPU while the boot core is idle until the next interrupt arrives.
 #[inline(always)]
 pub fn idle_halt() {
+    let start=crate::kernel::time::KERNEL_TIME.now().as_nanos();
     interrupts::halt();
+    account_idle(0,start);
+}
+
+// PIT-resolution elapsed time spent in HLT, not scheduler iteration counts.
+// Excludes BSP busy polling and AP work/barrier spinning.
+static IDLE_NS:[AtomicU64;MAX_CORES]=[const{AtomicU64::new(0)};MAX_CORES];
+static USER_NS:[AtomicU64;MAX_CORES]=[const{AtomicU64::new(0)};MAX_CORES];
+pub(crate) fn account_idle(cpu:usize,start:u128){
+    let elapsed=crate::kernel::time::KERNEL_TIME.now().as_nanos().saturating_sub(start);
+    if let Some(v)=IDLE_NS.get(cpu){v.fetch_add(elapsed.min(u64::MAX as u128) as u64,Ordering::Relaxed);}
+}
+pub(crate) fn account_user(cpu:usize,elapsed:u128){
+    if let Some(v)=USER_NS.get(cpu){v.fetch_add(elapsed.min(u64::MAX as u128) as u64,Ordering::Relaxed);}
+}
+pub(crate) fn diagnostic_cpu_time(cpu:usize)->(u64,u64){
+    (USER_NS[cpu].load(Ordering::Relaxed),IDLE_NS[cpu].load(Ordering::Relaxed))
+}
+pub(crate) fn diagnostic_current_cpu()->Option<usize>{
+    #[cfg(all(target_os="none",not(test)))]
+    {
+        // Kernel GS is installed on each admitted CPU before interrupts.
+        // Compare the base, never dereference an untrusted/early GS pointer.
+        let base=unsafe{msr::read(msr::IA32_GS_BASE)};
+        let start=core::ptr::addr_of!(PER_CPU) as u64;
+        let stride=core::mem::size_of::<PerCpuState>() as u64;
+        let delta=base.checked_sub(start)?;
+        if delta%stride==0 && delta/stride<MAX_CORES as u64 {return Some((delta/stride) as usize);}
+        None
+    }
+    #[cfg(not(all(target_os="none",not(test))))]
+    {Some(0)}
 }
 
 /// Hint to the CPU that the current core is in a spin loop.

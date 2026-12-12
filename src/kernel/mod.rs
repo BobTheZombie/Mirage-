@@ -6389,6 +6389,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             }
 
             if run_outcome!=ThreadRunOutcome::UserEntryInvalid{
+                x86_64::account_user(core_index,elapsed_ns);
                 if let Some(p)=self.process_table[process_index].as_mut(){p.user_time_ns=p.user_time_ns.saturating_add(elapsed_ns);}
             }
             self.finish_core_slice(core_index, scheduled, thread_index, process_index, run_outcome, false);
@@ -6577,11 +6578,18 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         let mut selected:[Option<(KernelThreadScheduleRecord,u64)>;cpu::MAX_CORES]=[None;cpu::MAX_CORES];
         // Stage only metadata. No AP is permitted to execute yet; signal
         // delivery and security checks may change other process lifetimes.
+        // First reserve every executor's own queue. Only then steal surplus
+        // runnable work into otherwise empty executor slots.
+        let passes=if cfg!(feature="hw-smp-next"){2}else{1};
+        for pass in 0..passes {
         for offset in 0..cpu::MAX_CORES {
             let core=(first+offset)%cpu::MAX_CORES;
-            if !available.contains(core) {continue;}
+            if !available.contains(core) || selected[core].is_some() {continue;}
             #[cfg(feature="hw-smp-next")]
-            let next=self.pending_mtss_decision.take().or_else(||self.mtss_scheduler.pick_next_on(core).ok().flatten().and_then(|d|self.schedule_record_from_mtss(d)));
+            let next=self.pending_mtss_decision.take().or_else(||{
+                let result=if pass==0{self.mtss_scheduler.pick_local_on(core)}else{self.mtss_scheduler.pick_next_on(core)};
+                result.ok().flatten().and_then(|d|self.schedule_record_from_mtss(d))
+            });
             #[cfg(not(feature="hw-smp-next"))]
             let next=self.kernel_schedule_next();
             let Some(scheduled)=next else{
@@ -6620,6 +6628,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                 let _=self.mtss_scheduler.requeue_current();continue;
             }
             selected[core]=Some((scheduled,root));
+        }
         }
         // Revalidate after all signal delivery and copy complete register
         // images into owned architecture mailboxes. No TCB borrow crosses CPUs.

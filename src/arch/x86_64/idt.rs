@@ -23,6 +23,13 @@ static TIMER_TICKS: AtomicU64 = AtomicU64::new(0);
 static SYSCALL_TRAPS: AtomicU64 = AtomicU64::new(0);
 // Lifetime counts at the common Rust IDT dispatch boundary.
 static VECTOR_COUNTS: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
+// Indexed by dense logical executor ID, not APIC ID. Unattributed early
+// traps remain in the aggregate only.
+static CPU_VECTOR_COUNTS: [[AtomicU64;256];crate::kernel::cpu::MAX_CORES] =
+    [const { [const { AtomicU64::new(0) };256] };crate::kernel::cpu::MAX_CORES];
+pub(crate) fn cpu_vector_count(cpu:usize,vector:u8)->u64 {
+    CPU_VECTOR_COUNTS.get(cpu).map(|row|row[vector as usize].load(Ordering::Relaxed)).unwrap_or(0)
+}
 pub(crate) fn interrupt_vector_count(vector: u8) -> u64 {
     VECTOR_COUNTS[vector as usize].load(Ordering::Relaxed)
 }
@@ -414,7 +421,12 @@ pub(crate) fn dispatch_interrupt_frame(context: &CpuContext) {
 }
 
 fn dispatch_interrupt_with_context(vector: u64, error_code: u64, context: Option<&CpuContext>) {
-    if vector < 256 { VECTOR_COUNTS[vector as usize].fetch_add(1, Ordering::Relaxed); }
+    if vector < 256 {
+        VECTOR_COUNTS[vector as usize].fetch_add(1, Ordering::Relaxed);
+        if let Some(cpu)=super::diagnostic_current_cpu() {
+            CPU_VECTOR_COUNTS[cpu][vector as usize].fetch_add(1,Ordering::Relaxed);
+        }
+    }
     LAST_EXCEPTION_VECTOR.store(
         (vector << 32) | (error_code & 0xffff_ffff),
         Ordering::SeqCst,

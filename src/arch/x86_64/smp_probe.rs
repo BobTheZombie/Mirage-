@@ -527,6 +527,7 @@ fn execute_slot(cpu:usize){
         context:&mut work.context,
     },&mut work.fpu);
     work.elapsed_ns=crate::kernel::time::KERNEL_TIME.now().as_nanos().saturating_sub(start);
+    if outcome!=ThreadRunOutcome::UserEntryInvalid{super::account_user(cpu,work.elapsed_ns);}
     // Only immutable identity lookup is safe without the BSP Kernel owner.
     // PID is taken from the already-authorized dispatch packet, not user args.
     #[cfg(feature="hw-smp-next")]
@@ -759,7 +760,9 @@ fn run_ap_workers(cpu:usize)->! {
         #[cfg(feature="qfs-mtss-workers")]
         if service_storage_slot(cpu){continue;}
         if slot.state.load(Ordering::Acquire)!=1 {
+            let start=crate::kernel::time::KERNEL_TIME.now().as_nanos();
             unsafe{core::arch::asm!("sti","hlt","cli",options(nostack));}
+            super::account_idle(cpu,start);
             continue;
         }
         slot.state.store(2,Ordering::Release);

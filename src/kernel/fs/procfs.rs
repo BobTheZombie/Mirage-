@@ -183,8 +183,8 @@ fn render<const P:usize,const M:usize>(kernel:&Kernel<P,M>,node:Node,out:&mut Sn
         }
         Node::Uptime=>{
             let ns=KERNEL_TIME.now().as_nanos();
-            // Second field is a documented compatibility sentinel, not measured idle time.
-            writeln!(out,"{}.{:02} 0.00",ns/1_000_000_000,(ns/10_000_000)%100)
+            let idle=(0..cpu::MAX_CORES).map(|c|x86_64::diagnostic_cpu_time(c).1 as u128).sum::<u128>();
+            writeln!(out,"{}.{:02} {}.{:02}",ns/1_000_000_000,(ns/10_000_000)%100,idle/1_000_000_000,(idle/10_000_000)%100)
         }
         Node::Cpuinfo=>{
             #[cfg(target_arch="x86_64")]
@@ -226,11 +226,16 @@ fn render<const P:usize,const M:usize>(kernel:&Kernel<P,M>,node:Node,out:&mut Sn
             writeln!(out,"controller: {:?}",x86_64::irq::controller())?;
             writeln!(out,"pit_ticks: {}",x86_64::timer_ticks())?;
             writeln!(out,"external_irq_count: {}",x86_64::irq::external_irq_count())?;
-            writeln!(out,"scope: common Rust IDT dispatch, aggregate across CPUs")?;
+            writeln!(out,"scope: common Rust IDT dispatch; total includes unattributed traps")?;
+            write!(out,"vector total")?;
+            for (id,_) in kernel.core_states.iter().enumerate().filter(|(_,s)|s.online){write!(out," CPU{}",id)?;}
+            writeln!(out)?;
             for v in 0..=255u8 {
                 let count=x86_64::idt::interrupt_vector_count(v);
                 if count!=0 || x86_64::irq::is_external_irq_vector(v) {
-                    writeln!(out,"0x{:02x}: {}",v,count)?;
+                    write!(out,"0x{:02x}: {}",v,count)?;
+                    for (id,_) in kernel.core_states.iter().enumerate().filter(|(_,s)|s.online){write!(out," {}",x86_64::idt::cpu_vector_count(id,v))?;}
+                    writeln!(out)?;
                 }
             }
             Ok(())
@@ -250,7 +255,8 @@ fn render<const P:usize,const M:usize>(kernel:&Kernel<P,M>,node:Node,out:&mut Sn
                 writeln!(out,"hardware_lifetime_migrations: {}\nhardware_lifetime_peak_parallel: {}",migrations,peak)?;
             }
             for (id,state) in kernel.core_states.iter().enumerate().filter(|(_,s)|s.online) {
-                write!(out,"cpu{}: dispatch_cycles={} idle_cycles={}",id,state.local_ticks,state.idle_ticks)?;
+                let (user,idle)=x86_64::diagnostic_cpu_time(id);
+                write!(out,"cpu{}: dispatch_cycles={} idle_cycles={} user_ns={} hlt_idle_ns={}",id,state.local_ticks,state.idle_ticks,user,idle)?;
                 #[cfg(all(feature="hw-smp-mtss",target_os="none",not(feature="emergency-boot"),not(test)))]
                 {
                     let (dispatch,preempt,local)=x86_64::diagnostic_cpu_counts(id);

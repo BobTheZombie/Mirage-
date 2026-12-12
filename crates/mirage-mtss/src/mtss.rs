@@ -212,6 +212,7 @@ pub struct Mtss<
     tasks: [Option<Task>; MAX_TASKS],
     threads: [Option<Thread>; MAX_THREADS],
     affinity: [CpuSet; MAX_THREADS],
+    last_executor: [Option<usize>; MAX_THREADS],
     nodes: [u32; MAX_EXECUTORS],
     run_queues: SharedRunQueues<RUN_QUEUE_DEPTH>,
     cpu_mask: CpuSet,
@@ -243,6 +244,7 @@ impl<
             tasks: [None; MAX_TASKS],
             threads: [None; MAX_THREADS],
             affinity: [CpuSet::ALL;MAX_THREADS],
+            last_executor: [None;MAX_THREADS],
             nodes: [0;MAX_EXECUTORS],
             run_queues: SharedRunQueues::new(),
             cpu_mask: CpuSet::BSP,
@@ -278,6 +280,7 @@ impl<
         }
         if self.thread(thread)?.state != ThreadState::Running {return Err(MtssError::InvalidThread);}
         self.reserved[cpu] = self.current.take();
+        if let Some(i)=self.find_thread_index(thread){self.last_executor[i]=Some(cpu);}
         Ok(())
     }
 
@@ -381,6 +384,7 @@ impl<
         }
         let slot = self.free_thread_slot().ok_or(MtssError::ThreadTableFull)?;
         self.affinity[slot]=CpuSet::ALL;
+        self.last_executor[slot]=None;
         self.threads[slot] = Some(Thread::new(
             thread,
             task,
@@ -413,7 +417,7 @@ impl<
             (Self::schedule_record(*thread), thread.task)
         };
         let allowed=self.thread_affinity(thread)?;
-        let cpu=self.admission_cpu(allowed);
+        let cpu=self.preferred_admission(thread,allowed);
         self.run_queues.enqueue(cpu,record,allowed)?;
         self.stats = self.stats.with_admission();
         self.emit(MtssEvent::thread(
@@ -459,6 +463,22 @@ impl<
     pub fn set_cpu_node(&mut self,cpu:usize,node:u32){
         if cpu<MAX_EXECUTORS{self.nodes[cpu]=node;}
     }
+    // Keep a warm executor on wakeup unless it is unavailable or substantially
+    // more loaded than an eligible peer. Two queued records are hysteresis.
+    fn preferred_admission(&mut self,thread:ThreadId,allowed:CpuSet)->usize {
+        let eligible=allowed.intersection(self.cpu_mask);
+        if let Some(last)=self.find_thread_index(thread).and_then(|i|self.last_executor[i]) {
+            if eligible.contains(last) {
+                let best=(0..MAX_EXECUTORS).filter(|&c|eligible.contains(c))
+                    .min_by_key(|&c|self.run_queues.counts[c]).unwrap_or(last);
+                if self.run_queues.counts[last]<=self.run_queues.counts[best].saturating_add(2) {
+                    return last;
+                }
+                return best;
+            }
+        }
+        self.admission_cpu(allowed)
+    }
     fn admission_cpu(&mut self,allowed:CpuSet)->usize {
         for _ in 0..MAX_EXECUTORS {
             let cpu=self.admission_cursor%MAX_EXECUTORS;
@@ -474,16 +494,26 @@ impl<
     /// Prefer the local queue; steal a runnable record from the busiest
     /// other enabled queue when empty. The BSP owns queue transitions.
     pub fn pick_next_on(&mut self,cpu:usize)->Result<Option<ScheduleDecision>,MtssError>{
+        self.pick_next_with_policy(cpu,true)
+    }
+    /// Batch first pass: reserve local work before another executor can steal it.
+    pub fn pick_local_on(&mut self,cpu:usize)->Result<Option<ScheduleDecision>,MtssError>{
+        self.pick_next_with_policy(cpu,false)
+    }
+    fn pick_next_with_policy(&mut self,cpu:usize,allow_steal:bool)->Result<Option<ScheduleDecision>,MtssError>{
         if !self.cpu_mask.contains(cpu) {return Ok(None);}
         if self.cpu_mask!=CpuSet::BSP && self.current.is_some(){return Err(MtssError::AlreadyCurrent);}
         let record=if let Some(record)=self.run_queues.next(cpu){record}
         else {
+            if !allow_steal{return Ok(None);}
             let Some(record)=self.run_queues.steal(cpu,&self.nodes) else{return Ok(None);};
             self.steals=self.steals.saturating_add(1);
             record
         };
         self.current_cpu=cpu;
-        self.dispatch(record.thread,LifecycleReason::Scheduled).map(Some)
+        let decision=self.dispatch(record.thread,LifecycleReason::Scheduled)?;
+        if let Some(i)=self.find_thread_index(record.thread){self.last_executor[i]=Some(cpu);}
+        Ok(Some(decision))
     }
 
     /// Account one timer tick and request/perform preemption only when a slice expires.
@@ -1073,6 +1103,23 @@ mod physical_reservation_tests {
             s.exit_thread(t).unwrap();
         }
         assert!(s.pick_next_on(0).unwrap().is_none());
+    }
+
+    #[test]
+    fn local_pass_preserves_warm_executor_before_stealing() {
+        let mut s=Mtss::<2,8,8,16>::new(MtssConfig::new(CpuId::new(0)));
+        s.set_executor_mask(3);
+        let task=TaskId::new(1);
+        let t=ThreadId::new(1);
+        s.create_task(task,None,AddressSpaceId::new(1),Priority::NORMAL).unwrap();
+        s.create_thread(task,t,Priority::NORMAL).unwrap();
+        s.enqueue_thread(t).unwrap();
+        assert!(s.pick_local_on(1).unwrap().is_none());
+        assert_eq!(s.pick_local_on(0).unwrap().unwrap().next,t);
+        s.requeue_current().unwrap();
+        assert!(s.pick_local_on(1).unwrap().is_none());
+        assert_eq!(s.pick_local_on(0).unwrap().unwrap().next,t);
+        assert_eq!(s.work_steals(),0);
     }
 
     #[test]
