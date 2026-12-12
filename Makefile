@@ -581,7 +581,7 @@ install-gnu-programs: gnu-programs
 	python3 tools/gnu-port-stage.py --clean "$(abspath $(BUILD_DIR))"
 	mkdir -p $(BUILD_DIR)/rootfs/usr/bin
 	install -m755 $(BUILD_DIR)/libmirage/gnu-smoke $(BUILD_DIR)/libmirage/posix-process $(BUILD_DIR)/libmirage/pthread-smoke $(BUILD_DIR)/libmirage/math-smoke $(BUILD_DIR)/libmirage/stdio-buffer-smoke $(BUILD_DIR)/libmirage/smp-scale-smoke $(BUILD_DIR)/gnu/bin/hello $(BUILD_DIR)/gnu/bin/true $(BUILD_DIR)/gnu/bin/false $(addprefix $(BUILD_DIR)/gnu/bin/,echo printenv basename dirname) $(BUILD_DIR)/rootfs/usr/bin/
-	+@set -e; for p in $(GNU_FULL_PORTS); do $(MAKE) gnu-port-install GNU_PORT="$p"; done
+	+@set -e; $(foreach port,$(GNU_FULL_PORTS),echo "Installing GNU port: $(port)"; $(MAKE) gnu-port-install GNU_PORT="$(port)";) :
 	+@case "$(GNU_TOOLCHAIN)" in "" ) ;; binutils) $(MAKE) gnu-binutils ;; gcc) $(MAKE) gnu-gcc ;; *) echo "invalid GNU_TOOLCHAIN" >&2; exit 1 ;; esac
 
 # Experimental cross-configure probe for upstream packages (not an ISO dependency).
