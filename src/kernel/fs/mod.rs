@@ -12,6 +12,8 @@ pub mod mount;
 pub mod path;
 pub mod permissions;
 pub mod qfs;
+#[cfg(feature="qfs-performance")]
+mod qfs_cache;
 pub mod qfs_format;
 #[cfg(feature = "qfs-std")]
 pub mod qfs_std;
