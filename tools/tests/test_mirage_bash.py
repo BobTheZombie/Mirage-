@@ -54,7 +54,10 @@ class BashPortTests(unittest.TestCase):
                 self.assertEqual(adapt_input_avail(result), result)
 
     def test_optional_backends(self):
-        self.assertIn("#include <bashintl.h>", adapt_netopen("#else /* !HAVE_NETWORK */"))
+        result = adapt_netopen("#else /* !HAVE_NETWORK */")
+        self.assertIn("#include <bashintl.h>", result)
+        self.assertIn('#include "error.h"', result)
+        self.assertNotIn("shell.h", result)
         self.assertIn("#undef USE_MKTEMP", adapt_tmpfile("#include <config.h>"))
 
     def test_nojobs_prototype(self):

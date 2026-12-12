@@ -87,7 +87,9 @@ def adapt_netopen(source):
     old = "#else /* !HAVE_NETWORK */"
     if source.count(old) != 1:
         raise ValueError("Bash 5.2 no-network anchor changed")
-    return source.replace(old, old + "\n\n#include <bashansi.h>\n#include <bashintl.h>\n#include <shell.h>", 1)
+    # Only internal_error and gettext are needed here. shell.h drags in
+    # command structures requiring pid_t and unrelated shell declarations.
+    return source.replace(old, old + '\n\n#include <bashintl.h>\n#include "error.h"', 1)
 
 
 def adapt_tmpfile(source):
