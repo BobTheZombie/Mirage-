@@ -57,3 +57,35 @@ The NVMe root build enables bounded NVM Write and Flush commands through the
 existing pinned DMA bounce buffer and serialized I/O queue. Other NVMe builds
 remain read-only. SATA/AHCI writes are still disabled; the QFS boot target is
 NVMe-only until the ATA write transport is separately validated.
+
+## MTSS-serviced writeback (opt-in)
+
+`make qfs-mtss-check` runs the portable MTSS queue tests and QFS host
+tests with writeback enabled. Shut down the existing guest cleanly, then
+boot its existing disposable QFS root with:
+
+```sh
+make qemu-smp-qfs-mtss
+# Optional syscall and writeback service trace:
+make qemu-smp-qfs-mtss QFS_SMP_TRACE=1
+```
+
+The QFS writeback feature uses `mirage_mtss::deferred_work::DeferredWorkQueue`
+to admit up to four copied 4 KiB overwrite requests (16 KiB total payload).
+Only existing linked regular-file extents qualify. Adjacent tail requests
+for the same inode coalesce; independent and overlapping requests retain
+FIFO order. Full-queue admission synchronously retires the oldest request.
+The oldest request becomes due after 100 ms, when the queue is full, or
+when its payload fills. Existing MTSS safe-point hooks retire at most one
+due item per invocation, outside active AP execution and interrupt context.
+Reads, close, namespace/extent changes and sync barriers drain all accepted
+work in order. Failed writes stay queued with a sticky error; a durability
+barrier never reports success after that failure. A write accepted into
+the volatile queue is not necessarily durable until a successful sync.
+
+This is the first MTSS/QFS integration phase, not parallel filesystem
+execution: the BSP still owns syscall completion and journal transactions,
+and the block transport is polled. The volume operation lock protects
+ordering and inode lifetime. AP workers, interrupt-driven completions,
+scheduler-blocked I/O waiters, and finer-grained inode/allocator locking
+remain separate future milestones. There is no QFS disk-format change.
