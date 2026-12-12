@@ -23,7 +23,6 @@ static int futex(void *word,unsigned long op,unsigned int value){
 #define WORKER_STACK (128UL*1024)
 #define CLONE_THREAD_FLAGS 0x90f00UL
 struct worker {
-    struct mirage_tls tls;
     pthread_t tid;
     void *stack, *arg, *result;
     size_t stacksize;
@@ -92,6 +91,8 @@ pthread_t pthread_self(void){
     return mirage_error_to_errno(raw)?0:raw;
 }
 int pthread_equal(pthread_t a,pthread_t b){return a==b;}
+int pthread_setaffinity_np(pthread_t t,size_t n,const cpu_set_t *set){int saved=errno;int e=sched_setaffinity((pid_t)t,n,set)<0?errno:0;errno=saved;return e;}
+int pthread_getaffinity_np(pthread_t t,size_t n,cpu_set_t *set){int saved=errno;int e=sched_getaffinity((pid_t)t,n,set)<0?errno:0;errno=saved;return e;}
 static struct worker *find_worker(pthread_t t){
     for(unsigned i=0;i<WORKER_LIMIT;i++)if(workers[i].used&&workers[i].tid==t)return &workers[i];
     return NULL;
@@ -144,11 +145,11 @@ int pthread_create(pthread_t *t,const pthread_attr_t *a,void *(*fn)(void *),void
     if(!w){e=EAGAIN;goto out;}
     size_t stacksize=a?a->stacksize:WORKER_STACK;
     stacksize=(stacksize+4095)&~4095UL;
-    size_t mapped=stacksize+(tls_span()?tls_span()+sizeof(struct mirage_tls):0);
+    size_t mapped=stacksize+tls_span()+sizeof(struct mirage_tls);
     void *stack=mmap(NULL,mapped,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
     if(stack==MAP_FAILED){e=EAGAIN;goto out;}
     *w=(struct worker){.stack=stack,.stacksize=mapped,.arg=p,.entry=fn,.used=1,.detached=a&&a->detachstate==PTHREAD_CREATE_DETACHED};
-    struct mirage_tls *tp=tls_span()?init_tls_image((unsigned char *)stack+stacksize):&w->tls;
+    struct mirage_tls *tp=init_tls_image((unsigned char *)stack+stacksize);
     tp->self=tp;tp->worker=w;
     unsigned long raw=mirage_syscall6(MIRAGE_SYS_CLONE,(unsigned long)__mirage_pthread_start,
         2,CLONE_THREAD_FLAGS,(unsigned long)tp,(unsigned long)stack+stacksize,0);

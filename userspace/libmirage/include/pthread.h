@@ -3,6 +3,7 @@
 #include <stddef.h>
 #include <features.h>
 #include <mirage/signal-types.h>
+#include <sched.h>
 __BEGIN_DECLS
 /* Process-private synchronization; worker creation is opt-in until
  * the guest acceptance tests pass. */
@@ -35,6 +36,8 @@ int pthread_join(pthread_t,void **);
 int pthread_detach(pthread_t);
 pthread_t pthread_self(void);
 int pthread_equal(pthread_t,pthread_t);
+int pthread_setaffinity_np(pthread_t,size_t,const cpu_set_t *);
+int pthread_getaffinity_np(pthread_t,size_t,cpu_set_t *);
 void pthread_exit(void *) __MIRAGE_NORETURN;
 int pthread_key_create(pthread_key_t *,void (*)(void *));
 int pthread_key_delete(pthread_key_t);

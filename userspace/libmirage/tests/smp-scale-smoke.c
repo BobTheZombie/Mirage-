@@ -41,6 +41,15 @@ int main(int argc,char **argv){
     unsigned count=argc>1?(unsigned)atoi(argv[1]):196;
     if(!count||count>LIMIT){fputs("usage: smp-scale-smoke [1..4095]\n",stderr);return 2;}
     assert(mirage_pthread_enable()==0);
+    cpu_set_t online,pin,actual;
+    assert(sched_getaffinity(0,sizeof online,&online)==0);
+    int cpu=sched_getcpu();assert(CPU_ISSET(cpu,&online));
+    CPU_ZERO(&pin);CPU_SET(cpu,&pin);
+    assert(sched_setaffinity(0,sizeof pin,&pin)==0);
+    assert(sched_getcpu()==cpu);
+    assert(pthread_getaffinity_np(pthread_self(),sizeof actual,&actual)==0);
+    assert(CPU_COUNT(&actual)==1&&CPU_ISSET(cpu,&actual));
+    assert(sched_setaffinity(0,sizeof online,&online)==0);
     unsigned created=0;
     int error=0;
     for(;created<count;created++){
