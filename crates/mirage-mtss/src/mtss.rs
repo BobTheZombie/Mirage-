@@ -516,6 +516,12 @@ impl<
         Ok(Some(decision))
     }
 
+    /// Advance wall-clock epochs at a joined hardware batch boundary. The
+    /// actual dispatched CPU work is charged separately by charge_current_slice.
+    pub fn advance_wall_ticks(&mut self,ticks:u64){
+        self.now=Timestamp::from_ticks(self.now.ticks().saturating_add(ticks));
+    }
+
     /// Account one timer tick and request/perform preemption only when a slice expires.
     pub fn on_timer_tick(&mut self) -> Result<Option<ScheduleDecision>, MtssError> {
         self.on_timer_tick_with_preemption_disabled(false)

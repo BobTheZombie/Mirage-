@@ -6241,11 +6241,21 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         }
     }
 
-    pub fn tick(&mut self) {
-        if self.runtime_restart_requested{return;}
+    pub fn tick(&mut self) { self.tick_elapsed(1); }
+
+    /// Coalesce elapsed reference IRQs without replaying a dispatch for each
+    /// missed epoch. Absolute deadlines still expire against monotonic time.
+    pub fn tick_elapsed(&mut self,elapsed:u64) {
+        if self.runtime_restart_requested || elapsed==0{return;}
+        #[cfg(all(feature="hw-smp-mtss",target_os="none",not(feature="emergency-boot"),not(test)))]
+        if self.mtss_initialized{
+            self.mtss_ticks=self.mtss_ticks.saturating_add(elapsed);
+            self.mtss_scheduler.advance_wall_ticks(elapsed);
+        }
+        #[cfg(not(all(feature="hw-smp-mtss",target_os="none",not(feature="emergency-boot"),not(test))))]
         self.kernel_on_timer_tick();
-        device::system_timer().tick();
-        let timestamp = KERNEL_TIME.tick();
+        device::system_timer().advance_ticks(elapsed);
+        let timestamp = KERNEL_TIME.advance_ticks(elapsed);
         let now_ns = timestamp.as_nanos();
         #[cfg(feature = "qfs-writeback")]
         if let RootFileSystem::Qfs(fs) = &self.root_fs { fs.service_writeback(now_ns); }

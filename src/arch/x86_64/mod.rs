@@ -311,6 +311,10 @@ pub(crate) fn executor_mask()->mirage_mtss::mtss::CpuSet {smp_probe::executor_ma
 pub(crate) fn diagnostic_cpu_counts(cpu: usize) -> (u64,u64,Option<u64>) { smp_probe::diagnostic_cpu_counts(cpu) }
 #[cfg(all(feature="hw-smp-mtss",target_os="none",not(feature="emergency-boot"),not(test)))]
 pub(crate) fn diagnostic_smp_totals() -> (u64,u64) { smp_probe::diagnostic_totals() }
+#[cfg(all(feature="hw-smp-mtss",target_os="none",not(feature="emergency-boot"),not(test)))]
+pub(crate) fn diagnostic_wakes()->(u64,u64){smp_probe::diagnostic_wakes()}
+#[cfg(all(feature="hw-smp-mtss",target_os="none",not(feature="emergency-boot"),not(test)))]
+pub(crate) fn diagnostic_timer_reload(cpu:usize)->u64{smp_probe::diagnostic_timer_reload(cpu)}
 
 #[cfg(all(feature="qfs-mtss-workers",target_os="none",not(feature="emergency-boot"),not(test)))]
 pub(crate) fn run_storage_workers<F:Fn(usize)+Sync>(count:usize,work:&F)->bool {
@@ -520,14 +524,14 @@ pub fn timer_ticks() -> u64 {
 }
 
 /// Report whether a new hardware timer tick needs kernel-level dispatch.
+pub fn timer_ticks_elapsed(last_observed_tick: &mut u64) -> u64 {
+    let current_tick=timer_ticks();
+    let elapsed=current_tick.saturating_sub(*last_observed_tick);
+    *last_observed_tick=current_tick;
+    elapsed
+}
 pub fn timer_tick_pending(last_observed_tick: &mut u64) -> bool {
-    let current_tick = timer_ticks();
-    if current_tick != *last_observed_tick {
-        *last_observed_tick = current_tick;
-        true
-    } else {
-        false
-    }
+    timer_ticks_elapsed(last_observed_tick)!=0
 }
 
 /// Poll all registered early keyboard paths for the ESC debug-shell hotkey.
@@ -1786,6 +1790,8 @@ fn configure_interrupts(boot_info: &BootInfo) {
         pic::initialize();
         boot_phase_ok(BootPhase::Pic);
     }
+    #[cfg(all(target_os="none",not(test)))]
+    clock::start_pit();
     interrupts::enable();
     boot_phase_online(BootPhase::Interrupts);
     crate::kprintln!("interrupts enabled");

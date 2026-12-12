@@ -851,9 +851,8 @@ impl SystemTimerDriver {
         }
     }
 
-    pub fn tick(&self) {
-        self.ticks.fetch_add(1, Ordering::Relaxed);
-    }
+    pub fn tick(&self) { self.advance_ticks(1); }
+    pub fn advance_ticks(&self,count:u64){ self.ticks.fetch_add(count,Ordering::Relaxed); }
 }
 
 impl DeviceDriver for SystemTimerDriver {

@@ -244,6 +244,8 @@ fn render<const P:usize,const M:usize>(kernel:&Kernel<P,M>,node:Node,out:&mut Sn
             writeln!(out,"runtime_generation: {}",kernel.runtime_generation())?;
             writeln!(out,"initialized: {}",kernel.mtss_initialized)?;
             writeln!(out,"scheduler_ticks: {}",kernel.mtss_ticks)?;
+            writeln!(out,"timer_target_hz: {}",x86_64::clock::MTSS_TIMER_HZ)?;
+            writeln!(out,"pit_divisor: {}",x86_64::clock::PIT_DIVISOR)?;
             writeln!(out,"online_cpus: {}",kernel.core_states.iter().filter(|s|s.online).count())?;
             writeln!(out,"executor_capacity: {}",cpu::MAX_CORES)?;
             writeln!(out,"processes: {}",kernel.process_table.iter().flatten().count())?;
@@ -252,6 +254,8 @@ fn render<const P:usize,const M:usize>(kernel:&Kernel<P,M>,node:Node,out:&mut Sn
             #[cfg(all(feature="hw-smp-mtss",target_os="none",not(feature="emergency-boot"),not(test)))]
             {
                 let (migrations,peak)=x86_64::diagnostic_smp_totals();
+                let (wakes,fallbacks)=x86_64::diagnostic_wakes();
+                writeln!(out,"hardware_wake_ipis: {}\nhardware_wake_fallbacks: {}",wakes,fallbacks)?;
                 writeln!(out,"hardware_lifetime_migrations: {}\nhardware_lifetime_peak_parallel: {}",migrations,peak)?;
             }
             for (id,state) in kernel.core_states.iter().enumerate().filter(|(_,s)|s.online) {
@@ -260,6 +264,7 @@ fn render<const P:usize,const M:usize>(kernel:&Kernel<P,M>,node:Node,out:&mut Sn
                 #[cfg(all(feature="hw-smp-mtss",target_os="none",not(feature="emergency-boot"),not(test)))]
                 {
                     let (dispatch,preempt,local)=x86_64::diagnostic_cpu_counts(id);
+                    if id!=0{write!(out," lapic_reload={}",x86_64::diagnostic_timer_reload(id))?;}
                     write!(out," hw_lifetime_dispatches={} hw_lifetime_preemptions={}",dispatch,preempt)?;
                     if let Some(local)=local {write!(out," hw_lifetime_local_syscalls={}",local)?;}
                 }

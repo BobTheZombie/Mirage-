@@ -147,6 +147,12 @@ pub(super) fn run(){
         }
         crate::kprintln!("[MTSS-SMP] executor CPUs={} requested={} capacity={} mask={:#x} (single-owner parallel execution batches)",
             online,requested+1,MAX_CORES,executor_mask());
+        crate::kprintln!("[MTSS-TIMER] BSP PIT target_hz={} AP LAPIC target_hz={} (calibrated per CPU)",super::clock::MTSS_TIMER_HZ,super::clock::MTSS_TIMER_HZ);
+        for cpu in 1..=requested {
+            if DISPATCH_READY[cpu].load(Ordering::Acquire) {
+                crate::kprintln!("[MTSS-TIMER] cpu={} lapic_reload={}",cpu,AP_WORKER_PERIOD[cpu].load(Ordering::Acquire));
+            }
+        }
         if online!=requested+1 {
             for cpu in 1..=requested {
                 if !DISPATCH_READY[cpu].load(Ordering::Acquire) {
@@ -274,24 +280,31 @@ fn send_worker_ipi(apic:u32)->bool{
     send_fixed_ipi(base,apic,WORKER_IPI_VECTOR)
 }
 
-// Measure the AP-local countdown against one full interval of the existing
-// BSP PIT IRQ epoch. No assumed PIT frequency, TSC frequency or CPU model.
+// Measure against sixteen intervals of the already-programmed 1 kHz PIT.
+// A longer calibration window reduces MMIO and IRQ-boundary jitter. Use
+// the rational PIT rate rather than assuming a firmware timer frequency.
 fn calibrate_period(base:u64)->Option<u32>{
     lapic_write(base,LAPIC_TIMER,MASKED|WORKER_TIMER_VECTOR as u32);
     lapic_write(base,LAPIC_DIVIDE,0b0011); // divide by 16
+    const WINDOW:u64=16;
     let epoch=idt::timer_ticks();
     if !wait_until(||idt::timer_ticks()!=epoch){return None;}
+    let start=idt::timer_ticks();
     lapic_write(base,LAPIC_INITIAL,u32::MAX);
-    let epoch=idt::timer_ticks();
-    if !wait_until(||idt::timer_ticks()!=epoch){
-        lapic_write(base,LAPIC_INITIAL,0);
-        return None;
+    // Wait one reference tick at a time, retaining the bounded probe wait.
+    for step in 1..=WINDOW {
+        if !wait_until(||idt::timer_ticks().saturating_sub(start)>=step){
+            lapic_write(base,LAPIC_INITIAL,0);return None;
+        }
     }
     let remaining=lapic_read(base,LAPIC_CURRENT);
+    let ticks=idt::timer_ticks().saturating_sub(start);
     lapic_write(base,LAPIC_INITIAL,0);
-    let elapsed=u32::MAX-remaining;
-    if remaining==0 || elapsed<4000 {return None;}
-    Some(elapsed/4)
+    let elapsed=(u32::MAX-remaining) as u64;
+    if remaining==0 || ticks<WINDOW || elapsed<ticks*16 {return None;}
+    let denominator=ticks*super::clock::PIT_DIVISOR*super::clock::MTSS_TIMER_HZ;
+    let reload=(elapsed*super::clock::PIT_HZ+denominator/2)/denominator;
+    u32::try_from(reload).ok().filter(|n|*n!=0)
 }
 
 #[cfg(not(feature="hw-smp-mtss"))]
@@ -557,6 +570,28 @@ fn execute_slot(cpu:usize){
 }
 
 #[cfg(feature="hw-smp-mtss")]
+static WAKE_IPIS:AtomicU64=AtomicU64::new(0);
+#[cfg(feature="hw-smp-mtss")]
+static WAKE_FALLBACKS:AtomicU64=AtomicU64::new(0);
+#[cfg(feature="hw-smp-mtss")]
+fn wake_executor(cpu:usize){
+    let base=AP_WORKER_LAPIC.load(Ordering::Acquire);
+    if send_fixed_ipi(base,EXPECTED[cpu].load(Ordering::Acquire) as u32,0xe5){
+        WAKE_IPIS.fetch_add(1,Ordering::Relaxed);
+    }else{
+        // Mailbox remains published; the periodic LAPIC tick is the fallback.
+        WAKE_FALLBACKS.fetch_add(1,Ordering::Relaxed);
+    }
+}
+#[cfg(feature="hw-smp-mtss")]
+pub(super) fn diagnostic_wakes()->(u64,u64){
+    (WAKE_IPIS.load(Ordering::Relaxed),WAKE_FALLBACKS.load(Ordering::Relaxed))
+}
+#[cfg(feature="hw-smp-mtss")]
+pub(super) fn diagnostic_timer_reload(cpu:usize)->u64{
+    AP_WORKER_PERIOD.get(cpu).map(|v|v.load(Ordering::Relaxed)).unwrap_or(0)
+}
+#[cfg(feature="hw-smp-mtss")]
 pub(super) fn execute_dispatch_batch(mask:CpuSet){
     assert!(!mask.is_empty() && mask.is_subset(executor_mask()));
     assert!(paging::switch_address_space(0).is_some());
@@ -569,6 +604,8 @@ pub(super) fn execute_dispatch_batch(mask:CpuSet){
             DISPATCH[cpu].state.store(if cpu==0{2}else{1},Ordering::Release);
         }
     }
+    // Publish all mailboxes before sending the wake IPIs.
+    for cpu in 1..MAX_CORES {if mask.contains(cpu){wake_executor(cpu);}}
     // All participating APs must arm before any slice begins. Once released
     // we must join every AP; a timeout cannot safely resume VM mutation.
     for cpu in 1..MAX_CORES{if mask.contains(cpu){
@@ -707,8 +744,9 @@ pub(super) fn run_storage_workers<F:Fn(usize)+Sync>(count:usize,work:&F)->bool {
         unsafe{(*slot.job.get()).write(StorageJob{context:work as *const F as usize,index,call:invoke::<F>});}
         slot.state.store(1,Ordering::Release);
     }
-    // Existing periodic AP timer wakes parked executors. Do not timeout
-    // after publishing borrowed work: that would invalidate live pointers.
+    for &cpu in &cpus[..count]{wake_executor(cpu);}
+    // Do not timeout after publishing borrowed work: that would invalidate
+    // live pointers. Periodic AP timers remain the wake fallback.
     for &cpu in &cpus[..count]{
         let slot=&STORAGE_WORK[cpu];
         while slot.state.load(Ordering::Acquire)!=2{core::hint::spin_loop();}
@@ -750,6 +788,7 @@ fn run_ap_workers(cpu:usize)->! {
         core::arch::asm!("mov cr4, {}",in(reg) cr4,options(nostack));
     }
     if paging::switch_address_space(0).is_none(){park();}
+    AP_WORKER_PERIOD[cpu].store(period as u64,Ordering::Release);
     lapic_write(base,LAPIC_TIMER,(1<<17)|0xe2);
     lapic_write(base,LAPIC_INITIAL,period);
     DISPATCH_READY[cpu].store(true,Ordering::Release);

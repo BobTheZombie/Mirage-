@@ -473,17 +473,16 @@ pub extern "Rust" fn kernel_main(boot_info: BootInfo) -> ! {
             if !kernel.terminal_active() && x86_64::poll_debug_shell_hotkey() {
                 debug_shell::enter_early_debug_shell(kernel);
             }
-            if x86_64::timer_tick_pending(&mut observed_timer_ticks) {
-                kernel.tick();
+            let elapsed=x86_64::timer_ticks_elapsed(&mut observed_timer_ticks);
+            if elapsed!=0 {
+                kernel.tick_elapsed(elapsed);
+                continue;
             } else if boot_deps.pid1_runnable && kernel.dispatch_cooperative() {
                 continue;
             }
-            if boot_deps.pid1_runnable {
-                // Polling input and cooperative wakeups remain live with no IRQ.
-                x86_64::cpu_relax();
-            } else {
-                x86_64::idle_halt();
-            }
+            // No runnable work was dispatched. A 1 kHz reference IRQ
+            // wakes the BSP for polling input, timers and deferred work.
+            x86_64::idle_halt();
         }
     }
 }

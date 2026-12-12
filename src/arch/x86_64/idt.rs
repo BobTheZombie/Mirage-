@@ -85,6 +85,8 @@ extern "C" {
     fn __mirage_isr_apic_spurious();
     #[cfg(all(feature="hw-smp-mtss",target_os="none",not(feature="emergency-boot"),not(test)))]
     fn __mirage_isr_ap_dispatch_timer();
+    #[cfg(all(feature="hw-smp-mtss",target_os="none",not(feature="emergency-boot"),not(test)))]
+    fn __mirage_isr_mtss_wake();
     #[cfg(all(feature="nvme-msix",target_os="none",not(feature="emergency-boot"),not(test)))]
     fn __mirage_isr_nvme_completion();
     fn __mirage_isr_debug();
@@ -378,6 +380,8 @@ pub fn initialize() {
             set_gate(workers::WORKER_IPI_VECTOR,workers::__mirage_ap_worker_ipi as usize,0,kernel_gate);
             #[cfg(all(feature="hw-smp-mtss",target_os="none",not(feature="emergency-boot"),not(test)))]
             set_gate(0xe2,__mirage_isr_ap_dispatch_timer as usize,gdt::INTERRUPT_IST_INDEX,kernel_gate);
+            #[cfg(all(feature="hw-smp-mtss",target_os="none",not(feature="emergency-boot"),not(test)))]
+            set_gate(0xe5,__mirage_isr_mtss_wake as usize,gdt::INTERRUPT_IST_INDEX,kernel_gate);
             #[cfg(all(feature="hw-smp-next",target_os="none",not(feature="emergency-boot"),not(test)))]
             set_gate(0xe3,workers::__mirage_ap_tlb_ipi as usize,0,kernel_gate);
         }
@@ -434,7 +438,7 @@ fn dispatch_interrupt_with_context(vector: u64, error_code: u64, context: Option
 
     match vector as u8 {
         #[cfg(all(feature="hw-smp-mtss",target_os="none",not(feature="emergency-boot"),not(test)))]
-        0xe2 => super::smp_probe::ack_dispatch_timer(),
+        0xe2 | 0xe5 => super::smp_probe::ack_dispatch_timer(),
         #[cfg(all(feature="nvme-msix",target_os="none",not(feature="emergency-boot"),not(test)))]
         super::nvme::COMPLETION_VECTOR => {
             super::nvme::notify_completion_irq();
