@@ -6482,6 +6482,8 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         }
         #[cfg(feature="qfs-mtss-workers")]
         self.service_storage_waiters();
+        #[cfg(all(feature="nvme-msix",feature="qfs-smp-trace"))]
+        x86_64::nvme::report_completion_irq();
         true
     }
 
