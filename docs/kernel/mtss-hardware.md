@@ -51,10 +51,10 @@ again. Check independent CPU preemption, local syscall progress, IPI vector
 a near 1000 Hz PIT reference; wall time depends on delivered interrupts and
 QEMU scheduling. Use disposable disk images for stress.
 
-Known limits: the scheduler still uses a joined batch barrier, not independent
-per-CPU kernel scheduling; arbitrary kernel code is not preemptible. PIT
-elapsed accounting is millisecond resolution, not a calibrated invariant TSC
-or HPET clocksource. Full x2APIC/NUMA support remains opt-in, and MSI-X physical
+Known limits of the baseline: userspace scheduling still uses a joined
+completion boundary, and arbitrary kernel code is not preemptible. The PIT
+fallback has millisecond resolution; optional invariant TSC and ring-0
+worker profiles are described below. Full x2APIC/NUMA support remains opt-in, and MSI-X physical
 routing currently uses xAPIC. Hardware target and timing require actual boot
 validation.
 
@@ -82,7 +82,7 @@ Then opt into the experimental clock profile:
 The optional invariant TSC source is calibrated against the early PIT and
 synchronized with each admitted AP using bounded request/ack samples. Reject
 the source if capability, rate or synchronization checks fail. Monotonic time
-keeps PIT-cycle units and the RTC anchor. On each AP, the hardware timer runs
+uses nanosecond units and retains the RTC anchor. On each AP, the hardware timer runs
 one-shot slices: TSC deadline when supported and calibrated, otherwise
 LAPIC countdown. Parked APs use a 20 ms one-shot watchdog as a lost-IPI safety
 net, not a 1 kHz periodic tick. The BSP retains PIT tick and polling fallback.
@@ -91,9 +91,9 @@ This is partial tickless idle, not a globally tickless kernel.
 Verify /proc/mtss clocksource, tsc_frequency_hz, timer arm counters,
 hardware_wake_suppressed, hardware_batches, queued_runnable and syscall
 histogram, then repeat the existing restart and QFS checksum checks.
-The independent per-CPU mutable scheduler and preemptible kernel workers
-are still outstanding; no shared mutable kernel state is allowed to cross
-the existing completion boundary.
+The independently owned ring-0 worker scheduler is described below. No
+legacy shared mutable kernel state is allowed to cross the existing userspace
+completion boundary.
 
 I/O readiness and positional storage waits now maintain bounded active-slot
 bitsets, avoiding full TCB scans in the scheduler hot path. Terminal input IRQ
@@ -139,3 +139,7 @@ are excluded. The normal SLOTS >= CPUS path needs no global active-counter
 RMW. This is a real synchronization change in the existing ring-3 path, not
 just a new worker API. Ring-0 admission, completion and generation-checked
 reaping are exposed internally through kthreads; admission is still BSP-only.
+
+TSC startup calibration now takes the median of three bounded 32-reference-tick
+measurements and rejects a spread greater than five percent. This reduces
+single-window jitter sensitivity; it is not a guarantee of clock accuracy.

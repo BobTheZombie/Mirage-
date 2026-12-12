@@ -127,23 +127,32 @@ mod tsc {
         }
         false
     }
-    pub(super) fn init(irq_base:u64){
-        RATE.store(0,Ordering::Release);
-        if !invariant()||!super::super::interrupts::are_enabled(){return;}
+    fn measure_rate()->Option<u64>{
         // Calibrate at IRQ boundaries, not CPU marketing frequency.
         let epoch=super::super::timer_ticks();
-        if !wait_tick(epoch){return;}
+        if !wait_tick(epoch){return None;}
         let start_tick=super::super::timer_ticks();
         let start=read();
-        for _ in 0..32 {
-            let e=super::super::timer_ticks();
-            if !wait_tick(e){return;}
+        for step in 1..=32{
+            let observed=super::super::timer_ticks();
+            if observed.saturating_sub(start_tick)<step && !wait_tick(observed){return None;}
         }
         let stop=read();
         let ticks=super::super::timer_ticks().saturating_sub(start_tick);
-        if ticks<32||stop<=start{return;}
+        if ticks<32||stop<=start{return None;}
         let hz=((stop-start) as u128*PIT_HZ as u128/(ticks as u128*PIT_DIVISOR as u128)) as u64;
-        if !(1_000_000..=20_000_000_000).contains(&hz){return;}
+        (1_000_000..=20_000_000_000).contains(&hz).then_some(hz)
+    }
+    pub(super) fn init(irq_base:u64){
+        RATE.store(0,Ordering::Release);
+        if !invariant()||!super::super::interrupts::are_enabled(){return;}
+        let (Some(a),Some(b),Some(c))=(measure_rate(),measure_rate(),measure_rate())else{return;};
+        let mut samples=[a,b,c];samples.sort_unstable();
+        let hz=samples[1];
+        // Do not select an unstable source on a heavily delayed virtual CPU.
+        if samples[2]-samples[0]>hz/20{
+            crate::kprintln!("[clock] TSC calibration jitter; PIT fallback");return;
+        }
         // Reject the entire source if any admitted AP cannot be synchronized.
         let Some(offsets)=super::super::smp_probe::synchronize_tsc(hz) else{
             crate::kprintln!("[clock] invariant TSC synchronization rejected; PIT fallback");return;
