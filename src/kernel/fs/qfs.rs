@@ -983,6 +983,20 @@ impl QfsFileSystem {
               (offset % QFS_SECTOR_SIZE as u64) as usize))
     }
 
+    // Bytes physically contiguous from a logical offset, stopping before
+    // the next book header or extent end. Limit each request to 16 KiB.
+    fn contiguous_extent_bytes(record:QfsInodeRecord,offset:u64)->Option<usize>{
+        let page_bytes=u64::from(QFS_PAGE_SECTORS)*QFS_SECTOR_SIZE as u64;
+        let page=offset/page_bytes;
+        let pages=u64::from(record.extents[0].page_count);
+        if page>=pages{return None;}
+        let per=u64::from(QFS_BOOK_PAGES)-1;
+        let physical_page=Self::extent_start(record)?.checked_add(page)?;
+        let book_left=per-physical_page%per;
+        let left=book_left.min(pages-page)*page_bytes-offset%page_bytes;
+        Some(left.min(16384) as usize)
+    }
+
     /// Allocate a new run or extend the current run. Copy and zero data
     /// before publishing the new extent; the old run remains referenced
     /// until the metadata transaction is durable.
@@ -1043,13 +1057,11 @@ impl QfsFileSystem {
             } else {
                 let device = self.block_device.ok_or(FsError::NoSpace)?;
                 let (target, at) = Self::extent_sector(&sb, *record, absolute).ok_or(FsError::NoSpace)?;
-                // Coalesce aligned full sectors, never crossing a QFS page
-                // boundary (book headers make adjacent logical pages non-contiguous).
-                let page_bytes = QFS_PAGE_SECTORS as usize * QFS_SECTOR_SIZE;
+                // Coalesce across contiguous pages but never cross a book header.
                 let remaining = data.len() - written;
                 if at == 0 && remaining >= QFS_SECTOR_SIZE {
-                    let page_left = page_bytes - (absolute % page_bytes as u64) as usize;
-                    let n = min(remaining, page_left) / QFS_SECTOR_SIZE * QFS_SECTOR_SIZE;
+                    let left=Self::contiguous_extent_bytes(*record,absolute).ok_or(FsError::NoSpace)?;
+                    let n = min(remaining, left) / QFS_SECTOR_SIZE * QFS_SECTOR_SIZE;
                     if device.write_sectors(target, &data[written..written+n]).map_err(map_device_error)? != n {
                         return Err(FsError::Unsupported);
                     }
@@ -1553,11 +1565,10 @@ impl QfsFileSystem {
                 } else {
                     let device = self.block_device.ok_or(FsError::CorruptFilesystem)?;
                     let (target,pos) = Self::extent_sector(&sb,record,at).ok_or(FsError::CorruptFilesystem)?;
-                    let page_bytes = QFS_PAGE_SECTORS as usize * QFS_SECTOR_SIZE;
                     let remaining = available - read;
                     if pos == 0 && remaining >= QFS_SECTOR_SIZE {
-                        let page_left = page_bytes - (at % page_bytes as u64) as usize;
-                        let n = min(remaining,page_left) / QFS_SECTOR_SIZE * QFS_SECTOR_SIZE;
+                        let left=Self::contiguous_extent_bytes(record,at).ok_or(FsError::CorruptFilesystem)?;
+                        let n = min(remaining,left) / QFS_SECTOR_SIZE * QFS_SECTOR_SIZE;
                         if device.read_sectors(target,&mut buffer[read..read+n]).map_err(map_device_error)? != n {
                             return Err(FsError::Unsupported);
                         }

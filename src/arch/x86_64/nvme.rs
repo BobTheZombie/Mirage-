@@ -1,5 +1,6 @@
-//! Polling NVMe read/write transport. One controller, one active namespace,
-//! one command outstanding. DMA frames remain pinned until controller teardown.
+//! NVMe read/write transport with optional multiple independent I/O queues.
+//! Submission is separate from completion: one pinned bounce page per lane.
+//! The block API joins all outstanding commands before returning.
 //! Requires identity DMA addressing (no translated IOMMU domain).
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{fence, Ordering};
@@ -11,6 +12,7 @@ use super::io::{inl, outl};
 
 const PAGE: usize = 4096;
 const DEPTH: u16 = 16;
+const MAX_IO_QUEUES: usize = 4;
 const POLLS: usize = 10_000_000;
 type Result<T> = core::result::Result<T, &'static str>;
 
@@ -43,14 +45,17 @@ impl Dma {
     }
 }
 #[derive(Clone, Copy)]
-struct Queue { sq: Dma, cq: Dma, tail: u16, head: u16, phase: bool }
+struct Queue { sq: Dma, cq: Dma, tail: u16, head: u16, phase: bool, pending: Option<u16> }
 impl Queue {
     fn new(hhdm: u64) -> Result<Self> {
-        Ok(Self { sq: Dma::new(hhdm)?, cq: Dma::new(hhdm)?, tail: 0, head: 0, phase: true })
+        Ok(Self { sq: Dma::new(hhdm)?, cq: Dma::new(hhdm)?, tail: 0, head: 0, phase: true, pending: None })
     }
 }
+struct IoLane { queue: Queue, data: Dma }
 struct Controller {
     mmio: u64, stride: usize, depth: u16, admin: Queue, io: Queue,
+    extra: [Option<IoLane>;MAX_IO_QUEUES-1],
+    queue_count: usize,
     data: Dma, cid: u16, namespace: Namespace, failed: bool, pci: u32,
 }
 static DEVICE: SpinLock<Option<Controller>> = SpinLock::new(None);
@@ -108,39 +113,121 @@ fn geometry(nsid: u32, nsze: u64, nlbaf: u8, flbas: u8, lbaf: u32, dps: u8) -> R
     }
     Ok(Namespace { nsid, block_count: nsze, block_size: 1u32 << shift })
 }
+fn max_queues_for_bar(len:u64,stride:usize)->usize{
+    if stride==0{return 0;}
+    (1..=MAX_IO_QUEUES).filter(|q|0x1000u64+(2*(*q as u64)+1)*stride as u64+4<=len).last().unwrap_or(0)
+}
+fn granted_queues(result:u32,requested:usize)->usize{
+    requested.min((result as u16 as usize)+1).min(((result>>16) as usize)+1)
+}
 impl Controller {
-    unsafe fn submit(&mut self, qid: u16, mut cmd: [u32;16]) -> Result<u32> {
+    fn queue_mut(&mut self,qid:u16)->Result<&mut Queue>{
+        match qid{
+            0=>Ok(&mut self.admin),
+            1=>Ok(&mut self.io),
+            _=>self.extra.get_mut(qid as usize-2).and_then(Option::as_mut).map(|v|&mut v.queue).ok_or("NVMe queue missing"),
+        }
+    }
+    fn bounce(&self,qid:u16)->Result<Dma>{
+        if qid<=1{Ok(self.data)}else{
+            self.extra.get(qid as usize-2).and_then(Option::as_ref).map(|v|v.data).ok_or("NVMe DMA lane missing")
+        }
+    }
+    unsafe fn submit_async(&mut self, qid: u16, mut cmd: [u32;16]) -> Result<()> {
         if self.failed { return Err("NVMe controller offline"); }
         let cid = self.cid; self.cid = self.cid.wrapping_add(1);
         cmd[0] |= (cid as u32) << 16;
-        let q = if qid == 0 { &mut self.admin } else { &mut self.io };
+        let depth=self.depth;
+        let db=0x1000+2*qid as usize*self.stride;
+        let mmio=self.mmio;
+        let q=self.queue_mut(qid)?;
+        if q.pending.is_some(){return Err("NVMe queue already busy");}
         let sq = (q.sq.virt as *mut u32).add(q.tail as usize * 16);
         for (i, word) in cmd.iter().enumerate() { write_volatile(sq.add(i), *word); }
+        q.pending=Some(cid);
         fence(Ordering::SeqCst);
-        q.tail = (q.tail + 1) % self.depth;
-        let db = 0x1000 + 2 * qid as usize * self.stride;
-        write32(self.mmio, db, q.tail as u32);
-        let cq = (q.cq.virt as *const u32).add(q.head as usize * 4);
-        for _ in 0..POLLS {
-            let last = read_volatile(cq.add(3));
-            if ((last >> 16) & 1 != 0) == q.phase {
+        q.tail = (q.tail + 1) % depth;
+        write32(mmio, db, q.tail as u32);
+        Ok(())
+    }
+    unsafe fn complete(&mut self,qid:u16)->Result<u32>{
+        if self.failed{return Err("NVMe controller offline");}
+        let mmio=self.mmio;
+        let depth=self.depth;
+        let db=0x1000+(2*qid as usize+1)*self.stride;
+        let q=self.queue_mut(qid)?;
+        let cid=q.pending.ok_or("NVMe queue not pending")?;
+        let cq=(q.cq.virt as *const u32).add(q.head as usize*4);
+        for _ in 0..POLLS{
+            let last=read_volatile(cq.add(3));
+            if ((last>>16)&1!=0)==q.phase{
                 fence(Ordering::SeqCst);
-                let result = read_volatile(cq);
-                let sq_info = read_volatile(cq.add(2));
-                q.head += 1;
-                if q.head == self.depth { q.head = 0; q.phase = !q.phase; }
-                write32(self.mmio, db+self.stride, q.head as u32);
-                if last as u16 != cid || (sq_info >> 16) as u16 != qid {
-                    self.failed = true; return Err("NVMe completion identity mismatch");
+                let result=read_volatile(cq);
+                let sq_info=read_volatile(cq.add(2));
+                q.head+=1;
+                if q.head==depth{q.head=0;q.phase=!q.phase;}
+                write32(mmio,db,q.head as u32);
+                q.pending=None;
+                if last as u16!=cid || (sq_info>>16) as u16!=qid{
+                    self.failed=true;return Err("NVMe completion identity mismatch");
                 }
-                if (last >> 17) & 0x7ff != 0 { return Err("NVMe command failed"); }
+                if (last>>17)&0x7ff!=0{return Err("NVMe command failed");}
                 return Ok(result);
             }
-            if read32(self.mmio, 0x1c) & 2 != 0 { break; }
+            if read32(mmio,0x1c)&2!=0{break;}
             core::hint::spin_loop();
         }
-        self.failed = true;
+        self.failed=true;
         Err("NVMe completion timeout or fatal status")
+    }
+    unsafe fn submit(&mut self,qid:u16,cmd:[u32;16])->Result<u32>{
+        self.submit_async(qid,cmd)?;
+        self.complete(qid)
+    }
+    // All issued commands are joined even on ordinary command errors.
+    // On a timeout/identity fault the caller disables DMA before returning.
+    unsafe fn join_group(&mut self,issued:usize)->Result<()>{
+        let mut error=None;
+        for lane in 1..=issued{
+            if let Err(e)=self.complete(lane as u16){error.get_or_insert(e);}
+            if self.failed{break;}
+        }
+        match error{Some(e)=>Err(e),None=>Ok(())}
+    }
+    unsafe fn transfer_group(&mut self,first:u64,mut read:Option<&mut [u8]>,write:Option<&[u8]>)->Result<()>{
+        let len=read.as_ref().map(|v|v.len()).or_else(||write.map(|v|v.len())).ok_or("NVMe missing buffer")?;
+        let block=self.namespace.block_size as usize;
+        let nsid=self.namespace.nsid;
+        if len==0||len>PAGE*self.queue_count||block==0||len%block!=0{return Err("NVMe invalid group length");}
+        let mut issued=0;
+        for (i,offset) in (0..len).step_by(PAGE).enumerate(){
+            let qid=(i+1) as u16;
+            let count=(len-offset).min(PAGE);
+            let lba=first+((offset/block) as u64);
+            let prepared=(||{
+                let dma=self.bounce(qid)?;
+                let nlb=run_nlb(count,block)?;
+                if let Some(data)=write{
+                    for (j,byte) in data[offset..offset+count].iter().enumerate(){
+                        write_volatile((dma.virt as *mut u8).add(j),*byte);
+                    }
+                }
+                self.submit_async(qid,command(if write.is_some(){1}else{2},nsid,dma.phys,lba as u32,(lba>>32) as u32,nlb))
+            })();
+            if let Err(e)=prepared{
+                let _=self.join_group(issued);
+                return Err(e);
+            }
+            issued+=1;
+        }
+        self.join_group(issued)?;
+        if let Some(buffer)=read.as_mut(){
+            for (i,chunk) in buffer.chunks_mut(PAGE).enumerate(){
+                let dma=self.bounce((i+1) as u16)?;
+                for (j,byte) in chunk.iter_mut().enumerate(){*byte=dma.byte(j);}
+            }
+        }
+        Ok(())
     }
     unsafe fn identify(&mut self, nsid: u32, cns: u32) -> Result<()> {
         self.data.clear();
@@ -154,15 +241,7 @@ impl Controller {
         self.submit(1, command(2, self.namespace.nsid, self.data.phys,
             lba as u32, (lba >> 32) as u32, nlb)).map(|_| ())
     }
-    unsafe fn write_run(&mut self,lba:u64,data:&[u8])->Result<()> {
-        let nlb=run_nlb(data.len(),self.namespace.block_size as usize)?;
-        for (i,byte) in data.iter().enumerate() {
-            write_volatile((self.data.virt as *mut u8).add(i),*byte);
-        }
-        // submit orders the bounce buffer and SQ before ringing the doorbell.
-        self.submit(1,command(1,self.namespace.nsid,self.data.phys,
-            lba as u32,(lba>>32) as u32,nlb)).map(|_|())
-    }
+
     unsafe fn flush_namespace(&mut self)->Result<()> {
         // NVM Flush has no PRP or transfer length. Completion is the
         // durability barrier for QFS ordered-data and journal publication.
@@ -212,8 +291,9 @@ pub fn bring_up(platform: &PlatformRegistry<MAX_PLATFORM_DEVICE_EVENTS>, hhdm: O
         cfg_write(pci, 4, (old_cmd & !4) | 2 | (1<<10));
         let cap = read32(regs.virt.0, 0) as u64 | ((read32(regs.virt.0, 4) as u64)<<32);
         let stride = 4usize << ((cap >> 32) & 15);
-        let needed = 0x1000 + 3*stride + 4;
-        if needed as u64 > len || (cap >> 37) & 1 == 0 || (cap >> 48) & 15 != 0 {
+        let max_queues=if cfg!(feature="nvme-multiqueue"){max_queues_for_bar(len,stride)}else{max_queues_for_bar(len,stride).min(1)};
+        let needed=0x1000+(2*max_queues+1)*stride+4;
+        if max_queues==0 || needed as u64 > len || (cap >> 37) & 1 == 0 || (cap >> 48) & 15 != 0 {
             return Err("NVMe unsupported controller capabilities");
         }
         let depth = core::cmp::min(DEPTH as u32, (cap as u32 & 0xffff)+1) as u16;
@@ -224,6 +304,7 @@ pub fn bring_up(platform: &PlatformRegistry<MAX_PLATFORM_DEVICE_EVENTS>, hhdm: O
         wait_ready(mmio, false)?;
         let mut c = Controller {
             mmio, stride, depth, admin: Queue::new(hhdm)?, io: Queue::new(hhdm)?,
+            extra: [const {None};MAX_IO_QUEUES-1], queue_count:1,
             data: Dma::new(hhdm)?, cid: 0, failed: false, pci,
             namespace: Namespace { nsid: 0, block_size: 0, block_count: 0 },
         };
@@ -248,11 +329,28 @@ pub fn bring_up(platform: &PlatformRegistry<MAX_PLATFORM_DEVICE_EVENTS>, hhdm: O
             let format = (c.data.byte(26) & 15) as usize;
             c.namespace = geometry(nsid, c.data.u64(0), c.data.byte(25), c.data.byte(26),
                 c.data.u32(128+format*4), c.data.byte(29))?;
-            let qsize = ((depth as u32-1)<<16) | 1;
+            let negotiated=if max_queues>1{
+                let request=(max_queues as u32)-1;
+                match c.submit(0,command(9,0,0,7,request|(request<<16),0)){
+                    Ok(granted)=>granted_queues(granted,max_queues),
+                    Err(e) if c.failed=>return Err(e),
+                    Err(_)=>1,
+                }
+            }else{1};
+            for lane in 2..=negotiated{
+                c.extra[lane-2]=Some(IoLane{queue:Queue::new(hhdm)?,data:Dma::new(hhdm)?});
+            }
             // Create physically contiguous CQ first, then its SQ.
-            c.submit(0, command(5, 0, c.io.cq.phys, qsize, 1, 0))?;
-            c.submit(0, command(1, 0, c.io.sq.phys, qsize, (1<<16)|1, 0))?;
+            for lane in 1..=negotiated{
+                let qid=lane as u16;
+                let (sq,cq)={let q=c.queue_mut(qid)?;(q.sq.phys,q.cq.phys)};
+                let qsize=((depth as u32-1)<<16)|lane as u32;
+                c.submit(0,command(5,0,cq,qsize,1,0))?;
+                c.submit(0,command(1,0,sq,qsize,((lane as u32)<<16)|1,0))?;
+            }
+            c.queue_count=negotiated;
             c.read_one(0)?;
+            crate::kprintln!("[NVMe] io_queues={} depth={} outstanding_per_group={}",c.queue_count,depth,c.queue_count);
             Ok(c.namespace)
         })();
         match result {
@@ -285,13 +383,13 @@ impl BlockStorageDevice for NvmeBlockDriver {
         if first.checked_add(count).map_or(true, |end| end > c.namespace.block_count) {
             return Err(DeviceError::Unsupported);
         }
-        for (i, chunk) in buffer.chunks_mut(PAGE).enumerate() {
-            unsafe {
-                if c.read_run(first+(i*PAGE/size) as u64,chunk.len()).is_err() {
-                    if c.failed { c.quiesce(); }
+        let group_bytes=PAGE*c.queue_count;
+        for (i,chunk) in buffer.chunks_mut(group_bytes).enumerate(){
+            unsafe{
+                if c.transfer_group(first+(i*group_bytes/size) as u64,Some(chunk),None).is_err(){
+                    if c.failed{c.quiesce();}
                     return Err(DeviceError::Unsupported);
                 }
-                for (offset, byte) in chunk.iter_mut().enumerate() { *byte = c.data.byte(offset); }
             }
         }
         Ok(buffer.len())
@@ -307,9 +405,10 @@ impl BlockStorageDevice for NvmeBlockDriver {
         if first.checked_add(count).is_none_or(|end|end>c.namespace.block_count){
             return Err(DeviceError::Unsupported);
         }
-        for (i,chunk) in data.chunks(PAGE).enumerate(){
+        let group_bytes=PAGE*c.queue_count;
+        for (i,chunk) in data.chunks(group_bytes).enumerate(){
             unsafe {
-                if c.write_run(first+(i*PAGE/size) as u64,chunk).is_err(){
+                if c.transfer_group(first+(i*group_bytes/size) as u64,None,Some(chunk)).is_err(){
                     // Quiesce after timeout or identity mismatch; the pinned
                     // DMA page must not be reused by an outstanding command.
                     if c.failed{c.quiesce();}
@@ -337,6 +436,15 @@ impl BlockStorageDevice for NvmeBlockDriver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn queue_negotiation_respects_doorbells_and_controller_grant(){
+        assert_eq!(max_queues_for_bar(0x2000,4),4);
+        assert_eq!(max_queues_for_bar(0x1010,4),1);
+        assert_eq!(max_queues_for_bar(0x100f,4),0);
+        assert_eq!(granted_queues(0x00030003,4),4);
+        assert_eq!(granted_queues(0x00010003,4),2);
+        assert_eq!(granted_queues(0,4),1);
+    }
     #[test]
     fn command_encodes_prp_and_lba() {
         let c = command(2, 3, 0x1234_5678_9000, 7, 8, 0);
