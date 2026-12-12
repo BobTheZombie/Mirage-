@@ -12,11 +12,11 @@ use crate::kernel::Kernel;
 /// Enter the early debug-shell stub.
 pub fn enter_early_debug_shell<const MAX_PROC: usize, const MSG_DEPTH: usize>(
     kernel: &mut Kernel<MAX_PROC, MSG_DEPTH>,
-) -> ! {
+) {
     crate::kprintln!("debug shell requested");
     crate::kprintln!("Mirage early debug shell");
     crate::kprintln!(
-        "commands: help, status, input, keyboard, kbdstat, reboot(not implemented), halt"
+        "commands: help, status, input, keyboard, kbdstat, restart, halt"
     );
     render_persistent_boot_screen();
 
@@ -25,6 +25,7 @@ pub fn enter_early_debug_shell<const MAX_PROC: usize, const MSG_DEPTH: usize>(
     let mut len = 0usize;
     crate::kprint!("mirage> ");
     loop {
+        if kernel.runtime_restart_pending(){return;}
         if x86_64::timer_tick_pending(&mut observed_timer_ticks) {
             kernel.tick();
         }
@@ -37,7 +38,12 @@ pub fn enter_early_debug_shell<const MAX_PROC: usize, const MSG_DEPTH: usize>(
             match event.keycode {
                 KeyCode::Enter => {
                     crate::kprintln!("");
-                    run_command(&line[..len]);
+                    if &line[..len]==b"restart" {
+                        match kernel.request_runtime_restart(){
+                            Ok(())=>return,
+                            Err(e)=>crate::kprintln!("[restart] refused: {:?}",e),
+                        }
+                    }else{run_command(&line[..len]);}
                     len = 0;
                     crate::kprint!("mirage> ");
                 }
@@ -64,7 +70,7 @@ pub fn enter_early_debug_shell<const MAX_PROC: usize, const MSG_DEPTH: usize>(
 
 fn run_command(command: &[u8]) {
     match command {
-        b"help" => crate::kprintln!("commands: help, status, input, keyboard, kbdstat, halt"),
+        b"help" => crate::kprintln!("commands: help, status, input, keyboard, kbdstat, restart, halt"),
         b"status" => crate::kprintln!("debug shell active"),
         b"input" | b"keyboard" | b"kbdstat" => print_input_status(),
         b"halt" => crate::arch::x86_64::panic_halt(),
