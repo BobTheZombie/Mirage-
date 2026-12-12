@@ -426,6 +426,9 @@ pub trait DeviceDriver {
 /// a byte stream: every read or write starts at a logical sector and transfers
 /// whole sectors whose byte length is `sector_size() * sector_count`.
 pub trait BlockStorageDevice {
+    /// Explicit cross-core admission. Legacy and host adapters stay local
+    /// unless their complete implementation is safe to call from APs.
+    fn smp_view(&self) -> Option<&(dyn BlockStorageDevice + Sync)> { None }
     fn sector_size(&self) -> usize;
     fn sector_count(&self) -> u64;
     fn read_sectors(&self, first_sector: u64, buffer: &mut [u8]) -> Result<usize, DeviceError>;
