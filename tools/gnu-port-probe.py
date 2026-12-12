@@ -158,6 +158,7 @@ if package == "bash":
     env["ac_cv_func_getcwd"] = "yes"
     env["ac_cv_func_strtoimax"] = "yes"
     env["bash_cv_decl_strtoimax"] = "yes"
+    env["bash_cv_decl_strtoimax"] = "yes"
     # Bash supplies strong getenv/setenv/unsetenv definitions backed by
     # shell variables; libmirage provides intentionally weak defaults.
     env["bash_cv_getenv_redef"] = "yes"
@@ -178,5 +179,19 @@ print("EXPERIMENTAL configure probe:", shlex.join(args),flush=True)
 # configure must not be reused as a valid configuration.
 stamp.unlink(missing_ok=True)
 subprocess.run(args,cwd=out,env=env,check=True)
+if package == "bash":
+    # The release configure can add strtoimax through another portability
+    # path even when the function probe is cached. The native link probe
+    # above established the symbol; exclude the redundant archive member.
+    makefile = out / "lib/sh/Makefile"
+    original = makefile.read_text()
+    import re
+    updated, count = re.subn(r"(?m)^(LIBOBJS[ \t]*=[^\n]*)$", lambda m:
+        re.sub(r"(?<!\S)(?:\$\{LIBOBJDIR\}|\$\(LIBOBJDIR\))?strtoimax\.(?:o|\$\{ac_objext\})(?=\s|$)", "", m.group(0)), original)
+    if count != 1:
+        raise RuntimeError("Bash LIBOBJS assignment missing or ambiguous")
+    if updated != original:
+        makefile.write_text(updated)
+
 stamp.write_text(fingerprint + "\n")
 print("Configuration completed; not a runtime or full compilation result. See",out)
