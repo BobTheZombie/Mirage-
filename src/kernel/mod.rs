@@ -6587,6 +6587,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         }
         #[cfg(feature="hw-smp-next")]
         self.mtss_scheduler.set_executor_set(available);
+        if self.pending_mtss_decision.is_none() && self.mtss_scheduler.runnable_count()==0{return false;}
         let first=x86_64::next_dispatch_cpu();
         let mut selected:[Option<(KernelThreadScheduleRecord,u64)>;cpu::MAX_CORES]=[None;cpu::MAX_CORES];
         // Stage only metadata. No AP is permitted to execute yet; signal
@@ -6596,6 +6597,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         let passes=if cfg!(feature="hw-smp-next"){2}else{1};
         for pass in 0..passes {
         for offset in 0..cpu::MAX_CORES {
+            if self.pending_mtss_decision.is_none() && self.mtss_scheduler.runnable_count()==0{break;}
             let core=(first+offset)%cpu::MAX_CORES;
             if !available.contains(core) || selected[core].is_some() {continue;}
             #[cfg(feature="hw-smp-next")]

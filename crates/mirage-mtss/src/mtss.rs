@@ -63,65 +63,109 @@ type ScheduleRecord = MtssThreadScheduleRecord<ThreadId, TaskId, Priority>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct QueuedThread { cpu: usize, record: ScheduleRecord, allowed: CpuSet }
 
-/// Per-CPU logical FIFO queues share a bounded pool of runnable records.
-/// Storage is O(threads + CPUs), not O(threads * CPUs). The BSP alone mutates it.
+/// Persistent CPU-local linked FIFO queues sharing one bounded node pool.
+/// Local admission and removal are O(1), with no shifting or allocation.
+/// The BSP still owns mutations; this is not yet a concurrent queue.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SharedRunQueues<const N: usize> {
-    entries: [Option<QueuedThread>; N],
-    len: usize,
-    counts: [usize; MAX_EXECUTORS],
+    entries:[Option<QueuedThread>;N],
+    next:[usize;N],
+    prev:[usize;N],
+    head:[usize;MAX_EXECUTORS],
+    tail:[usize;MAX_EXECUTORS],
+    free:usize,
+    len:usize,
+    counts:[usize;MAX_EXECUTORS],
 }
-impl<const N: usize> SharedRunQueues<N> {
-    const fn new() -> Self { Self { entries:[None;N], len:0, counts:[0;MAX_EXECUTORS] } }
-    fn enqueue(&mut self, cpu:usize, record:ScheduleRecord, allowed:CpuSet)->Result<(),MtssError> {
-        if self.len==N { return Err(MtssError::RunQueueFull); }
-        self.entries[self.len]=Some(QueuedThread{cpu,record,allowed});
-        self.len+=1;self.counts[cpu]+=1;Ok(())
+impl<const N:usize> SharedRunQueues<N>{
+    const NONE:usize=usize::MAX;
+    const fn new()->Self{
+        let mut next=[Self::NONE;N];
+        let mut i=0;
+        while i+1<N{next[i]=i+1;i+=1;}
+        Self{entries:[None;N],next,prev:[Self::NONE;N],
+            head:[Self::NONE;MAX_EXECUTORS],tail:[Self::NONE;MAX_EXECUTORS],
+            free:if N==0{Self::NONE}else{0},len:0,counts:[0;MAX_EXECUTORS]}
     }
-    fn remove_at(&mut self, i:usize)->ScheduleRecord {
+    fn attach(&mut self,i:usize,cpu:usize){
+        let tail=self.tail[cpu];
+        self.prev[i]=tail;self.next[i]=Self::NONE;
+        if tail==Self::NONE{self.head[cpu]=i;}else{self.next[tail]=i;}
+        self.tail[cpu]=i;self.counts[cpu]+=1;
+    }
+    fn detach(&mut self,i:usize,cpu:usize){
+        let (p,n)=(self.prev[i],self.next[i]);
+        if p==Self::NONE{self.head[cpu]=n;}else{self.next[p]=n;}
+        if n==Self::NONE{self.tail[cpu]=p;}else{self.prev[n]=p;}
+        self.prev[i]=Self::NONE;self.next[i]=Self::NONE;
+        self.counts[cpu]-=1;
+    }
+    fn enqueue(&mut self,cpu:usize,record:ScheduleRecord,allowed:CpuSet)->Result<(),MtssError>{
+        if self.free==Self::NONE{return Err(MtssError::RunQueueFull);}
+        let i=self.free;self.free=self.next[i];
+        self.entries[i]=Some(QueuedThread{cpu,record,allowed});
+        self.attach(i,cpu);self.len+=1;Ok(())
+    }
+    fn remove_at(&mut self,i:usize)->ScheduleRecord{
         let item=self.entries[i].take().expect("runnable pool entry");
-        self.entries.copy_within(i+1..self.len,i);
-        self.len-=1;self.entries[self.len]=None;self.counts[item.cpu]-=1;
+        self.detach(i,item.cpu);
+        self.next[i]=self.free;self.free=i;self.len-=1;
         item.record
     }
-    fn next(&mut self,cpu:usize)->Option<ScheduleRecord> {
-        if self.counts[cpu]==0 { return None; }
-        let i=self.entries[..self.len].iter().position(|e|e.is_some_and(|r|r.cpu==cpu && r.allowed.contains(cpu)))?;
+    fn next(&mut self,cpu:usize)->Option<ScheduleRecord>{
+        let i=self.head[cpu];
+        if i==Self::NONE{return None;}
+        debug_assert!(self.entries[i].is_some_and(|e|e.allowed.contains(cpu)));
         Some(self.remove_at(i))
     }
     fn steal(&mut self,cpu:usize,nodes:&[u32;MAX_EXECUTORS])->Option<ScheduleRecord>{
         let mut best=None;
         let mut score=(false,0);
-        for (i,entry) in self.entries[..self.len].iter().enumerate(){
-            let Some(r)=entry else{continue;};
-            if r.cpu==cpu || !r.allowed.contains(cpu){continue;}
-            let candidate=(nodes[r.cpu]==nodes[cpu],self.counts[r.cpu]);
-            if best.is_none() || candidate>score {best=Some(i);score=candidate;}
+        for donor in 0..MAX_EXECUTORS{
+            if donor==cpu||self.counts[donor]==0{continue;}
+            let candidate=(nodes[donor]==nodes[cpu],self.counts[donor]);
+            if best.is_some()&&candidate<=score{continue;}
+            let mut i=self.head[donor];
+            while i!=Self::NONE{
+                if self.entries[i].is_some_and(|r|r.allowed.contains(cpu)){
+                    best=Some(i);score=candidate;break;
+                }
+                i=self.next[i];
+            }
         }
         best.map(|i|self.remove_at(i))
     }
+    fn move_to(&mut self,i:usize,cpu:usize){
+        let old=self.entries[i].expect("runnable pool entry").cpu;
+        if old==cpu{return;}
+        self.detach(i,old);
+        self.entries[i].as_mut().unwrap().cpu=cpu;
+        self.attach(i,cpu);
+    }
     fn update_affinity(&mut self,thread:ThreadId,allowed:CpuSet,online:CpuSet){
-        for e in self.entries[..self.len].iter_mut().flatten(){
+        for i in 0..N{
+            let Some(e)=self.entries[i] else{continue;};
             if e.record.thread!=thread{continue;}
-            e.allowed=allowed;
-            if !allowed.contains(e.cpu) || !online.contains(e.cpu) {
+            self.entries[i].as_mut().unwrap().allowed=allowed;
+            if !allowed.contains(e.cpu)||!online.contains(e.cpu){
                 let cpu=allowed.intersection(online).first().or_else(||allowed.first()).expect("nonempty affinity");
-                self.counts[e.cpu]-=1;e.cpu=cpu;self.counts[cpu]+=1;
+                self.move_to(i,cpu);
             }
         }
     }
-    fn contains_thread(&self,thread:ThreadId)->bool {
-        self.entries[..self.len].iter().flatten().any(|e|e.record.thread==thread)
+    fn contains_thread(&self,thread:ThreadId)->bool{
+        self.entries.iter().flatten().any(|e|e.record.thread==thread)
     }
-    fn remove_thread(&mut self,thread:ThreadId) {
-        while let Some(i)=self.entries[..self.len].iter().position(|e|e.is_some_and(|r|r.record.thread==thread)) {
-            self.remove_at(i);
+    fn remove_thread(&mut self,thread:ThreadId){
+        for i in 0..N{
+            if self.entries[i].is_some_and(|e|e.record.thread==thread){self.remove_at(i);}
         }
     }
-    fn reclaim_disabled(&mut self,mask:CpuSet) {
-        for e in self.entries[..self.len].iter_mut().flatten() {
-            if !mask.contains(e.cpu) {
-                if let Some(cpu)=e.allowed.intersection(mask).first(){self.counts[e.cpu]-=1;e.cpu=cpu;self.counts[cpu]+=1;}
+    fn reclaim_disabled(&mut self,mask:CpuSet){
+        for i in 0..N{
+            let Some(e)=self.entries[i] else{continue;};
+            if !mask.contains(e.cpu){
+                if let Some(cpu)=e.allowed.intersection(mask).first(){self.move_to(i,cpu);}
             }
         }
     }
@@ -460,6 +504,8 @@ impl<
         Ok(())
     }
     pub fn executor_set(&self)->CpuSet{self.cpu_mask}
+    pub fn runnable_count(&self)->usize{self.run_queues.len}
+    pub fn queued_on(&self,cpu:usize)->usize{self.run_queues.counts.get(cpu).copied().unwrap_or(0)}
     pub fn set_cpu_node(&mut self,cpu:usize,node:u32){
         if cpu<MAX_EXECUTORS{self.nodes[cpu]=node;}
     }
@@ -1109,6 +1155,24 @@ mod physical_reservation_tests {
             s.exit_thread(t).unwrap();
         }
         assert!(s.pick_next_on(0).unwrap().is_none());
+    }
+
+    #[test]
+    fn local_fifo_reuses_pool_slots_and_preserves_order(){
+        let mut s=Mtss::<2,8,8,16>::new(MtssConfig::new(CpuId::new(0)));
+        let task=TaskId::new(1);
+        s.create_task(task,None,AddressSpaceId::new(1),Priority::NORMAL).unwrap();
+        for id in 1..=4{
+            let t=ThreadId::new(id);
+            s.create_thread(task,t,Priority::NORMAL).unwrap();
+            s.enqueue_thread(t).unwrap();
+        }
+        assert_eq!(s.runnable_count(),4);
+        for id in [1,2,3,4,1,2,3,4]{
+            assert_eq!(s.pick_local_on(0).unwrap().unwrap().next,ThreadId::new(id));
+            s.requeue_current().unwrap();
+        }
+        assert_eq!(s.queued_on(0),4);
     }
 
     #[test]

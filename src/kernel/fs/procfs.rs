@@ -258,6 +258,7 @@ fn render<const P:usize,const M:usize>(kernel:&Kernel<P,M>,node:Node,out:&mut Sn
             writeln!(out,"processes: {}",kernel.process_table.iter().flatten().count())?;
             writeln!(out,"threads: {}",kernel.thread_table.iter().flatten().count())?;
             writeln!(out,"work_steals: {}",kernel.mtss_scheduler.work_steals())?;
+            writeln!(out,"queued_runnable: {}",kernel.mtss_scheduler.runnable_count())?;
             #[cfg(all(feature="hw-smp-mtss",target_os="none",not(feature="emergency-boot"),not(test)))]
             {
                 let (migrations,peak)=x86_64::diagnostic_smp_totals();
@@ -271,7 +272,7 @@ fn render<const P:usize,const M:usize>(kernel:&Kernel<P,M>,node:Node,out:&mut Sn
                 let (user,idle)=x86_64::diagnostic_cpu_time(id);
                 let (waits,yields,pid)=x86_64::diagnostic_polling(id);
                 writeln!(out,"cpu{}_poll: wait4_nohang={} yield={} last_poll_pid={}",id,waits,yields,pid)?;
-                write!(out,"cpu{}: dispatch_cycles={} idle_cycles={} user_ns={} hlt_idle_ns={}",id,state.local_ticks,state.idle_ticks,user,idle)?;
+                write!(out,"cpu{}: dispatch_cycles={} idle_cycles={} user_ns={} hlt_idle_ns={} queued={}",id,state.local_ticks,state.idle_ticks,user,idle,kernel.mtss_scheduler.queued_on(id))?;
                 #[cfg(all(feature="hw-smp-mtss",target_os="none",not(feature="emergency-boot"),not(test)))]
                 {
                     let (dispatch,preempt,local)=x86_64::diagnostic_cpu_counts(id);
