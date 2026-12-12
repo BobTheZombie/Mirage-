@@ -319,10 +319,70 @@ impl PendingWrites {
     }
 }
 
+// Fixed inode lock stripes: aliases use the stable inode ID, not path.
+// Namespace, allocation and journal operations still hold the volume gate.
+// AP extent readers share the stripe; mutation takes it exclusively.
+#[cfg(feature = "qfs-mtss-workers")]
+const INODE_GATES: usize = 32;
+#[cfg(feature = "qfs-mtss-workers")]
+const INODE_WRITER: usize = 1usize << (usize::BITS-1);
+#[cfg(feature = "qfs-mtss-workers")]
+struct InodeGate(core::sync::atomic::AtomicUsize);
+#[cfg(feature = "qfs-mtss-workers")]
+struct InodeGuard<'a> { gate: &'a InodeGate, writer: bool }
+#[cfg(feature = "qfs-mtss-workers")]
+impl InodeGate {
+    const fn new() -> Self { Self(core::sync::atomic::AtomicUsize::new(0)) }
+    fn try_read(&self) -> Option<InodeGuard<'_>> {
+        use core::sync::atomic::Ordering::*;
+        let n=self.0.load(Relaxed);
+        if n>=INODE_WRITER-1 {return None;}
+        self.0.compare_exchange(n,n+1,Acquire,Relaxed).ok()
+            .map(|_|InodeGuard{gate:self,writer:false})
+    }
+    fn read(&self) -> InodeGuard<'_> {
+        loop {if let Some(g)=self.try_read(){return g;}core::hint::spin_loop();}
+    }
+    fn try_write(&self) -> Option<InodeGuard<'_>> {
+        use core::sync::atomic::Ordering::*;
+        self.0.compare_exchange(0,INODE_WRITER,Acquire,Relaxed).ok()
+            .map(|_|InodeGuard{gate:self,writer:true})
+    }
+    fn write(&self) -> InodeGuard<'_> {
+        loop {if let Some(g)=self.try_write(){return g;}core::hint::spin_loop();}
+    }
+}
+#[cfg(feature = "qfs-mtss-workers")]
+impl Drop for InodeGuard<'_> {
+    fn drop(&mut self) {
+        use core::sync::atomic::Ordering::Release;
+        if self.writer {self.gate.0.store(0,Release);}
+        else {self.gate.0.fetch_sub(1,Release);}
+    }
+}
+
+// Two distinct kernel-owned bounce buffers. No AP ever dereferences a
+// user virtual address. The BSP copies only after every AP has joined.
+#[cfg(all(feature="qfs-mtss-workers",target_os="none",not(feature="emergency-boot"),not(test)))]
+const AP_READ_BYTES:usize=4096;
+#[cfg(all(feature="qfs-mtss-workers",target_os="none",not(feature="emergency-boot"),not(test)))]
+struct ApReadSlot {
+    bytes:[u8;AP_READ_BYTES],
+    result:Option<Result<usize,DeviceError>>,
+}
+#[cfg(all(feature="qfs-mtss-workers",target_os="none",not(feature="emergency-boot"),not(test)))]
+static AP_READ_SLOTS:[SpinLock<ApReadSlot>;2]=[const{
+    SpinLock::new(ApReadSlot{bytes:[0;AP_READ_BYTES],result:None})
+};2];
+#[cfg(all(feature="qfs-mtss-workers",target_os="none",not(feature="emergency-boot"),not(test)))]
+static AP_READ_BATCH:SpinLock<()>=SpinLock::new(());
+
 /// Heap-free, block-backed QFS filesystem implementation.
 pub struct QfsFileSystem {
     device_id: u64,
     operation: SpinLock<()>,
+    #[cfg(feature = "qfs-mtss-workers")]
+    inode_gates: [InodeGate;INODE_GATES],
     #[cfg(feature = "qfs-writeback")]
     pending: SpinLock<PendingWrites>,
     state: SpinLock<QfsState>,
@@ -335,6 +395,8 @@ impl QfsFileSystem {
         Self {
             device_id: 0,
             operation: SpinLock::new(()),
+            #[cfg(feature = "qfs-mtss-workers")]
+            inode_gates: [const{InodeGate::new()};INODE_GATES],
             #[cfg(feature = "qfs-writeback")]
             pending: SpinLock::new(PendingWrites::new()),
             state: SpinLock::new(QfsState::new()),
@@ -350,12 +412,52 @@ impl QfsFileSystem {
         Self {
             device_id: 0,
             operation: SpinLock::new(()),
+            #[cfg(feature = "qfs-mtss-workers")]
+            inode_gates: [const{InodeGate::new()};INODE_GATES],
             #[cfg(feature = "qfs-writeback")]
             pending: SpinLock::new(PendingWrites::new()),
             state: SpinLock::new(QfsState::new()),
             read_only,
             block_device: Some(block_device),
         }
+    }
+
+    #[cfg(feature = "qfs-mtss-workers")]
+    fn inode_gate(&self,inode:u64)->&InodeGate {
+        &self.inode_gates[(inode % INODE_GATES as u64) as usize]
+    }
+
+    // A contiguous 8 KiB extent can be split into two disjoint sector
+    // reads. APs execute under the shared kernel root while the BSP holds
+    // the volume gate and the inode read lease. Serial device drivers
+    // remain legal: this does not assert hardware queue parallelism.
+    #[cfg(all(feature="qfs-mtss-workers",target_os="none",not(feature="emergency-boot"),not(test)))]
+    fn ap_read_pair(&self,inode:u64,first:u64,out:&mut [u8])->Option<Result<(),FsError>> {
+        if out.len()!=2*AP_READ_BYTES{return None;}
+        let device=self.block_device?.smp_view()?;
+        if device.sector_size()!=QFS_SECTOR_SIZE{return None;}
+        let _batch=AP_READ_BATCH.try_lock()?;
+        let gate=self.inode_gate(inode);
+        for slot in &AP_READ_SLOTS{slot.lock().result=None;}
+        let job=|index:usize|{
+            let _reader=gate.read();
+            let mut slot=AP_READ_SLOTS[index].lock();
+            let result=device.read_sectors(first+(index*AP_READ_BYTES/QFS_SECTOR_SIZE) as u64,&mut slot.bytes);
+            slot.result=Some(result);
+        };
+        if !crate::arch::x86_64::run_storage_workers(2,&job){return None;}
+        // Validate both results before publishing any bytes to the caller.
+        for slot in &AP_READ_SLOTS{
+            match slot.lock().result {
+                Some(Ok(n)) if n==AP_READ_BYTES=>{},
+                Some(Err(e))=>return Some(Err(map_device_error(e))),
+                _=>return Some(Err(FsError::Io)),
+            }
+        }
+        for (index,slot) in AP_READ_SLOTS.iter().enumerate(){
+            out[index*AP_READ_BYTES..(index+1)*AP_READ_BYTES].copy_from_slice(&slot.lock().bytes);
+        }
+        Some(Ok(()))
     }
 
     /// Caller holds operation lock. Retire exactly one FIFO work item only
@@ -1163,6 +1265,8 @@ impl QfsFileSystem {
     }
 
     fn truncate_v3(&self, mut record: QfsInodeRecord, size: u64) -> Result<(), FsError> {
+        #[cfg(feature = "qfs-mtss-workers")]
+        let _inode=self.inode_gate(record.inode).write();
         self.ensure_clean_mutation()?;
         if decode_inode_kind(record.kind) != InodeKind::RegularFile { return Err(FsError::InvalidArgument); }
         if size > record.size {
@@ -1579,6 +1683,8 @@ impl QfsFileSystem {
     }
 
     fn pread_inner(&self, file: &File, buffer: &mut [u8], offset: u64) -> Result<usize, FsError> {
+        #[cfg(feature = "qfs-mtss-workers")]
+        let _inode=self.inode_gate(file.inode().raw()).read();
         if !file.mode().can_read() { return Err(FsError::InvalidHandle); }
         let state = self.state.lock();
         let record = state.inode_by_id(file.inode()).ok_or(FsError::NotFound)?;
@@ -1607,6 +1713,13 @@ impl QfsFileSystem {
                     if pos == 0 && remaining >= QFS_SECTOR_SIZE {
                         let left=Self::contiguous_extent_bytes(record,at).ok_or(FsError::CorruptFilesystem)?;
                         let n = min(remaining,left) / QFS_SECTOR_SIZE * QFS_SECTOR_SIZE;
+                        #[cfg(all(feature="qfs-mtss-workers",target_os="none",not(feature="emergency-boot"),not(test)))]
+                        if n>=2*AP_READ_BYTES {
+                            let count=2*AP_READ_BYTES;
+                            if let Some(result)=self.ap_read_pair(file.inode().raw(),target,&mut buffer[read..read+count]){
+                                result?;read+=count;continue;
+                            }
+                        }
                         if device.read_sectors(target,&mut buffer[read..read+n]).map_err(map_device_error)? != n {
                             return Err(FsError::Unsupported);
                         }
@@ -1654,6 +1767,8 @@ impl QfsFileSystem {
     }
 
     fn pwrite_inner(&self, file: &File, data: &[u8], offset: u64) -> Result<usize, FsError> {
+        #[cfg(feature = "qfs-mtss-workers")]
+        let _inode=self.inode_gate(file.inode().raw()).write();
         if !file.mode().can_write() { return Err(FsError::InvalidHandle); }
         if self.read_only {
             return Err(FsError::ReadOnly);
@@ -2990,6 +3105,22 @@ mod tests {
         let f=again.open(path("/deferred"),OpenFlags::RDONLY,cred).unwrap();
         again.pread(&f,&mut read,4096).unwrap();
         assert_eq!(&read,b"EFGH");
+    }
+
+    #[cfg(feature = "qfs-mtss-workers")]
+    #[test]
+    fn inode_gate_shared_readers_exclude_writer() {
+        let gate=InodeGate::new();
+        let first=gate.read();
+        let second=gate.read();
+        assert!(gate.try_write().is_none());
+        drop(first);assert!(gate.try_write().is_none());
+        drop(second);
+        let writer=gate.write();
+        assert!(gate.try_read().is_none());
+        assert!(gate.try_write().is_none());
+        drop(writer);
+        assert!(gate.try_read().is_some());
     }
 
     #[cfg(feature = "qfs-writeback")]
