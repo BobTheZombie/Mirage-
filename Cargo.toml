@@ -71,8 +71,9 @@ nvme-multiqueue = ["hw-nvme"]
 # Experimental NVMe MSI-X notification; CQ ownership remains with the driver.
 nvme-msix = ["hw-nvme", "hw-smp-next"]
 qfs-root-nvme = ["hw-nvme"]
-# Opt-in syscall entry/exit breadcrumbs for QFS/pthread bring-up.
+# Optional concise QFS diagnostics; per-operation tracing is separate.
 qfs-smp-trace = []
+qfs-verbose-trace = ["qfs-smp-trace"]
 # Experimental cooperative deferred overwrites; ordered allocation remains synchronous.
 qfs-writeback = []
 # Opt-in AP storage jobs, inode gates and MTSS storage waiters.
