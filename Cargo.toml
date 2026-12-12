@@ -73,6 +73,8 @@ qfs-root-nvme = ["hw-nvme"]
 qfs-smp-trace = []
 # Experimental cooperative deferred overwrites; ordered allocation remains synchronous.
 qfs-writeback = []
+# Opt-in AP storage jobs, inode gates and MTSS storage waiters.
+qfs-mtss-workers = ["qfs-writeback", "hw-smp-next"]
 hw-ahci = ["hw-pci"]
 hw-xhci = ["hw-pci"]
 hw-i8042 = []
