@@ -173,8 +173,12 @@ def bootstrap(sources, build):
     env["PATH"] = str(prefix/"bin")+os.pathsep+env["PATH"]
     src = source(sources, GCC)
     out = build/"toolchain/cross-gcc"
+    # Build both front ends on the host to bootstrap a future native C++
+    # runtime, but only libgcc here (not a claimed working libstdc++ port).
+    cross_flags = ["--enable-languages=c,c++" if flag == "--enable-languages=c" else flag
+                   for flag in GCC_FLAGS]
     configure(src, out, ["--prefix="+str(prefix), "--without-headers",
-                         "--with-sysroot="+str(build/"sysroot"), *GCC_FLAGS], env)
+                         "--with-sysroot="+str(build/"sysroot"), *cross_flags], env)
     make(out, env, "all-gcc", "all-target-libgcc")
     make(out, env, "install-gcc", "install-target-libgcc")
     print("Build-host cross compiler:", prefix/"bin"/(TRIPLE+"-gcc"))
