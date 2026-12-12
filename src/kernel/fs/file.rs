@@ -263,21 +263,31 @@ impl EventFdId {
 pub struct DeviceHandle {
     id: crate::kernel::device::DeviceId,
     // Pseudo devices are not PCI devices and never enter the raw device API.
-    null_mode: Option<FileMode>,
-    null_append: bool,
+    pseudo_mode: Option<FileMode>,
+    pseudo_append: bool,
+    zero: bool,
 }
 
 impl DeviceHandle {
     pub const fn new(id: crate::kernel::device::DeviceId) -> Self {
-        Self { id, null_mode: None, null_append: false }
+        Self { id, pseudo_mode: None, pseudo_append: false, zero: false }
     }
 
     pub const fn null(mode: FileMode) -> Self {
-        Self { id: crate::kernel::device::DeviceId::new(0), null_mode: Some(mode), null_append: false }
+        Self { id: crate::kernel::device::DeviceId::new(0), pseudo_mode: Some(mode), pseudo_append: false, zero: false }
     }
 
-    pub const fn null_mode(self) -> Option<FileMode> { self.null_mode }
-    pub const fn is_null(self) -> bool { self.null_mode.is_some() }
+    pub const fn zero(mode: FileMode) -> Self {
+        Self { id: crate::kernel::device::DeviceId::new(0), pseudo_mode: Some(mode), pseudo_append: false, zero: true }
+    }
+
+    pub const fn null_mode(self) -> Option<FileMode> {
+        if self.is_null() { self.pseudo_mode } else { None }
+    }
+    pub const fn is_null(self) -> bool { self.pseudo_mode.is_some() && !self.zero }
+    pub const fn is_zero(self) -> bool { self.pseudo_mode.is_some() && self.zero }
+    pub const fn pseudo_mode(self) -> Option<FileMode> { self.pseudo_mode }
+    pub const fn is_pseudo(self) -> bool { self.pseudo_mode.is_some() }
 
     pub const fn id(self) -> crate::kernel::device::DeviceId {
         self.id
@@ -446,9 +456,9 @@ impl<const MAX: usize> FileTable<MAX> {
                 let mut n=match file.mode(){FileMode::ReadOnly=>0,FileMode::WriteOnly=>1,FileMode::ReadWrite=>2};
                 if file.is_append(){n|=0o2000;} if file.flags().contains(OpenFlags::DIRECTORY){n|=0o200000;} if file.flags().contains(OpenFlags::NOFOLLOW){n|=0o400000;} n
             },
-            DescriptorObject::Device(h) if h.is_null() => {
-                let mode=match h.null_mode().unwrap(){FileMode::ReadOnly=>0,FileMode::WriteOnly=>1,FileMode::ReadWrite=>2};
-                mode | if h.null_append {0o2000}else{0}
+            DescriptorObject::Device(h) if h.is_pseudo() => {
+                let mode=match h.pseudo_mode().unwrap(){FileMode::ReadOnly=>0,FileMode::WriteOnly=>1,FileMode::ReadWrite=>2};
+                mode | if h.pseudo_append {0o2000}else{0}
             },
             DescriptorObject::Pipe(e)=>if e.direction()==PipeDirection::Read{0}else{1},
             DescriptorObject::Console(ConsoleDescriptor::Stdin)=>0,
@@ -463,7 +473,7 @@ impl<const MAX: usize> FileTable<MAX> {
         let d=self.descriptions.get_mut(id.raw()).and_then(Option::as_mut).ok_or(FileTableError::InvalidDescriptor)?;
         d.nonblock=raw&0o4000!=0;
         if let DescriptorObject::Device(h)=&mut d.object {
-            if h.is_null(){h.null_append=raw&0o2000!=0;}
+            if h.is_pseudo(){h.pseudo_append=raw&0o2000!=0;}
         }
         if let DescriptorObject::Regular(file)=&mut d.object {
             file.flags=OpenFlags::from_bits((file.flags.bits()& !OpenFlags::APPEND.bits())|if raw&0o2000!=0{OpenFlags::APPEND.bits()}else{0});
