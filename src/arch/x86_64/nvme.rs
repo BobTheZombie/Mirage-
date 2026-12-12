@@ -25,6 +25,15 @@ pub(crate) fn notify_completion_irq(){
 }
 #[cfg(feature="nvme-msix")]
 pub(crate) fn completion_epoch()->u64{COMPLETION_EPOCH.load(Ordering::Acquire)}
+#[cfg(all(feature="nvme-msix",feature="qfs-smp-trace"))]
+pub(crate) fn report_completion_irq(){
+    static REPORTED:core::sync::atomic::AtomicBool=core::sync::atomic::AtomicBool::new(false);
+    let n=completion_epoch();
+    if n!=0 && !REPORTED.swap(true,Ordering::Relaxed){
+        crate::kprintln!("[NVMe-MTSS] MSI-X completion notification observed epoch={}",n);
+    }
+}
+
 
 #[cfg(feature="nvme-msix")]
 #[derive(Clone,Copy)]
@@ -144,7 +153,7 @@ fn msix_table_range(control:u32,table:u32,bar_len:u64)->Option<(usize,u64)>{
     let bir=(table&7) as usize;
     let offset=u64::from(table&!7);
     let entries=u64::from((control>>16)&0x7ff)+1;
-    if bir>=6 || offset.checked_add(entries*16)?>bar_len{return None;}
+    if bir>=6 || offset.checked_add(entries*16)? > bar_len{return None;}
     Some((bir,offset))
 }
 #[cfg(all(feature="nvme-msix",target_os="none",not(feature="emergency-boot"),not(test)))]
@@ -464,7 +473,8 @@ pub fn bring_up(platform: &PlatformRegistry<MAX_PLATFORM_DEVICE_EVENTS>, hhdm: O
             if let Some(irq)=prepared_irq{
                 if enable_completion_irq(pci,irq){
                     c.completion_irq=Some(irq);
-                    write32(mmio,0x10,1); // vector zero (MSI-X uses CQ IEN)
+                    // INTMS/INTMC are not used in MSI-X mode. CQ IEN
+                    // and the MSI-X table own vector-zero delivery.
                 }
             }
             let cq_flags=1u32;
