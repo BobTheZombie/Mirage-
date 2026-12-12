@@ -57,3 +57,40 @@ elapsed accounting is millisecond resolution, not a calibrated invariant TSC
 or HPET clocksource. Full x2APIC/NUMA support remains opt-in, and MSI-X physical
 routing currently uses xAPIC. Hardware target and timing require actual boot
 validation.
+
+
+## Low-latency follow-up
+
+Spider-rs and spider-rsd previously polled wait4(WNOHANG) and yield in tight
+loops. They now block on child-state wakeups and retry the native QueueEmpty
+result after waking. Terminal supervisor failure paths sleep instead of
+spinning. Hardware trap telemetry reports a syscall histogram, per-CPU
+WNOHANG/yield counts and last polling PID.
+
+CPU-local FIFO queues use a fixed linked pool (constant-time head removal and
+tail insertion). Executor wake IPIs are conditional on parked-state publication
+and mailbox recheck, with a short warm polling window after actual work.
+APs begin their published slices without an all-CPU start rendezvous; completion
+joins remain required for VM, security, signals and stateful syscalls.
+
+Test the baseline first:
+    make qemu-smp-qfs-workers-irq SMP_CPUS=6 GNU_FULL_PORTS="coreutils bash"
+
+Then opt into the experimental clock profile:
+    make qemu-smp-qfs-mtss-lowlatency SMP_CPUS=6 GNU_FULL_PORTS="coreutils bash"
+
+The optional invariant TSC source is calibrated against the early PIT and
+synchronized with each admitted AP using bounded request/ack samples. Reject
+the source if capability, rate or synchronization checks fail. Monotonic time
+keeps PIT-cycle units and the RTC anchor. On each AP, the hardware timer runs
+one-shot slices: TSC deadline when supported and calibrated, otherwise
+LAPIC countdown. Parked APs use a 20 ms one-shot watchdog as a lost-IPI safety
+net, not a 1 kHz periodic tick. The BSP retains PIT tick and polling fallback.
+This is partial tickless idle, not a globally tickless kernel.
+
+Verify /proc/mtss clocksource, tsc_frequency_hz, timer arm counters,
+hardware_wake_suppressed, hardware_batches, queued_runnable and syscall
+histogram, then repeat the existing restart and QFS checksum checks.
+The independent per-CPU mutable scheduler and preemptible kernel workers
+are still outstanding; no shared mutable kernel state is allowed to cross
+the existing completion boundary.

@@ -533,6 +533,8 @@ fn execute_slot(cpu:usize){
     let active=ACTIVE_COUNT.fetch_add(1,Ordering::AcqRel)+1;
     PEAK_ACTIVE.fetch_max(active,Ordering::AcqRel);
     let start=crate::kernel::time::KERNEL_TIME.now().as_nanos();
+    #[cfg(feature="hw-mtss-clock")]
+    let deadline=if cpu!=0{arm_ap_slice(cpu)}else{false};
     // Keep immutable identity queries on the same hardware executor.
     // Bound consecutive fast returns so the BSP can service signals, VM
     // edits and other tasks even if a user loop generates only syscalls.
@@ -566,6 +568,8 @@ fn execute_slot(cpu:usize){
         }
         break outcome;
     };
+    #[cfg(feature="hw-mtss-clock")]
+    if cpu!=0{stop_ap_slice(deadline);}
     work.elapsed_ns=crate::kernel::time::KERNEL_TIME.now().as_nanos().saturating_sub(start);
     if outcome!=ThreadRunOutcome::UserEntryInvalid{super::account_user(cpu,work.elapsed_ns);}
     ACTIVE_COUNT.fetch_sub(1,Ordering::AcqRel);
@@ -806,9 +810,97 @@ fn service_storage_slot(cpu:usize)->bool{
     true
 }
 
+// Boot-only request/ack handshake; sample each admitted CPU without
+// reading a foreign CPU's MSRs or assuming identical TSC offsets.
+#[cfg(feature="hw-mtss-clock")]
+static TSC_REQUEST:[AtomicU64;MAX_CORES]=[const{AtomicU64::new(0)};MAX_CORES];
+#[cfg(feature="hw-mtss-clock")]
+static TSC_SAMPLE:[AtomicU64;MAX_CORES]=[const{AtomicU64::new(0)};MAX_CORES];
+#[cfg(feature="hw-mtss-clock")]
+fn service_tsc_sample(cpu:usize)->bool{
+    if TSC_REQUEST[cpu].load(Ordering::Acquire)!=1{return false;}
+    let value=if super::clock::invariant_tsc(){super::clock::read_tsc()}else{0};
+    TSC_SAMPLE[cpu].store(value,Ordering::Relaxed);
+    TSC_REQUEST[cpu].store(2,Ordering::Release);true
+}
+#[cfg(feature="hw-mtss-clock")]
+pub(super) fn synchronize_tsc(hz:u64)->Option<[i64;MAX_CORES]>{
+    let mut offsets=[0i64;MAX_CORES];
+    let mask=executor_mask();
+    for cpu in 1..MAX_CORES{
+        if !mask.contains(cpu){continue;}
+        let mut best=None;
+        for _ in 0..5{
+            let before=super::clock::read_tsc();
+            TSC_REQUEST[cpu].store(1,Ordering::SeqCst);
+            wake_executor(cpu);
+            if !wait_until(||TSC_REQUEST[cpu].load(Ordering::Acquire)==2){return None;}
+            let after=super::clock::read_tsc();
+            let sample=TSC_SAMPLE[cpu].load(Ordering::Relaxed);
+            TSC_REQUEST[cpu].store(0,Ordering::Release);
+            if sample==0||after<before{return None;}
+            let rtt=after-before;
+            let offset=i64::try_from(before as i128+(rtt/2) as i128-sample as i128).ok()?;
+            if best.is_none_or(|(old,_)|rtt<old){best=Some((rtt,offset));}
+        }
+        let (rtt,offset)=best?;
+        // Reject high-jitter synchronization rather than silently using it.
+        if rtt>hz/4000{return None;}
+        offsets[cpu]=offset;
+    }
+    Some(offsets)
+}
+
+// One-shot AP slice timer; TSC deadline when advertised AND synchronized,
+// otherwise LAPIC countdown. BSP retains the reference PIT.
+#[cfg(feature="hw-mtss-clock")]
+static DEADLINE_ARMS:[AtomicU64;MAX_CORES]=[const{AtomicU64::new(0)};MAX_CORES];
+#[cfg(feature="hw-mtss-clock")]
+static ONESHOT_ARMS:[AtomicU64;MAX_CORES]=[const{AtomicU64::new(0)};MAX_CORES];
+#[cfg(feature="hw-mtss-clock")]
+fn arm_ap_slice(cpu:usize)->bool{
+    let base=AP_WORKER_LAPIC.load(Ordering::Acquire);
+    lapic_write(base,LAPIC_TIMER,MASKED|0xe2);
+    lapic_write(base,LAPIC_INITIAL,0);
+    let hz=super::clock::tsc_frequency();
+    let deadline=hz!=0 && unsafe{core::arch::x86_64::__cpuid(1)}.ecx&(1<<24)!=0;
+    if deadline{
+        lapic_write(base,LAPIC_TIMER,(1<<18)|0xe2);
+        // Serialize xAPIC MMIO LVT writes before the deadline MSR.
+        core::sync::atomic::fence(Ordering::SeqCst);
+        let target=super::clock::read_tsc().saturating_add(hz/1000);
+        unsafe{msr::write(0x6e0,target);}
+        DEADLINE_ARMS[cpu].fetch_add(1,Ordering::Relaxed);
+    }else{
+        lapic_write(base,LAPIC_TIMER,0xe2);
+        lapic_write(base,LAPIC_INITIAL,AP_WORKER_PERIOD[cpu].load(Ordering::Relaxed) as u32);
+        ONESHOT_ARMS[cpu].fetch_add(1,Ordering::Relaxed);
+    }
+    deadline
+}
+#[cfg(feature="hw-mtss-clock")]
+fn stop_ap_slice(deadline:bool){
+    let base=AP_WORKER_LAPIC.load(Ordering::Acquire);
+    if deadline{unsafe{msr::write(0x6e0,0);}}
+    lapic_write(base,LAPIC_TIMER,MASKED|0xe2);
+    lapic_write(base,LAPIC_INITIAL,0);
+}
+#[cfg(feature="hw-mtss-clock")]
+fn arm_idle_watchdog(base:u64,period:u32){
+    // No periodic AP tick while parked. Retain a 20 ms one-shot watchdog
+    // so failed wake IPIs cannot leave a published mailbox stranded.
+    lapic_write(base,LAPIC_TIMER,0xe2);
+    lapic_write(base,LAPIC_INITIAL,period.saturating_mul(20));
+}
+#[cfg(feature="hw-mtss-clock")]
+pub(super) fn diagnostic_timer_arms(cpu:usize)->(u64,u64){
+    (DEADLINE_ARMS[cpu].load(Ordering::Relaxed),ONESHOT_ARMS[cpu].load(Ordering::Relaxed))
+}
 #[cfg(feature="hw-smp-mtss")]
 fn executor_has_work(cpu:usize)->bool{
     if DISPATCH[cpu].state.load(Ordering::SeqCst)==1{return true;}
+    #[cfg(feature="hw-mtss-clock")]
+    if TSC_REQUEST[cpu].load(Ordering::SeqCst)==1{return true;}
     #[cfg(feature="qfs-mtss-workers")]
     if STORAGE_WORK[cpu].state.load(Ordering::SeqCst)==1{return true;}
     false
@@ -839,6 +931,8 @@ fn run_ap_workers(cpu:usize)->! {
     let slot=&DISPATCH[cpu];
     let mut warm=false;
     loop {
+        #[cfg(feature="hw-mtss-clock")]
+        if service_tsc_sample(cpu){warm=true;continue;}
         #[cfg(feature="qfs-mtss-workers")]
         if service_storage_slot(cpu){warm=true;continue;}
         if slot.state.load(Ordering::Acquire)==1 {
@@ -859,6 +953,8 @@ fn run_ap_workers(cpu:usize)->! {
         if executor_has_work(cpu){
             EXECUTOR_PARKED[cpu].store(false,Ordering::SeqCst);continue;
         }
+        #[cfg(feature="hw-mtss-clock")]
+        arm_idle_watchdog(base,period);
         let start=crate::kernel::time::KERNEL_TIME.now().as_nanos();
         unsafe{core::arch::asm!("sti","hlt","cli",options(nostack));}
         EXECUTOR_PARKED[cpu].store(false,Ordering::SeqCst);

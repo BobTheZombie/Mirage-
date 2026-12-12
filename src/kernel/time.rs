@@ -71,7 +71,9 @@ impl KernelTime {
         self.irq_base.store(0, Ordering::Relaxed);
         #[cfg(all(target_os = "none", not(test)))]
         {
-            self.irq_base.store(clock::start_pit(), Ordering::Release);
+            let base=clock::start_pit();
+            self.irq_base.store(base, Ordering::Release);
+            clock::init_tsc(base);
             if let Some(epoch) = crate::arch::x86_64::rtc::read_utc_epoch() {
                 self.rtc_anchor_ticks.store(self.now().ticks(), Ordering::Relaxed);
                 self.rtc_epoch.store(epoch, Ordering::Release);
@@ -110,7 +112,7 @@ impl KernelTime {
             let ticks = crate::arch::x86_64::timer_ticks()
                 .saturating_sub(self.irq_base.load(Ordering::Acquire))
                 .saturating_mul(PIT_DIVISOR);
-            MonotonicTimestamp::new(ticks, PIT_HZ)
+            MonotonicTimestamp::new(clock::monotonic_cycles(ticks), PIT_HZ)
         }
         #[cfg(not(all(target_os = "none", not(test))))]
         { MonotonicTimestamp::new(HARDWARE_CLOCK.now(), HARDWARE_CLOCK.frequency()) }

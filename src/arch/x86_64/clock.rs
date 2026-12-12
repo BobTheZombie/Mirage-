@@ -91,3 +91,103 @@ impl HardwareClock {
 
 /// Global instance of the conceptual hardware clock.
 pub static HARDWARE_CLOCK: HardwareClock = HardwareClock::new();
+
+
+// Optional invariant-TSC clocksource. Keep the public monotonic timestamp
+// units at PIT input cycles so clock_gettime and the RTC anchor stay stable.
+#[cfg(all(feature="hw-mtss-clock",target_os="none",not(feature="emergency-boot"),not(test)))]
+mod tsc {
+    use super::*;
+    use core::sync::atomic::AtomicI64;
+    const N:usize=crate::kernel::cpu::MAX_CORES;
+    static RATE:AtomicU64=AtomicU64::new(0);
+    static ANCHOR:AtomicU64=AtomicU64::new(0);
+    static BASE:AtomicU64=AtomicU64::new(0);
+    static LAST:AtomicU64=AtomicU64::new(0);
+    static OFFSETS:[AtomicI64;N]=[const{AtomicI64::new(0)};N];
+
+    pub(super) fn invariant()->bool{
+        use core::arch::x86_64::__cpuid;
+        unsafe{
+            __cpuid(1).edx&(1<<4)!=0 &&
+            __cpuid(0x80000000).eax>=0x80000007 &&
+            __cpuid(0x80000007).edx&(1<<8)!=0
+        }
+    }
+    #[inline]
+    pub(super) fn read()->u64{
+        let lo:u32;let hi:u32;
+        unsafe{core::arch::asm!("lfence","rdtsc","lfence",out("eax")lo,out("edx")hi,options(nostack,preserves_flags));}
+        (hi as u64)<<32|lo as u64
+    }
+    fn wait_tick(epoch:u64)->bool{
+        for _ in 0..20_000_000{
+            if super::super::timer_ticks()!=epoch{return true;}
+            core::hint::spin_loop();
+        }
+        false
+    }
+    pub(super) fn init(irq_base:u64){
+        RATE.store(0,Ordering::Release);
+        if !invariant()||!super::super::interrupts::are_enabled(){return;}
+        // Calibrate at IRQ boundaries, not CPU marketing frequency.
+        let epoch=super::super::timer_ticks();
+        if !wait_tick(epoch){return;}
+        let start_tick=super::super::timer_ticks();
+        let start=read();
+        for _ in 0..32 {
+            let e=super::super::timer_ticks();
+            if !wait_tick(e){return;}
+        }
+        let stop=read();
+        let ticks=super::super::timer_ticks().saturating_sub(start_tick);
+        if ticks<32||stop<=start{return;}
+        let hz=((stop-start) as u128*PIT_HZ as u128/(ticks as u128*PIT_DIVISOR as u128)) as u64;
+        if !(1_000_000..=20_000_000_000).contains(&hz){return;}
+        // Reject the entire source if any admitted AP cannot be synchronized.
+        let Some(offsets)=super::super::smp_probe::synchronize_tsc(hz) else{
+            crate::kprintln!("[clock] invariant TSC synchronization rejected; PIT fallback");return;
+        };
+        for (i,offset) in offsets.iter().enumerate(){OFFSETS[i].store(*offset,Ordering::Relaxed);}
+        let base=super::super::timer_ticks().saturating_sub(irq_base).saturating_mul(PIT_DIVISOR);
+        BASE.store(base,Ordering::Relaxed);
+        ANCHOR.store(read(),Ordering::Relaxed);
+        LAST.store(base,Ordering::Relaxed);
+        RATE.store(hz,Ordering::Release);
+        crate::kprintln!("[clock] invariant TSC synchronized frequency_hz={}",hz);
+    }
+    pub(super) fn rate()->u64{RATE.load(Ordering::Acquire)}
+    pub(super) fn cycles(pit:u64)->Option<u64>{
+        let hz=rate();if hz==0{return None;}
+        let value=if let Some(cpu)=super::super::diagnostic_current_cpu(){
+            let adjusted=read() as i128+OFFSETS[cpu].load(Ordering::Relaxed) as i128;
+            let elapsed=adjusted.saturating_sub(ANCHOR.load(Ordering::Relaxed) as i128).max(0) as u128;
+            let delta=elapsed.saturating_mul(PIT_HZ as u128)/hz as u128;
+            BASE.load(Ordering::Relaxed).saturating_add(delta.min(u64::MAX as u128) as u64)
+        }else{pit};
+        Some(value.max(LAST.fetch_max(value,Ordering::AcqRel)))
+    }
+}
+#[cfg(all(feature="hw-mtss-clock",target_os="none",not(feature="emergency-boot"),not(test)))]
+pub(super) fn read_tsc()->u64{tsc::read()}
+#[cfg(all(feature="hw-mtss-clock",target_os="none",not(feature="emergency-boot"),not(test)))]
+pub(super) fn invariant_tsc()->bool{tsc::invariant()}
+
+pub(crate) fn tsc_frequency()->u64{
+    #[cfg(all(feature="hw-mtss-clock",target_os="none",not(feature="emergency-boot"),not(test)))]
+    {tsc::rate()}
+    #[cfg(not(all(feature="hw-mtss-clock",target_os="none",not(feature="emergency-boot"),not(test))))]
+    {0}
+}
+pub(crate) fn init_tsc(irq_base:u64){
+    #[cfg(all(feature="hw-mtss-clock",target_os="none",not(feature="emergency-boot"),not(test)))]
+    tsc::init(irq_base);
+    #[cfg(not(all(feature="hw-mtss-clock",target_os="none",not(feature="emergency-boot"),not(test))))]
+    let _=irq_base;
+}
+pub(crate) fn monotonic_cycles(pit:u64)->u64{
+    #[cfg(all(feature="hw-mtss-clock",target_os="none",not(feature="emergency-boot"),not(test)))]
+    {tsc::cycles(pit).unwrap_or(pit)}
+    #[cfg(not(all(feature="hw-mtss-clock",target_os="none",not(feature="emergency-boot"),not(test))))]
+    {pit}
+}

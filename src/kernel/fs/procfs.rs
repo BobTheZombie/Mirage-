@@ -246,6 +246,8 @@ fn render<const P:usize,const M:usize>(kernel:&Kernel<P,M>,node:Node,out:&mut Sn
             writeln!(out,"scheduler_ticks: {}",kernel.mtss_ticks)?;
             writeln!(out,"timer_target_hz: {}",x86_64::clock::MTSS_TIMER_HZ)?;
             writeln!(out,"pit_divisor: {}",x86_64::clock::PIT_DIVISOR)?;
+            let tsc=x86_64::clock::tsc_frequency();
+            writeln!(out,"clocksource: {}\ntsc_frequency_hz: {}\nap_oneshot_enabled: {}",if tsc!=0{"invariant-tsc"}else{"pit"},tsc,cfg!(feature="hw-mtss-clock"))?;
             writeln!(out,"xstate_mask: {:#x}",x86_64::diagnostic_xstate_mask())?;
             let (sleeps,timers,next)=kernel.timers.diagnostic_deadlines();
             let (futexes,futex_next)=kernel.futexes.diagnostic_deadlines();
@@ -277,6 +279,8 @@ fn render<const P:usize,const M:usize>(kernel:&Kernel<P,M>,node:Node,out:&mut Sn
                 {
                     let (dispatch,preempt,local)=x86_64::diagnostic_cpu_counts(id);
                     if id!=0{write!(out," lapic_reload={}",x86_64::diagnostic_timer_reload(id))?;}
+                    #[cfg(all(feature="hw-mtss-clock",target_os="none",not(feature="emergency-boot"),not(test)))]
+                    {let (deadline,oneshot)=x86_64::diagnostic_timer_arms(id);write!(out," tsc_deadline_arms={} lapic_oneshot_arms={}",deadline,oneshot)?;}
                     write!(out," hw_lifetime_dispatches={} hw_lifetime_preemptions={}",dispatch,preempt)?;
                     if let Some(local)=local {write!(out," hw_lifetime_local_syscalls={}",local)?;}
                 }

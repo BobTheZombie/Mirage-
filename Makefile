@@ -1,5 +1,6 @@
 SMP_CPUS ?= 6
 SMP_AVX ?= 0
+SMP_CLOCK ?= 0
 RUSTUP ?= rustup
 CARGO ?= $(shell $(RUSTUP) which cargo 2>/dev/null || which cargo)
 RUSTC ?= $(shell $(RUSTUP) which rustc 2>/dev/null || which rustc)
@@ -451,7 +452,7 @@ qemu-smp-qfs-bash:
 
 qemu-smp-qfs-reuse:
 	test -f $(QFS_ROOT_IMAGE)
-	MIRAGE_REUSE_IMAGE=0 MIRAGE_FEATURES="full-boot hw-framebuffer hw-ps2-keyboard bootdiag-serial hw-smp-next qfs-root-nvme $(if $(filter 1,$(SMP_AVX)),hw-smp-avx) $(if $(filter 1,$(QFS_SMP_TRACE)),qfs-smp-trace) $(if $(filter 1,$(QFS_VERBOSE_TRACE)),qfs-verbose-trace) $(if $(filter 1,$(QFS_WRITEBACK)),qfs-writeback) $(if $(filter 1,$(QFS_MTSS_WORKERS)),qfs-mtss-workers) $(if $(filter 1,$(QFS_PERFORMANCE)),qfs-performance) $(if $(filter 1,$(NVME_PARALLEL_IO)),nvme-parallel-io) $(if $(filter 1,$(NVME_MSIX)),nvme-msix) $(if $(filter 1,$(SMP_X2APIC)),hw-x2apic) $(if $(filter 1,$(SMP_NUMA)),hw-numa) $(if $(filter 1,$(NVME_MULTIQUEUE)),nvme-multiqueue)" MIRAGE_QEMU_EXTRA_ARGS="-smp $(SMP_CPUS) -drive file=$(QFS_ROOT_IMAGE),if=none,id=qfsroot,format=raw -device nvme,drive=qfsroot,serial=mirage-qfs-root" tools/run-qemu.sh
+	MIRAGE_REUSE_IMAGE=0 MIRAGE_FEATURES="full-boot hw-framebuffer hw-ps2-keyboard bootdiag-serial hw-smp-next qfs-root-nvme $(if $(filter 1,$(SMP_AVX)),hw-smp-avx) $(if $(filter 1,$(SMP_CLOCK)),hw-mtss-clock) $(if $(filter 1,$(QFS_SMP_TRACE)),qfs-smp-trace) $(if $(filter 1,$(QFS_VERBOSE_TRACE)),qfs-verbose-trace) $(if $(filter 1,$(QFS_WRITEBACK)),qfs-writeback) $(if $(filter 1,$(QFS_MTSS_WORKERS)),qfs-mtss-workers) $(if $(filter 1,$(QFS_PERFORMANCE)),qfs-performance) $(if $(filter 1,$(NVME_PARALLEL_IO)),nvme-parallel-io) $(if $(filter 1,$(NVME_MSIX)),nvme-msix) $(if $(filter 1,$(SMP_X2APIC)),hw-x2apic) $(if $(filter 1,$(SMP_NUMA)),hw-numa) $(if $(filter 1,$(NVME_MULTIQUEUE)),nvme-multiqueue)" MIRAGE_QEMU_EXTRA_ARGS="-smp $(SMP_CPUS) -drive file=$(QFS_ROOT_IMAGE),if=none,id=qfsroot,format=raw -device nvme,drive=qfsroot,serial=mirage-qfs-root" tools/run-qemu.sh
 
 # Enable MTSS-serviced QFS writeback on an existing disposable root image.
 # Preserve guest data; the ordinary qemu-smp-qfs target creates a new image.
@@ -471,6 +472,11 @@ qemu-smp-qfs-workers-irq:
 .PHONY: qemu-smp-qfs-mtss-hw
 qemu-smp-qfs-mtss-hw:
 	+MIRAGE_QEMU_ACCEL=kvm $(MAKE) qemu-smp-qfs-reuse SMP_AVX=1 QFS_MTSS_WORKERS=1 QFS_WRITEBACK=1 NVME_MSIX=1 NVME_MULTIQUEUE=1
+
+# Experimental hardware clock profile. Preserve the existing disk image.
+.PHONY: qemu-smp-qfs-mtss-lowlatency
+qemu-smp-qfs-mtss-lowlatency:
+	+$(MAKE) qemu-smp-qfs-mtss-hw SMP_CLOCK=1
 
 # Experimental storage optimization: keep separate from the validated baseline.
 .PHONY: qemu-smp-qfs-perf qfs-perf-check

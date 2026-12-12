@@ -317,6 +317,8 @@ pub(crate) fn diagnostic_wakes()->(u64,u64){smp_probe::diagnostic_wakes()}
 pub(crate) fn diagnostic_coordination()->(u64,u64,u64){smp_probe::diagnostic_coordination()}
 #[cfg(all(feature="hw-smp-mtss",target_os="none",not(feature="emergency-boot"),not(test)))]
 pub(crate) fn diagnostic_timer_reload(cpu:usize)->u64{smp_probe::diagnostic_timer_reload(cpu)}
+#[cfg(all(feature="hw-mtss-clock",target_os="none",not(feature="emergency-boot"),not(test)))]
+pub(crate) fn diagnostic_timer_arms(cpu:usize)->(u64,u64){smp_probe::diagnostic_timer_arms(cpu)}
 #[cfg(all(feature="qfs-mtss-workers",target_os="none",not(feature="emergency-boot"),not(test)))]
 pub(crate) fn diagnostic_storage_work(cpu:usize)->(u64,u64){smp_probe::diagnostic_storage_work(cpu)}
 pub(crate) fn diagnostic_xstate_mask()->u64{__mirage_xstate_mask.load(Ordering::Acquire)}
