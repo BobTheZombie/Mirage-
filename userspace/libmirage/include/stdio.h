@@ -59,6 +59,12 @@ int vfprintf(FILE *,const char *,va_list) __MIRAGE_PRINTF(2,0);
 int vsnprintf(char *,size_t,const char *,va_list) __MIRAGE_PRINTF(3,0);
 int vasprintf(char **,const char *,va_list) __MIRAGE_PRINTF(2,0);
 int asprintf(char **,const char *,...) __MIRAGE_PRINTF(2,3);
+int scanf(const char *,...) __attribute__((__format__(__scanf__,1,2)));
+int fscanf(FILE *,const char *,...) __attribute__((__format__(__scanf__,2,3)));
+int sscanf(const char *,const char *,...) __attribute__((__format__(__scanf__,2,3)));
+int vscanf(const char *,va_list) __attribute__((__format__(__scanf__,1,0)));
+int vfscanf(FILE *,const char *,va_list) __attribute__((__format__(__scanf__,2,0)));
+int vsscanf(const char *,const char *,va_list) __attribute__((__format__(__scanf__,2,0)));
 #define getc fgetc
 #define putc fputc
 #define fopen64 fopen
