@@ -372,6 +372,7 @@ impl DeviceDriver for NvmeBlockDriver {
     fn as_block_storage(&self) -> Option<&dyn BlockStorageDevice> { Some(self) }
 }
 impl BlockStorageDevice for NvmeBlockDriver {
+    fn smp_view(&self) -> Option<&(dyn BlockStorageDevice + Sync)> { Some(self) }
     fn sector_size(&self) -> usize { namespace().map(|n| n.block_size as usize).unwrap_or(512) }
     fn sector_count(&self) -> u64 { namespace().map(|n| n.block_count).unwrap_or(0) }
     fn read_sectors(&self, first: u64, buffer: &mut [u8]) -> core::result::Result<usize, DeviceError> {
