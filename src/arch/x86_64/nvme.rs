@@ -10,6 +10,10 @@ use crate::kernel::{memory, mmio::{map_mmio, MmioFlags, PhysAddr}, sync::SpinLoc
 use crate::subkernel::{DeviceSecurity, SecurityClass};
 use super::io::{inl, outl};
 
+#[cfg(feature="nvme-parallel-io")]
+#[path="nvme_runtime.rs"]
+mod runtime;
+
 const PAGE: usize = 4096;
 const DEPTH: u16 = 16;
 const MAX_IO_QUEUES: usize = 4;
@@ -498,14 +502,22 @@ pub fn bring_up(platform: &PlatformRegistry<MAX_PLATFORM_DEVICE_EVENTS>, hhdm: O
             Ok(c.namespace)
         })();
         match result {
-            Ok(ns) => { *state = Some(c); Ok(ns) }
+            Ok(ns) => {
+                #[cfg(feature="nvme-parallel-io")]
+                runtime::publish(&c);
+                *state = Some(c);
+                Ok(ns)
+            }
             Err(e) => { c.quiesce(); *state = Some(c); Err(e) }
         }
     }
 }
 
 pub fn namespace() -> Option<Namespace> {
-    DEVICE.lock().as_ref().filter(|c| !c.failed).map(|c| c.namespace)
+    #[cfg(feature="nvme-parallel-io")]
+    {runtime::namespace()}
+    #[cfg(not(feature="nvme-parallel-io"))]
+    {DEVICE.lock().as_ref().filter(|c| !c.failed).map(|c| c.namespace)}
 }
 
 pub struct NvmeBlockDriver;
@@ -520,6 +532,10 @@ impl BlockStorageDevice for NvmeBlockDriver {
     fn sector_size(&self) -> usize { namespace().map(|n| n.block_size as usize).unwrap_or(512) }
     fn sector_count(&self) -> u64 { namespace().map(|n| n.block_count).unwrap_or(0) }
     fn read_sectors(&self, first: u64, buffer: &mut [u8]) -> core::result::Result<usize, DeviceError> {
+        #[cfg(feature="nvme-parallel-io")]
+        {runtime::transfer(first,Some(buffer),None)}
+        #[cfg(not(feature="nvme-parallel-io"))]
+        {
         let mut state = DEVICE.lock();
         let c = state.as_mut().filter(|c| !c.failed).ok_or(DeviceError::NotFound)?;
         let size = c.namespace.block_size as usize;
@@ -538,10 +554,15 @@ impl BlockStorageDevice for NvmeBlockDriver {
             }
         }
         Ok(buffer.len())
+        }
     }
     fn write_sectors(&self,first:u64,data:&[u8])->core::result::Result<usize,DeviceError> {
         // Do not enable hardware writes for ordinary read-only probe builds.
         if !cfg!(feature="qfs-root-nvme"){return Err(DeviceError::Unsupported);}
+        #[cfg(feature="nvme-parallel-io")]
+        {runtime::transfer(first,None,Some(data))}
+        #[cfg(not(feature="nvme-parallel-io"))]
+        {
         let mut state=DEVICE.lock();
         let c=state.as_mut().filter(|c|!c.failed).ok_or(DeviceError::NotFound)?;
         let size=c.namespace.block_size as usize;
@@ -562,9 +583,14 @@ impl BlockStorageDevice for NvmeBlockDriver {
             }
         }
         Ok(data.len())
+        }
     }
     fn flush(&self)->core::result::Result<(),DeviceError>{
         if !cfg!(feature="qfs-root-nvme"){return Ok(());}
+        #[cfg(feature="nvme-parallel-io")]
+        {runtime::flush()}
+        #[cfg(not(feature="nvme-parallel-io"))]
+        {
         let mut state=DEVICE.lock();
         let c=state.as_mut().filter(|c|!c.failed).ok_or(DeviceError::NotFound)?;
         unsafe{
@@ -574,6 +600,7 @@ impl BlockStorageDevice for NvmeBlockDriver {
             }
         }
         Ok(())
+        }
     }
     fn discard(&self, _: u64, _: u64) -> core::result::Result<(), DeviceError> { Err(DeviceError::Unsupported) }
 }
