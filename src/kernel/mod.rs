@@ -3571,7 +3571,11 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             context.arg(5) as usize,
             MAX_EXEC_ENVS,
         )?;
-        let terminal = resolved.as_str() == "/usr/bin/terminator-rs";
+        // Only the boot dispatcher may designate GNU Bash as the system
+        // console. Ordinary Bash invocations must not acquire the tty.
+        let bash_console = self.boot_dispatcher_pid == Some(context.caller)
+            && matches!(resolved.as_str(), "/bin/bash" | "/usr/bin/bash");
+        let terminal = resolved.as_str() == "/usr/bin/terminator-rs" || bash_console;
         if terminal {
             self.security.authorize_service_control(context.caller)
                 .map_err(KernelError::SecurityViolation)?;
@@ -3605,6 +3609,17 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                 return Err(error);
             }
             self.process_table[index].as_mut().ok_or(KernelError::UnknownProcess)?.files = files;
+            if bash_console {
+                // Bash's current no-Readline build needs the kernel to echo,
+                // edit and deliver complete lines. Preserve the legacy raw
+                // discipline for Terminator's userspace line editor.
+                let mut settings = tty_line::Termios::raw();
+                settings.iflag = tty_line::ICRNL;
+                settings.lflag = tty_line::ICANON | tty_line::ECHO | tty_line::ISIG;
+                self.terminal_line = tty_line::TerminalLine::new();
+                debug_assert!(settings.supported());
+                let _ = self.terminal_line.configure(settings);
+            }
             self.terminal_owner = Some(child);
         }
         Ok(child.raw())
