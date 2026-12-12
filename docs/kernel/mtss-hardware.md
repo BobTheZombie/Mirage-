@@ -100,3 +100,34 @@ bitsets, avoiding full TCB scans in the scheduler hot path. Terminal input IRQ
 epochs use the indexed waiters; periodic reference ticks still cover polling
 hardware and timeouts. TCB records and descriptor generations remain the
 source of truth. These changes do not make arbitrary kernel code preemptible.
+
+## Independent ring-0 worker bring-up
+
+The experimental `hw-mtss-kthreads` profile adds CPU-pinned stackful
+ring-0 jobs on independently owned per-AP run queues, fair IRQ-safe ticket
+locks for short queue metadata, FXSAVE/XSAVE preservation, timer-driven
+context suspension and resumption, and ring-0-only completion vector 0xe6.
+Eight statically backed 16 KiB stacks are reserved. Admission/reaping is BSP
+only, and each AP controls its own runnable jobs. The boot probe submits two
+non-yielding jobs to one AP; both must observe one another and at least one
+hardware preemption for PASS. No running stack is reused on timeout.
+
+Build using an existing disposable QFS image and KVM:
+
+    make qemu-smp-qfs-mtss-kthreads SMP_CPUS=6 GNU_FULL_PORTS="coreutils bash"
+
+Watch `[MTSS-KTHREAD]` and `/proc/mtss` per-CPU kernel worker counters.
+Ordinary boot targets do not admit ring-0 jobs. Jobs cannot use the legacy
+mutable Kernel, allocator, process address spaces, or borrowed QFS requests.
+Runtime restart rejects admission while a job remains live. This is not a
+replacement for the existing joined userspace scheduler or arbitrary
+preemptible kernel code.
+
+TLB invalidation now publishes a generation, notifies APs, permits each AP
+to acknowledge locally and start independently, and fences all targets
+before the next mutable kernel operation. The IPI handler samples the request
+before reloading CR3 and handles both CPL0 and CPL3 GS state. The BSP remains
+the sole VM publisher; overlapping address-space destruction and live-user
+execution is not permitted. Hardware monotonic timestamps now use nanoseconds
+with the existing synchronized invariant TSC and PIT fallback. Nanosecond
+units do not imply nanosecond accuracy. HPET is not implemented.

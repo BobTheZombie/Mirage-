@@ -105,6 +105,8 @@ hw-numa = ["hw-smp-next"]
 hw-smp-avx = ["hw-smp-next"]
 # Opt-in invariant TSC and one-shot AP timers; retain PIT fallback.
 hw-mtss-clock = ["hw-smp-next"]
+# Restricted stackful ring-0 jobs on independently scheduled AP queues.
+hw-mtss-kthreads = ["hw-mtss-clock"]
 emergency-boot = []
 seed-rs-qemu-emergency = ["emergency-boot"]
 hw-amdgpu = ["hw-pci", "hw-framebuffer"]

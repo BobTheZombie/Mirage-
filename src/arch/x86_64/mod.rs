@@ -65,6 +65,8 @@ pub mod ps2_keyboard;
 pub mod seed_rs;
 #[cfg(all(feature="hw-smp-probe",target_os="none",not(feature="emergency-boot"),not(test)))]
 mod smp_probe;
+#[cfg(all(feature="hw-mtss-kthreads",target_os="none",not(feature="emergency-boot"),not(test)))]
+pub(crate) mod kthreads;
 pub mod uart16550;
 #[cfg(feature = "hw-usb-hid")]
 pub mod xhci_keyboard;
@@ -111,6 +113,8 @@ pub struct PerCpuState {
     pub thread_raw:u64,
     pub user_fx:u64,
     pub kernel_fx:u64,
+    // Assembly-visible flag: only explicitly admitted stackful workers.
+    pub kernel_worker:u64,
 }
 
 impl PerCpuState {
@@ -118,7 +122,7 @@ impl PerCpuState {
         Self {
             kernel_stack_top: 0,
             user_rsp: 0,
-            scheduler_rsp:0,core_index:u64::MAX,thread_raw:0,user_fx:0,kernel_fx:0,
+            scheduler_rsp:0,core_index:u64::MAX,thread_raw:0,user_fx:0,kernel_fx:0,kernel_worker:0,
         }
     }
 }
@@ -488,7 +492,7 @@ pub extern "C" fn __mirage_arch_save_trap_frame(
     frame: *const CpuContext,
     core_index: usize,
     thread_raw: u64,
-) {
+) -> u64 {
     let context_ptr=if core_index<MAX_CORES && thread_raw!=0 && CURRENT_THREAD[core_index].load(Ordering::Acquire)==thread_raw {CURRENT_CONTEXT[core_index].load(Ordering::Acquire) as *mut CpuContext}else{core::ptr::null_mut()};
     if !frame.is_null() && !context_ptr.is_null() && unsafe { (*frame).privilege_mode == crate::kernel::thread::PrivilegeMode::User } {
         unsafe {
@@ -503,7 +507,51 @@ pub extern "C" fn __mirage_arch_save_trap_frame(
     } else {
         idt::dispatch_interrupt(0, 0);
     }
+    #[cfg(all(feature="hw-mtss-kthreads",target_os="none",not(feature="emergency-boot"),not(test)))]
+    if let Some(context)=saved{
+        if context.privilege_mode==crate::kernel::thread::PrivilegeMode::Kernel
+            && matches!(context.trap_vector,0xe2|0xe6){
+            if let Some(cpu)=diagnostic_current_cpu(){
+                let target=KTHREAD_CONTEXT[cpu].load(Ordering::Acquire) as *mut CpuContext;
+                if !target.is_null(){
+                    unsafe{*target=*context;}
+                    return 1;
+                }
+            }
+        }
+    }
+    0
 }
+
+#[cfg(all(feature="hw-mtss-kthreads",target_os="none",not(feature="emergency-boot"),not(test)))]
+static KTHREAD_CONTEXT:[AtomicUsize;MAX_CORES]=[const{AtomicUsize::new(0)};MAX_CORES];
+#[cfg(all(feature="hw-mtss-kthreads",target_os="none",not(feature="emergency-boot"),not(test)))]
+pub(super) fn run_kernel_worker_slice(cpu:usize,context:&mut CpuContext,fpu:&mut FpuState)->u64{
+    assert!(cpu!=0 && diagnostic_current_cpu()==Some(cpu));
+    assert!(context.privilege_mode==crate::kernel::thread::PrivilegeMode::Kernel);
+    let mut scheduler_fpu=FpuState::new();
+    interrupts::without_interrupts(||{
+        assert_eq!(KTHREAD_CONTEXT[cpu].load(Ordering::Acquire),0);
+        assert_eq!(CURRENT_CONTEXT[cpu].load(Ordering::Acquire),0);
+        prepare_core_entry_state(cpu,gdt::kernel_stack_top(cpu));
+        context.trap_vector=0;
+        context.gs_base=per_cpu_state_ptr(cpu);
+        KTHREAD_CONTEXT[cpu].store(context as *mut CpuContext as usize,Ordering::Release);
+        unsafe{
+            PER_CPU[cpu].user_fx=fpu as *mut FpuState as u64;
+            PER_CPU[cpu].kernel_fx=&mut scheduler_fpu as *mut FpuState as u64;
+            PER_CPU[cpu].kernel_worker=1;
+            __mirage_context_restore(context as *mut CpuContext);
+            PER_CPU[cpu].kernel_worker=0;
+            PER_CPU[cpu].user_fx=0;
+            PER_CPU[cpu].kernel_fx=0;
+        }
+        KTHREAD_CONTEXT[cpu].store(0,Ordering::Release);
+        context.trap_vector
+    })
+}
+#[cfg(all(feature="hw-mtss-kthreads",target_os="none",not(feature="emergency-boot"),not(test)))]
+const _:()=assert!(core::mem::offset_of!(PerCpuState,kernel_worker)==56);
 
 pub fn kernel_stack_top(core_index: usize) -> u64 {
     gdt::kernel_stack_top(core_index)

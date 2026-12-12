@@ -594,7 +594,7 @@ pub(super) fn diagnostic_coordination()->(u64,u64,u64){
     (WAKE_SUPPRESSED.load(Ordering::Relaxed),BATCHES.load(Ordering::Relaxed),SINGLETONS.load(Ordering::Relaxed))
 }
 #[cfg(feature="hw-smp-mtss")]
-fn wake_executor(cpu:usize){
+pub(super) fn wake_executor(cpu:usize){
     // Mailbox publication precedes this exchange. The AP publishes PARKED
     // then rechecks its mailboxes before STI/HLT. SC operations close the
     // check-to-sleep race; the periodic timer remains a fallback.
@@ -860,7 +860,7 @@ static DEADLINE_ARMS:[AtomicU64;MAX_CORES]=[const{AtomicU64::new(0)};MAX_CORES];
 #[cfg(feature="hw-mtss-clock")]
 static ONESHOT_ARMS:[AtomicU64;MAX_CORES]=[const{AtomicU64::new(0)};MAX_CORES];
 #[cfg(feature="hw-mtss-clock")]
-fn arm_ap_slice(cpu:usize)->bool{
+pub(super) fn arm_ap_slice(cpu:usize)->bool{
     let base=AP_WORKER_LAPIC.load(Ordering::Acquire);
     lapic_write(base,LAPIC_TIMER,MASKED|0xe2);
     lapic_write(base,LAPIC_INITIAL,0);
@@ -881,7 +881,7 @@ fn arm_ap_slice(cpu:usize)->bool{
     deadline
 }
 #[cfg(feature="hw-mtss-clock")]
-fn stop_ap_slice(deadline:bool){
+pub(super) fn stop_ap_slice(deadline:bool){
     let base=AP_WORKER_LAPIC.load(Ordering::Acquire);
     if deadline{unsafe{msr::write(0x6e0,0);}}
     lapic_write(base,LAPIC_TIMER,MASKED|0xe2);
@@ -901,6 +901,8 @@ pub(super) fn diagnostic_timer_arms(cpu:usize)->(u64,u64){
 #[cfg(feature="hw-smp-mtss")]
 fn executor_has_work(cpu:usize)->bool{
     if DISPATCH[cpu].state.load(Ordering::SeqCst)==1{return true;}
+    #[cfg(feature="hw-mtss-kthreads")]
+    if super::kthreads::has_work(cpu){return true;}
     #[cfg(feature="hw-mtss-clock")]
     if TSC_REQUEST[cpu].load(Ordering::SeqCst)==1{return true;}
     #[cfg(feature="qfs-mtss-workers")]
@@ -942,6 +944,11 @@ fn run_ap_workers(cpu:usize)->! {
             flush_pending_tlb(cpu);
             slot.state.store(2,Ordering::Release);
             execute_slot(cpu);warm=true;continue;
+        }
+        #[cfg(feature="hw-mtss-kthreads")]
+        if super::kthreads::has_work(cpu){
+            flush_pending_tlb(cpu);
+            if super::kthreads::run_one(cpu){warm=true;continue;}
         }
         // Briefly poll only after real work, absorbing closely spaced
         // submissions without an IPI or HLT round trip.

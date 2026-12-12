@@ -77,6 +77,7 @@
     ISR_NOERR __mirage_isr_syscall_trap, 128
     ISR_NOERR __mirage_isr_ap_dispatch_timer, 226
     ISR_NOERR __mirage_isr_mtss_wake, 229
+    ISR_NOERR __mirage_isr_kernel_worker_done, 230
     ISR_NOERR __mirage_isr_nvme_completion, 228
 
     .section .text
@@ -197,9 +198,14 @@ __mirage_interrupt_entry:
 9:
         call __mirage_arch_save_trap_frame
 
-        /* Only a user-mode trap may unwind a dispatched user slice. */
+        /* Ring-0 unwind is permitted only for a registered kernel-worker
+           context explicitly saved by the Rust callback (return value 1). */
         cmp qword ptr [rbx + 208], 3
-        jne 4f
+        je .Luser_unwind_check
+        test rax,rax
+        jnz 3f
+        jmp 4f
+.Luser_unwind_check:
         mov rax, [rbx + 192]
         cmp rax, 32
         je 3f
@@ -394,6 +400,21 @@ __mirage_context_restore:
         push rax
         mov rax, [rdi + 120]
         push rax
+        /* Restore private FP context for an admitted ring-0 worker.
+           Unlike ring-3 entry, GS remains the kernel per-CPU base. */
+        cmp qword ptr gs:[56],1
+        jne 4f
+        mov r9,gs:[40]
+        test r9,r9
+        jz 4f
+        cmp qword ptr [rip+__mirage_xstate_mask],0
+        je .Lkernel_worker_fxrestore
+        mov eax,7
+        xor edx,edx
+        xrstor64 [r9]
+        jmp 4f
+.Lkernel_worker_fxrestore:
+        fxrstor64 [r9]
         jmp 4f
 
 2:

@@ -1243,6 +1243,8 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         self.message_sequence = 0;
         self.next_socket_handle = 1;
         KERNEL_TIME.init(clock::DEFAULT_FREQUENCY_HZ);
+        #[cfg(all(feature="hw-mtss-kthreads",target_os="none",not(feature="emergency-boot"),not(test)))]
+        x86_64::kthreads::boot_probe();
 
         let mut idx = 0;
         while idx < MAX_PROC {
@@ -1341,6 +1343,8 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         if self.runtime_restart_requested{
             return Err(KernelError::Filesystem(VfsError::InvalidArgument));
         }
+        #[cfg(all(feature="hw-mtss-kthreads",target_os="none",not(feature="emergency-boot"),not(test)))]
+        if x86_64::kthreads::active()!=0{return Err(KernelError::Filesystem(VfsError::Busy));}
         self.runtime_restart_image()?;
         self.sync_runtime_restart_root()?;
         self.runtime_restart_requested=true;

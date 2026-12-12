@@ -264,6 +264,8 @@ fn render<const P:usize,const M:usize>(kernel:&Kernel<P,M>,node:Node,out:&mut Sn
             writeln!(out,"threads: {}",kernel.thread_table.iter().flatten().count())?;
             writeln!(out,"work_steals: {}",kernel.mtss_scheduler.work_steals())?;
             writeln!(out,"queued_runnable: {}",kernel.mtss_scheduler.runnable_count())?;
+            #[cfg(all(feature="hw-mtss-kthreads",target_os="none",not(feature="emergency-boot"),not(test)))]
+            writeln!(out,"kernel_workers_active: {}",x86_64::kthreads::active())?;
             writeln!(out,"io_wait_slots: {}",kernel.io_wait_slots.count())?;
             #[cfg(feature="qfs-mtss-workers")]
             writeln!(out,"storage_wait_slots: {}",kernel.storage_wait_slots.count())?;
@@ -278,6 +280,8 @@ fn render<const P:usize,const M:usize>(kernel:&Kernel<P,M>,node:Node,out:&mut Sn
             }
             for (id,state) in kernel.core_states.iter().enumerate().filter(|(_,s)|s.online) {
                 let (user,idle)=x86_64::diagnostic_cpu_time(id);
+                #[cfg(all(feature="hw-mtss-kthreads",target_os="none",not(feature="emergency-boot"),not(test)))]
+                {let (queued,slices,preemptions,completed)=x86_64::kthreads::diagnostic(id);writeln!(out,"cpu{}_kthreads: queued={} slices={} preemptions={} completed={}",id,queued,slices,preemptions,completed)?;}
                 let (waits,yields,pid)=x86_64::diagnostic_polling(id);
                 writeln!(out,"cpu{}_poll: wait4_nohang={} yield={} last_poll_pid={}",id,waits,yields,pid)?;
                 write!(out,"cpu{}: dispatch_cycles={} idle_cycles={} user_ns={} hlt_idle_ns={} queued={}",id,state.local_ticks,state.idle_ticks,user,idle,kernel.mtss_scheduler.queued_on(id))?;
