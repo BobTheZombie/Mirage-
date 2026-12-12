@@ -58,7 +58,8 @@ def source(sources, name):
 def configure(src, out, args, env, inputs=()):
     # Reconfigure on SDK/options changes, without touching upstream source.
     h = hashlib.sha256(repr((str(src), args, sorted((k, env.get(k)) for k in
-        ("CC", "CXX", "CFLAGS", "CXXFLAGS", "CC_FOR_BUILD", "CXX_FOR_BUILD", "PATH")))).encode())
+        ("CC", "CXX", "CFLAGS", "CXXFLAGS", "CC_FOR_BUILD", "CXX_FOR_BUILD", "PATH",
+         *NATIVE_BUILD_TOOLS, *(v+"_FOR_BUILD" for v in NATIVE_BUILD_TOOLS))))).encode())
     for p in (Path(__file__), src/"configure", *inputs):
         h.update(str(p).encode())
         with p.open("rb") as f:
@@ -81,7 +82,29 @@ def make(out, env, *targets):
         raise SystemExit("MIRAGE_TOOLCHAIN_JOBS must be positive")
     run(["make", "-j"+str(jobs), *targets], cwd=out, env=env)
 
+# Native Mirage tools are cross-built on an x86-64 ELF build machine.
+# These programs manipulate target object files; they are never staged.
+NATIVE_BUILD_TOOLS = ("AR", "RANLIB", "NM", "AS", "LD", "STRIP",
+                      "OBJCOPY", "OBJDUMP", "READELF")
+
+def select_native_build_tools(env):
+    for var in NATIVE_BUILD_TOOLS:
+        path = shutil.which(var.lower(), path=env.get("PATH"))
+        if path is None:
+            raise SystemExit("Missing build-host GNU tool: " + var.lower()
+                             + " (install binutils on the build host)")
+        # Absolute paths avoid configure inventing x86_64-unknown-elf-ar
+        # before the new toolchain has been installed.
+        env[var] = str(Path(path).absolute())
+        env[var+"_FOR_BUILD"] = env[var]
+
+def native_make(out, env, *targets):
+    # GNU's recursive Makefiles can replace inherited environment values.
+    # Command-line assignments propagate into libiberty, BFD, GAS and LD.
+    make(out, env, *[var+"="+env[var] for var in NATIVE_BUILD_TOOLS], *targets)
+
 def native_cc(build, env):
+    select_native_build_tools(env)
     sdk = build/"sysroot/usr"
     cc = shlex.split(os.environ.get("CC", "gcc"))
     include = subprocess.check_output(cc+["-print-file-name=include"], text=True).strip()
@@ -153,7 +176,7 @@ def binutils(sources, build, stage):
     out = build/"toolchain/native-binutils"
     configure(src, out, ["--build="+host_triplet(src), "--host="+TRIPLE,
                          "--prefix=/usr", *BIN_FLAGS], env, inputs)
-    make(out, env, "all-binutils", "all-gas", "all-ld")
+    native_make(out, env, "all-binutils", "all-gas", "all-ld")
     files = {"usr/bin/"+name:out/rel for name, rel in BINARIES.items()}
     if stage:
         stage_files(build, files)
@@ -218,7 +241,7 @@ def native_gcc(sources, build, stage):
                          "--with-local-prefix=/usr", "--with-build-time-tools="+str(prefix/TRIPLE/"bin"),
                          "--with-gmp="+str(deps), "--with-mpfr="+str(deps),
                          "--with-mpc="+str(deps), *GCC_FLAGS], env, inputs+libs+headers)
-    make(out, env, "all-gcc")
+    native_make(out, env, "all-gcc")
     internal = "usr/libexec/gcc/"+TRIPLE+"/"+VERSION+"/"
     files = {"usr/bin/gcc":out/"gcc/xgcc", internal+"cc1":out/"gcc/cc1",
              internal+"collect2":out/"gcc/collect2"}
