@@ -364,18 +364,18 @@ impl Drop for InodeGuard<'_> {
 // Two distinct kernel-owned bounce buffers. No AP ever dereferences a
 // user virtual address. The BSP copies only after every AP has joined.
 #[cfg(all(feature="qfs-mtss-workers",target_os="none",not(feature="emergency-boot"),not(test)))]
-const AP_READ_BYTES:usize=4096;
+const AP_IO_BYTES:usize=4096;
 #[cfg(all(feature="qfs-mtss-workers",target_os="none",not(feature="emergency-boot"),not(test)))]
-struct ApReadSlot {
-    bytes:[u8;AP_READ_BYTES],
+struct ApIoSlot {
+    bytes:[u8;AP_IO_BYTES],
     result:Option<Result<usize,DeviceError>>,
 }
 #[cfg(all(feature="qfs-mtss-workers",target_os="none",not(feature="emergency-boot"),not(test)))]
-static AP_READ_SLOTS:[SpinLock<ApReadSlot>;2]=[const{
-    SpinLock::new(ApReadSlot{bytes:[0;AP_READ_BYTES],result:None})
+static AP_IO_SLOTS:[SpinLock<ApIoSlot>;2]=[const{
+    SpinLock::new(ApIoSlot{bytes:[0;AP_IO_BYTES],result:None})
 };2];
 #[cfg(all(feature="qfs-mtss-workers",target_os="none",not(feature="emergency-boot"),not(test)))]
-static AP_READ_BATCH:SpinLock<()>=SpinLock::new(());
+static AP_IO_BATCH:SpinLock<()>=SpinLock::new(());
 
 /// Heap-free, block-backed QFS filesystem implementation.
 pub struct QfsFileSystem {
@@ -433,29 +433,59 @@ impl QfsFileSystem {
     // remain legal: this does not assert hardware queue parallelism.
     #[cfg(all(feature="qfs-mtss-workers",target_os="none",not(feature="emergency-boot"),not(test)))]
     fn ap_read_pair(&self,inode:u64,first:u64,out:&mut [u8])->Option<Result<(),FsError>> {
-        if out.len()!=2*AP_READ_BYTES{return None;}
+        if out.len()!=2*AP_IO_BYTES{return None;}
         let device=self.block_device?.smp_view()?;
         if device.sector_size()!=QFS_SECTOR_SIZE{return None;}
-        let _batch=AP_READ_BATCH.try_lock()?;
+        let _batch=AP_IO_BATCH.try_lock()?;
         let gate=self.inode_gate(inode);
-        for slot in &AP_READ_SLOTS{slot.lock().result=None;}
+        for slot in &AP_IO_SLOTS{slot.lock().result=None;}
         let job=|index:usize|{
             let _reader=gate.read();
-            let mut slot=AP_READ_SLOTS[index].lock();
-            let result=device.read_sectors(first+(index*AP_READ_BYTES/QFS_SECTOR_SIZE) as u64,&mut slot.bytes);
+            let mut slot=AP_IO_SLOTS[index].lock();
+            let result=device.read_sectors(first+(index*AP_IO_BYTES/QFS_SECTOR_SIZE) as u64,&mut slot.bytes);
             slot.result=Some(result);
         };
         if !crate::arch::x86_64::run_storage_workers(2,&job){return None;}
         // Validate both results before publishing any bytes to the caller.
-        for slot in &AP_READ_SLOTS{
+        for slot in &AP_IO_SLOTS{
             match slot.lock().result {
-                Some(Ok(n)) if n==AP_READ_BYTES=>{},
+                Some(Ok(n)) if n==AP_IO_BYTES=>{},
                 Some(Err(e))=>return Some(Err(map_device_error(e))),
                 _=>return Some(Err(FsError::Io)),
             }
         }
-        for (index,slot) in AP_READ_SLOTS.iter().enumerate(){
-            out[index*AP_READ_BYTES..(index+1)*AP_READ_BYTES].copy_from_slice(&slot.lock().bytes);
+        for (index,slot) in AP_IO_SLOTS.iter().enumerate(){
+            out[index*AP_IO_BYTES..(index+1)*AP_IO_BYTES].copy_from_slice(&slot.lock().bytes);
+        }
+        Some(Ok(()))
+    }
+
+    // BSP owns the exclusive inode lease and allocation snapshot. Workers
+    // receive copied bytes for disjoint full-sector ranges; they must join
+    // before the caller flushes data or publishes journal metadata.
+    #[cfg(all(feature="qfs-mtss-workers",target_os="none",not(feature="emergency-boot"),not(test)))]
+    fn ap_write_pair(&self,first:u64,data:&[u8])->Option<Result<(),FsError>> {
+        if data.len()!=2*AP_IO_BYTES{return None;}
+        let device=self.block_device?.smp_view()?;
+        if device.sector_size()!=QFS_SECTOR_SIZE{return None;}
+        let _batch=AP_IO_BATCH.try_lock()?;
+        for (index,slot) in AP_IO_SLOTS.iter().enumerate(){
+            let mut slot=slot.lock();
+            slot.result=None;
+            slot.bytes.copy_from_slice(&data[index*AP_IO_BYTES..(index+1)*AP_IO_BYTES]);
+        }
+        let job=|index:usize|{
+            let mut slot=AP_IO_SLOTS[index].lock();
+            let result=device.write_sectors(first+(index*AP_IO_BYTES/QFS_SECTOR_SIZE) as u64,&slot.bytes);
+            slot.result=Some(result);
+        };
+        if !crate::arch::x86_64::run_storage_workers(2,&job){return None;}
+        for slot in &AP_IO_SLOTS{
+            match slot.lock().result{
+                Some(Ok(n)) if n==AP_IO_BYTES=>{},
+                Some(Err(e))=>return Some(Err(map_device_error(e))),
+                _=>return Some(Err(FsError::Io)),
+            }
         }
         Some(Ok(()))
     }
@@ -1202,6 +1232,13 @@ impl QfsFileSystem {
                 if at == 0 && remaining >= QFS_SECTOR_SIZE {
                     let left=Self::contiguous_extent_bytes(*record,absolute).ok_or(FsError::NoSpace)?;
                     let n = min(remaining, left) / QFS_SECTOR_SIZE * QFS_SECTOR_SIZE;
+                    #[cfg(all(feature="qfs-mtss-workers",target_os="none",not(feature="emergency-boot"),not(test)))]
+                    if n>=2*AP_IO_BYTES{
+                        let count=2*AP_IO_BYTES;
+                        if let Some(result)=self.ap_write_pair(target,&data[written..written+count]){
+                            result?;written+=count;continue;
+                        }
+                    }
                     if device.write_sectors(target, &data[written..written+n]).map_err(map_device_error)? != n {
                         return Err(FsError::Unsupported);
                     }
@@ -1714,8 +1751,8 @@ impl QfsFileSystem {
                         let left=Self::contiguous_extent_bytes(record,at).ok_or(FsError::CorruptFilesystem)?;
                         let n = min(remaining,left) / QFS_SECTOR_SIZE * QFS_SECTOR_SIZE;
                         #[cfg(all(feature="qfs-mtss-workers",target_os="none",not(feature="emergency-boot"),not(test)))]
-                        if n>=2*AP_READ_BYTES {
-                            let count=2*AP_READ_BYTES;
+                        if n>=2*AP_IO_BYTES {
+                            let count=2*AP_IO_BYTES;
                             if let Some(result)=self.ap_read_pair(file.inode().raw(),target,&mut buffer[read..read+count]){
                                 result?;read+=count;continue;
                             }
