@@ -75,7 +75,8 @@ if package == "coreutils":
 if package == "bash":
     hash_file(root / "tools/mirage_bash.py", "bash-port-adapter")
     for name in ("parse.y", "y.tab.c", "nojobs.c", "jobs.h",
-                 "lib/sh/input_avail.c", "lib/sh/netopen.c", "lib/sh/tmpfile.c", "lib/sh/Makefile.in"):
+                 "lib/sh/input_avail.c", "lib/sh/netopen.c", "lib/sh/tmpfile.c",
+                 "lib/sh/Makefile.in", "lib/sh/strtoimax.c"):
         hash_file(src / name, "upstream-bash-" + name)
 parallel_gnu = os.environ.get("MIRAGE_GNU_THREADS", "0")
 if parallel_gnu not in ("0", "1"):
@@ -95,6 +96,7 @@ if package == "coreutils":
     # Adapt a private source copy, never mutate the verified extraction.
     src = prepare_coreutils(src, out / ".mirage-source")
 if package == "bash":
+    pristine_bash = src
     src = prepare_bash(src, out / ".mirage-source")
 wrapper.write_text("#!/bin/sh\nset -eu\nfor arg in \"$@\"; do\ncase \"$arg\" in -c|-S|-E|-M|-MM|-fsyntax-only|--version|-dump*|-print*) exec "+shlex.join(cc+flags)+" \"$@\";; esac\ndone\nexec "+shlex.join(cc+flags+link)+" \"$@\" "+shlex.join(["-Wl,--start-group",str(sdk/"lib/libc.a"),compiler_runtime,"-Wl,--end-group"])+"\n")
 wrapper.chmod(0o755)
@@ -158,7 +160,20 @@ if package == "bash":
     env["ac_cv_func_getcwd"] = "yes"
     env["ac_cv_func_strtoimax"] = "yes"
     env["bash_cv_decl_strtoimax"] = "yes"
-    env["bash_cv_decl_strtoimax"] = "yes"
+    # The generated LIBOBJS filter is not enough if an upstream make
+    # invocation overrides it or otherwise selects this replacement.
+    # Only after the native ABI link probe succeeds, suppress the fallback
+    # definition in the private source copy for Mirage target compilation.
+    # Keep the upstream extraction unchanged and all other replacements intact.
+    replacement = src / "lib/sh/strtoimax.c"
+    if replacement.is_symlink():
+        raise ValueError("refusing symlinked Bash strtoimax source")
+    upstream = (pristine_bash / "lib/sh/strtoimax.c").read_text()
+    guarded = ("/* Mirage: native strtoimax verified by SDK link probe. */\n"
+               "#if !defined(__MIRAGE__)\n" + upstream +
+               "\n#endif /* !defined(__MIRAGE__) */\n")
+    if replacement.read_text() != guarded:
+        replacement.write_text(guarded)
     # Bash supplies strong getenv/setenv/unsetenv definitions backed by
     # shell variables; libmirage provides intentionally weak defaults.
     env["bash_cv_getenv_redef"] = "yes"
