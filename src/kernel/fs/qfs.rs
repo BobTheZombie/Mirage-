@@ -381,6 +381,8 @@ static AP_IO_BATCH:SpinLock<()>=SpinLock::new(());
 pub struct QfsFileSystem {
     device_id: u64,
     operation: SpinLock<()>,
+    #[cfg(feature="qfs-performance")]
+    data_cache: SpinLock<super::qfs_cache::PageCache>,
     #[cfg(feature = "qfs-mtss-workers")]
     inode_gates: [InodeGate;INODE_GATES],
     #[cfg(feature = "qfs-writeback")]
@@ -395,6 +397,8 @@ impl QfsFileSystem {
         Self {
             device_id: 0,
             operation: SpinLock::new(()),
+            #[cfg(feature="qfs-performance")]
+            data_cache:SpinLock::new(super::qfs_cache::PageCache::new()),
             #[cfg(feature = "qfs-mtss-workers")]
             inode_gates: [const{InodeGate::new()};INODE_GATES],
             #[cfg(feature = "qfs-writeback")]
@@ -412,6 +416,8 @@ impl QfsFileSystem {
         Self {
             device_id: 0,
             operation: SpinLock::new(()),
+            #[cfg(feature="qfs-performance")]
+            data_cache:SpinLock::new(super::qfs_cache::PageCache::new()),
             #[cfg(feature = "qfs-mtss-workers")]
             inode_gates: [const{InodeGate::new()};INODE_GATES],
             #[cfg(feature = "qfs-writeback")]
@@ -878,9 +884,26 @@ impl QfsFileSystem {
             }
         }
         device.flush().map_err(map_device_error)?;
+        #[cfg(not(feature="qfs-performance"))]
         for slot in 0..count {
             if state.journal[slot].is_some() {
                 write_sector(device, first + slot as u64 * QFS_JOURNAL_SLOT_SECTORS, &zero)?;
+            }
+        }
+        #[cfg(feature="qfs-performance")]
+        {
+            // Commits are already cleared and flushed. Clear contiguous
+            // descriptor/payload pairs in runs, never past the journal.
+            let zeros=[0u8;8*QFS_SECTOR_SIZE];
+            let mut slot=0;
+            while slot<count{
+                if state.journal[slot].is_none(){slot+=1;continue;}
+                let start=slot;slot+=1;
+                while slot<count && slot-start<4 && state.journal[slot].is_some(){slot+=1;}
+                let len=(slot-start)*2*QFS_SECTOR_SIZE;
+                if device.write_sectors(first+start as u64*QFS_JOURNAL_SLOT_SECTORS,&zeros[..len]).map_err(map_device_error)?!=len{
+                    return Err(FsError::Io);
+                }
             }
         }
         device.flush().map_err(map_device_error)?;
@@ -919,6 +942,18 @@ impl QfsFileSystem {
         }
         let mut sector = [0u8; QFS_SECTOR_SIZE];
         serialize_journal_record(&record, &mut sector)?;
+        #[cfg(feature="qfs-performance")]
+        if let Some(payload)=payload{
+            // No commit descriptor is published until all redo records are
+            // flushed. The replay checksum rejects a torn payload.
+            let mut pair=[0u8;2*QFS_SECTOR_SIZE];
+            pair[..QFS_SECTOR_SIZE].copy_from_slice(&sector);
+            pair[QFS_SECTOR_SIZE..].copy_from_slice(payload);
+            if device.write_sectors(record_sector,&pair).map_err(map_device_error)?!=pair.len(){
+                return Err(FsError::Io);
+            }
+        }else{write_sector(device,record_sector,&sector)?;}
+        #[cfg(not(feature="qfs-performance"))]
         if let Some(payload) = payload {
             write_sector(
                 device,
@@ -926,6 +961,7 @@ impl QfsFileSystem {
                 payload,
             )?;
         }
+        #[cfg(not(feature="qfs-performance"))]
         write_sector(device, record_sector, &sector)?;
         state.journal[slot] = Some(record);
         state.next_journal_slot = (slot + 1) % slot_count;
@@ -1179,6 +1215,7 @@ impl QfsFileSystem {
     /// before publishing the new extent; the old run remains referenced
     /// until the metadata transaction is durable.
     fn reserve_extent(&self, record: &mut QfsInodeRecord, end: u64) -> Result<(), FsError> {
+        // Extent relocation/reuse invalidates clean physical tags before any I/O.
         if end <= QFS_INLINE_DATA_BYTES as u64 { return Ok(()); }
         let device = self.block_device.ok_or(FsError::NoSpace)?;
         let page_bytes = u64::from(QFS_PAGE_SECTORS) * QFS_SECTOR_SIZE as u64;
@@ -1186,6 +1223,8 @@ impl QfsFileSystem {
         let pages16 = u16::try_from(pages).map_err(|_| FsError::NoSpace)?;
         let old_pages = if record.extent_count == 0 { 0 } else { u64::from(record.extents[0].page_count) };
         if old_pages >= pages { return Ok(()); }
+        #[cfg(feature="qfs-performance")]
+        self.data_cache.lock().clear();
         let old = Self::extent_start(*record);
         let (sb, start) = {
             let state = self.state.lock();
@@ -1240,23 +1279,34 @@ impl QfsFileSystem {
                 if at == 0 && remaining >= QFS_SECTOR_SIZE {
                     let left=Self::contiguous_extent_bytes(*record,absolute).ok_or(FsError::NoSpace)?;
                     let n = min(remaining, left) / QFS_SECTOR_SIZE * QFS_SECTOR_SIZE;
+                    #[cfg(feature="qfs-performance")]
+                    self.data_cache.lock().invalidate(target,n);
                     #[cfg(all(feature="qfs-mtss-workers",target_os="none",not(feature="emergency-boot"),not(test)))]
                     if n>=2*AP_IO_BYTES{
                         let count=2*AP_IO_BYTES;
                         if let Some(result)=self.ap_write_pair(target,&data[written..written+count]){
-                            result?;written+=count;continue;
+                            result?;
+                            #[cfg(feature="qfs-performance")]
+                            self.data_cache.lock().insert(target,&data[written..written+count]);
+                            written+=count;continue;
                         }
                     }
                     if device.write_sectors(target, &data[written..written+n]).map_err(map_device_error)? != n {
                         return Err(FsError::Unsupported);
                     }
+                    #[cfg(feature="qfs-performance")]
+                    self.data_cache.lock().insert(target,&data[written..written+n]);
                     written += n;
                 } else {
                     let n = min(remaining, QFS_SECTOR_SIZE-at);
                     let mut sector = [0u8; QFS_SECTOR_SIZE];
                     read_sector(device,target,&mut sector)?;
                     sector[at..at+n].copy_from_slice(&data[written..written+n]);
+                    #[cfg(feature="qfs-performance")]
+                    self.data_cache.lock().invalidate(target,QFS_SECTOR_SIZE);
                     write_sector(device,target,&sector)?;
+                    #[cfg(feature="qfs-performance")]
+                    self.data_cache.lock().insert(target,&sector);
                     written += n;
                 }
             }
@@ -1551,6 +1601,8 @@ impl QfsFileSystem {
     }
 
     pub fn refresh_from_block_device(&self) -> Result<(), FsError> {
+        #[cfg(feature="qfs-performance")]
+        self.data_cache.lock().clear();
         let Some(device) = self.block_device else {
             return Ok(());
         };
@@ -1758,20 +1810,37 @@ impl QfsFileSystem {
                     if pos == 0 && remaining >= QFS_SECTOR_SIZE {
                         let left=Self::contiguous_extent_bytes(record,at).ok_or(FsError::CorruptFilesystem)?;
                         let n = min(remaining,left) / QFS_SECTOR_SIZE * QFS_SECTOR_SIZE;
+                        #[cfg(feature="qfs-performance")]
+                        if self.data_cache.lock().copy(target,&mut buffer[read..read+n]){
+                            read+=n;continue;
+                        }
                         #[cfg(all(feature="qfs-mtss-workers",target_os="none",not(feature="emergency-boot"),not(test)))]
                         if n>=2*AP_IO_BYTES {
                             let count=2*AP_IO_BYTES;
                             if let Some(result)=self.ap_read_pair(file.inode().raw(),target,&mut buffer[read..read+count]){
-                                result?;read+=count;continue;
+                                result?;
+                                #[cfg(feature="qfs-performance")]
+                                self.data_cache.lock().insert(target,&buffer[read..read+count]);
+                                read+=count;continue;
                             }
                         }
                         if device.read_sectors(target,&mut buffer[read..read+n]).map_err(map_device_error)? != n {
                             return Err(FsError::Unsupported);
                         }
+                        #[cfg(feature="qfs-performance")]
+                        self.data_cache.lock().insert(target,&buffer[read..read+n]);
                         read += n;
                     } else {
                         let mut sector = [0u8;QFS_SECTOR_SIZE];
-                        read_sector(device,target,&mut sector)?;
+                        #[cfg(feature="qfs-performance")]
+                        let cached=self.data_cache.lock().copy(target,&mut sector);
+                        #[cfg(not(feature="qfs-performance"))]
+                        let cached=false;
+                        if !cached{
+                            read_sector(device,target,&mut sector)?;
+                            #[cfg(feature="qfs-performance")]
+                            self.data_cache.lock().insert(target,&sector);
+                        }
                         let n = min(remaining,QFS_SECTOR_SIZE-pos);
                         buffer[read..read+n].copy_from_slice(&sector[pos..pos+n]);
                         read += n;
