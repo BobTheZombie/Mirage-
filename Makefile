@@ -452,6 +452,16 @@ qemu-smp-qfs-reuse:
 	test -f $(QFS_ROOT_IMAGE)
 	MIRAGE_REUSE_IMAGE=0 MIRAGE_FEATURES="full-boot hw-framebuffer hw-ps2-keyboard bootdiag-serial hw-smp-next qfs-root-nvme $(if $(filter 1,$(QFS_SMP_TRACE)),qfs-smp-trace) $(if $(filter 1,$(QFS_WRITEBACK)),qfs-writeback) $(if $(filter 1,$(SMP_X2APIC)),hw-x2apic) $(if $(filter 1,$(SMP_NUMA)),hw-numa) $(if $(filter 1,$(NVME_MULTIQUEUE)),nvme-multiqueue)" MIRAGE_QEMU_EXTRA_ARGS="-smp $(SMP_CPUS) -drive file=$(QFS_ROOT_IMAGE),if=none,id=qfsroot,format=raw -device nvme,drive=qfsroot,serial=mirage-qfs-root" tools/run-qemu.sh
 
+# Enable MTSS-serviced QFS writeback on an existing disposable root image.
+# Preserve guest data; the ordinary qemu-smp-qfs target creates a new image.
+.PHONY: qemu-smp-qfs-mtss qfs-mtss-check
+qemu-smp-qfs-mtss:
+	+$(MAKE) qemu-smp-qfs-reuse QFS_WRITEBACK=1
+
+qfs-mtss-check:
+	+$(CARGO) test -p mirage-mtss deferred_work
+	+$(CARGO) test --features qfs-std,qfs-writeback --lib qfs
+
 qfs-image:
 	mkdir -p $(BUILD_DIR)
 	+$(CARGO) run --features qfs-std --bin qfsprogs -- mkfs $(BUILD_DIR)/qfs.img
