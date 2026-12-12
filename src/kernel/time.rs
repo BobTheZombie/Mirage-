@@ -112,7 +112,7 @@ impl KernelTime {
             let ticks = crate::arch::x86_64::timer_ticks()
                 .saturating_sub(self.irq_base.load(Ordering::Acquire))
                 .saturating_mul(PIT_DIVISOR);
-            MonotonicTimestamp::new(clock::monotonic_cycles(ticks), PIT_HZ)
+            MonotonicTimestamp::new(clock::monotonic_nanos(ticks), 1_000_000_000)
         }
         #[cfg(not(all(target_os = "none", not(test))))]
         { MonotonicTimestamp::new(HARDWARE_CLOCK.now(), HARDWARE_CLOCK.frequency()) }

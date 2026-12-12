@@ -80,3 +80,89 @@ impl<'a, T> Drop for SpinLockGuard<'a, T> {
         self.lock.unlock();
     }
 }
+
+
+/// Fair IRQ-safe ticket lock for short, nonblocking metadata critical sections.
+/// Interrupts are disabled before ticket acquisition and restored after release.
+/// Do not use for disk I/O, waits, or callbacks that may sleep. The old SpinLock
+/// remains for legacy scoped services until their lock order has been audited.
+pub struct IrqTicketLock<T>{
+    next:core::sync::atomic::AtomicUsize,
+    serving:core::sync::atomic::AtomicUsize,
+    data:UnsafeCell<T>,
+}
+unsafe impl<T:Send> Send for IrqTicketLock<T>{}
+unsafe impl<T:Send> Sync for IrqTicketLock<T>{}
+pub struct IrqTicketGuard<'a,T>{
+    lock:&'a IrqTicketLock<T>,
+    restore_if:bool,
+    // Interrupt state belongs to this CPU; a guard cannot migrate.
+    _local:core::marker::PhantomData<*mut ()>,
+}
+impl<T> IrqTicketLock<T>{
+    pub const fn new(value:T)->Self{
+        Self{next:core::sync::atomic::AtomicUsize::new(0),
+             serving:core::sync::atomic::AtomicUsize::new(0),data:UnsafeCell::new(value)}
+    }
+    fn irq_save()->bool{
+        #[cfg(all(target_os="none",not(test)))]
+        {let enabled=x86_64::interrupts::are_enabled();x86_64::interrupts::disable();enabled}
+        #[cfg(not(all(target_os="none",not(test))))]
+        {false}
+    }
+    fn irq_restore(enabled:bool){
+        #[cfg(all(target_os="none",not(test)))]
+        if enabled{x86_64::interrupts::enable();}
+        #[cfg(not(all(target_os="none",not(test))))]
+        let _=enabled;
+    }
+    pub fn lock(&self)->IrqTicketGuard<'_,T>{
+        let restore_if=Self::irq_save();
+        let ticket=self.next.fetch_add(1,Ordering::Relaxed);
+        while self.serving.load(Ordering::Acquire)!=ticket{core::hint::spin_loop();}
+        IrqTicketGuard{lock:self,restore_if,_local:core::marker::PhantomData}
+    }
+    pub fn try_lock(&self)->Option<IrqTicketGuard<'_,T>>{
+        let restore_if=Self::irq_save();
+        let serving=self.serving.load(Ordering::Acquire);
+        if self.next.compare_exchange(serving,serving.wrapping_add(1),Ordering::Acquire,Ordering::Relaxed).is_err(){
+            Self::irq_restore(restore_if);return None;
+        }
+        Some(IrqTicketGuard{lock:self,restore_if,_local:core::marker::PhantomData})
+    }
+}
+impl<T> Deref for IrqTicketGuard<'_,T>{
+    type Target=T;
+    fn deref(&self)->&T{unsafe{&*self.lock.data.get()}}
+}
+impl<T> DerefMut for IrqTicketGuard<'_,T>{
+    fn deref_mut(&mut self)->&mut T{unsafe{&mut *self.lock.data.get()}}
+}
+impl<T> Drop for IrqTicketGuard<'_,T>{
+    fn drop(&mut self){
+        self.lock.serving.fetch_add(1,Ordering::Release);
+        IrqTicketLock::<T>::irq_restore(self.restore_if);
+    }
+}
+
+#[cfg(test)]
+mod irq_ticket_tests{
+    extern crate std;
+    use super::*;
+    #[test]
+    fn ticket_lock_contended_updates(){
+        use self::std::{sync::Arc,thread};
+        let value=Arc::new(IrqTicketLock::new(0usize));
+        let mut handles=std::vec::Vec::new();
+        for _ in 0..8{
+            let value=value.clone();
+            handles.push(thread::spawn(move||{for _ in 0..1000{*value.lock()+=1;}}));
+        }
+        for h in handles{h.join().unwrap();}
+        assert_eq!(*value.lock(),8000);
+        let g=value.lock();
+        assert!(value.try_lock().is_none());
+        drop(g);
+        assert!(value.try_lock().is_some());
+    }
+}

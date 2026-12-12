@@ -622,7 +622,7 @@ pub(super) fn execute_dispatch_batch(mask:CpuSet){
     assert!(!mask.is_empty() && mask.is_subset(executor_mask()));
     assert!(paging::switch_address_space(0).is_some());
     #[cfg(feature="hw-smp-next")]
-    shootdown_before_batch();
+    let tlb_ticket=begin_tlb_shootdown();
     BATCHES.fetch_add(1,Ordering::Relaxed);
     if mask.count()==1{SINGLETONS.fetch_add(1,Ordering::Relaxed);}
     for cpu in 0..MAX_CORES {
@@ -640,6 +640,8 @@ pub(super) fn execute_dispatch_batch(mask:CpuSet){
         while DISPATCH[cpu].state.load(Ordering::Acquire)!=3{core::hint::spin_loop();}
     }}
     assert_eq!(ACTIVE_COUNT.load(Ordering::Acquire),0);
+    #[cfg(feature="hw-smp-next")]
+    finish_tlb_shootdown(tlb_ticket);
     #[cfg(feature="hw-smp-next")]
     for cpu in 0..MAX_CORES{
         if LOCAL_SYSCALLS[cpu].load(Ordering::Acquire)>0 && !LOCAL_SYSCALL_REPORTED[cpu].swap(true,Ordering::Relaxed){
@@ -936,6 +938,8 @@ fn run_ap_workers(cpu:usize)->! {
         #[cfg(feature="qfs-mtss-workers")]
         if service_storage_slot(cpu){warm=true;continue;}
         if slot.state.load(Ordering::Acquire)==1 {
+            #[cfg(feature="hw-smp-next")]
+            flush_pending_tlb(cpu);
             slot.state.store(2,Ordering::Release);
             execute_slot(cpu);warm=true;continue;
         }
@@ -978,26 +982,28 @@ static TLB_LAST:AtomicU64=AtomicU64::new(u64::MAX);
 #[cfg(feature="hw-smp-next")]
 extern "C" {pub(super) fn __mirage_ap_tlb_ipi();}
 
-// Only called with every executor quiescent on the kernel root. No page-table
-// or frame lifetime edits overlap user slices. This is a synchronous IPI flush
-// at the existing barrier, not asynchronous invalidation of running users.
+// BSP is the sole page-table publisher in this backend. The request is
+// asynchronous: publish and notify, allow eligible executors to start after
+// their local acknowledgement, then fence every target before kernel mutation.
+// No concurrent page-table edits or physical-frame reclamation is introduced.
 #[cfg(feature="hw-smp-next")]
-fn shootdown_before_batch(){
+struct TlbTicket{generation:u64,epoch:u64,mask:CpuSet}
+#[cfg(feature="hw-smp-next")]
+static TLB_COMPLETED:AtomicU64=AtomicU64::new(0);
+#[cfg(feature="hw-smp-next")]
+fn begin_tlb_shootdown()->Option<TlbTicket>{
     let epoch=paging::mapping_epoch();
-    if TLB_LAST.load(Ordering::Acquire)==epoch{return;}
+    if TLB_LAST.load(Ordering::Acquire)==epoch{return None;}
     let mask=executor_mask();
     let base=AP_WORKER_LAPIC.load(Ordering::Acquire);
     let generation=MTSS_TLB_REQUEST.fetch_add(1,Ordering::AcqRel)+1;
     for cpu in 1..MAX_CORES{
-        if !mask.contains(cpu){continue;}
-        assert!(send_fixed_ipi(base,EXPECTED[cpu].load(Ordering::Acquire) as u32,0xe3));
-    }
-    for cpu in 1..MAX_CORES{
         if mask.contains(cpu){
-            assert!(wait_until(||MTSS_TLB_ACK[cpu].load(Ordering::Acquire)==generation),"TLB IPI acknowledgement missing");
+            // AP local check also observes the request if delivery is delayed.
+            // Keep the IPI mandatory for idle APs and the completion fence.
+            assert!(send_fixed_ipi(base,EXPECTED[cpu].load(Ordering::Acquire) as u32,0xe3));
         }
     }
-    // Flush BSP global translations as well, preserving the original CR4.
     super::interrupts::without_interrupts(||unsafe{
         let cr4:u64;let cr3:u64;
         core::arch::asm!("mov {}, cr4",out(reg) cr4,options(nostack));
@@ -1006,21 +1012,55 @@ fn shootdown_before_batch(){
         core::arch::asm!("mov cr3, {}",in(reg) cr3,options(nostack));
         if cr4&(1<<7)!=0{core::arch::asm!("mov cr4, {}",in(reg) cr4,options(nostack));}
     });
-    TLB_LAST.store(epoch,Ordering::Release);
-    if generation==1{crate::kprintln!("[MTSS-TLB] generation={} acknowledged_mask={:#x}",generation,mask);}
+    MTSS_TLB_ACK[0].store(generation,Ordering::Release);
+    Some(TlbTicket{generation,epoch,mask})
+}
+#[cfg(feature="hw-smp-next")]
+fn flush_pending_tlb(cpu:usize){
+    let generation=MTSS_TLB_REQUEST.load(Ordering::Acquire);
+    if MTSS_TLB_ACK[cpu].load(Ordering::Acquire)>=generation{return;}
+    // Called on the owning AP with interrupts disabled, PGE/PCID off.
+    unsafe{
+        let root:u64;
+        core::arch::asm!("mov {}, cr3",out(reg)root,options(nostack));
+        core::arch::asm!("mov cr3, {}",in(reg)root,options(nostack));
+    }
+    MTSS_TLB_ACK[cpu].store(generation,Ordering::Release);
+}
+#[cfg(feature="hw-smp-next")]
+fn finish_tlb_shootdown(ticket:Option<TlbTicket>){
+    let Some(ticket)=ticket else{return;};
+    for cpu in 1..MAX_CORES{
+        if ticket.mask.contains(cpu){
+            assert!(wait_until(||MTSS_TLB_ACK[cpu].load(Ordering::Acquire)>=ticket.generation),"TLB IPI acknowledgement missing");
+        }
+    }
+    TLB_LAST.store(ticket.epoch,Ordering::Release);
+    TLB_COMPLETED.store(ticket.generation,Ordering::Release);
+    if ticket.generation==1{crate::kprintln!("[MTSS-TLB] async generation={} acknowledged_mask={:#x}",ticket.generation,ticket.mask);}
+}
+#[cfg(feature="hw-smp-next")]
+pub(super) fn diagnostic_tlb()->(u64,u64){
+    (MTSS_TLB_REQUEST.load(Ordering::Acquire),TLB_COMPLETED.load(Ordering::Acquire))
 }
 
-// APs have PCID/PGE disabled and are idle on kernel CR3. No Rust, SIMD or
-// shared scheduler locks in this interrupt. ACK follows invalidation + EOI.
+// APs have PCID/PGE disabled. Handle both ring-0 and ring-3 interruption.
+// No Rust, SIMD or shared scheduler locks. ACK the sampled generation only.
 #[cfg(feature="hw-smp-next")]
 core::arch::global_asm!(r#"
 .section .text
 .global __mirage_ap_tlb_ipi
 .type __mirage_ap_tlb_ipi,@function
 __mirage_ap_tlb_ipi:
+    test byte ptr [rsp+8],3
+    jz 90f
+    swapgs
+90:
     push rax
     push rcx
     push rdx
+    push r8
+    mov r8,[rip+MTSS_TLB_REQUEST]
     mov rax,cr3
     mov cr3,rax
     mov rax,[rip+AP_WORKER_LAPIC]
@@ -1036,10 +1076,14 @@ __mirage_ap_tlb_ipi:
 92:
     mov rcx,gs:[24]
     lea rdx,[rip+MTSS_TLB_ACK]
-    mov rax,[rip+MTSS_TLB_REQUEST]
-    mov [rdx+rcx*8],rax
+    mov [rdx+rcx*8],r8
+    pop r8
     pop rdx
     pop rcx
     pop rax
+    test byte ptr [rsp+8],3
+    jz 93f
+    swapgs
+93:
     iretq
 "#);

@@ -93,8 +93,8 @@ impl HardwareClock {
 pub static HARDWARE_CLOCK: HardwareClock = HardwareClock::new();
 
 
-// Optional invariant-TSC clocksource. Keep the public monotonic timestamp
-// units at PIT input cycles so clock_gettime and the RTC anchor stay stable.
+// Optional invariant-TSC clocksource. Hardware monotonic timestamps now use
+// nanosecond units, with the same units for the PIT fallback and RTC anchor.
 #[cfg(all(feature="hw-mtss-clock",target_os="none",not(feature="emergency-boot"),not(test)))]
 mod tsc {
     use super::*;
@@ -149,7 +149,7 @@ mod tsc {
             crate::kprintln!("[clock] invariant TSC synchronization rejected; PIT fallback");return;
         };
         for (i,offset) in offsets.iter().enumerate(){OFFSETS[i].store(*offset,Ordering::Relaxed);}
-        let base=super::super::timer_ticks().saturating_sub(irq_base).saturating_mul(PIT_DIVISOR);
+        let base=pit_to_ns(super::super::timer_ticks().saturating_sub(irq_base).saturating_mul(PIT_DIVISOR));
         BASE.store(base,Ordering::Relaxed);
         ANCHOR.store(read(),Ordering::Relaxed);
         LAST.store(base,Ordering::Relaxed);
@@ -157,12 +157,12 @@ mod tsc {
         crate::kprintln!("[clock] invariant TSC synchronized frequency_hz={}",hz);
     }
     pub(super) fn rate()->u64{RATE.load(Ordering::Acquire)}
-    pub(super) fn cycles(pit:u64)->Option<u64>{
+    pub(super) fn nanos(pit:u64)->Option<u64>{
         let hz=rate();if hz==0{return None;}
         let value=if let Some(cpu)=super::super::diagnostic_current_cpu(){
             let adjusted=read() as i128+OFFSETS[cpu].load(Ordering::Relaxed) as i128;
             let elapsed=adjusted.saturating_sub(ANCHOR.load(Ordering::Relaxed) as i128).max(0) as u128;
-            let delta=elapsed.saturating_mul(PIT_HZ as u128)/hz as u128;
+            let delta=elapsed.saturating_mul(1_000_000_000)/hz as u128;
             BASE.load(Ordering::Relaxed).saturating_add(delta.min(u64::MAX as u128) as u64)
         }else{pit};
         Some(value.max(LAST.fetch_max(value,Ordering::AcqRel)))
@@ -185,9 +185,24 @@ pub(crate) fn init_tsc(irq_base:u64){
     #[cfg(not(all(feature="hw-mtss-clock",target_os="none",not(feature="emergency-boot"),not(test))))]
     let _=irq_base;
 }
-pub(crate) fn monotonic_cycles(pit:u64)->u64{
+pub(crate) const fn pit_to_ns(cycles:u64)->u64{
+    let ns=cycles as u128*1_000_000_000/PIT_HZ as u128;
+    if ns>u64::MAX as u128{u64::MAX}else{ns as u64}
+}
+pub(crate) fn monotonic_nanos(pit_cycles:u64)->u64{
+    let pit=pit_to_ns(pit_cycles);
     #[cfg(all(feature="hw-mtss-clock",target_os="none",not(feature="emergency-boot"),not(test)))]
-    {tsc::cycles(pit).unwrap_or(pit)}
+    {tsc::nanos(pit).unwrap_or(pit)}
     #[cfg(not(all(feature="hw-mtss-clock",target_os="none",not(feature="emergency-boot"),not(test))))]
     {pit}
+}
+#[cfg(test)]
+mod conversion_tests{
+    use super::*;
+    #[test] fn pit_conversion(){
+        assert_eq!(pit_to_ns(PIT_HZ),1_000_000_000);
+        assert_eq!(pit_to_ns(0),0);
+        assert_eq!(pit_to_ns(PIT_DIVISOR),999_847);
+        assert_eq!(pit_to_ns(u64::MAX),u64::MAX);
+    }
 }

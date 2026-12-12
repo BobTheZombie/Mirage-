@@ -322,6 +322,8 @@ pub(crate) fn diagnostic_timer_arms(cpu:usize)->(u64,u64){smp_probe::diagnostic_
 #[cfg(all(feature="qfs-mtss-workers",target_os="none",not(feature="emergency-boot"),not(test)))]
 pub(crate) fn diagnostic_storage_work(cpu:usize)->(u64,u64){smp_probe::diagnostic_storage_work(cpu)}
 pub(crate) fn diagnostic_xstate_mask()->u64{__mirage_xstate_mask.load(Ordering::Acquire)}
+#[cfg(all(feature="hw-smp-next",target_os="none",not(feature="emergency-boot"),not(test)))]
+pub(crate) fn diagnostic_tlb()->(u64,u64){smp_probe::diagnostic_tlb()}
 
 // Hardware trap telemetry includes CPU-local fast returns, not just BSP
 // syscall service. Unknown numbers go in a separate overflow bucket.
