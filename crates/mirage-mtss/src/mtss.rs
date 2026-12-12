@@ -26,6 +26,15 @@ pub struct CpuSet([u64; CPU_WORDS]);
 impl CpuSet {
     pub const EMPTY: Self = Self([0; CPU_WORDS]);
     pub const BSP: Self = Self([1, 0, 0, 0]);
+    pub const ALL: Self = Self([u64::MAX; CPU_WORDS]);
+    pub const fn from_words(words:[u64;4])->Self {Self(words)}
+    pub const fn words(self)->[u64;4] {self.0}
+    pub fn intersection(self,other:Self)->Self {
+        let mut out=Self::EMPTY;
+        for i in 0..CPU_WORDS {out.0[i]=self.0[i]&other.0[i];}
+        out
+    }
+    pub fn first(self)->Option<usize>{(0..MAX_EXECUTORS).find(|&cpu|self.contains(cpu))}
     pub fn insert(&mut self, cpu: usize) -> bool {
         if cpu >= MAX_EXECUTORS { return false; }
         self.0[cpu / 64] |= 1u64 << (cpu % 64);
@@ -52,7 +61,7 @@ impl core::fmt::LowerHex for CpuSet {
 
 type ScheduleRecord = MtssThreadScheduleRecord<ThreadId, TaskId, Priority>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct QueuedThread { cpu: usize, record: ScheduleRecord }
+struct QueuedThread { cpu: usize, record: ScheduleRecord, allowed: CpuSet }
 
 /// Per-CPU logical FIFO queues share a bounded pool of runnable records.
 /// Storage is O(threads + CPUs), not O(threads * CPUs). The BSP alone mutates it.
@@ -64,9 +73,9 @@ struct SharedRunQueues<const N: usize> {
 }
 impl<const N: usize> SharedRunQueues<N> {
     const fn new() -> Self { Self { entries:[None;N], len:0, counts:[0;MAX_EXECUTORS] } }
-    fn enqueue(&mut self, cpu:usize, record:ScheduleRecord)->Result<(),MtssError> {
+    fn enqueue(&mut self, cpu:usize, record:ScheduleRecord, allowed:CpuSet)->Result<(),MtssError> {
         if self.len==N { return Err(MtssError::RunQueueFull); }
-        self.entries[self.len]=Some(QueuedThread{cpu,record});
+        self.entries[self.len]=Some(QueuedThread{cpu,record,allowed});
         self.len+=1;self.counts[cpu]+=1;Ok(())
     }
     fn remove_at(&mut self, i:usize)->ScheduleRecord {
@@ -77,8 +86,29 @@ impl<const N: usize> SharedRunQueues<N> {
     }
     fn next(&mut self,cpu:usize)->Option<ScheduleRecord> {
         if self.counts[cpu]==0 { return None; }
-        let i=self.entries[..self.len].iter().position(|e|e.is_some_and(|r|r.cpu==cpu))?;
+        let i=self.entries[..self.len].iter().position(|e|e.is_some_and(|r|r.cpu==cpu && r.allowed.contains(cpu)))?;
         Some(self.remove_at(i))
+    }
+    fn steal(&mut self,cpu:usize,nodes:&[u32;MAX_EXECUTORS])->Option<ScheduleRecord>{
+        let mut best=None;
+        let mut score=(false,0);
+        for (i,entry) in self.entries[..self.len].iter().enumerate(){
+            let Some(r)=entry else{continue;};
+            if r.cpu==cpu || !r.allowed.contains(cpu){continue;}
+            let candidate=(nodes[r.cpu]==nodes[cpu],self.counts[r.cpu]);
+            if best.is_none() || candidate>score {best=Some(i);score=candidate;}
+        }
+        best.map(|i|self.remove_at(i))
+    }
+    fn update_affinity(&mut self,thread:ThreadId,allowed:CpuSet,online:CpuSet){
+        for e in self.entries[..self.len].iter_mut().flatten(){
+            if e.record.thread!=thread{continue;}
+            e.allowed=allowed;
+            if !allowed.contains(e.cpu) || !online.contains(e.cpu) {
+                let cpu=allowed.intersection(online).first().or_else(||allowed.first()).expect("nonempty affinity");
+                self.counts[e.cpu]-=1;e.cpu=cpu;self.counts[cpu]+=1;
+            }
+        }
     }
     fn contains_thread(&self,thread:ThreadId)->bool {
         self.entries[..self.len].iter().flatten().any(|e|e.record.thread==thread)
@@ -90,7 +120,9 @@ impl<const N: usize> SharedRunQueues<N> {
     }
     fn reclaim_disabled(&mut self,mask:CpuSet) {
         for e in self.entries[..self.len].iter_mut().flatten() {
-            if !mask.contains(e.cpu) { self.counts[e.cpu]-=1;e.cpu=0;self.counts[0]+=1; }
+            if !mask.contains(e.cpu) {
+                if let Some(cpu)=e.allowed.intersection(mask).first(){self.counts[e.cpu]-=1;e.cpu=cpu;self.counts[cpu]+=1;}
+            }
         }
     }
 }
@@ -179,6 +211,8 @@ pub struct Mtss<
     reserved: [Option<ThreadId>; MAX_EXECUTORS],
     tasks: [Option<Task>; MAX_TASKS],
     threads: [Option<Thread>; MAX_THREADS],
+    affinity: [CpuSet; MAX_THREADS],
+    nodes: [u32; MAX_EXECUTORS],
     run_queues: SharedRunQueues<RUN_QUEUE_DEPTH>,
     cpu_mask: CpuSet,
     admission_cursor: usize,
@@ -208,6 +242,8 @@ impl<
             reserved: [None; MAX_EXECUTORS],
             tasks: [None; MAX_TASKS],
             threads: [None; MAX_THREADS],
+            affinity: [CpuSet::ALL;MAX_THREADS],
+            nodes: [0;MAX_EXECUTORS],
             run_queues: SharedRunQueues::new(),
             cpu_mask: CpuSet::BSP,
             admission_cursor: 0,
@@ -344,6 +380,7 @@ impl<
             });
         }
         let slot = self.free_thread_slot().ok_or(MtssError::ThreadTableFull)?;
+        self.affinity[slot]=CpuSet::ALL;
         self.threads[slot] = Some(Thread::new(
             thread,
             task,
@@ -375,8 +412,9 @@ impl<
             }
             (Self::schedule_record(*thread), thread.task)
         };
-        let cpu=self.admission_cpu();
-        self.run_queues.enqueue(cpu,record)?;
+        let allowed=self.thread_affinity(thread)?;
+        let cpu=self.admission_cpu(allowed);
+        self.run_queues.enqueue(cpu,record,allowed)?;
         self.stats = self.stats.with_admission();
         self.emit(MtssEvent::thread(
             MtssEventKind::ThreadRunnable,
@@ -407,13 +445,28 @@ impl<
         self.run_queues.reclaim_disabled(mask);
     }
 
-    fn admission_cpu(&mut self)->usize {
+    pub fn thread_affinity(&self,thread:ThreadId)->Result<CpuSet,MtssError>{
+        self.find_thread_index(thread).map(|i|self.affinity[i]).ok_or(MtssError::InvalidThread)
+    }
+    pub fn set_thread_affinity(&mut self,thread:ThreadId,allowed:CpuSet)->Result<(),MtssError>{
+        let slot=self.find_thread_index(thread).ok_or(MtssError::InvalidThread)?;
+        if allowed.is_empty(){return Err(MtssError::InvalidThread);}
+        self.affinity[slot]=allowed;
+        self.run_queues.update_affinity(thread,allowed,self.cpu_mask);
+        Ok(())
+    }
+    pub fn executor_set(&self)->CpuSet{self.cpu_mask}
+    pub fn set_cpu_node(&mut self,cpu:usize,node:u32){
+        if cpu<MAX_EXECUTORS{self.nodes[cpu]=node;}
+    }
+    fn admission_cpu(&mut self,allowed:CpuSet)->usize {
         for _ in 0..MAX_EXECUTORS {
             let cpu=self.admission_cursor%MAX_EXECUTORS;
             self.admission_cursor=self.admission_cursor.wrapping_add(1);
-            if self.cpu_mask.contains(cpu) {return cpu;}
+            if self.cpu_mask.contains(cpu) && allowed.contains(cpu) {return cpu;}
         }
-        0
+        // Offline-only affinity remains queued, never violates the mask.
+        allowed.first().expect("nonempty affinity")
     }
 
     pub fn work_steals(&self)->u64 {self.steals}
@@ -425,10 +478,9 @@ impl<
         if self.cpu_mask!=CpuSet::BSP && self.current.is_some(){return Err(MtssError::AlreadyCurrent);}
         let record=if let Some(record)=self.run_queues.next(cpu){record}
         else {
-            let Some(victim)=(0..MAX_EXECUTORS).filter(|&n|n!=cpu && self.cpu_mask.contains(n) && self.run_queues.counts[n]!=0)
-                .max_by_key(|&n|self.run_queues.counts[n]) else{return Ok(None);};
+            let Some(record)=self.run_queues.steal(cpu,&self.nodes) else{return Ok(None);};
             self.steals=self.steals.saturating_add(1);
-            self.run_queues.next(victim).expect("nonempty victim")
+            record
         };
         self.current_cpu=cpu;
         self.dispatch(record.thread,LifecycleReason::Scheduled).map(Some)
@@ -793,8 +845,9 @@ impl<
             thread.reset_timeslice(default_timeslice);
             (Self::schedule_record(*thread), thread.task)
         };
-        let cpu=if self.cpu_mask.contains(self.current_cpu) {self.current_cpu}else{0};
-        self.run_queues.enqueue(cpu,record)?;
+        let allowed=self.thread_affinity(thread)?;
+        let cpu=if self.cpu_mask.contains(self.current_cpu) && allowed.contains(self.current_cpu) {self.current_cpu}else{self.admission_cpu(allowed)};
+        self.run_queues.enqueue(cpu,record,allowed)?;
         self.emit(MtssEvent::thread(
             MtssEventKind::ThreadRunnable,
             task,
@@ -1020,6 +1073,35 @@ mod physical_reservation_tests {
             s.exit_thread(t).unwrap();
         }
         assert!(s.pick_next_on(0).unwrap().is_none());
+    }
+
+    #[test]
+    fn affinity_and_node_local_stealing(){
+        let mut s=Mtss::<2,8,8,16>::new(MtssConfig::new(CpuId::new(0)));
+        let mut cpus=CpuSet::BSP;cpus.insert(1);cpus.insert(128);cpus.insert(255);
+        s.set_executor_set(cpus);s.set_cpu_node(128,1);s.set_cpu_node(255,1);
+        let task=TaskId::new(1);
+        s.create_task(task,None,AddressSpaceId::new(1),Priority::NORMAL).unwrap();
+        for i in 1..=3{s.create_thread(task,ThreadId::new(i),Priority::NORMAL).unwrap();}
+        let mut pin=CpuSet::EMPTY;pin.insert(255);
+        s.set_thread_affinity(ThreadId::new(1),pin).unwrap();
+        s.enqueue_thread(ThreadId::new(1)).unwrap();
+        assert!(s.pick_next_on(0).unwrap().is_none());
+        assert_eq!(s.pick_next_on(255).unwrap().unwrap().next,ThreadId::new(1));
+        s.requeue_current().unwrap();
+        s.set_executor_set(CpuSet::BSP);
+        assert!(s.pick_next_on(0).unwrap().is_none());
+        s.set_executor_set(cpus);
+        assert_eq!(s.pick_next_on(255).unwrap().unwrap().next,ThreadId::new(1));
+        s.exit_thread(ThreadId::new(1)).unwrap();
+        s.enqueue_thread(ThreadId::new(2)).unwrap();
+        s.enqueue_thread(ThreadId::new(3)).unwrap();
+        // Both queues are on node zero initially; put thread 3 on node 1
+        // without restricting its eligibility to steal after widening.
+        let mut node1=CpuSet::EMPTY;node1.insert(128);
+        s.set_thread_affinity(ThreadId::new(3),node1).unwrap();
+        s.set_thread_affinity(ThreadId::new(3),CpuSet::ALL).unwrap();
+        assert_eq!(s.pick_next_on(255).unwrap().unwrap().next,ThreadId::new(3));
     }
 
     #[test]

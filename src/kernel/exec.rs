@@ -320,6 +320,14 @@ impl<const NPROC: usize, const MSG_DEPTH: usize> Kernel<NPROC, MSG_DEPTH> {
         };
         if let Err(error) = mtss_task_result
             .and_then(|_| self.mtss_create_thread(pid, thread, request.priority))
+            .and_then(|_| {
+                if let Some(parent)=request.current_thread {
+                    if let Ok(mask)=self.mtss_scheduler.thread_affinity(Self::mtss_thread_id(parent)) {
+                        self.mtss_scheduler.set_thread_affinity(Self::mtss_thread_id(thread),mask).map_err(super::map_mtss_error)?;
+                    }
+                }
+                Ok(())
+            })
             .and_then(|_| self.mtss_enqueue_thread(thread))
         {
             self.rollback_thread_creation(thread);

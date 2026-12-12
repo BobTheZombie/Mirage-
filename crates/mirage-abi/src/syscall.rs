@@ -270,6 +270,9 @@ pub enum SyscallNumber {
     ThreadExit = 269,
     Utimensat = 270,
     Sync = 271,
+    SchedSetaffinity = 272,
+    SchedGetaffinity = 273,
+    SchedGetcpu = 274,
 }
 
 impl SyscallNumber {
@@ -385,6 +388,9 @@ impl SyscallNumber {
             269 => Some(Self::ThreadExit),
             270 => Some(Self::Utimensat),
             271 => Some(Self::Sync),
+            272 => Some(Self::SchedSetaffinity),
+            273 => Some(Self::SchedGetaffinity),
+            274 => Some(Self::SchedGetcpu),
             _ => None,
         }
     }
@@ -415,6 +421,9 @@ pub const MIRAGE_SYSCALL_RENAMEAT2: u64 = SyscallNumber::RenameAt2.raw();
 pub const MIRAGE_SYSCALL_FTRUNCATE: u64 = SyscallNumber::Ftruncate.raw();
 pub const MIRAGE_SYSCALL_FSYNC: u64 = SyscallNumber::Fsync.raw();
 pub const MIRAGE_SYSCALL_SYNC: u64 = SyscallNumber::Sync.raw();
+pub const MIRAGE_SYSCALL_SCHED_SETAFFINITY: u64 = SyscallNumber::SchedSetaffinity.raw();
+pub const MIRAGE_SYSCALL_SCHED_GETAFFINITY: u64 = SyscallNumber::SchedGetaffinity.raw();
+pub const MIRAGE_SYSCALL_SCHED_GETCPU: u64 = SyscallNumber::SchedGetcpu.raw();
 pub const MIRAGE_SYSCALL_MOUNT: u64 = SyscallNumber::Mount.raw();
 pub const MIRAGE_SYSCALL_CHDIR: u64 = SyscallNumber::Chdir.raw();
 pub const MIRAGE_SYSCALL_FCHDIR: u64 = SyscallNumber::Fchdir.raw();

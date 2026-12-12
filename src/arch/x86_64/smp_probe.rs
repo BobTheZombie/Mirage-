@@ -187,7 +187,7 @@ pub(super) const WORKER_IPI_VECTOR:u8=0xe1;
 const APIC_BASE_MSR:u32=0x1b;
 // Sentinel distinct from any valid MMIO virtual address.
 const X2APIC_TRANSPORT:u64=u64::MAX;
-fn local_x2apic()->bool { unsafe{msr::read(APIC_BASE_MSR)} & 0xc00 == 0xc00 }
+fn local_x2apic()->bool { (unsafe{msr::read(APIC_BASE_MSR)} & 0xc00) == 0xc00 }
 const LAPIC_TIMER:usize=0x320;
 const LAPIC_INITIAL:usize=0x380;
 const LAPIC_CURRENT:usize=0x390;
@@ -507,8 +507,15 @@ fn execute_slot(cpu:usize){
     // PID is taken from the already-authorized dispatch packet, not user args.
     #[cfg(feature="hw-smp-next")]
     if let ThreadRunOutcome::Syscall(trap)=outcome{
-        if work.process!=1 && trap.number==crate::kernel::syscall::SyscallNumber::GetPid.raw(){
-            work.context.rax=work.process;
+        use crate::kernel::syscall::SyscallNumber;
+        let local=match SyscallNumber::from_raw(trap.number){
+            Some(SyscallNumber::GetPid)=>Some(work.process),
+            Some(SyscallNumber::Gettid)=>Some(work.thread),
+            Some(SyscallNumber::SchedGetcpu)=>Some(cpu as u64),
+            _=>None,
+        };
+        if let Some(value)=local.filter(|_|work.process!=1){
+            work.context.rax=value;
             work.context.clear_trap();
             outcome=ThreadRunOutcome::TimeSliceComplete;
             if LOCAL_SYSCALLS[cpu].fetch_add(1,Ordering::Relaxed)==0{
@@ -550,7 +557,7 @@ pub(super) fn execute_dispatch_batch(mask:CpuSet){
     #[cfg(feature="hw-smp-next")]
     for cpu in 0..MAX_CORES{
         if LOCAL_SYSCALLS[cpu].load(Ordering::Acquire)>0 && !LOCAL_SYSCALL_REPORTED[cpu].swap(true,Ordering::Relaxed){
-            crate::kprintln!("[MTSS-SMP] cpu={} local getpid syscall completed",cpu);
+            crate::kprintln!("[MTSS-SMP] cpu={} local identity/CPU syscall completed",cpu);
         }
     }
     let peak=PEAK_ACTIVE.load(Ordering::Acquire);

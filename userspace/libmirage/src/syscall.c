@@ -24,6 +24,7 @@
 #include <string.h>
 #include <limits.h>
 #include <mirage/tls.h>
+#include <sched.h>
 int *__errno_location(void) { return &__mirage_tls_current()->error_number; }
 unsigned long mirage_syscall6(unsigned long n,unsigned long a,unsigned long b,unsigned long c,unsigned long d,unsigned long e,unsigned long f) {
     register unsigned long r10 __asm__("r10")=d, r8 __asm__("r8")=e, r9 __asm__("r9")=f;
@@ -49,6 +50,9 @@ static long call(unsigned long n,unsigned long a,unsigned long b,unsigned long c
 #define C3(n,a,b,c) call(MIRAGE_SYS_##n,U(a),U(b),U(c),0,0,0)
 #define C4(n,a,b,c,d) call(MIRAGE_SYS_##n,U(a),U(b),U(c),U(d),0,0)
 #define C5(n,a,b,c,d,e) call(MIRAGE_SYS_##n,U(a),U(b),U(c),U(d),U(e),0)
+int sched_setaffinity(pid_t tid,size_t size,const cpu_set_t *set){return (int)C3(SCHED_SETAFFINITY,tid,size,set);}
+int sched_getaffinity(pid_t tid,size_t size,cpu_set_t *set){return (int)C3(SCHED_GETAFFINITY,tid,size,set);}
+int sched_getcpu(void){return (int)C0(SCHED_GETCPU);}
 static int do_open(int fd,const char *p,int flags,mode_t mode) {
     const int supported=O_ACCMODE|O_CREAT|O_EXCL|O_NOCTTY|O_TRUNC|O_APPEND|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK;
     if ((flags & ~supported) || (flags&O_ACCMODE)==O_ACCMODE) { errno=EINVAL; return -1; }

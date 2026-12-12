@@ -2245,6 +2245,12 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             SyscallNumber::Uname => self.syscall_uname(context),
             SyscallNumber::Sethostname => self.syscall_sethostname(context),
             SyscallNumber::Gettid => self.syscall_gettid(context),
+            SyscallNumber::SchedSetaffinity => self.syscall_affinity(context,true),
+            SyscallNumber::SchedGetaffinity => self.syscall_affinity(context,false),
+            SyscallNumber::SchedGetcpu => {
+                let tid=context.thread.ok_or(KernelError::UnknownThread)?;
+                Ok(self.core_states.iter().position(|c|c.current_thread==Some(tid)).unwrap_or(0) as u64)
+            },
             SyscallNumber::ThreadExit => self.syscall_thread_exit(context),
             SyscallNumber::Umask => self.syscall_umask(context),
             SyscallNumber::Fchown => self.syscall_fchown(context),
@@ -2309,6 +2315,27 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
 
         self.exec_task(request, context.thread)?;
         Ok(0)
+    }
+
+    fn syscall_affinity(&mut self,context:SyscallContext,set:bool)->KernelResult<u64>{
+        use mirage_mtss::mtss::CpuSet;
+        if context.arg(1)<32 {return Err(KernelError::InvalidArgument);}
+        let tid=if context.arg(0)==0{context.thread.ok_or(KernelError::UnknownThread)?}else{ThreadId::new(context.arg(0))};
+        let t=self.thread_table[self.locate_thread(tid)?].as_ref().ok_or(KernelError::UnknownThread)?;
+        if t.process!=context.caller {return Err(KernelError::InvalidArgument);}
+        let mtid=Self::mtss_thread_id(tid);
+        let online=self.mtss_scheduler.executor_set();
+        if set{
+            let words=read_user_value::<[u64;4]>(context.arg(2))?;
+            let allowed=CpuSet::from_words(words).intersection(online);
+            if allowed.is_empty(){return Err(KernelError::InvalidArgument);}
+            self.mtss_scheduler.set_thread_affinity(mtid,allowed).map_err(map_mtss_error)?;
+            Ok(0)
+        }else{
+            let allowed=self.mtss_scheduler.thread_affinity(mtid).map_err(map_mtss_error)?.intersection(online);
+            write_user_value(context.arg(2),allowed.words())?;
+            Ok(0)
+        }
     }
 
     fn syscall_gettid(&self, context: SyscallContext) -> KernelResult<u64> {
@@ -6100,9 +6127,12 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             let Some(scheduled)=next else{
                 #[cfg(feature="hw-smp-next")]
                 if let Some(tid)=self.mtss_scheduler.current(){let _=self.mtss_scheduler.exit_thread(tid);continue;}
-                break;
+                continue;
             };
             let tid=Self::mtss_thread_id(scheduled.thread);
+            if !self.mtss_scheduler.thread_affinity(tid).is_ok_and(|set|set.contains(core)){
+                let _=self.mtss_scheduler.requeue_current();continue;
+            }
             let Ok(pi)=self.locate_process(scheduled.process) else{
                 let _=self.mtss_scheduler.exit_thread(tid);continue;
             };
