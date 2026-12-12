@@ -590,8 +590,16 @@ impl QfsFileSystem {
         if due {
             match self.drain_one_pending_inner() {
                 Ok(true) => {
-                    #[cfg(feature = "qfs-smp-trace")]
+                    #[cfg(feature = "qfs-verbose-trace")]
                     crate::kprintln!("[QFS-MTSS] serviced overwrite remaining={}", self.pending.lock().schedule.len());
+                    #[cfg(not(feature = "qfs-verbose-trace"))]
+                    {
+                        use core::sync::atomic::{AtomicBool,Ordering};
+                        static REPORTED:AtomicBool=AtomicBool::new(false);
+                        if !REPORTED.swap(true,Ordering::Relaxed){
+                            crate::kprintln!("[QFS-MTSS] first deferred overwrite serviced");
+                        }
+                    }
                 }
                 Ok(false) => {}
                 Err(error) => crate::kprintln!("[QFS-MTSS] deferred write failed: {:?}", error),
