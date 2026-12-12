@@ -45,6 +45,6 @@ pub fn spider_main() -> ! {
             }
         }
         // Do not restart a failed dispatcher forever after the bounded retry budget.
-        loop { syscall::yield_now(); }
+        loop { syscall::idle_wait(); }
     }
 }

@@ -6087,6 +6087,8 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             ctx.arg(2)==0 || ctx.arg(2)>64*1024 {return Ok(false);}
         let Some(thread)=ctx.thread else{return Ok(false);};
         let id=self.fd_description(ctx.caller,ctx.arg(0) as usize)?;
+        // Virtual snapshots are not disk-backed and cannot enter QFS workers.
+        if self.open_files.proc_snapshot(id).is_some(){return Ok(false);}
         if !matches!(self.open_files.get_object(id).map_err(map_file_table_error)?,DescriptorObject::Regular(_)){
             return Ok(false);
         }

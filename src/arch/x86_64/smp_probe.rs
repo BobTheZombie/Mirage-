@@ -473,7 +473,7 @@ pub(super) fn diagnostic_totals() -> (u64, u64) {
 }
 
 // Owned per-CPU mailboxes: no borrowed TCB or mutable Kernel crosses CPUs.
-// Stage on BSP, publish, arm, start together, join, then collect.
+// Stage on BSP, publish independently, join before mutable kernel work.
 #[cfg(feature="hw-smp-mtss")]
 #[derive(Clone,Copy)]
 struct DispatchWork { thread:u64, process:u64, root:u64, context:CpuContext, fpu:FpuState, identity:Option<super::DispatchIdentity>, elapsed_ns:u128 }
@@ -503,7 +503,7 @@ pub(super) fn next_dispatch_cpu()->usize {
 
 
 #[cfg(feature="hw-smp-mtss")]
-static BATCH_GO:AtomicBool=AtomicBool::new(false);
+static EXECUTOR_PARKED:[AtomicBool;MAX_CORES]=[const{AtomicBool::new(false)};MAX_CORES];
 #[cfg(feature="hw-smp-mtss")]
 static ACTIVE_COUNT:AtomicU64=AtomicU64::new(0);
 #[cfg(feature="hw-smp-mtss")]
@@ -580,7 +580,23 @@ static WAKE_IPIS:AtomicU64=AtomicU64::new(0);
 #[cfg(feature="hw-smp-mtss")]
 static WAKE_FALLBACKS:AtomicU64=AtomicU64::new(0);
 #[cfg(feature="hw-smp-mtss")]
+static WAKE_SUPPRESSED:AtomicU64=AtomicU64::new(0);
+#[cfg(feature="hw-smp-mtss")]
+static BATCHES:AtomicU64=AtomicU64::new(0);
+#[cfg(feature="hw-smp-mtss")]
+static SINGLETONS:AtomicU64=AtomicU64::new(0);
+#[cfg(feature="hw-smp-mtss")]
+pub(super) fn diagnostic_coordination()->(u64,u64,u64){
+    (WAKE_SUPPRESSED.load(Ordering::Relaxed),BATCHES.load(Ordering::Relaxed),SINGLETONS.load(Ordering::Relaxed))
+}
+#[cfg(feature="hw-smp-mtss")]
 fn wake_executor(cpu:usize){
+    // Mailbox publication precedes this exchange. The AP publishes PARKED
+    // then rechecks its mailboxes before STI/HLT. SC operations close the
+    // check-to-sleep race; the periodic timer remains a fallback.
+    if !EXECUTOR_PARKED[cpu].swap(false,Ordering::SeqCst){
+        WAKE_SUPPRESSED.fetch_add(1,Ordering::Relaxed);return;
+    }
     let base=AP_WORKER_LAPIC.load(Ordering::Acquire);
     if send_fixed_ipi(base,EXPECTED[cpu].load(Ordering::Acquire) as u32,0xe5){
         WAKE_IPIS.fetch_add(1,Ordering::Relaxed);
@@ -603,21 +619,18 @@ pub(super) fn execute_dispatch_batch(mask:CpuSet){
     assert!(paging::switch_address_space(0).is_some());
     #[cfg(feature="hw-smp-next")]
     shootdown_before_batch();
-    BATCH_GO.store(false,Ordering::Relaxed);
+    BATCHES.fetch_add(1,Ordering::Relaxed);
+    if mask.count()==1{SINGLETONS.fetch_add(1,Ordering::Relaxed);}
     for cpu in 0..MAX_CORES {
         if mask.contains(cpu){
             assert_eq!(DISPATCH[cpu].state.load(Ordering::Acquire),0);
-            DISPATCH[cpu].state.store(if cpu==0{2}else{1},Ordering::Release);
+            DISPATCH[cpu].state.store(if cpu==0{2}else{1},Ordering::SeqCst);
         }
     }
     // Publish all mailboxes before sending the wake IPIs.
     for cpu in 1..MAX_CORES {if mask.contains(cpu){wake_executor(cpu);}}
-    // All participating APs must arm before any slice begins. Once released
-    // we must join every AP; a timeout cannot safely resume VM mutation.
-    for cpu in 1..MAX_CORES{if mask.contains(cpu){
-        while DISPATCH[cpu].state.load(Ordering::Acquire)!=2{core::hint::spin_loop();}
-    }}
-    BATCH_GO.store(true,Ordering::Release);
+    // No all-AP start rendezvous. A published executor can begin immediately.
+    // The completion join is mandatory until VM and syscall ownership changes.
     if mask.contains(0){execute_slot(0);}
     for cpu in 0..MAX_CORES{if mask.contains(cpu){
         while DISPATCH[cpu].state.load(Ordering::Acquire)!=3{core::hint::spin_loop();}
@@ -762,7 +775,7 @@ pub(super) fn run_storage_workers<F:Fn(usize)+Sync>(count:usize,work:&F)->bool {
     for index in 0..count{
         let slot=&STORAGE_WORK[cpus[index]];
         unsafe{(*slot.job.get()).write(StorageJob{context:work as *const F as usize,index,call:invoke::<F>});}
-        slot.state.store(1,Ordering::Release);
+        slot.state.store(1,Ordering::SeqCst);
     }
     for &cpu in &cpus[..count]{wake_executor(cpu);}
     // Do not timeout after publishing borrowed work: that would invalidate
@@ -794,6 +807,13 @@ fn service_storage_slot(cpu:usize)->bool{
 }
 
 #[cfg(feature="hw-smp-mtss")]
+fn executor_has_work(cpu:usize)->bool{
+    if DISPATCH[cpu].state.load(Ordering::SeqCst)==1{return true;}
+    #[cfg(feature="qfs-mtss-workers")]
+    if STORAGE_WORK[cpu].state.load(Ordering::SeqCst)==1{return true;}
+    false
+}
+#[cfg(feature="hw-smp-mtss")]
 fn run_ap_workers(cpu:usize)->! {
     let base=AP_WORKER_LAPIC.load(Ordering::Acquire);
     if base==0 || (base==X2APIC_TRANSPORT)!=local_x2apic(){park();}
@@ -817,20 +837,32 @@ fn run_ap_workers(cpu:usize)->! {
     lapic_write(base,LAPIC_INITIAL,period);
     DISPATCH_READY[cpu].store(true,Ordering::Release);
     let slot=&DISPATCH[cpu];
+    let mut warm=false;
     loop {
-        // The periodic timer guarantees another wake even if publication
-        // happens between the mailbox test and HLT.
         #[cfg(feature="qfs-mtss-workers")]
-        if service_storage_slot(cpu){continue;}
-        if slot.state.load(Ordering::Acquire)!=1 {
-            let start=crate::kernel::time::KERNEL_TIME.now().as_nanos();
-            unsafe{core::arch::asm!("sti","hlt","cli",options(nostack));}
-            super::account_idle(cpu,start);
-            continue;
+        if service_storage_slot(cpu){warm=true;continue;}
+        if slot.state.load(Ordering::Acquire)==1 {
+            slot.state.store(2,Ordering::Release);
+            execute_slot(cpu);warm=true;continue;
         }
-        slot.state.store(2,Ordering::Release);
-        while !BATCH_GO.load(Ordering::Acquire){core::hint::spin_loop();}
-        execute_slot(cpu);
+        // Briefly poll only after real work, absorbing closely spaced
+        // submissions without an IPI or HLT round trip.
+        if warm {
+            warm=false;
+            for _ in 0..256{
+                if executor_has_work(cpu){break;}
+                core::hint::spin_loop();
+            }
+            if executor_has_work(cpu){continue;}
+        }
+        EXECUTOR_PARKED[cpu].store(true,Ordering::SeqCst);
+        if executor_has_work(cpu){
+            EXECUTOR_PARKED[cpu].store(false,Ordering::SeqCst);continue;
+        }
+        let start=crate::kernel::time::KERNEL_TIME.now().as_nanos();
+        unsafe{core::arch::asm!("sti","hlt","cli",options(nostack));}
+        EXECUTOR_PARKED[cpu].store(false,Ordering::SeqCst);
+        super::account_idle(cpu,start);
     }
 }
 

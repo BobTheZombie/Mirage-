@@ -56,13 +56,13 @@ mod mirage_dispatcher {
         };
         if !dispatcher.load_units(&SyscallIo) {
             loop {
-                syscall::yield_now();
+                syscall::idle_wait();
             }
         }
         let Ok(plan) = resolve_startup_order(&dispatcher.units, "default.target") else {
             let _ = syscall::write(1, b"SYSTEM DISPATCHER [FAILED]");
             loop {
-                syscall::yield_now();
+                syscall::idle_wait();
             }
         };
         let _ = syscall::write(1, b"SYSTEM DISPATCHER [ONLINE]\n");
@@ -94,7 +94,7 @@ mod mirage_dispatcher {
             let _ = syscall::write(1, b"CONSOLE [SKIPPED: boot prerequisites incomplete]\n");
         }
         loop {
-            syscall::yield_now();
+            syscall::idle_wait();
         }
     }
 

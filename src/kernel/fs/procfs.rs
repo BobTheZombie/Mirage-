@@ -263,10 +263,14 @@ fn render<const P:usize,const M:usize>(kernel:&Kernel<P,M>,node:Node,out:&mut Sn
                 let (migrations,peak)=x86_64::diagnostic_smp_totals();
                 let (wakes,fallbacks)=x86_64::diagnostic_wakes();
                 writeln!(out,"hardware_wake_ipis: {}\nhardware_wake_fallbacks: {}",wakes,fallbacks)?;
+                let (suppressed,batches,singletons)=x86_64::diagnostic_coordination();
+                writeln!(out,"hardware_wake_suppressed: {}\nhardware_batches: {}\nhardware_singleton_batches: {}",suppressed,batches,singletons)?;
                 writeln!(out,"hardware_lifetime_migrations: {}\nhardware_lifetime_peak_parallel: {}",migrations,peak)?;
             }
             for (id,state) in kernel.core_states.iter().enumerate().filter(|(_,s)|s.online) {
                 let (user,idle)=x86_64::diagnostic_cpu_time(id);
+                let (waits,yields,pid)=x86_64::diagnostic_polling(id);
+                writeln!(out,"cpu{}_poll: wait4_nohang={} yield={} last_poll_pid={}",id,waits,yields,pid)?;
                 write!(out,"cpu{}: dispatch_cycles={} idle_cycles={} user_ns={} hlt_idle_ns={}",id,state.local_ticks,state.idle_ticks,user,idle)?;
                 #[cfg(all(feature="hw-smp-mtss",target_os="none",not(feature="emergency-boot"),not(test)))]
                 {
@@ -282,7 +286,12 @@ fn render<const P:usize,const M:usize>(kernel:&Kernel<P,M>,node:Node,out:&mut Sn
                 }
                 writeln!(out)?;
             }
-            Ok(())
+            writeln!(out,"syscall_histogram:")?;
+            for n in 0..x86_64::SYSCALL_BUCKETS {
+                let count=x86_64::diagnostic_syscall_count(n);
+                if count!=0{writeln!(out,"  {} {:?}: {}",n,crate::kernel::syscall::SyscallNumber::from_raw(n as u64),count)?;}
+            }
+            writeln!(out,"  out_of_range: {}",x86_64::diagnostic_other_syscalls())
         }
         Node::Qfs=>{
             match &kernel.root_fs {

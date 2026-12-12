@@ -314,10 +314,39 @@ pub(crate) fn diagnostic_smp_totals() -> (u64,u64) { smp_probe::diagnostic_total
 #[cfg(all(feature="hw-smp-mtss",target_os="none",not(feature="emergency-boot"),not(test)))]
 pub(crate) fn diagnostic_wakes()->(u64,u64){smp_probe::diagnostic_wakes()}
 #[cfg(all(feature="hw-smp-mtss",target_os="none",not(feature="emergency-boot"),not(test)))]
+pub(crate) fn diagnostic_coordination()->(u64,u64,u64){smp_probe::diagnostic_coordination()}
+#[cfg(all(feature="hw-smp-mtss",target_os="none",not(feature="emergency-boot"),not(test)))]
 pub(crate) fn diagnostic_timer_reload(cpu:usize)->u64{smp_probe::diagnostic_timer_reload(cpu)}
 #[cfg(all(feature="qfs-mtss-workers",target_os="none",not(feature="emergency-boot"),not(test)))]
 pub(crate) fn diagnostic_storage_work(cpu:usize)->(u64,u64){smp_probe::diagnostic_storage_work(cpu)}
 pub(crate) fn diagnostic_xstate_mask()->u64{__mirage_xstate_mask.load(Ordering::Acquire)}
+
+// Hardware trap telemetry includes CPU-local fast returns, not just BSP
+// syscall service. Unknown numbers go in a separate overflow bucket.
+pub(crate) const SYSCALL_BUCKETS:usize=512;
+static SYSCALL_COUNTS:[AtomicU64;SYSCALL_BUCKETS]=[const{AtomicU64::new(0)};SYSCALL_BUCKETS];
+static OTHER_SYSCALLS:AtomicU64=AtomicU64::new(0);
+static POLL_WAITS:[AtomicU64;MAX_CORES]=[const{AtomicU64::new(0)};MAX_CORES];
+static POLL_YIELDS:[AtomicU64;MAX_CORES]=[const{AtomicU64::new(0)};MAX_CORES];
+static LAST_POLL_PID:[AtomicU64;MAX_CORES]=[const{AtomicU64::new(0)};MAX_CORES];
+fn record_syscall(cpu:usize,pid:u64,number:u64,arg2:u64){
+    use crate::kernel::syscall::SyscallNumber;
+    if number<SYSCALL_BUCKETS as u64{SYSCALL_COUNTS[number as usize].fetch_add(1,Ordering::Relaxed);}
+    else{OTHER_SYSCALLS.fetch_add(1,Ordering::Relaxed);}
+    if cpu>=MAX_CORES{return;}
+    if number==SyscallNumber::Wait4.raw() && arg2&1!=0{
+        POLL_WAITS[cpu].fetch_add(1,Ordering::Relaxed);
+        LAST_POLL_PID[cpu].store(pid,Ordering::Relaxed);
+    }else if number==SyscallNumber::Yield.raw(){
+        POLL_YIELDS[cpu].fetch_add(1,Ordering::Relaxed);
+        LAST_POLL_PID[cpu].store(pid,Ordering::Relaxed);
+    }
+}
+pub(crate) fn diagnostic_syscall_count(n:usize)->u64{SYSCALL_COUNTS[n].load(Ordering::Relaxed)}
+pub(crate) fn diagnostic_polling(cpu:usize)->(u64,u64,u64){
+    (POLL_WAITS[cpu].load(Ordering::Relaxed),POLL_YIELDS[cpu].load(Ordering::Relaxed),LAST_POLL_PID[cpu].load(Ordering::Relaxed))
+}
+pub(crate) fn diagnostic_other_syscalls()->u64{OTHER_SYSCALLS.load(Ordering::Relaxed)}
 
 #[cfg(all(feature="qfs-mtss-workers",target_os="none",not(feature="emergency-boot"),not(test)))]
 pub(crate) fn run_storage_workers<F:Fn(usize)+Sync>(count:usize,work:&F)->bool {
@@ -360,11 +389,11 @@ fn run_local_thread_slice(mut run_context: ThreadSliceRunContext<'_>, fpu: &mut 
     }
 
     match run_context.context.trap_vector {
-        SYSCALL_TRAP_VECTOR => ThreadRunOutcome::Syscall(SyscallTrap {
-            thread: run_context.thread,
-            number: SyscallFrame::from_cpu_context(run_context.context).number,
-            args: SyscallFrame::from_cpu_context(run_context.context).args,
-        }),
+        SYSCALL_TRAP_VECTOR => {
+            let frame=SyscallFrame::from_cpu_context(run_context.context);
+            record_syscall(run_context.core_index,run_context.process.raw(),frame.number,frame.args[2]);
+            ThreadRunOutcome::Syscall(SyscallTrap{thread:run_context.thread,number:frame.number,args:frame.args})
+        },
         13 | 14 => ThreadRunOutcome::UserEntryInvalid,
         TIMER_INTERRUPT_VECTOR | 0xe2 => {
             USER_TIMER_TRAPS.fetch_add(1,Ordering::Release);

@@ -162,15 +162,27 @@ pub fn spawn(path: &str, argv: &[&str], env: &[(&str, &str)]) -> Result<isize, i
 }
 
 pub fn wait(pid: isize) -> Result<isize, isize> {
-    // wait4 returns a PID, not the child's exit status. Poll WNOHANG to
-    // avoid depending on the incomplete early blocked-syscall resume path.
+    // The native wait4 path blocks the supervisor on child state changes.
+    // A wake returns QueueEmpty/EAGAIN; retry to collect the zombie status.
+    // Handle both the native encoded error and the libc errno representation.
+    use mirage_abi::syscall::{MIRAGE_SYSCALL_ERROR_BIT,SyscallErrorCode,MIRAGE_EAGAIN};
+    let retry=(MIRAGE_SYSCALL_ERROR_BIT|SyscallErrorCode::QueueEmpty.raw()) as isize;
     loop {
         let mut status = 0i32;
-        let ret = unsafe { syscall3(SYS_WAIT, pid as usize, &mut status as *mut i32 as usize, 1) };
+        let ret = unsafe { syscall3(SYS_WAIT, pid as usize, &mut status as *mut i32 as usize, 0) };
+        if ret==retry || ret==-(MIRAGE_EAGAIN as isize){continue;}
         if ret < 0 { return Err(ret); }
-        if ret == 0 { yield_now(); continue; }
+        if ret == 0 { continue; }
         return Ok(status as isize);
     }
+}
+
+/// Park terminal supervisor failure/exit paths without a yield syscall storm.
+pub fn idle_wait(){
+    #[repr(C)]
+    struct Timespec{sec:i64,nsec:i64}
+    let delay=Timespec{sec:1,nsec:0};
+    let _=unsafe{syscall3(mirage_abi::syscall::MIRAGE_SYSCALL_NANOSLEEP as usize,&delay as *const Timespec as usize,0,0)};
 }
 
 pub fn open(path: &str) -> Result<isize, isize> {
