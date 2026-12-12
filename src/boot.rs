@@ -269,7 +269,7 @@ struct MpRequest {request:LimineRequest<MpResponse>,flags:u64}
 #[cfg(all(feature="hw-smp-probe",target_os="none",not(feature="emergency-boot")))]
 #[used]
 #[link_section=".requests"]
-static MP:MpRequest=MpRequest{request:LimineRequest::new(limine_request_id(0x95a6_7b81_9a1b_857e,0xa0b6_1b72_3b6a_73e0)),flags:0};
+static MP:MpRequest=MpRequest{request:LimineRequest::new(limine_request_id(0x95a6_7b81_9a1b_857e,0xa0b6_1b72_3b6a_73e0)),flags:if cfg!(feature="hw-x2apic"){1}else{0}};
 #[cfg(all(feature="hw-smp-probe",target_os="none",not(feature="emergency-boot")))]
 pub fn mp_response()->Option<&'static MpResponse>{MP.request.response()}
 #[cfg(all(feature="hw-smp-probe",target_os="none",not(feature="emergency-boot")))]

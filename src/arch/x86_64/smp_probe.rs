@@ -65,7 +65,9 @@ extern "C" fn __mirage_ap_probe_main(info:*const MpInfo)->!{
     #[cfg(feature="hw-smp-next")]
     if !super::init_ap_xstate(){park();}
     idt::load_on_ap();
-    let lapic=unsafe{core::arch::x86_64::__cpuid(1)}.ebx>>24;
+    let transport=AP_WORKER_LAPIC.load(Ordering::Acquire);
+    if transport==0 || (transport==X2APIC_TRANSPORT)!=local_x2apic(){park();}
+    let lapic=if local_x2apic(){unsafe{msr::read(0x802) as u32}}else{unsafe{core::arch::x86_64::__cpuid(1)}.ebx>>24};
     if EXPECTED[cpu].load(Ordering::Acquire)!=lapic as u64{park();}
     ACK[cpu].store(true,Ordering::Release);
     while !START.load(Ordering::Acquire){core::hint::spin_loop();}
@@ -82,21 +84,31 @@ pub(super) fn run(){
     #[cfg(feature="hw-smp-next")]
     super::init_bsp_xstate();
     let Some(mp)=boot::mp_response() else{crate::kprintln!("[SMP-PROBE] Limine MP response unavailable");return;};
-    if mp.flags&1!=0 || mp.cpus.is_null() || mp.cpu_count==0 || mp.cpu_count>4096{
+    if mp.cpus.is_null() || mp.cpu_count==0 || mp.cpu_count>4096{
         crate::kprintln!("[SMP-PROBE] unsupported MP response");return;
     }
     // Map the LAPIC once on the BSP, before releasing any AP or changing page tables concurrently.
-    let physical=xapic_physical();
-    if let Some(phys)=physical {
+    let x2 = mp.flags & 1 != 0;
+    if x2 != local_x2apic() {
+        crate::kprintln!("[SMP-PROBE] Limine and BSP APIC modes disagree");
+        return;
+    }
+    if x2 {
+        AP_WORKER_LAPIC.store(X2APIC_TRANSPORT,Ordering::Release);
+    } else if let Some(phys)=xapic_physical() {
         if let Ok(region)=map_mmio(PhysAddr(phys),4096,MmioFlags::DEVICE){
             AP_WORKER_LAPIC.store(region.virt.0,Ordering::Release);
         }
     }
+    if AP_WORKER_LAPIC.load(Ordering::Acquire)==0 {
+        crate::kprintln!("[SMP-PROBE] local APIC unavailable");return;
+    }
+    crate::kprintln!("[MTSS-APIC] transport={} bsp_id={}",if x2{"x2APIC"}else{"xAPIC"},mp.bsp_lapic_id);
     let mut requested=0usize;
     for n in 0..mp.cpu_count as usize {
         if requested>=MAX_CORES-1{break;}
         let Some(info)=(unsafe{(*mp.cpus.add(n)).as_ref()}) else{continue;};
-        if info.lapic_id==mp.bsp_lapic_id || info.lapic_id>=255 || info.goto_address.load(Ordering::Acquire)!=0{continue;}
+        if info.lapic_id==mp.bsp_lapic_id || (!x2 && info.lapic_id>=255) || info.goto_address.load(Ordering::Acquire)!=0{continue;}
         let slot=requested+1;
         EXPECTED[slot].store(info.lapic_id as u64,Ordering::Relaxed);
         #[cfg(not(feature="hw-smp-mtss"))]
@@ -173,6 +185,9 @@ pub(super) fn run(){
 pub(super) const WORKER_TIMER_VECTOR:u8=0xe0;
 pub(super) const WORKER_IPI_VECTOR:u8=0xe1;
 const APIC_BASE_MSR:u32=0x1b;
+// Sentinel distinct from any valid MMIO virtual address.
+const X2APIC_TRANSPORT:u64=u64::MAX;
+fn local_x2apic()->bool { unsafe{msr::read(APIC_BASE_MSR)} & 0xc00 == 0xc00 }
 const LAPIC_TIMER:usize=0x320;
 const LAPIC_INITIAL:usize=0x380;
 const LAPIC_CURRENT:usize=0x390;
@@ -216,10 +231,29 @@ fn xapic_physical()->Option<u64>{
     if physical==0 {None}else{Some(physical)}
 }
 fn lapic_read(base:u64,offset:usize)->u32{
-    unsafe{core::ptr::read_volatile((base as usize+offset) as *const u32)}
+    unsafe{
+        if base==X2APIC_TRANSPORT {msr::read(0x800+(offset as u32>>4)) as u32}
+        else {core::ptr::read_volatile((base as usize+offset) as *const u32)}
+    }
 }
 fn lapic_write(base:u64,offset:usize,value:u32){
-    unsafe{core::ptr::write_volatile((base as usize+offset) as *mut u32,value);}
+    unsafe{
+        if base==X2APIC_TRANSPORT {msr::write(0x800+(offset as u32>>4),value as u64);}
+        else {core::ptr::write_volatile((base as usize+offset) as *mut u32,value);}
+    }
+}
+fn send_fixed_ipi(base:u64,apic:u32,vector:u8)->bool{
+    if base==0{return false;}
+    if base==X2APIC_TRANSPORT {
+        // x2APIC ICR is one 64-bit MSR; no xAPIC delivery-status polling.
+        core::sync::atomic::fence(Ordering::SeqCst);
+        unsafe{msr::write(0x830,((apic as u64)<<32)|0x4000|vector as u64);}
+        return true;
+    }
+    if apic>=255 || !wait_until(||lapic_read(base,0x300)&(1<<12)==0){return false;}
+    lapic_write(base,0x310,apic<<24);
+    lapic_write(base,0x300,0x4000|vector as u32);
+    wait_until(||lapic_read(base,0x300)&(1<<12)==0)
 }
 fn wait_until(mut f:impl FnMut()->bool)->bool{
     for _ in 0..SPIN_LIMIT{
@@ -230,11 +264,7 @@ fn wait_until(mut f:impl FnMut()->bool)->bool{
 }
 fn send_worker_ipi(apic:u32)->bool{
     let base=AP_WORKER_LAPIC.load(Ordering::Acquire);
-    if base==0 || apic>255{return false;}
-    if !wait_until(||lapic_read(base,0x300)&(1<<12)==0){return false;}
-    lapic_write(base,0x310,apic<<24);
-    lapic_write(base,0x300,0x4000|WORKER_IPI_VECTOR as u32);
-    wait_until(||lapic_read(base,0x300)&(1<<12)==0)
+    send_fixed_ipi(base,apic,WORKER_IPI_VECTOR)
 }
 
 // Measure the AP-local countdown against one full interval of the existing
@@ -260,7 +290,7 @@ fn calibrate_period(base:u64)->Option<u32>{
 #[cfg(not(feature="hw-smp-mtss"))]
 fn run_ap_workers(cpu:usize)->!{
     let base=AP_WORKER_LAPIC.load(Ordering::Acquire);
-    if base==0 || xapic_physical().is_none(){park();}
+    if base==0 || (base==X2APIC_TRANSPORT)!=local_x2apic(){park();}
     // This changes only the AP's local registers; leave the BSP PIC/PIT alone.
     lapic_write(base,0x80,0);
     lapic_write(base,0x350,MASKED); // LINT0: no legacy PIC delivery on APs
@@ -376,7 +406,16 @@ __mirage_ap_worker_ipi:
     mov rsp,rsi
 4:
     mov rax,[rip+AP_WORKER_LAPIC]
+    cmp rax,-1
+    jne 91f
+    mov ecx,0x80b
+    xor eax,eax
+    xor edx,edx
+    wrmsr
+    jmp 92f
+91:
     mov dword ptr [rax+0xb0],0
+92:
     AP_RESTORE
 "#);
 
@@ -572,7 +611,7 @@ pub(super) fn ack_dispatch_timer(){
 #[cfg(feature="hw-smp-mtss")]
 fn run_ap_workers(cpu:usize)->! {
     let base=AP_WORKER_LAPIC.load(Ordering::Acquire);
-    if base==0 || xapic_physical().is_none(){park();}
+    if base==0 || (base==X2APIC_TRANSPORT)!=local_x2apic(){park();}
     lapic_write(base,0x80,0);
     lapic_write(base,0x350,MASKED);
     lapic_write(base,0x360,MASKED);
@@ -633,11 +672,7 @@ fn shootdown_before_batch(){
     let generation=MTSS_TLB_REQUEST.fetch_add(1,Ordering::AcqRel)+1;
     for cpu in 1..MAX_CORES{
         if !mask.contains(cpu){continue;}
-        assert!(base!=0);
-        assert!(wait_until(||lapic_read(base,0x300)&(1<<12)==0));
-        lapic_write(base,0x310,(EXPECTED[cpu].load(Ordering::Acquire) as u32)<<24);
-        lapic_write(base,0x300,0x4000|0xe3);
-        assert!(wait_until(||lapic_read(base,0x300)&(1<<12)==0));
+        assert!(send_fixed_ipi(base,EXPECTED[cpu].load(Ordering::Acquire) as u32,0xe3));
     }
     for cpu in 1..MAX_CORES{
         if mask.contains(cpu){
@@ -671,7 +706,16 @@ __mirage_ap_tlb_ipi:
     mov rax,cr3
     mov cr3,rax
     mov rax,[rip+AP_WORKER_LAPIC]
+    cmp rax,-1
+    jne 91f
+    mov ecx,0x80b
+    xor eax,eax
+    xor edx,edx
+    wrmsr
+    jmp 92f
+91:
     mov dword ptr [rax+0xb0],0
+92:
     mov rcx,gs:[24]
     lea rdx,[rip+MTSS_TLB_ACK]
     mov rax,[rip+MTSS_TLB_REQUEST]
