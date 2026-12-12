@@ -14,6 +14,22 @@ const PAGE: usize = 4096;
 const DEPTH: u16 = 16;
 const MAX_IO_QUEUES: usize = 4;
 const POLLS: usize = 10_000_000;
+#[cfg(feature="nvme-msix")]
+pub(crate) const COMPLETION_VECTOR:u8=0xe4;
+#[cfg(feature="nvme-msix")]
+static COMPLETION_EPOCH:core::sync::atomic::AtomicU64=core::sync::atomic::AtomicU64::new(0);
+#[cfg(feature="nvme-msix")]
+pub(crate) fn notify_completion_irq(){
+    // ISR never takes DEVICE or touches CQ/DMA ownership.
+    COMPLETION_EPOCH.fetch_add(1,Ordering::Release);
+}
+#[cfg(feature="nvme-msix")]
+pub(crate) fn completion_epoch()->u64{COMPLETION_EPOCH.load(Ordering::Acquire)}
+
+#[cfg(feature="nvme-msix")]
+#[derive(Clone,Copy)]
+struct CompletionIrq {cap:u32,table:u64,apic:u32}
+
 type Result<T> = core::result::Result<T, &'static str>;
 
 #[derive(Clone, Copy)]
@@ -57,6 +73,8 @@ struct Controller {
     extra: [Option<IoLane>;MAX_IO_QUEUES-1],
     queue_count: usize,
     data: Dma, cid: u16, namespace: Namespace, failed: bool, pci: u32,
+    #[cfg(feature="nvme-msix")]
+    completion_irq:Option<CompletionIrq>,
 }
 static DEVICE: SpinLock<Option<Controller>> = SpinLock::new(None);
 pub static NVME0_DRIVER: NvmeBlockDriver = NvmeBlockDriver;
@@ -120,6 +138,87 @@ fn max_queues_for_bar(len:u64,stride:usize)->usize{
 fn granted_queues(result:u32,requested:usize)->usize{
     requested.min((result as u16 as usize)+1).min(((result>>16) as usize)+1)
 }
+// Check the MSI-X table extent before touching any device MMIO.
+#[cfg(feature="nvme-msix")]
+fn msix_table_range(control:u32,table:u32,bar_len:u64)->Option<(usize,u64)>{
+    let bir=(table&7) as usize;
+    let offset=u64::from(table&!7);
+    let entries=u64::from((control>>16)&0x7ff)+1;
+    if bir>=6 || offset.checked_add(entries*16)?>bar_len{return None;}
+    Some((bir,offset))
+}
+#[cfg(all(feature="nvme-msix",target_os="none",not(feature="emergency-boot"),not(test)))]
+unsafe fn prepare_completion_irq(pci:u32,bars:&[Option<mirage_platform::PlatformPciBar>;6],bar0_len:u64)->Option<CompletionIrq>{
+    let apic=super::smp_probe::nvme_irq_target()?;
+    if cfg_read(pci,4)&(1<<20)==0{return None;}
+    let mut cap=cfg_read(pci,0x34)&0xfc;
+    let mut found=None;
+    // Bounded conventional PCI capability chain walk.
+    for _ in 0..48{
+        if !(0x40..=0xfc).contains(&cap){break;}
+        let header=cfg_read(pci,cap);
+        if header&0xff==0x11{found=Some((cap,header));break;}
+        let next=(header>>8)&0xfc;
+        if next==cap{break;}cap=next;
+    }
+    let (cap,header)=found?;
+    if cap>0xf4{return None;}
+    let table=cfg_read(pci,cap+4);
+    let bir=(table&7) as usize;
+    let bar=bars.get(bir).copied().flatten()?;
+    if !bar.is_mmio || bar.base==0 || (bar.is_64bit && bir==5){return None;}
+    let len=if bir==0{bar0_len}else{
+        // Caller has disabled memory decoding and bus mastering.
+        let reg=0x10+4*bir as u32;
+        let low=cfg_read(pci,reg);
+        let high=if bar.is_64bit{cfg_read(pci,reg+4)}else{0};
+        cfg_write(pci,reg,u32::MAX);
+        if bar.is_64bit{cfg_write(pci,reg+4,u32::MAX);}
+        let mask=cfg_read(pci,reg)&!15;
+        let mask_hi=if bar.is_64bit{cfg_read(pci,reg+4)}else{0};
+        cfg_write(pci,reg,low);
+        if bar.is_64bit{cfg_write(pci,reg+4,high);}
+        if bar.is_64bit{(!((mask_hi as u64)<<32|mask as u64)).wrapping_add(1)}
+        else{(!mask).wrapping_add(1) as u64}
+    };
+    if !len.is_power_of_two(){return None;}
+    let (_,offset)=msix_table_range(header,table,len)?;
+    let phys=bar.base.checked_add(offset)?;
+    let table=map_mmio(PhysAddr(phys),16,MmioFlags::DEVICE).ok()?.virt.0;
+    Some(CompletionIrq{cap,table,apic})
+}
+#[cfg(all(feature="nvme-msix",not(all(target_os="none",not(feature="emergency-boot"),not(test)))))]
+unsafe fn prepare_completion_irq(_:u32,_:&[Option<mirage_platform::PlatformPciBar>;6],_:u64)->Option<CompletionIrq>{None}
+
+#[cfg(feature="nvme-msix")]
+unsafe fn mask_completion_irq(pci:u32,irq:CompletionIrq){
+    // Mask the function before disabling this table entry.
+    let control=cfg_read(pci,irq.cap);
+    cfg_write(pci,irq.cap,(control|(1<<30))&!(1<<31));
+    write32(irq.table,12,1);
+}
+#[cfg(feature="nvme-msix")]
+unsafe fn enable_completion_irq(pci:u32,irq:CompletionIrq)->bool{
+    let control=cfg_read(pci,irq.cap);
+    cfg_write(pci,irq.cap,control|(3<<30)); // enabled, function masked
+    write32(irq.table,12,1);
+    let address=0xfee0_0000|(irq.apic<<12);
+    write32(irq.table,0,address);
+    write32(irq.table,4,0);
+    write32(irq.table,8,u32::from(COMPLETION_VECTOR));
+    fence(Ordering::SeqCst);
+    if read32(irq.table,0)!=address || read32(irq.table,4)!=0 ||
+        read32(irq.table,8)&0xffff!=u32::from(COMPLETION_VECTOR){
+        mask_completion_irq(pci,irq);return false;
+    }
+    write32(irq.table,12,0);
+    cfg_write(pci,irq.cap,(control|(1<<31))&!(1<<30));
+    if cfg_read(pci,irq.cap)&(3<<30)!=(1<<31){
+        mask_completion_irq(pci,irq);return false;
+    }
+    true
+}
+
 impl Controller {
     fn queue_mut(&mut self,qid:u16)->Result<&mut Queue>{
         match qid{
@@ -155,6 +254,10 @@ impl Controller {
         let mmio=self.mmio;
         let depth=self.depth;
         let db=0x1000+(2*qid as usize+1)*self.stride;
+        #[cfg(feature="nvme-msix")]
+        let irq_wait=qid!=0 && self.completion_irq.is_some();
+        #[cfg(feature="nvme-msix")]
+        let mut epoch=completion_epoch();
         let q=self.queue_mut(qid)?;
         let cid=q.pending.ok_or("NVMe queue not pending")?;
         let cq=(q.cq.virt as *const u32).add(q.head as usize*4);
@@ -175,6 +278,17 @@ impl Controller {
                 return Ok(result);
             }
             if read32(mmio,0x1c)&2!=0{break;}
+            #[cfg(feature="nvme-msix")]
+            if irq_wait {
+                // Notification is only a hint: the ISR does not own the CQ.
+                // Bounded rechecks cover lost/coalesced IRQs and commands
+                // completed before the waiter sampled the epoch.
+                for _ in 0..64 {
+                    let next=completion_epoch();
+                    if next!=epoch{epoch=next;break;}
+                    core::hint::spin_loop();
+                }
+            }
             core::hint::spin_loop();
         }
         self.failed=true;
@@ -248,6 +362,8 @@ impl Controller {
         self.submit(1,command(0,self.namespace.nsid,0,0,0,0)).map(|_|())
     }
     unsafe fn quiesce(&mut self) {
+        #[cfg(feature="nvme-msix")]
+        if let Some(irq)=self.completion_irq.take(){mask_completion_irq(self.pci,irq);}
         write32(self.mmio, 0x14, read32(self.mmio, 0x14) & !1);
         let _ = wait_ready(self.mmio, false);
         let command = cfg_read(self.pci, 4) & 0xffff;
@@ -286,6 +402,8 @@ pub fn bring_up(platform: &PlatformRegistry<MAX_PLATFORM_DEVICE_EVENTS>, hhdm: O
             (!((mask_hi as u64)<<32 | mask as u64)).wrapping_add(1)
         } else { (!mask).wrapping_add(1) as u64 };
         if !len.is_power_of_two() || len < 0x2000 { return Err("NVMe invalid BAR extent"); }
+        #[cfg(feature="nvme-msix")]
+        let prepared_irq=prepare_completion_irq(pci,&device.bars,len);
         let regs = map_mmio(PhysAddr(bar.base), 4096, MmioFlags::DEVICE)
             .map_err(|_| "NVMe register mapping failed")?;
         cfg_write(pci, 4, (old_cmd & !4) | 2 | (1<<10));
@@ -306,9 +424,11 @@ pub fn bring_up(platform: &PlatformRegistry<MAX_PLATFORM_DEVICE_EVENTS>, hhdm: O
             mmio, stride, depth, admin: Queue::new(hhdm)?, io: Queue::new(hhdm)?,
             extra: [const {None};MAX_IO_QUEUES-1], queue_count:1,
             data: Dma::new(hhdm)?, cid: 0, failed: false, pci,
+            #[cfg(feature="nvme-msix")]
+            completion_irq:None,
             namespace: Namespace { nsid: 0, block_size: 0, block_count: 0 },
         };
-        // Mask controller interrupts; all queues are polled.
+        // Mask controller interrupts during controller identification.
         write32(mmio, 0x0c, u32::MAX);
         write32(mmio, 0x24, (depth as u32-1) | ((depth as u32-1)<<16));
         write64(mmio, 0x28, c.admin.sq.phys);
@@ -340,16 +460,30 @@ pub fn bring_up(platform: &PlatformRegistry<MAX_PLATFORM_DEVICE_EVENTS>, hhdm: O
             for lane in 2..=negotiated{
                 c.extra[lane-2]=Some(IoLane{queue:Queue::new(hhdm)?,data:Dma::new(hhdm)?});
             }
+            #[cfg(feature="nvme-msix")]
+            if let Some(irq)=prepared_irq{
+                if enable_completion_irq(pci,irq){
+                    c.completion_irq=Some(irq);
+                    write32(mmio,0x10,1); // vector zero (MSI-X uses CQ IEN)
+                }
+            }
+            let cq_flags=1u32;
+            #[cfg(feature="nvme-msix")]
+            let cq_flags=if c.completion_irq.is_some(){cq_flags|2}else{cq_flags};
             // Create physically contiguous CQ first, then its SQ.
             for lane in 1..=negotiated{
                 let qid=lane as u16;
                 let (sq,cq)={let q=c.queue_mut(qid)?;(q.sq.phys,q.cq.phys)};
                 let qsize=((depth as u32-1)<<16)|lane as u32;
-                c.submit(0,command(5,0,cq,qsize,1,0))?;
+                c.submit(0,command(5,0,cq,qsize,cq_flags,0))?;
                 c.submit(0,command(1,0,sq,qsize,((lane as u32)<<16)|1,0))?;
             }
             c.queue_count=negotiated;
             c.read_one(0)?;
+            #[cfg(feature="nvme-msix")]
+            crate::kprintln!("[NVMe] completion_mode={} irq_epoch={}",
+                if c.completion_irq.is_some(){"MSI-X with bounded CQ fallback"}else{"polled fallback"},
+                completion_epoch());
             crate::kprintln!("[NVMe] io_queues={} depth={} outstanding_per_group={}",c.queue_count,depth,c.queue_count);
             Ok(c.namespace)
         })();
@@ -437,6 +571,14 @@ impl BlockStorageDevice for NvmeBlockDriver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature="nvme-msix")]
+    #[test]
+    fn msix_table_bounds_and_bir_are_validated(){
+        assert_eq!(msix_table_range(3<<16,0x2000|4,0x3000),Some((4,0x2000)));
+        assert_eq!(msix_table_range(3<<16,0x2000|4,0x2020),None);
+        assert_eq!(msix_table_range(0,0x2000|6,0x3000),None);
+    }
+
     #[test]
     fn queue_negotiation_respects_doorbells_and_controller_grant(){
         assert_eq!(max_queues_for_bar(0x2000,4),4);
