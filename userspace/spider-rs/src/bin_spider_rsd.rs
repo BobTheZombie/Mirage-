@@ -69,14 +69,68 @@ mod mirage_dispatcher {
         for name in plan.order {
             dispatcher.start_unit(&name);
         }
-        // Start the interactive service only after the finite boot target.
+        // Start exactly one interactive console after the finite boot target.
+        // Bash is preferred on GNU images; minimal images retain Terminator.
         if dispatcher.terminal_ready() {
-            dispatcher.start_unit("terminator-rs.service");
+            let _ = syscall::write(1, b"BASH [STARTING]\n");
+            match launch_bash(syscall::spawn, |pid| {
+                let _ = syscall::write(1, b"BASH [SPAWNED]\n");
+                syscall::wait(pid)
+            }) {
+                BashOutcome::Exited => {
+                    let _ = syscall::write(1, b"BASH [EXITED: 0]\n");
+                }
+                BashOutcome::Fallback => {
+                    let _ = syscall::write(1, b"BASH [FAILED: starting recovery console]\n");
+                    dispatcher.start_unit("terminator-rs.service");
+                }
+                BashOutcome::WaitFailed => {
+                    // We cannot prove Bash is gone. Do not start a second
+                    // reader on the same terminal while it may still be live.
+                    let _ = syscall::write(1, b"BASH [FAILED: wait failed]\n");
+                }
+            }
         } else {
-            let _ = syscall::write(1, b"TERMINATOR-RS [SKIPPED: boot prerequisites incomplete]\n");
+            let _ = syscall::write(1, b"CONSOLE [SKIPPED: boot prerequisites incomplete]\n");
         }
         loop {
             syscall::yield_now();
+        }
+    }
+
+    const BASH_PATH: &str = "/bin/bash";
+    const BASH_ARGV: [&str; 4] = [BASH_PATH, "--noprofile", "--norc", "-i"];
+    const BASH_ENV: [(&str, &str); 9] = [
+        ("PATH", "/usr/bin:/bin"),
+        ("HOME", "/"),
+        ("PWD", "/"),
+        ("LANG", "C"),
+        ("TERM", "dumb"),
+        ("SHELL", BASH_PATH),
+        ("USER", "root"),
+        ("LOGNAME", "root"),
+        ("PS1", "mirage:\\w# "),
+    ];
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum BashOutcome {
+        Exited,
+        Fallback,
+        WaitFailed,
+    }
+
+    fn launch_bash<S, W>(spawn: S, wait: W) -> BashOutcome
+    where
+        S: FnOnce(&str, &[&str], &[(&str, &str)]) -> Result<isize, isize>,
+        W: FnOnce(isize) -> Result<isize, isize>,
+    {
+        match spawn(BASH_PATH, &BASH_ARGV, &BASH_ENV) {
+            Ok(pid) => match wait(pid) {
+                Ok(0) => BashOutcome::Exited,
+                Ok(_) => BashOutcome::Fallback,
+                Err(_) => BashOutcome::WaitFailed,
+            },
+            Err(_) => BashOutcome::Fallback,
         }
     }
 
@@ -442,6 +496,36 @@ mod mirage_dispatcher {
             assert!(opened
                 .iter()
                 .any(|path| path == "/etc/spider/units/m1-terminal.service"));
+        }
+
+        #[test]
+        fn bash_console_uses_native_interactive_argv_and_environment() {
+            let outcome = launch_bash(
+                |path, argv, env| {
+                    assert_eq!(path, "/bin/bash");
+                    assert_eq!(argv, ["/bin/bash", "--noprofile", "--norc", "-i"]);
+                    assert!(env.contains(&("PATH", "/usr/bin:/bin")));
+                    assert!(env.contains(&("SHELL", "/bin/bash")));
+                    assert!(env.contains(&("TERM", "dumb")));
+                    Ok(42)
+                },
+                |pid| { assert_eq!(pid, 42); Ok(0) },
+            );
+            assert_eq!(outcome, BashOutcome::Exited);
+        }
+
+        #[test]
+        fn bash_spawn_failure_selects_recovery_without_waiting() {
+            assert_eq!(launch_bash(|_, _, _| Err(-2), |_| panic!("no child")),
+                       BashOutcome::Fallback);
+        }
+
+        #[test]
+        fn bash_nonzero_exit_selects_recovery_but_wait_error_does_not() {
+            assert_eq!(launch_bash(|_, _, _| Ok(42), |_| Ok(256)),
+                       BashOutcome::Fallback);
+            assert_eq!(launch_bash(|_, _, _| Ok(42), |_| Err(-10)),
+                       BashOutcome::WaitFailed);
         }
 
         #[test]
