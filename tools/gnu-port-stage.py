@@ -1,5 +1,6 @@
 """Stage all configured upstream commands, rejecting incompatible target ELFs."""
 import json
+import os
 import pathlib
 import shutil
 import subprocess
@@ -42,8 +43,17 @@ def coreutils_paths(port):
     # Query the generated Automake program list, not src/* (which also contains
     # host generators and internal helpers). Keep actual configured commands.
     rule = 'mirage-print-programs: ; @printf "%s\\n" $(bin_PROGRAMS)'
-    result = subprocess.check_output(["make","--no-print-directory","-s","-C",str(port),
-                                      "--eval="+rule,"mirage-print-programs"],text=True)
+    # This metadata-only make is not a recursive build. Inherited MAKEFLAGS
+    # can re-enable directory announcements and refer to closed jobserver
+    # descriptors; inherited overrides can also change bin_PROGRAMS.
+    env = os.environ.copy()
+    for key in ("MAKEFLAGS", "MFLAGS", "GNUMAKEFLAGS", "MAKELEVEL",
+                "MAKEOVERRIDES", "MAKEFILES", "MAKE_TERMOUT", "MAKE_TERMERR"):
+        env.pop(key, None)
+    result = subprocess.check_output(
+        ["make", "--no-print-directory", "-s", "-j1",
+         "--eval="+rule, "mirage-print-programs"],
+        cwd=port, env=env, text=True)
     paths = {}
     for name in result.splitlines():
         name = name.strip()
