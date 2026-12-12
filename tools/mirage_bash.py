@@ -101,6 +101,20 @@ def adapt_tmpfile(source):
     return source.replace(old, old + "\n#undef USE_MKTEMP", 1)
 
 
+def adapt_libsh_makefile(source):
+    # Bash 5.2 can retain a strtoimax replacement even after the native
+    # function check succeeds. The port's mandatory SDK link probe proves
+    # that the native symbol exists before configure generates this file.
+    # Filter only this known duplicate; preserve every other replacement.
+    pattern = re.compile(r"(?m)^([ \t]*LIBOBJS[ \t]*=[ \t]*)@LIBOBJS@[ \t]*$")
+    result, count = pattern.subn(
+        lambda m: m.group(1) + "$(filter-out strtoimax.o %/strtoimax.o,@LIBOBJS@)",
+        source)
+    if count != 1:
+        raise ValueError("Bash 5.2 libsh LIBOBJS template anchor changed")
+    return result
+
+
 def prepare_bash(pristine, private):
     pristine, private = pathlib.Path(pristine), pathlib.Path(private)
     patches = {name: declare_parser_nojobs_count(guard_alias_end((pristine / name).read_text()))
@@ -110,13 +124,14 @@ def prepare_bash(pristine, private):
     patches["lib/sh/input_avail.c"] = adapt_input_avail((pristine / "lib/sh/input_avail.c").read_text())
     patches["lib/sh/netopen.c"] = adapt_netopen((pristine / "lib/sh/netopen.c").read_text())
     patches["lib/sh/tmpfile.c"] = adapt_tmpfile((pristine / "lib/sh/tmpfile.c").read_text())
+    patches["lib/sh/Makefile.in"] = adapt_libsh_makefile((pristine / "lib/sh/Makefile.in").read_text())
     if private.is_symlink():
         raise ValueError("refusing symlinked Bash private source")
     if not private.exists():
         shutil.copytree(pristine, private, symlinks=True)
     # Keep y.tab.c newer than parse.y on first preparation to avoid
     # rebuilding the generated parser with an unrelated host yacc.
-    for name in ("parse.y", "jobs.h", "lib/sh/input_avail.c", "lib/sh/netopen.c", "lib/sh/tmpfile.c", "y.tab.c"):
+    for name in ("parse.y", "jobs.h", "lib/sh/input_avail.c", "lib/sh/netopen.c", "lib/sh/tmpfile.c", "lib/sh/Makefile.in", "y.tab.c"):
         dest = private / name
         if dest.is_symlink():
             raise ValueError("refusing symlinked Bash parser file: " + name)

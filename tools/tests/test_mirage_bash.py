@@ -3,7 +3,7 @@ import sys
 import unittest
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 from mirage_bash import (guard_alias_end, declare_nojobs_count, declare_parser_nojobs_count,
-                         adapt_input_avail, adapt_netopen, adapt_tmpfile)
+                         adapt_input_avail, adapt_netopen, adapt_tmpfile, adapt_libsh_makefile)
 
 class BashPortTests(unittest.TestCase):
     def test_guard_keeps_alias_return_unconditional(self):
@@ -52,6 +52,14 @@ class BashPortTests(unittest.TestCase):
                 result = adapt_input_avail(source)
                 self.assertEqual(result.count("defined (HAVE_SELECT) || defined (HAVE_PSELECT)"), 2)
                 self.assertEqual(adapt_input_avail(result), result)
+
+    def test_native_strtoimax_excluded_from_replacements(self):
+        source = "LIBOBJS = @LIBOBJS@\nOBJECTS = fixed.o ${LIBOBJS}\n"
+        result = adapt_libsh_makefile(source)
+        self.assertIn("LIBOBJS = $(filter-out strtoimax.o %/strtoimax.o,@LIBOBJS@)", result)
+        self.assertIn("OBJECTS = fixed.o ${LIBOBJS}", result)
+        with self.assertRaises(ValueError):
+            adapt_libsh_makefile("unexpected source")
 
     def test_optional_backends(self):
         result = adapt_netopen("#else /* !HAVE_NETWORK */")

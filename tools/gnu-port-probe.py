@@ -75,7 +75,7 @@ if package == "coreutils":
 if package == "bash":
     hash_file(root / "tools/mirage_bash.py", "bash-port-adapter")
     for name in ("parse.y", "y.tab.c", "nojobs.c", "jobs.h",
-                 "lib/sh/input_avail.c", "lib/sh/netopen.c", "lib/sh/tmpfile.c"):
+                 "lib/sh/input_avail.c", "lib/sh/netopen.c", "lib/sh/tmpfile.c", "lib/sh/Makefile.in"):
         hash_file(src / name, "upstream-bash-" + name)
 parallel_gnu = os.environ.get("MIRAGE_GNU_THREADS", "0")
 if parallel_gnu not in ("0", "1"):
@@ -157,6 +157,7 @@ if package == "bash":
         abi_elf.unlink(missing_ok=True)
     env["ac_cv_func_getcwd"] = "yes"
     env["ac_cv_func_strtoimax"] = "yes"
+    env["bash_cv_decl_strtoimax"] = "yes"
     # Bash supplies strong getenv/setenv/unsetenv definitions backed by
     # shell variables; libmirage provides intentionally weak defaults.
     env["bash_cv_getenv_redef"] = "yes"
