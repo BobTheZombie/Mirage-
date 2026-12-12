@@ -76,6 +76,7 @@
     ISR_NOERR __mirage_isr_irq15, 47
     ISR_NOERR __mirage_isr_syscall_trap, 128
     ISR_NOERR __mirage_isr_ap_dispatch_timer, 226
+    ISR_NOERR __mirage_isr_nvme_completion, 228
 
     .section .text
     .global __mirage_interrupt_entry
