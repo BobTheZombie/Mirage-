@@ -281,26 +281,41 @@ impl QfsState {
     }
 }
 
-// Optional bounded writeback. Only overwrites inside an already allocated
-// linked regular file are eligible; growth and namespace changes stay ordered
-// and synchronous. The BSP drains the queue at dispatch boundaries, never IRQ.
+// Bounded MTSS-serviced writeback. Preserve the former 16 KiB payload
+// budget while admitting multiple independent overwrites in FIFO order.
+// Metadata transactions, growth and namespace changes remain synchronous.
 #[cfg(feature = "qfs-writeback")]
-const WRITEBACK_BYTES: usize = 16 * 1024;
+const WRITEBACK_SLOTS: usize = 4;
+#[cfg(feature = "qfs-writeback")]
+const WRITEBACK_BYTES: usize = 4 * 1024;
 #[cfg(feature = "qfs-writeback")]
 const WRITEBACK_AGE_NS: u128 = 100_000_000;
 #[cfg(feature = "qfs-writeback")]
+#[derive(Clone, Copy)]
 struct PendingWrite {
     file: Option<File>,
     offset: u64,
     len: usize,
-    queued_at: u128,
-    error: Option<FsError>,
     bytes: [u8; WRITEBACK_BYTES],
 }
 #[cfg(feature = "qfs-writeback")]
 impl PendingWrite {
+    const EMPTY: Self = Self { file: None, offset: 0, len: 0, bytes: [0; WRITEBACK_BYTES] };
+}
+#[cfg(feature = "qfs-writeback")]
+struct PendingWrites {
+    schedule: mirage_mtss::deferred_work::DeferredWorkQueue<WRITEBACK_SLOTS>,
+    slots: [PendingWrite; WRITEBACK_SLOTS],
+    error: Option<FsError>,
+}
+#[cfg(feature = "qfs-writeback")]
+impl PendingWrites {
     const fn new() -> Self {
-        Self { file: None, offset: 0, len: 0, queued_at: 0, error: None, bytes: [0; WRITEBACK_BYTES] }
+        Self {
+            schedule: mirage_mtss::deferred_work::DeferredWorkQueue::new(),
+            slots: [PendingWrite::EMPTY; WRITEBACK_SLOTS],
+            error: None,
+        }
     }
 }
 
@@ -309,7 +324,7 @@ pub struct QfsFileSystem {
     device_id: u64,
     operation: SpinLock<()>,
     #[cfg(feature = "qfs-writeback")]
-    pending: SpinLock<PendingWrite>,
+    pending: SpinLock<PendingWrites>,
     state: SpinLock<QfsState>,
     read_only: bool,
     block_device: Option<&'static dyn BlockStorageDevice>,
@@ -321,7 +336,7 @@ impl QfsFileSystem {
             device_id: 0,
             operation: SpinLock::new(()),
             #[cfg(feature = "qfs-writeback")]
-            pending: SpinLock::new(PendingWrite::new()),
+            pending: SpinLock::new(PendingWrites::new()),
             state: SpinLock::new(QfsState::new()),
             read_only,
             block_device: None,
@@ -336,43 +351,51 @@ impl QfsFileSystem {
             device_id: 0,
             operation: SpinLock::new(()),
             #[cfg(feature = "qfs-writeback")]
-            pending: SpinLock::new(PendingWrite::new()),
+            pending: SpinLock::new(PendingWrites::new()),
             state: SpinLock::new(QfsState::new()),
             read_only,
             block_device: Some(block_device),
         }
     }
 
-    /// Caller holds operation lock. A failed writeback is sticky: retain
-    /// accepted bytes and report the error rather than silently dropping them.
-    fn drain_pending_inner(&self) -> Result<(), FsError> {
-        #[cfg(feature = "qfs-writeback")]
-        {
-            let mut pending = self.pending.lock();
-            if let Some(error) = pending.error { return Err(error); }
-            if let Some(file) = pending.file {
-                let result = self.pwrite_inner(&file, &pending.bytes[..pending.len], pending.offset);
-                match result {
-                    Ok(n) if n == pending.len => {
-                        pending.file = None;
-                        pending.len = 0;
-                    }
-                    other => {
-                        let error = other.err().unwrap_or(FsError::Io);
-                        pending.error = Some(error);
-                        return Err(error);
-                    }
-                }
+    /// Caller holds operation lock. Retire exactly one FIFO work item only
+    /// after its data and metadata update succeed. A failed item stays queued.
+    #[cfg(feature = "qfs-writeback")]
+    fn drain_one_pending_inner(&self) -> Result<bool, FsError> {
+        let mut pending = self.pending.lock();
+        if let Some(error) = pending.error { return Err(error); }
+        let Some(slot) = pending.schedule.front() else { return Ok(false); };
+        let item = &pending.slots[slot];
+        let file = item.file.ok_or(FsError::CorruptFilesystem)?;
+        let result = self.pwrite_inner(&file, &item.bytes[..item.len], item.offset);
+        match result {
+            Ok(n) if n == item.len => {
+                pending.slots[slot] = PendingWrite::EMPTY;
+                let _ = pending.schedule.retire();
+                Ok(true)
+            }
+            other => {
+                let error = other.err().unwrap_or(FsError::Io);
+                pending.error = Some(error);
+                Err(error)
             }
         }
+    }
+
+    /// Full ordering barrier; all accepted overwrites precede the next
+    /// read, close, namespace change, extent mutation or durability request.
+    fn drain_pending_inner(&self) -> Result<(), FsError> {
+        #[cfg(feature = "qfs-writeback")]
+        while self.drain_one_pending_inner()? {}
         Ok(())
     }
 
     fn submit_write_inner(&self, file: &File, data: &[u8], offset: u64) -> Result<usize, FsError> {
+        if !file.mode().can_write() { return Err(FsError::InvalidHandle); }
+        if self.read_only { return Err(FsError::ReadOnly); }
         #[cfg(feature = "qfs-writeback")]
         {
             if data.is_empty() { return Ok(0); }
-            if !file.mode().can_write() { return Err(FsError::InvalidHandle); }
             self.ensure_clean_mutation()?;
             let eligible = {
                 let state = self.state.lock();
@@ -384,26 +407,36 @@ impl QfsFileSystem {
                 })
             };
             if eligible && self.block_device.is_some() && data.len() <= WRITEBACK_BYTES {
-                {
+                let full = {
                     let mut pending = self.pending.lock();
                     if let Some(error) = pending.error { return Err(error); }
-                    if pending.file.is_some_and(|f| f.inode() == file.inode())
-                        && pending.offset + pending.len as u64 == offset
-                        && data.len() <= WRITEBACK_BYTES - pending.len
-                    {
-                        let start = pending.len;
-                        pending.bytes[start..start+data.len()].copy_from_slice(data);
-                        pending.len += data.len();
-                        return Ok(data.len());
+                    if let Some(slot) = pending.schedule.back() {
+                        let item = &mut pending.slots[slot];
+                        // Only merge adjacent tail writes; overlapping and
+                        // nonadjacent writes retain submission order.
+                        if item.file.is_some_and(|f| f.inode() == file.inode())
+                            && item.offset.checked_add(item.len as u64) == Some(offset)
+                            && data.len() <= WRITEBACK_BYTES - item.len
+                        {
+                            let start = item.len;
+                            item.bytes[start..start+data.len()].copy_from_slice(data);
+                            item.len += data.len();
+                            return Ok(data.len());
+                        }
                     }
-                }
-                self.drain_pending_inner()?;
+                    pending.schedule.is_full()
+                };
+                // Bounded synchronous backpressure, never drop an accepted
+                // write and never block while holding the pending lock.
+                if full { self.drain_one_pending_inner()?; }
                 let mut pending = self.pending.lock();
-                pending.file = Some(*file);
-                pending.offset = offset;
-                pending.len = data.len();
-                pending.queued_at = crate::kernel::time::KERNEL_TIME.now().as_nanos();
-                pending.bytes[..data.len()].copy_from_slice(data);
+                let now = crate::kernel::time::KERNEL_TIME.now().as_nanos();
+                let slot = pending.schedule.admit(now).ok_or(FsError::Io)?;
+                let item = &mut pending.slots[slot];
+                item.file = Some(*file);
+                item.offset = offset;
+                item.len = data.len();
+                item.bytes[..data.len()].copy_from_slice(data);
                 return Ok(data.len());
             }
         }
@@ -411,20 +444,25 @@ impl QfsFileSystem {
         self.pwrite_inner(file, data, offset)
     }
 
-    /// Drain delayed writes before dispatching the next user batch. This is
-    /// cooperative writeback, not a hardware IRQ handler or async DMA queue.
+    /// MTSS maintenance budget: at most one deferred overwrite per safe
+    /// scheduling boundary. Never run from IRQ context or concurrently with
+    /// an active user executor batch. Device I/O remains polled on the BSP.
     #[cfg(feature = "qfs-writeback")]
     pub fn service_writeback(&self, now_ns: u128) {
         let Some(_operation) = self.operation.try_lock() else { return; };
         let due = {
             let pending = self.pending.lock();
-            pending.file.is_some() && pending.error.is_none() &&
-                (pending.len == WRITEBACK_BYTES ||
-                 now_ns.saturating_sub(pending.queued_at) >= WRITEBACK_AGE_NS)
+            pending.error.is_none() && (pending.schedule.due(now_ns, WRITEBACK_AGE_NS)
+                || pending.schedule.front().is_some_and(|i| pending.slots[i].len == WRITEBACK_BYTES))
         };
         if due {
-            if let Err(error) = self.drain_pending_inner() {
-                crate::kprintln!("[QFS-WB] deferred write failed: {:?}", error);
+            match self.drain_one_pending_inner() {
+                Ok(true) => {
+                    #[cfg(feature = "qfs-smp-trace")]
+                    crate::kprintln!("[QFS-MTSS] serviced overwrite remaining={}", self.pending.lock().schedule.len());
+                }
+                Ok(false) => {}
+                Err(error) => crate::kprintln!("[QFS-MTSS] deferred write failed: {:?}", error),
             }
         }
     }
@@ -2932,15 +2970,15 @@ mod tests {
         fs.pwrite(&f,&bytes,0).unwrap(); // growth is synchronous
         fs.pwrite(&f,b"AB",512).unwrap();
         fs.pwrite(&f,b"CD",514).unwrap();
-        assert_eq!(fs.pending.lock().len,4);
+        { let p=fs.pending.lock(); assert_eq!(p.schedule.len(),1); assert_eq!(p.slots[p.schedule.front().unwrap()].len,4); }
         fs.fsync(&f).unwrap();
-        assert_eq!(fs.pending.lock().len,0);
+        assert!(fs.pending.lock().schedule.is_empty());
         let mut read=[0;4];
         fs.pread(&f,&mut read,512).unwrap();
         assert_eq!(&read,b"ABCD");
         fs.pwrite(&f,b"EF",4096).unwrap();
         fs.service_writeback(u128::MAX);
-        assert_eq!(fs.pending.lock().len,0);
+        assert!(fs.pending.lock().schedule.is_empty());
         fs.pwrite(&f,b"GH",4098).unwrap();
         fs.sync_volume().unwrap();
         fs.close(f).unwrap();
@@ -2949,6 +2987,44 @@ mod tests {
         let f=again.open(path("/deferred"),OpenFlags::RDONLY,cred).unwrap();
         again.pread(&f,&mut read,4096).unwrap();
         assert_eq!(&read,b"EFGH");
+    }
+
+    #[cfg(feature = "qfs-writeback")]
+    #[test]
+    fn mtss_writeback_fifo_pressure_and_barriers() {
+        let device=Box::leak(Box::new(MemBlockDevice::new(2049)));
+        initialize_image(device,2049).unwrap();
+        let fs=QfsFileSystem::new_on_block_device(false,device);
+        fs.refresh_from_block_device().unwrap();
+        let cred=Credentials::kernel();
+        let a=fs.open(path("/mtss-a"),OpenFlags::RDWR.union(OpenFlags::CREATE),cred).unwrap();
+        let b=fs.open(path("/mtss-b"),OpenFlags::RDWR.union(OpenFlags::CREATE),cred).unwrap();
+        let bytes=vec![0x55;8192];
+        fs.pwrite(&a,&bytes,0).unwrap();
+        fs.pwrite(&b,&bytes,0).unwrap();
+        fs.pwrite(&a,b"AA",512).unwrap();
+        fs.pwrite(&b,b"BB",512).unwrap();
+        fs.pwrite(&a,b"CC",512).unwrap();
+        fs.pwrite(&b,b"DD",512).unwrap();
+        assert_eq!(fs.pending.lock().schedule.len(),WRITEBACK_SLOTS);
+        // Full queue: exactly one old job retires before new admission.
+        fs.pwrite(&a,b"EE",514).unwrap();
+        assert_eq!(fs.pending.lock().schedule.len(),WRITEBACK_SLOTS);
+        fs.service_writeback(u128::MAX);
+        assert_eq!(fs.pending.lock().schedule.len(),WRITEBACK_SLOTS-1);
+        fs.fsync(&a).unwrap();
+        assert!(fs.pending.lock().schedule.is_empty());
+        let mut read=[0;4];
+        fs.pread(&a,&mut read,512).unwrap();
+        assert_eq!(&read,b"CCEE");
+        fs.pread(&b,&mut read[..2],512).unwrap();
+        assert_eq!(&read[..2],b"DD");
+        fs.close(a).unwrap();fs.close(b).unwrap();
+        let remount=QfsFileSystem::new_on_block_device(false,device);
+        remount.refresh_from_block_device().unwrap();
+        let a=remount.open(path("/mtss-a"),OpenFlags::RDONLY,cred).unwrap();
+        remount.pread(&a,&mut read,512).unwrap();
+        assert_eq!(&read,b"CCEE");
     }
 
     #[test]
