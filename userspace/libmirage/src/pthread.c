@@ -19,7 +19,7 @@ static int futex(void *word,unsigned long op,unsigned int value){
 
 /* The worker's mapped stack is reclaimed by a different thread only
  * after the kernel publishes completion and removes the MTSS record. */
-#define WORKER_LIMIT 196
+#define WORKER_LIMIT 4095
 #define WORKER_STACK (128UL*1024)
 #define CLONE_THREAD_FLAGS 0x90f00UL
 struct worker {

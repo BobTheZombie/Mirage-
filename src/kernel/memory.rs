@@ -21,11 +21,11 @@ pub const DEFAULT_HEAP_BYTES: usize = 128 * 1024;
 // Reserve virtual address space only; physical pages are committed on demand.
 // User mappings (including pthread stacks and TLS) also use this backing heap.
 // 196 default 128 KiB worker stacks alone exceed the former 16 MiB reservation.
-pub const EARLY_HEAP_BYTES: usize = 128 * 1024 * 1024;
-pub const MAX_ALLOCATION_RECORDS: usize = 512;
+pub const EARLY_HEAP_BYTES: usize = 16 * 1024 * 1024 * 1024;
+pub const MAX_ALLOCATION_RECORDS: usize = 8192;
 pub const MAX_PHYSICAL_REGIONS: usize = 128;
 pub const MAX_ADDRESS_SPACES: usize = 64;
-pub const MAX_USER_MAPPINGS: usize = 2048;
+pub const MAX_USER_MAPPINGS: usize = 16384;
 pub const EARLY_HEAP_BASE: usize = 0xffff_9000_0000_0000;
 pub const KERNEL_PROCESS_ID: ProcessId = ProcessId::new(0);
 

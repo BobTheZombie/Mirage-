@@ -4,6 +4,10 @@ use crate::kernel::process::{ChildWaitSelector, ProcessId, ProcessPriority, Sign
 use crate::kernel::syscall::SYSCALL_MAX_ARGS;
 
 pub const THREADS_PER_PROCESS: usize = 4;
+// Bare-metal capacity; retain compact host fixtures unless explicitly testing scale.
+#[cfg(any(target_os = "none", feature = "mtss-large"))]
+pub const MAX_THREADS: usize = 4096;
+#[cfg(not(any(target_os = "none", feature = "mtss-large")))]
 pub const MAX_THREADS: usize = 256;
 
 pub const USER_RFLAGS: u64 = 0x202;

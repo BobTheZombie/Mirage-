@@ -8,7 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define LIMIT 196
+#define LIMIT 4095
 #define ITERATIONS 500000U
 static pthread_t threads[LIMIT];
 static uint64_t results[LIMIT];
@@ -38,8 +38,8 @@ static void *worker(void *arg){
     return (void *)(uintptr_t)(id+1);
 }
 int main(int argc,char **argv){
-    unsigned count=argc>1?(unsigned)atoi(argv[1]):LIMIT;
-    if(!count||count>LIMIT){fputs("usage: smp-scale-smoke [1..196]\n",stderr);return 2;}
+    unsigned count=argc>1?(unsigned)atoi(argv[1]):196;
+    if(!count||count>LIMIT){fputs("usage: smp-scale-smoke [1..4095]\n",stderr);return 2;}
     assert(mirage_pthread_enable()==0);
     unsigned created=0;
     int error=0;

@@ -18,7 +18,7 @@ use crate::{
 };
 
 /// Dense logical processor slots, independent of physical APIC IDs.
-pub const MAX_EXECUTORS: usize = 196;
+pub const MAX_EXECUTORS: usize = 256;
 const CPU_WORDS: usize = (MAX_EXECUTORS + 63) / 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1023,12 +1023,12 @@ mod physical_reservation_tests {
     }
 
     #[test]
-    fn all_196_executors_reserve_distinct_threads_and_reclaim() {
+    fn all_256_executors_reserve_distinct_threads_and_reclaim() {
         let mut scheduler=Mtss::<2,256,256,256>::new(MtssConfig::new(CpuId::new(0)));
         let mut mask=CpuSet::EMPTY;
         for cpu in 0..MAX_EXECUTORS { assert!(mask.insert(cpu)); }
-        assert_eq!(mask.count(),196);
-        assert!(!mask.insert(196));
+        assert_eq!(mask.count(),256);
+        assert!(!mask.insert(256));
         assert!(!mask.contains(256));
         scheduler.set_executor_set(mask);
         let task=TaskId::new(1);
