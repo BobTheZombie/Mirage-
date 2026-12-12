@@ -356,6 +356,7 @@ impl FileSystem for RootFileSystem {
         }
     }
     fn lookup(&self, path: Path<'_>) -> Result<crate::kernel::fs::InodeMetadata, VfsError> {
+        if fs::procfs::contains(path.as_str()) { return fs::procfs::lookup(path); }
         match self {
             Self::Qfs(fs) => fs.lookup(path),
             Self::Ext4(fs) => fs.lookup(path),
@@ -367,24 +368,28 @@ impl FileSystem for RootFileSystem {
         flags: crate::kernel::fs::OpenFlags,
         credentials: FsCredentials,
     ) -> Result<crate::kernel::fs::File, VfsError> {
+        if fs::procfs::contains(path.as_str()) { return fs::procfs::open(path, flags); }
         match self {
             Self::Qfs(fs) => fs.open(path, flags, credentials),
             Self::Ext4(fs) => fs.open(path, flags, credentials),
         }
     }
     fn open_with_mode(&self,path: Path<'_>,flags: fs::OpenFlags,mode: fs::Permissions,credentials: FsCredentials) -> Result<fs::File,VfsError> {
+        if fs::procfs::contains(path.as_str()) { return fs::procfs::open(path, flags); }
         match self {
             Self::Qfs(fs)=>fs.open_with_mode(path,flags,mode,credentials),
             Self::Ext4(fs)=>fs.open_with_mode(path,flags,mode,credentials),
         }
     }
     fn close(&self, file: crate::kernel::fs::File) -> Result<(), VfsError> {
+        if fs::procfs::Node::from_inode(file.inode()).is_some() { return Ok(()); }
         match self {
             Self::Qfs(fs) => fs.close(file),
             Self::Ext4(fs) => fs.close(file),
         }
     }
     fn write(&self, file: &mut fs::File, data: &[u8]) -> Result<usize, VfsError> {
+        if fs::procfs::Node::from_inode(file.inode()).is_some() { return Err(VfsError::ReadOnly); }
         match self {
             Self::Qfs(fs) => fs.write(file, data),
             Self::Ext4(fs) => fs.write(file, data),
@@ -396,6 +401,7 @@ impl FileSystem for RootFileSystem {
         buffer: &mut [u8],
         offset: u64,
     ) -> Result<usize, VfsError> {
+        if let Some(node) = fs::procfs::Node::from_inode(file.inode()) { return Err(if node.is_dir() { VfsError::IsDirectory } else { VfsError::Unsupported }); }
         match self {
             Self::Qfs(fs) => fs.pread(file, buffer, offset),
             Self::Ext4(fs) => fs.pread(file, buffer, offset),
@@ -407,6 +413,7 @@ impl FileSystem for RootFileSystem {
         data: &[u8],
         offset: u64,
     ) -> Result<usize, VfsError> {
+        if fs::procfs::Node::from_inode(file.inode()).is_some() { return Err(VfsError::ReadOnly); }
         match self {
             Self::Qfs(fs) => fs.pwrite(file, data, offset),
             Self::Ext4(fs) => fs.pwrite(file, data, offset),
@@ -418,18 +425,21 @@ impl FileSystem for RootFileSystem {
         mode: crate::kernel::fs::Permissions,
         credentials: FsCredentials,
     ) -> Result<(), VfsError> {
+        if fs::procfs::contains(path.as_str()) { return Err(VfsError::ReadOnly); }
         match self {
             Self::Qfs(fs) => fs.mkdir(path, mode, credentials),
             Self::Ext4(fs) => fs.mkdir(path, mode, credentials),
         }
     }
     fn rmdir(&self, path: Path<'_>, credentials: FsCredentials) -> Result<(), VfsError> {
+        if fs::procfs::contains(path.as_str()) { return Err(VfsError::ReadOnly); }
         match self {
             Self::Qfs(fs) => fs.rmdir(path, credentials),
             Self::Ext4(fs) => fs.rmdir(path, credentials),
         }
     }
     fn unlink(&self, path: Path<'_>, credentials: FsCredentials) -> Result<(), VfsError> {
+        if fs::procfs::contains(path.as_str()) { return Err(VfsError::ReadOnly); }
         match self {
             Self::Qfs(fs) => fs.unlink(path, credentials),
             Self::Ext4(fs) => fs.unlink(path, credentials),
@@ -441,6 +451,7 @@ impl FileSystem for RootFileSystem {
         new_path: Path<'_>,
         credentials: FsCredentials,
     ) -> Result<(), VfsError> {
+        if fs::procfs::contains(old_path.as_str()) || fs::procfs::contains(new_path.as_str()) { return Err(VfsError::ReadOnly); }
         match self {
             Self::Qfs(fs) => fs.rename(old_path, new_path, credentials),
             Self::Ext4(fs) => fs.rename(old_path, new_path, credentials),
@@ -452,6 +463,7 @@ impl FileSystem for RootFileSystem {
         new_path: Path<'_>,
         credentials: FsCredentials,
     ) -> Result<(), VfsError> {
+        if fs::procfs::contains(old_path.as_str()) || fs::procfs::contains(new_path.as_str()) { return Err(VfsError::ReadOnly); }
         match self {
             Self::Qfs(fs) => fs.link(old_path, new_path, credentials),
             Self::Ext4(fs) => fs.link(old_path, new_path, credentials),
@@ -463,24 +475,28 @@ impl FileSystem for RootFileSystem {
         link_path: Path<'_>,
         credentials: FsCredentials,
     ) -> Result<(), VfsError> {
+        if fs::procfs::contains(link_path.as_str()) { return Err(VfsError::ReadOnly); }
         match self {
             Self::Qfs(fs) => fs.symlink(target, link_path, credentials),
             Self::Ext4(fs) => fs.symlink(target, link_path, credentials),
         }
     }
     fn readlink(&self, path: Path<'_>, buffer: &mut [u8]) -> Result<usize, VfsError> {
+        if fs::procfs::contains(path.as_str()) { fs::procfs::lookup(path)?; return Err(VfsError::InvalidArgument); }
         match self {
             Self::Qfs(fs) => fs.readlink(path, buffer),
             Self::Ext4(fs) => fs.readlink(path, buffer),
         }
     }
     fn stat(&self, path: Path<'_>) -> Result<crate::kernel::fs::Stat, VfsError> {
+        if fs::procfs::contains(path.as_str()) { return fs::procfs::lookup(path).map(fs::Stat::from_metadata); }
         match self {
             Self::Qfs(fs) => fs.stat(path),
             Self::Ext4(fs) => fs.stat(path),
         }
     }
     fn fstat(&self, file: &crate::kernel::fs::File) -> Result<crate::kernel::fs::Stat, VfsError> {
+        if let Some(node) = fs::procfs::Node::from_inode(file.inode()) { return Ok(fs::Stat::from_metadata(node.metadata())); }
         match self {
             Self::Qfs(fs) => fs.fstat(file),
             Self::Ext4(fs) => fs.fstat(file),
@@ -490,18 +506,21 @@ impl FileSystem for RootFileSystem {
         &self,
         inode: crate::kernel::fs::InodeId,
     ) -> Result<crate::kernel::fs::InodeMetadata, VfsError> {
+        if let Some(node) = fs::procfs::Node::from_inode(inode) { return Ok(node.metadata()); }
         match self {
             Self::Qfs(fs) => fs.lookup_inode(inode),
             Self::Ext4(fs) => fs.lookup_inode(inode),
         }
     }
     fn chmod(&self, path: Path<'_>, mode: u16, credentials: FsCredentials) -> Result<(), VfsError> {
+        if fs::procfs::contains(path.as_str()) { return Err(VfsError::ReadOnly); }
         match self {
             Self::Qfs(fs) => fs.chmod(path, mode, credentials),
             Self::Ext4(fs) => fs.chmod(path, mode, credentials),
         }
     }
     fn fchmod(&self, file: &crate::kernel::fs::File, mode: u16, credentials: FsCredentials) -> Result<(), VfsError> {
+        if fs::procfs::Node::from_inode(file.inode()).is_some() { return Err(VfsError::ReadOnly); }
         match self {
             Self::Qfs(fs) => fs.fchmod(file, mode, credentials),
             Self::Ext4(fs) => fs.fchmod(file, mode, credentials),
@@ -514,6 +533,7 @@ impl FileSystem for RootFileSystem {
         gid: u16,
         credentials: FsCredentials,
     ) -> Result<(), VfsError> {
+        if fs::procfs::Node::from_inode(file.inode()).is_some() { return Err(VfsError::ReadOnly); }
         match self {
             Self::Qfs(fs) => fs.fchown(file, uid, gid, credentials),
             Self::Ext4(fs) => fs.fchown(file, uid, gid, credentials),
@@ -527,6 +547,7 @@ impl FileSystem for RootFileSystem {
         gid: u16,
         credentials: FsCredentials,
     ) -> Result<(), VfsError> {
+        if fs::procfs::contains(path.as_str()) { return Err(VfsError::ReadOnly); }
         match self {
             Self::Qfs(fs) => fs.chown(path, uid, gid, credentials),
             Self::Ext4(fs) => fs.chown(path, uid, gid, credentials),
@@ -538,6 +559,7 @@ impl FileSystem for RootFileSystem {
         size: u64,
         credentials: FsCredentials,
     ) -> Result<(), VfsError> {
+        if fs::procfs::contains(path.as_str()) { return Err(VfsError::ReadOnly); }
         match self {
             Self::Qfs(fs) => fs.truncate(path, size, credentials),
             Self::Ext4(fs) => fs.truncate(path, size, credentials),
@@ -549,12 +571,14 @@ impl FileSystem for RootFileSystem {
         size: u64,
         credentials: FsCredentials,
     ) -> Result<(), VfsError> {
+        if fs::procfs::Node::from_inode(file.inode()).is_some() { return Err(VfsError::ReadOnly); }
         match self {
             Self::Qfs(fs) => fs.ftruncate(file, size, credentials),
             Self::Ext4(fs) => fs.ftruncate(file, size, credentials),
         }
     }
     fn fsync(&self, file: &crate::kernel::fs::File) -> Result<(), VfsError> {
+        if fs::procfs::Node::from_inode(file.inode()).is_some() { return Ok(()); }
         match self {
             Self::Qfs(fs) => fs.fsync(file),
             Self::Ext4(fs) => fs.fsync(file),
@@ -566,6 +590,8 @@ impl FileSystem for RootFileSystem {
         offset: usize,
         entries: &mut [DirEntry],
     ) -> Result<usize, VfsError> {
+        if fs::procfs::contains(path.as_str()) { return fs::procfs::lookup(path).and_then(|meta| self.readdir_inode(meta.id, offset, entries)); }
+        if path.as_str() == "/" { return self.readdir_inode(self.root_inode(), offset, entries); }
         match self {
             Self::Qfs(fs) => fs.readdir(path, offset, entries),
             Self::Ext4(fs) => fs.readdir(path, offset, entries),
@@ -577,6 +603,13 @@ impl FileSystem for RootFileSystem {
         offset: usize,
         entries: &mut [DirEntry],
     ) -> Result<usize, VfsError> {
+        if let Some(node) = fs::procfs::Node::from_inode(inode) { return fs::procfs::readdir(node, offset, entries); }
+        if inode == self.root_inode() {
+            return fs::procfs::root_readdir(offset, entries, |raw, entry| match self {
+                Self::Qfs(fs) => fs.readdir_inode(inode, raw, entry),
+                Self::Ext4(fs) => fs.readdir_inode(inode, raw, entry),
+            });
+        }
         match self {
             Self::Qfs(fs) => fs.readdir_inode(inode, offset, entries),
             Self::Ext4(fs) => fs.readdir_inode(inode, offset, entries),
@@ -4116,7 +4149,11 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             let mode = permissions_from_libc_mode(context.arg(3) as u32 & !mask,credentials.uid,credentials.gid);
             let file = self.root_fs.open_with_mode(path,raw_flags.without_descriptor_flags(),mode,credentials)
                 .map_err(KernelError::Filesystem)?;
-            match self.open_files.insert(file) {
+            let inserted = if let Some(node) = fs::procfs::Node::from_inode(file.inode()).filter(|n| !n.is_dir()) {
+                let snapshot = fs::procfs::snapshot(self, node).map_err(KernelError::Filesystem)?;
+                self.open_files.insert_proc_snapshot(file, snapshot)
+            } else { self.open_files.insert(file) };
+            match inserted {
                 Ok(id)=>id,
                 Err(error)=>{let _=self.root_fs.close(file);return Err(map_file_table_error(error));}
             }
@@ -4159,6 +4196,12 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             }
         }
         let buffer = user_slice_mut(context.arg(1), context.arg(2) as usize)?;
+        if let Some(snapshot) = self.open_files.proc_snapshot(description) {
+            let offset = self.open_files.get(description).map_err(map_file_table_error)?.cursor();
+            let count = snapshot.read(offset, buffer);
+            self.open_files.get_mut(description).map_err(map_file_table_error)?.advance(count);
+            return Ok(count as u64);
+        }
         match self
             .open_files
             .get_object(description)
@@ -4389,6 +4432,10 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             .open_files
             .get(description)
             .map_err(map_file_table_error)?;
+        if let Some(snapshot) = self.open_files.proc_snapshot(description) {
+            if context.arg(3) > i64::MAX as u64 { return Err(KernelError::InvalidArgument); }
+            return Ok(snapshot.read(context.arg(3), buffer) as u64);
+        }
         self.root_fs
             .pread(&file, buffer, context.arg(3))
             .map(|read| read as u64)
@@ -4430,11 +4477,9 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             .get(description)
             .map_err(map_file_table_error)?;
         let current = file.cursor() as i64;
-        let end = self
-            .root_fs
-            .fstat(&file)
-            .map_err(KernelError::Filesystem)?
-            .size as i64;
+        let end = if let Some(snapshot) = self.open_files.proc_snapshot(description) { snapshot.len() as i64 } else {
+            self.root_fs.fstat(&file).map_err(KernelError::Filesystem)?.size as i64
+        };
         let base = match whence {
             SEEK_SET => 0,
             SEEK_CUR => current,
@@ -4468,9 +4513,14 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             if !matches!(object, DescriptorObject::Device(h) if h.is_pseudo()) && !matches!(object,DescriptorObject::Console(_)) {
                 let file = self.open_files.get(description).map_err(map_file_table_error)?;
                 self.root_fs.fstat(&file).map_err(KernelError::Filesystem)?;
+                if fs::procfs::Node::from_inode(file.inode()).is_some() { return Ok(fs::procfs::statvfs()); }
             }
         } else {
             let path = self.resolve_user_path(context.caller, context.arg(0), context.arg(1))?;
+            if fs::procfs::contains(path.as_path()?.as_str()) {
+                fs::procfs::lookup(path.as_path()?).map_err(KernelError::Filesystem)?;
+                return Ok(fs::procfs::statvfs());
+            }
             if !fs::is_builtin_device(path.as_path()?.as_str()) {
                 self.root_fs.stat(path.as_path()?).map_err(KernelError::Filesystem)?;
             }
@@ -4547,10 +4597,11 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                 }
             }else{
                 let file=self.open_files.get(description).map_err(map_file_table_error)?;
-                match &self.root_fs {
+                if let Some(node) = fs::procfs::Node::from_inode(file.inode()) { fs::procfs::c_stat(node) }
+                else { match &self.root_fs {
                     RootFileSystem::Qfs(fs) => fs.c_fstat(&file).map_err(KernelError::Filesystem)?,
                     RootFileSystem::Ext4(fs) => CStat::from_kernel(fs.fstat(&file).map_err(KernelError::Filesystem)?),
-                }
+                } }
             }
         } else {
             let path_buf = self.resolve_user_path(context.caller, context.arg(0), path_ptr)?;
@@ -4558,6 +4609,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             if fs::null::matches(path.as_str()){fs::null::stat()}
             else if fs::zero::matches(path.as_str()){fs::zero::stat()}
             else if fs::console::matches(path.as_str()){fs::console::stat()}
+            else if fs::procfs::contains(path.as_str()) { fs::procfs::c_stat(fs::procfs::Node::lookup(path.as_str()).map_err(KernelError::Filesystem)?) }
             else { match &self.root_fs {
                 RootFileSystem::Qfs(fs) => fs.c_stat(path).map_err(KernelError::Filesystem)?,
                 RootFileSystem::Ext4(fs) => CStat::from_kernel(fs.stat(path).map_err(KernelError::Filesystem)?),
@@ -4594,6 +4646,9 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             path_buf=self.resolve_user_path(context.caller,context.arg(0),context.arg(1))?;
             (Some(path_buf.as_path()?),None)
         };
+        if path.is_some_and(|p| fs::procfs::contains(p.as_str())) || inode.is_some_and(|id| fs::procfs::Node::from_inode(id).is_some()) {
+            return Err(KernelError::Filesystem(VfsError::ReadOnly));
+        }
         match &self.root_fs{
             RootFileSystem::Qfs(qfs)=>qfs.set_times(path,inode,changes,flags&NOFOLLOW!=0,credentials).map(|_|0).map_err(KernelError::Filesystem),
             RootFileSystem::Ext4(_)=>Err(KernelError::Filesystem(VfsError::ReadOnly)),
@@ -4786,6 +4841,12 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             != 0
         {
             return Err(KernelError::InvalidArgument);
+        }
+        if fs::procfs::contains(path_buf.as_path()?.as_str()) {
+            let node = fs::procfs::Node::lookup(path_buf.as_path()?.as_str()).map_err(KernelError::Filesystem)?;
+            if mode & fs::W_OK != 0 { return Err(KernelError::Filesystem(VfsError::ReadOnly)); }
+            if mode & fs::X_OK != 0 && !node.is_dir() { return Err(KernelError::Filesystem(VfsError::PermissionDenied)); }
+            return Ok(0);
         }
         if fs::is_builtin_device(path_buf.as_path()?.as_str()){
             return if mode & fs::X_OK != 0 {Err(KernelError::Filesystem(VfsError::PermissionDenied))}else{Ok(0)};
@@ -4986,6 +5047,9 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             } else if before < root_len {
                 resolved.truncate_to_root(root_len);
             }
+        }
+        if raw.ends_with('/') && fs::procfs::Node::lookup(resolved.as_path()?.as_str()).is_ok_and(|node| !node.is_dir()) {
+            return Err(KernelError::Filesystem(VfsError::NotDirectory));
         }
         if fs::is_builtin_device(resolved.as_path()?.as_str())&&raw.ends_with('/') {
             return Err(KernelError::Filesystem(VfsError::NotDirectory));

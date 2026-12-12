@@ -817,6 +817,24 @@ impl QfsFileSystem {
         self.block_device
     }
 
+    /// Inspect in-memory staging only; diagnostics never initiate I/O.
+    pub(crate) fn diagnostic_pending(&self) -> (Option<(usize,usize,bool)>, Option<(usize,bool)>) {
+        #[cfg(feature="qfs-writeback")]
+        let pending = {
+            let state = self.pending.lock();
+            Some((state.slots.iter().filter(|s| s.file.is_some()).count(),
+             state.slots.iter().filter(|s| s.file.is_some()).map(|s| s.len).sum(),
+             state.error.is_some()))
+        };
+        #[cfg(not(feature="qfs-writeback"))]
+        let pending = None;
+        #[cfg(feature="qfs-performance")]
+        let sequential = { let state = self.sequential.lock(); Some((state.len,state.error.is_some())) };
+        #[cfg(not(feature="qfs-performance"))]
+        let sequential = None;
+        (pending, sequential)
+    }
+
     pub fn cached_table_counts(&self) -> (usize, usize, usize, usize, usize) {
         self.state.lock().cached_counts()
     }

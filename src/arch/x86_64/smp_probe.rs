@@ -444,6 +444,21 @@ static LAST_EXECUTOR:[AtomicU64;crate::kernel::thread::MAX_THREADS]=[const{Atomi
 #[cfg(feature="hw-smp-mtss")]
 static MIGRATIONS:AtomicU64=AtomicU64::new(0);
 
+#[cfg(feature="hw-smp-mtss")]
+pub(super) fn diagnostic_cpu_counts(cpu: usize) -> (u64, u64, Option<u64>) {
+    let dispatch = DISPATCH_COUNTS[cpu].load(Ordering::Relaxed);
+    let preempt = PREEMPT_COUNTS[cpu].load(Ordering::Relaxed);
+    #[cfg(feature="hw-smp-next")]
+    let local = Some(LOCAL_SYSCALLS[cpu].load(Ordering::Relaxed));
+    #[cfg(not(feature="hw-smp-next"))]
+    let local = None;
+    (dispatch, preempt, local)
+}
+#[cfg(feature="hw-smp-mtss")]
+pub(super) fn diagnostic_totals() -> (u64, u64) {
+    (MIGRATIONS.load(Ordering::Relaxed), PEAK_ACTIVE.load(Ordering::Relaxed))
+}
+
 // Owned per-CPU mailboxes: no borrowed TCB or mutable Kernel crosses CPUs.
 // Stage on BSP, publish, arm, start together, join, then collect.
 #[cfg(feature="hw-smp-mtss")]

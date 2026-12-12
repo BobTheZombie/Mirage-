@@ -11,6 +11,7 @@ pub mod inode;
 pub mod mount;
 pub mod path;
 pub mod permissions;
+pub(crate) mod procfs;
 pub mod qfs;
 #[cfg(feature="qfs-performance")]
 mod qfs_cache;

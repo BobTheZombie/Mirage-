@@ -380,6 +380,7 @@ impl OpenFileDescription {
 pub struct FileTable<const MAX: usize> {
     descriptions: [Option<OpenFileDescription>; MAX],
     generations:[u64;MAX],
+    proc_snapshots: [Option<super::procfs::Snapshot>; MAX],
 }
 
 impl<const MAX: usize> FileTable<MAX> {
@@ -387,6 +388,7 @@ impl<const MAX: usize> FileTable<MAX> {
         Self {
             descriptions: [None; MAX],
             generations:[0;MAX],
+            proc_snapshots: [const { None }; MAX],
         }
     }
 
@@ -394,12 +396,23 @@ impl<const MAX: usize> FileTable<MAX> {
         let mut idx = 0usize;
         while idx < MAX {
             self.descriptions[idx] = None;
+            self.proc_snapshots[idx] = None;
             idx += 1;
         }
     }
 
     pub fn insert(&mut self, file: File) -> Result<FileDescriptionId, FileTableError> {
         self.insert_object(DescriptorObject::Regular(file))
+    }
+
+    pub(crate) fn insert_proc_snapshot(&mut self, file: File, snapshot: super::procfs::Snapshot) -> Result<FileDescriptionId, FileTableError> {
+        let id = self.insert(file)?;
+        self.proc_snapshots[id.raw()] = Some(snapshot);
+        Ok(id)
+    }
+
+    pub(crate) fn proc_snapshot(&self, id: FileDescriptionId) -> Option<&super::procfs::Snapshot> {
+        self.proc_snapshots.get(id.raw()).and_then(Option::as_ref)
     }
 
     pub fn insert_object(
@@ -511,6 +524,7 @@ impl<const MAX: usize> FileTable<MAX> {
             .ok_or(FileTableError::InvalidDescriptor)?;
         let description = slot.as_mut().ok_or(FileTableError::InvalidDescriptor)?;
         if description.decrement_ref_count() == 0 {
+            self.proc_snapshots[id.raw()] = None;
             Ok(slot.take().map(OpenFileDescription::object))
         } else {
             Ok(None)

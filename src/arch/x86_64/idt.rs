@@ -21,6 +21,11 @@ static LAST_EXCEPTION_VECTOR: AtomicU64 = AtomicU64::new(0);
 static LAST_PAGE_FAULT_ADDRESS: AtomicU64 = AtomicU64::new(0);
 static TIMER_TICKS: AtomicU64 = AtomicU64::new(0);
 static SYSCALL_TRAPS: AtomicU64 = AtomicU64::new(0);
+// Lifetime counts at the common Rust IDT dispatch boundary.
+static VECTOR_COUNTS: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
+pub(crate) fn interrupt_vector_count(vector: u8) -> u64 {
+    VECTOR_COUNTS[vector as usize].load(Ordering::Relaxed)
+}
 
 #[repr(C, packed)]
 #[derive(Clone, Copy)]
@@ -409,6 +414,7 @@ pub(crate) fn dispatch_interrupt_frame(context: &CpuContext) {
 }
 
 fn dispatch_interrupt_with_context(vector: u64, error_code: u64, context: Option<&CpuContext>) {
+    if vector < 256 { VECTOR_COUNTS[vector as usize].fetch_add(1, Ordering::Relaxed); }
     LAST_EXCEPTION_VECTOR.store(
         (vector << 32) | (error_code & 0xffff_ffff),
         Ordering::SeqCst,
