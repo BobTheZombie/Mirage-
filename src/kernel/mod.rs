@@ -945,6 +945,8 @@ pub struct Kernel<const MAX_PROC: usize, const MSG_DEPTH: usize> {
     boot_dispatcher_pid: Option<ProcessId>,
     boot_m1_pid: Option<ProcessId>,
     pid1_syscall_seen: bool,
+    runtime_restart_requested: bool,
+    runtime_generation: u64,
     open_files: FileTable<MAX_OPEN_FILES>,
     core_states: [CpuCoreState; cpu::MAX_CORES],
     thread_table: [Option<ThreadControlBlock>; MAX_THREADS],
@@ -1120,6 +1122,8 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             boot_dispatcher_pid: None,
             boot_m1_pid: None,
             pid1_syscall_seen: false,
+            runtime_restart_requested: false,
+            runtime_generation: 0,
             open_files: FileTable::new(),
             core_states: [CpuCoreState::new(); cpu::MAX_CORES],
             thread_table: [None; MAX_THREADS],
@@ -1163,6 +1167,8 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         self.boot_dispatcher_pid = None;
         self.boot_m1_pid = None;
         self.pid1_syscall_seen = false;
+        self.runtime_restart_requested = false;
+        self.runtime_generation = 0;
         self.service_registry.reset();
         self.open_files.clear();
         self.timers.reset();
@@ -1228,6 +1234,156 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             }
         }
         Ok(())
+    }
+
+    /// Request a same-image kernel runtime restart. Never re-enter the
+    /// bootstrap, reset live page tables, or clear static hardware state.
+    fn syscall_kernel_restart(&mut self,context:SyscallContext)->KernelResult<u64>{
+        if self.process_credentials(context.caller)?.euid!=0{
+            return Err(KernelError::Filesystem(VfsError::PermissionDenied));
+        }
+        // Explicit confirmation protects against accidental ABI invocation.
+        if context.arg(0)!=0x4d49524147455253 || (1..6).any(|i|context.arg(i)!=0){
+            return Err(KernelError::InvalidArgument);
+        }
+        self.request_runtime_restart()?;
+        Ok(0)
+    }
+
+    fn runtime_restart_image(&self)->KernelResult<&'static [u8]>{
+        use crate::kernel::{boot_runtime,userspace::elf_loader};
+        let fs=self.boot_runtime_image.as_ref().ok_or(KernelError::Filesystem(VfsError::Unsupported))?;
+        let image=fs.file_bytes(boot_runtime::BOOTRT_MOUNTED_ENTRY)
+            .ok_or(KernelError::Filesystem(VfsError::NotFound))?;
+        let dispatcher=fs.file_bytes(boot_runtime::BOOTRT_MOUNTED_DISPATCHER)
+            .ok_or(KernelError::Filesystem(VfsError::NotFound))?;
+        elf_loader::validate_elf64(image).map_err(KernelError::Loader)?;
+        elf_loader::validate_elf64(dispatcher).map_err(KernelError::Loader)?;
+        Ok(image)
+    }
+
+    fn sync_runtime_restart_root(&self)->KernelResult<()>{
+        match &self.root_fs{
+            RootFileSystem::Qfs(fs)=>fs.sync_for_runtime_restart().map_err(KernelError::Filesystem),
+            RootFileSystem::Ext4(_)=>Err(KernelError::Filesystem(VfsError::Unsupported)),
+        }
+    }
+
+    /// May be invoked by the trusted debug shell or authorized syscall.
+    /// Admission is non-destructive; failure leaves the old runtime running.
+    pub fn request_runtime_restart(&mut self)->KernelResult<()>{
+        if !cfg!(feature="full-boot") || !self.mtss_initialized{
+            return Err(KernelError::Filesystem(VfsError::Unsupported));
+        }
+        if self.runtime_restart_requested{
+            return Err(KernelError::Filesystem(VfsError::InvalidArgument));
+        }
+        self.runtime_restart_image()?;
+        self.sync_runtime_restart_root()?;
+        self.runtime_restart_requested=true;
+        Ok(())
+    }
+
+    pub fn runtime_restart_pending(&self)->bool{self.runtime_restart_requested}
+    pub fn runtime_generation(&self)->u64{self.runtime_generation}
+
+    // Only the BSP scheduler loop calls this, with every hardware user
+    // executor joined and all storage worker calls returned. The device
+    // registry, kernel page tables, IRQs, timers and DMA ownership stay live.
+    fn reset_runtime_state(&mut self)->KernelResult<()>{
+        // Close each descriptor explicitly so a close/writeback error
+        // cannot be hidden by ordinary process-exit cleanup.
+        for index in 0..MAX_PROC{
+            if let Some(p)=self.process_table[index].as_mut(){
+                let closed=p.files.clear();
+                for description in closed.iter().flatten(){
+                    self.close_open_description(*description)?;
+                }
+            }
+        }
+        // Closing an unlinked file can itself commit metadata.
+        self.sync_runtime_restart_root()?;
+        for index in 0..MAX_PROC{
+            if let Some(p)=self.process_table[index]{
+                if p.state!=ProcessState::Zombie{
+                    let _=self.exit_process(p.pid,ExitStatus::signaled(SIGTERM));
+                }
+                self.process_table[index]=None;
+            }
+            self.ipc_queues[index].clear();
+        }
+        self.security.reset();
+        self.service_registry.reset();
+        self.open_files.clear();
+        self.timers.reset();
+        self.futexes.reset();
+        self.pipes=[None;MAX_KERNEL_PIPES];
+        self.eventfds=[None;MAX_KERNEL_EVENTFDS];
+        self.thread_table.fill(None);
+        self.terminal_owner=None;
+        self.terminal_foreground=None;
+        self.terminal_controller=None;
+        self.terminal_job_group=None;
+        self.terminal_line=tty_line::TerminalLine::new();
+        self.terminal_input_epoch=0;
+        self.boot_dispatcher_pid=None;
+        self.boot_m1_pid=None;
+        self.pid1_syscall_seen=false;
+        self.pending_mtss_decision=None;
+        self.mtss_initialized=false;
+        self.mtss_scheduler=Self::new_mtss_scheduler();
+        self.mtss_core=CoreMtss::new();
+        self.mtss_ticks=0;
+        self.next_pid=1;
+        // Keep thread IDs and socket/message sequences monotonic across
+        // generations. AP diagnostic history cannot alias a new thread.
+        for (index,core) in self.core_states.iter_mut().enumerate(){
+            *core=CpuCoreState::new();
+            core.set_kernel_stack_top(x86_64::kernel_stack_top(index));
+        }
+        self.core_states[0].online();
+        Ok(())
+    }
+
+    /// Run once at the outer joined scheduling boundary. A preflight
+    /// failure cancels the request; a failure after teardown is returned
+    /// to the BSP, which must halt rather than resume a partial runtime.
+    pub fn service_runtime_restart(&mut self,supervisor:&crate::supervisor::Supervisor)->KernelResult<bool>{
+        if !self.runtime_restart_requested{return Ok(false);}
+        self.runtime_restart_requested=false;
+        let image=match self.runtime_restart_image().and_then(|image|{
+            self.sync_runtime_restart_root()?;Ok(image)
+        }){
+            Ok(image)=>image,
+            Err(e)=>{
+                crate::kprintln!("[restart] cancelled before teardown: {:?}",e);
+                return Ok(false);
+            }
+        };
+        #[cfg(all(target_os="none",not(test),not(feature="emergency-boot")))]
+        if x86_64::paging::switch_address_space(0).is_none(){
+            crate::kprintln!("[restart] cancelled: kernel address space unavailable");
+            return Ok(false);
+        }
+        crate::kprintln!("[restart] rebuilding kernel runtime; hardware retained");
+        self.reset_runtime_state()?;
+        self.reserve_boot_pid1()?;
+        if !supervisor.bootstrap_services(self).all_running(){
+            return Err(KernelError::InvalidArgument);
+        }
+        self.kernel_mtss_init()?;
+        self.bootstrap_spider_rs_pid1_from_image(image)?;
+        self.runtime_generation=self.runtime_generation.saturating_add(1);
+        crate::kernel::kso::kso_transition(crate::kernel::kso::KsoBootNode::Pid1,
+            crate::kernel::kso::KsoState::Degraded,"runnable after runtime restart");
+        crate::kernel::kso::kso_transition(crate::kernel::kso::KsoBootNode::SystemDispatcher,
+            crate::kernel::kso::KsoState::WaitingDeps,"PID1 runtime restart");
+        crate::kernel::kso::kso_transition(crate::kernel::kso::KsoBootNode::M1Terminal,
+            crate::kernel::kso::KsoState::WaitingDeps,"dispatcher runtime restart");
+        crate::kernel::kso::kso_transition(crate::kernel::kso::KsoBootNode::Userspace,
+            crate::kernel::kso::KsoState::WaitingDeps,"PID1 runtime restart");
+        crate::kprintln!("[restart] runtime generation={} PID1 admitted",self.runtime_generation);
+        Ok(true)
     }
 
     pub fn install_boot_runtime_image(&mut self, runtime: crate::kernel::boot_runtime::BootRuntimeRamFs) {
@@ -2186,6 +2342,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             SyscallNumber::RenameAt2 => self.syscall_renameat2(context),
             SyscallNumber::Ftruncate => self.syscall_ftruncate(context),
             SyscallNumber::Fsync => self.syscall_fsync(context),
+            SyscallNumber::KernelRestart => self.syscall_kernel_restart(context),
             SyscallNumber::Sync => match &self.root_fs {
                 RootFileSystem::Qfs(fs) => fs.sync_volume().map(|_|0).map_err(KernelError::Filesystem),
                 RootFileSystem::Ext4(_) => Ok(0),
@@ -6000,6 +6157,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
     /// Dispatch a real MTSS selection without advancing the hardware clock.
     /// Only the BSP is supported during early cooperative bring-up.
     pub fn dispatch_cooperative(&mut self) -> bool {
+        if self.runtime_restart_requested{return false;}
         if !self.mtss_initialized || !self.core_states[0].online {
             return false;
         }
@@ -6020,6 +6178,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
     }
 
     pub fn tick(&mut self) {
+        if self.runtime_restart_requested{return;}
         self.kernel_on_timer_tick();
         device::system_timer().tick();
         let timestamp = KERNEL_TIME.tick();
