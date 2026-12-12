@@ -246,6 +246,12 @@ fn render<const P:usize,const M:usize>(kernel:&Kernel<P,M>,node:Node,out:&mut Sn
             writeln!(out,"scheduler_ticks: {}",kernel.mtss_ticks)?;
             writeln!(out,"timer_target_hz: {}",x86_64::clock::MTSS_TIMER_HZ)?;
             writeln!(out,"pit_divisor: {}",x86_64::clock::PIT_DIVISOR)?;
+            let (sleeps,timers,next)=kernel.timers.diagnostic_deadlines();
+            let (futexes,futex_next)=kernel.futexes.diagnostic_deadlines();
+            writeln!(out,"sleep_deadlines: {}\nprocess_timer_deadlines: {}\nfutex_deadlines: {}",sleeps,timers,futexes)?;
+            let next=match(next,futex_next){(Some(a),Some(b))=>Some(a.min(b)),(a,b)=>a.or(b)};
+            if let Some(d)=next{writeln!(out,"next_deadline_ns: {}",d)?;}
+            else{writeln!(out,"next_deadline_ns: none")?;}
             writeln!(out,"online_cpus: {}",kernel.core_states.iter().filter(|s|s.online).count())?;
             writeln!(out,"executor_capacity: {}",cpu::MAX_CORES)?;
             writeln!(out,"processes: {}",kernel.process_table.iter().flatten().count())?;
