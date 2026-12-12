@@ -89,3 +89,60 @@ and the block transport is polled. The volume operation lock protects
 ordering and inode lifetime. AP workers, interrupt-driven completions,
 scheduler-blocked I/O waiters, and finer-grained inode/allocator locking
 remain separate future milestones. There is no QFS disk-format change.
+
+## MTSS AP storage workers and MSI-X (experimental)
+
+Keep a backup of the disposable QFS image before hardware testing.
+`make qfs-mtss-check` runs host checks for the deferred queue, QFS
+ordering and inode gates, storage wait admission/cancellation, and NVMe
+geometry/MSI-X table bounds. It does not exercise hardware interrupts.
+
+```sh
+# Build the updated guest smoke and a fresh disposable image:
+make qemu-smp-qfs-binutils QFS_MTSS_WORKERS=1 QFS_SMP_TRACE=1
+# Reuse that image (after shutting down the guest):
+make qemu-smp-qfs-workers QFS_SMP_TRACE=1
+# Then enable MSI-X and multi-queue:
+make qemu-smp-qfs-workers-irq QFS_SMP_TRACE=1
+```
+
+The first target recreates the root disk; the latter two preserve it.
+The original qemu-smp-qfs-mtss target still enables only deferred writeback.
+
+The qfs-mtss-workers feature adds separate scoped AP kernel-work
+mailboxes to the existing MTSS executor loop. The BSP admits only idle,
+online APs and joins every published job before resuming syscall/VM
+mutation. A dedicated work role is not an independently preemptible
+kernel TCB. Two disjoint 4 KiB extent transfers can execute on AP cores
+with kernel-owned bounce buffers, subject to explicit SMP-safe device
+admission. APs never dereference user pointers. Read/write inode lock
+stripes use stable inode identity so hard-link aliases share the gate.
+The volume gate continues to serialize namespace, allocation, and journal
+updates; AP writes join before data flush and metadata publication.
+Fallback to the ordinary path is mandatory if fewer than two APs are
+available, the transfer is too small, or the device is not admitted.
+
+A bounded nonempty positional read (at most 64 KiB) may put its calling
+TCB into MTSS Blocked state during a user batch completion. At the joined
+boundary the BSP validates the saved descriptor generation, address-space
+identity and user pages, performs the read and publishes the result before
+waking the TCB. Unmasked signals cancel pending reads with EINTR. Shared
+cursor reads and write syscalls remain synchronously ordered. These
+waiters do not yet overlap arbitrary user execution with an outstanding
+DMA request.
+
+The optional nvme-msix feature validates the PCI MSI-X capability and
+table BAR extent, routes vector 0xe4 to an online xAPIC AP, enables CQ
+interrupts, and uses a lock-free interrupt epoch. The controller owner
+still validates CQ phase, SQID, CID and status, and retains pinned DMA
+ownership through completion. Bounded CQ polling remains the fallback
+for unsupported hardware, lost notifications and timeouts. x2APIC and
+interrupt remapping are not enabled by this path. The controller's
+existing global lock still serializes independent driver calls; the
+multi-queue transport can issue multiple commands within a group.
+
+Guest checks: run stdio-buffer-smoke and look for its positional-read
+success line. With tracing enabled look for QFS-MTSS storage wait/wake,
+joined kernel storage workers, and NVMe-MTSS MSI-X completion notification.
+A configured MSI-X mode without a positive interrupt epoch is not
+evidence of delivered interrupts. No disk-format changes are made.
