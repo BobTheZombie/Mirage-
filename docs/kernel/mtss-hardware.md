@@ -131,3 +131,11 @@ the sole VM publisher; overlapping address-space destruction and live-user
 execution is not permitted. Hardware monotonic timestamps now use nanoseconds
 with the existing synchronized invariant TSC and PIT fallback. Nanosecond
 units do not imply nanosecond accuracy. HPET is not implemented.
+
+The hardware dispatch claim table now uses 32 thread-ID metadata shards and
+per-CPU atomic ownership. Distinct thread IDs can acquire different executors
+without a global claim lock; duplicate IDs and simultaneous claims for a CPU
+are excluded. The normal SLOTS >= CPUS path needs no global active-counter
+RMW. This is a real synchronization change in the existing ring-3 path, not
+just a new worker API. Ring-0 admission, completion and generation-checked
+reaping are exposed internally through kthreads; admission is still BSP-only.

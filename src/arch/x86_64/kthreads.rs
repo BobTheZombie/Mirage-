@@ -9,7 +9,7 @@ use super::smp_probe;
 
 const SLOTS:usize=8;
 const STACK_BYTES:usize=16*1024;
-type Entry=extern "C" fn(usize);
+pub(crate) type Entry=extern "C" fn(usize);
 #[repr(align(16))]
 struct Stack([u8;STACK_BYTES]);
 static mut STACKS:[Stack;SLOTS]=[const{Stack([0;STACK_BYTES])};SLOTS];
@@ -38,11 +38,12 @@ impl Queue{
     }
 }
 static QUEUES:[IrqTicketLock<Queue>;MAX_CORES]=[const{IrqTicketLock::new(Queue::new())};MAX_CORES];
+static QUEUED:[AtomicU64;MAX_CORES]=[const{AtomicU64::new(0)};MAX_CORES];
 static SLICES:[AtomicU64;MAX_CORES]=[const{AtomicU64::new(0)};MAX_CORES];
 static PREEMPTS:[AtomicU64;MAX_CORES]=[const{AtomicU64::new(0)};MAX_CORES];
 static COMPLETED:[AtomicU64;MAX_CORES]=[const{AtomicU64::new(0)};MAX_CORES];
 #[derive(Clone,Copy)]
-struct Handle{slot:usize,generation:u64}
+pub(crate) struct Handle{slot:usize,generation:u64}
 
 // Worker return cannot fall through to an arbitrary stack address. The
 // ring-0-only software trap unwinds to the owning AP's scheduler stack.
@@ -57,7 +58,7 @@ extern "C" fn trampoline(entry:Entry,arg:usize)->!{
 /// use only pinned/static owned data and IRQ-safe short locks, never sleep
 /// with locks held, and never touch the legacy BSP-owned mutable runtime.
 /// Admission/reaping are BSP-only. No borrowed closure can cross CPUs.
-unsafe fn submit(cpu:usize,entry:Entry,arg:usize)->Option<Handle>{
+pub(crate) unsafe fn submit(cpu:usize,entry:Entry,arg:usize)->Option<Handle>{
     if super::diagnostic_current_cpu()!=Some(0)||cpu==0||!smp_probe::executor_mask().contains(cpu){return None;}
     let i=JOBS.iter().position(|slot|slot.state.compare_exchange(0,1,Ordering::AcqRel,Ordering::Relaxed).is_ok())?;
     let slot=&JOBS[i];
@@ -69,29 +70,42 @@ unsafe fn submit(cpu:usize,entry:Entry,arg:usize)->Option<Handle>{
     context.rdi=entry as usize as u64;
     context.rsi=arg as u64;
     unsafe{(*slot.image.get()).write(Image{context,fpu:FpuState::new()});}
-    QUEUES[cpu].lock().push(i);
+    push(cpu,i);
     // Queue release publishes the image before the parked-state exchange.
     core::sync::atomic::fence(Ordering::SeqCst);
     smp_probe::wake_executor(cpu);
     Some(Handle{slot:i,generation})
 }
-fn complete(handle:Handle)->bool{
+pub(crate) fn complete(handle:Handle)->bool{
     let slot=&JOBS[handle.slot];
     slot.generation.load(Ordering::Acquire)==handle.generation && slot.state.load(Ordering::Acquire)==2
 }
-fn reap(handle:Handle)->bool{
-    if !complete(handle){return false;}
+pub(crate) fn reap(handle:Handle)->bool{
+    if super::diagnostic_current_cpu()!=Some(0)||!complete(handle){return false;}
     JOBS[handle.slot].state.compare_exchange(2,0,Ordering::AcqRel,Ordering::Relaxed).is_ok()
 }
 pub(crate) fn active()->usize{
     JOBS.iter().filter(|slot|slot.state.load(Ordering::Acquire)==1).count()
 }
-pub(super) fn has_work(cpu:usize)->bool{QUEUES[cpu].lock().len!=0}
+fn push(cpu:usize,slot:usize){
+    let mut queue=QUEUES[cpu].lock();
+    queue.push(slot);
+    QUEUED[cpu].store(queue.len as u64,Ordering::SeqCst);
+}
+fn pop(cpu:usize)->Option<usize>{
+    let mut queue=QUEUES[cpu].lock();
+    let slot=queue.pop();
+    QUEUED[cpu].store(queue.len as u64,Ordering::SeqCst);
+    slot
+}
+// The parked-state handshake may poll this many times; don't acquire a
+// contended metadata lock just to observe an empty local queue.
+pub(super) fn has_work(cpu:usize)->bool{QUEUED[cpu].load(Ordering::SeqCst)!=0}
 pub(crate) fn diagnostic(cpu:usize)->(usize,u64,u64,u64){
-    (QUEUES[cpu].lock().len,SLICES[cpu].load(Ordering::Relaxed),PREEMPTS[cpu].load(Ordering::Relaxed),COMPLETED[cpu].load(Ordering::Relaxed))
+    (QUEUED[cpu].load(Ordering::Acquire) as usize,SLICES[cpu].load(Ordering::Relaxed),PREEMPTS[cpu].load(Ordering::Relaxed),COMPLETED[cpu].load(Ordering::Relaxed))
 }
 pub(super) fn run_one(cpu:usize)->bool{
-    let Some(i)=QUEUES[cpu].lock().pop() else{return false;};
+    let Some(i)=pop(cpu) else{return false;};
     let slot=&JOBS[i];
     assert_eq!(slot.state.load(Ordering::Acquire),1);
     // Exclusive CPU ownership from dequeue until requeue/completion.
@@ -103,7 +117,7 @@ pub(super) fn run_one(cpu:usize)->bool{
     match vector{
         0xe2=>{
             PREEMPTS[cpu].fetch_add(1,Ordering::Relaxed);
-            QUEUES[cpu].lock().push(i);
+            push(cpu,i);
         }
         0xe6=>{
             COMPLETED[cpu].fetch_add(1,Ordering::Relaxed);
