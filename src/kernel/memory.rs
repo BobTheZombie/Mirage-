@@ -18,7 +18,10 @@ use crate::kernel::sync::SpinLock;
 
 pub const PAGE_SIZE: usize = mirage_abi::syscall::MIRAGE_PAGE_SIZE;
 pub const DEFAULT_HEAP_BYTES: usize = 128 * 1024;
-pub const EARLY_HEAP_BYTES: usize = 16 * 1024 * 1024;
+// Reserve virtual address space only; physical pages are committed on demand.
+// User mappings (including pthread stacks and TLS) also use this backing heap.
+// 196 default 128 KiB worker stacks alone exceed the former 16 MiB reservation.
+pub const EARLY_HEAP_BYTES: usize = 128 * 1024 * 1024;
 pub const MAX_ALLOCATION_RECORDS: usize = 512;
 pub const MAX_PHYSICAL_REGIONS: usize = 128;
 pub const MAX_ADDRESS_SPACES: usize = 64;
