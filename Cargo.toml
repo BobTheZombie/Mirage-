@@ -78,6 +78,10 @@ qfs-verbose-trace = ["qfs-smp-trace"]
 qfs-writeback = []
 # Opt-in AP storage jobs, inode gates and MTSS storage waiters.
 qfs-mtss-workers = ["qfs-writeback", "hw-smp-next"]
+# Clean page cache and bounded ordered journal batching.
+qfs-performance = ["qfs-writeback"]
+# Independent runtime I/O lanes; async submission and CQ retirement.
+nvme-parallel-io = ["nvme-multiqueue"]
 hw-ahci = ["hw-pci"]
 hw-xhci = ["hw-pci"]
 hw-i8042 = []
