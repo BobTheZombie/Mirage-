@@ -2511,6 +2511,7 @@ mod tests {
         sectors: Mutex<Vec<[u8; QFS_SECTOR_SIZE]>>,
         inode_reads: std::sync::atomic::AtomicUsize,
         multi_writes: std::sync::atomic::AtomicUsize,
+        fail_writes: std::sync::atomic::AtomicBool,
     }
 
     impl MemBlockDevice {
@@ -2519,6 +2520,7 @@ mod tests {
                 sectors: Mutex::new(vec![[0; QFS_SECTOR_SIZE]; sector_count]),
                 inode_reads: std::sync::atomic::AtomicUsize::new(0),
                 multi_writes: std::sync::atomic::AtomicUsize::new(0),
+                fail_writes: std::sync::atomic::AtomicBool::new(false),
             }
         }
 
@@ -2564,6 +2566,7 @@ mod tests {
         }
 
         fn write_sectors(&self, first_sector: u64, data: &[u8]) -> Result<usize, DeviceError> {
+            if self.fail_writes.load(std::sync::atomic::Ordering::Relaxed) { return Err(DeviceError::NotFound); }
             if data.len() % QFS_SECTOR_SIZE != 0 {
                 return Err(DeviceError::BufferTooSmall);
             }
@@ -3025,6 +3028,35 @@ mod tests {
         let a=remount.open(path("/mtss-a"),OpenFlags::RDONLY,cred).unwrap();
         remount.pread(&a,&mut read,512).unwrap();
         assert_eq!(&read,b"CCEE");
+    }
+
+    #[cfg(feature = "qfs-writeback")]
+    #[test]
+    fn mtss_failed_work_is_retained_and_reported() {
+        use std::sync::atomic::Ordering;
+        let device=Box::leak(Box::new(MemBlockDevice::new(2049)));
+        initialize_image(device,2049).unwrap();
+        let fs=QfsFileSystem::new_on_block_device(false,device);
+        fs.refresh_from_block_device().unwrap();
+        let cred=Credentials::kernel();
+        let f=fs.open(path("/mtss-fail"),OpenFlags::RDWR.union(OpenFlags::CREATE),cred).unwrap();
+        fs.pwrite(&f,&vec![0x55;8192],0).unwrap();
+        fs.pwrite(&f,b"AB",512).unwrap();
+        fs.pwrite(&f,b"CD",1024).unwrap();
+        device.fail_writes.store(true,Ordering::Relaxed);
+        fs.service_writeback(u128::MAX);
+        {
+            let p=fs.pending.lock();
+            assert_eq!(p.schedule.len(),2);
+            assert!(p.error.is_some());
+            let i=p.schedule.front().unwrap();
+            assert_eq!(&p.slots[i].bytes[..2],b"AB");
+        }
+        // Sticky failure: a later barrier must not acknowledge durability.
+        device.fail_writes.store(false,Ordering::Relaxed);
+        assert!(fs.fsync(&f).is_err());
+        assert!(fs.sync_volume().is_err());
+        assert_eq!(fs.pending.lock().schedule.len(),2);
     }
 
     #[test]
