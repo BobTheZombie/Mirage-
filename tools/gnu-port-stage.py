@@ -16,7 +16,12 @@ def manifest(build, package):
 
 def safe_relative(name):
     p = pathlib.PurePosixPath(name)
-    if p.is_absolute() or ".." in p.parts or p.parts[:2] not in (("usr","bin"),("bin",)) or len(p.parts) not in (2,3):
+    # Accept exactly bin/<command> or usr/bin/<command>. Comparing a
+    # two-component slice with ("bin",) rejects every bin/<command>.
+    parts = p.parts
+    valid_bin = len(parts) == 2 and parts[0] == "bin"
+    valid_usr_bin = len(parts) == 3 and parts[:2] == ("usr", "bin")
+    if p.is_absolute() or ".." in parts or not (valid_bin or valid_usr_bin):
         raise ValueError("invalid staged destination: " + name)
     return p
 
