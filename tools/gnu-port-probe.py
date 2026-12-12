@@ -1,6 +1,7 @@
 """Configure upstream source trees against the Mirage SDK; fail visibly at missing ABI."""
 import hashlib
 from mirage_coreutils import prepare_coreutils
+from mirage_bash import prepare_bash
 import os
 import pathlib
 import shlex
@@ -71,6 +72,10 @@ for p in (sdk / "lib/libc.a", sdk / "lib/crt0.o",
 if package == "coreutils":
     hash_file(root / "tools/mirage_coreutils.py", "coreutils-port-adapter")
     hash_file(src / "src/uptime.c", "upstream-uptime.c")
+if package == "bash":
+    hash_file(root / "tools/mirage_bash.py", "bash-port-adapter")
+    for name in ("parse.y", "y.tab.c", "nojobs.c", "jobs.h"):
+        hash_file(src / name, "upstream-bash-" + name)
 parallel_gnu = os.environ.get("MIRAGE_GNU_THREADS", "0")
 if parallel_gnu not in ("0", "1"):
     raise SystemExit("MIRAGE_GNU_THREADS must be 0 or 1")
@@ -88,6 +93,8 @@ out.mkdir(parents=True, exist_ok=True)
 if package == "coreutils":
     # Adapt a private source copy, never mutate the verified extraction.
     src = prepare_coreutils(src, out / ".mirage-source")
+if package == "bash":
+    src = prepare_bash(src, out / ".mirage-source")
 wrapper.write_text("#!/bin/sh\nset -eu\nfor arg in \"$@\"; do\ncase \"$arg\" in -c|-S|-E|-M|-MM|-fsyntax-only|--version|-dump*|-print*) exec "+shlex.join(cc+flags)+" \"$@\";; esac\ndone\nexec "+shlex.join(cc+flags+link)+" \"$@\" "+shlex.join(["-Wl,--start-group",str(sdk/"lib/libc.a"),compiler_runtime,"-Wl,--end-group"])+"\n")
 wrapper.chmod(0o755)
 env = dict(os.environ, CC=str(wrapper), CFLAGS="-O2", CPPFLAGS="", LDFLAGS="", LIBS="", CONFIG_SITE="/dev/null",
@@ -134,7 +141,7 @@ if package == "bash":
     # Initial native shell: isolate parsing, fork/exec, pipelines and redirection
     # from termcap/Readline and unvalidated interactive job control.
     args += ["--without-bash-malloc","--disable-readline","--disable-job-control",
-             "--disable-nls","--disable-progcomp"]
+             "--disable-nls","--disable-progcomp","--disable-multibyte"]
 if package == "python":
     args += ["--disable-shared","--without-ensurepip","--with-build-python="+sys.executable]
 print("EXPERIMENTAL configure probe:", shlex.join(args),flush=True)

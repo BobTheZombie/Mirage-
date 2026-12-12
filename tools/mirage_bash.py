@@ -1,0 +1,67 @@
+"""Adapt pinned Bash 5.2 for Mirage's single-byte/no-job-control profile.
+
+The parser guard follows the non-multibyte build fix by Vincent Fazio
+(Buildroot commit 47a74ffa8137c22686e6196e0b1e74861d1bd81c).
+Patch both the grammar and shipped parser so bison is not required.
+Never alter the verified upstream extraction.
+"""
+import pathlib
+import re
+import shutil
+
+
+def guard_alias_end(source):
+    # The end-of-alias synthetic space is inherently single-byte.
+    # Only a multibyte parser has a property array to update.
+    start = re.compile(r"(?m)^([ \t]*)if \(shell_input_line_index == shell_input_line_len && last_shell_getc_is_singlebyte == 0\)[ \t]*$")
+    matches = list(start.finditer(source))
+    if len(matches) != 1:
+        raise ValueError("Bash 5.2 alias-end parser anchor changed")
+    m = matches[0]
+    end = re.search(r"(?m)^[ \t]*return ' ';[ \t]*/\* END_ALIAS \*/", source[m.end():])
+    if not end:
+        raise ValueError("Bash 5.2 alias-end return anchor changed")
+    finish = m.end() + end.start()
+    block = source[m.start():finish]
+    if "shell_input_line_property[shell_input_line_index - 1] = 1;" not in block:
+        raise ValueError("Bash 5.2 multibyte property write missing")
+    return (source[:m.start()] + "#if defined (HANDLE_MULTIBYTE)\n" +
+            block + "#endif /* HANDLE_MULTIBYTE */\n" + source[finish:])
+
+
+def declare_nojobs_count(header, implementation):
+    # The shipped nojobs backend provides count_all_jobs even though
+    # jobs.h declares it only inside JOB_CONTROL. Expose the real function.
+    if not re.search(r"(?m)^count_all_jobs\s*\(", implementation):
+        raise ValueError("Bash 5.2 nojobs count implementation missing")
+    anchor = re.compile(r"(?m)^extern int count_all_jobs[^\n]*;[ \t]*$")
+    matches = list(anchor.finditer(header))
+    if len(matches) != 1:
+        raise ValueError("Bash 5.2 jobs declaration anchor changed")
+    # Add the prototype before the original header guard's final endif.
+    endings = list(re.finditer(r"(?m)^#[ \t]*endif\b[^\n]*$", header))
+    if not endings:
+        raise ValueError("Bash 5.2 jobs header guard missing")
+    pos = endings[-1].start()
+    return header[:pos] + "#if !defined (JOB_CONTROL)\nextern int count_all_jobs (void);\n#endif\n" + header[pos:]
+
+
+def prepare_bash(pristine, private):
+    pristine, private = pathlib.Path(pristine), pathlib.Path(private)
+    patches = {name: guard_alias_end((pristine / name).read_text())
+               for name in ("parse.y", "y.tab.c")}
+    patches["jobs.h"] = declare_nojobs_count(
+        (pristine / "jobs.h").read_text(), (pristine / "nojobs.c").read_text())
+    if private.is_symlink():
+        raise ValueError("refusing symlinked Bash private source")
+    if not private.exists():
+        shutil.copytree(pristine, private, symlinks=True)
+    # Keep y.tab.c newer than parse.y on first preparation to avoid
+    # rebuilding the generated parser with an unrelated host yacc.
+    for name in ("parse.y", "jobs.h", "y.tab.c"):
+        dest = private / name
+        if dest.is_symlink():
+            raise ValueError("refusing symlinked Bash parser file: " + name)
+        if dest.read_text() != patches[name]:
+            dest.write_text(patches[name])
+    return private
