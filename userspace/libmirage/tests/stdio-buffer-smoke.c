@@ -1,5 +1,9 @@
 /* Native guest-only acceptance for the output buffer and QFS barriers. */
 #include <assert.h>
+#include <inttypes.h>
+#include <stdlib.h>
+#include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdio_ext.h>
 #include <unistd.h>
@@ -7,7 +11,43 @@
 #include <string.h>
 #include <sys/stat.h>
 
+static void scan_smoke(void) {
+    uint64_t size=0;
+    assert(sscanf("18446744073709551615 ","%" SCNu64,&size)==1);
+    assert(size==UINT64_MAX);
+    unsigned long hex=0; int oct=0,count=-1; char name[8]={0};
+    assert(sscanf("0xfeed 077 archive!", "%lx %i %7[a-z]%n",
+                  &hex,&oct,name,&count)==3);
+    assert(hex==0xfeedUL && oct==63 && !strcmp(name,"archive") && count==18);
+    int x=0; char c=0;
+    assert(sscanf("42:x","%d:%c",&x,&c)==2 && x==42 && c=='x');
+    assert(sscanf("skip 7","%*s%d",&x)==1 && x==7);
+    assert(sscanf("x","%d",&x)==0);
+    assert(sscanf("","%d",&x)==EOF);
+    signed char small=0; unsigned short half=0; long long big=0;
+    assert(sscanf("-12 65535 -9223372036854775808","%hhd %hu %lld",
+                  &small,&half,&big)==3);
+    assert(small==-12 && half==65535 && big==LLONG_MIN);
+    char *end;
+    errno=0;
+    assert(strtoull("18446744073709551615!",&end,10)==ULLONG_MAX && *end=='!' && !errno);
+    assert(strtoll("-9223372036854775808",&end,10)==LLONG_MIN && !*end);
+    errno=0;
+    assert(strtoull("18446744073709551616",&end,10)==ULLONG_MAX && errno==ERANGE);
+    char path[64];
+    assert(snprintf(path,sizeof path,"/tmp/scanf-%d",(int)getpid())>0);
+    FILE *f=fopen(path,"w+");assert(f);
+    assert(fputs("123:abc!",f)>=0 && fseek(f,0,SEEK_SET)==0);
+    assert(fscanf(f,"%d",&x)==1 && x==123);
+    assert(fgetc(f)==':');
+    assert(fscanf(f,"%3[a-z]",name)==1 && !strcmp(name,"abc"));
+    assert(fgetc(f)=='!');
+    assert(fscanf(f,"%d",&x)==EOF);
+    assert(fclose(f)==0 && unlink(path)==0);
+}
+
 int main(void) {
+    scan_smoke();
     char path[64];
     assert(snprintf(path,sizeof path,"/tmp/stdio-buffer-%d",(int)getpid())>0);
     int fd=open(path,O_CREAT|O_EXCL|O_RDWR,0600);
