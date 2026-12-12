@@ -790,6 +790,7 @@ pub struct AddressSpace {
     pub owner: ProcessId,
     pub root: u64,
     pub references: usize,
+    dynamic_hint: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -963,6 +964,7 @@ pub fn create_user_address_space(owner: ProcessId) -> Option<u64> {
                 owner,
                 root,
                 references: 1,
+                dynamic_hint: USER_DYNAMIC_BASE,
             });
             return Some(root);
         }
@@ -1167,11 +1169,15 @@ pub fn map_user_anonymous(owner: ProcessId, root: u64, length: usize, protection
     let rounded = length.checked_add(PAGE_SIZE - 1)? & !(PAGE_SIZE - 1);
     let address = {
         let table = ADDRESS_SPACES.lock();
-        if !table.spaces.iter().flatten().any(|s| s.root == root && s.owner == owner && s.references == 1) { return None; }
-        let mut candidate = USER_DYNAMIC_BASE;
+        let space=table.spaces.iter().flatten().find(|s|s.root==root&&s.owner==owner&&s.references==1)?;
+        let mut candidate = space.dynamic_hint;
+        let mut wrapped=false;
         loop {
             let end = candidate.checked_add(rounded as u64)?;
-            if end > USER_DYNAMIC_END { return None; }
+            if end > USER_DYNAMIC_END {
+                if wrapped || candidate==USER_DYNAMIC_BASE{return None;}
+                candidate=USER_DYNAMIC_BASE;wrapped=true;continue;
+            }
             if let Some(next) = table.mappings.iter().flatten().filter(|r| r.root == root
                 && candidate < r.user_start + r.length as u64 && r.user_start < end)
                 .map(|r| r.user_start + r.length as u64).max() {
@@ -1182,9 +1188,13 @@ pub fn map_user_anonymous(owner: ProcessId, root: u64, length: usize, protection
     let region = mmap_user_fixed(owner, root, address, rounded, protection)?;
     // Never expose stale bytes from recycled kernel backing allocations.
     unsafe { ptr::write_bytes(region.as_ptr(), 0, rounded); }
-    if let Some(record) = ADDRESS_SPACES.lock().mappings.iter_mut().flatten()
+    let mut table=ADDRESS_SPACES.lock();
+    if let Some(record) = table.mappings.iter_mut().flatten()
         .find(|r| r.root == root && r.user_start == address) {
         record.dynamic = true;
+    }
+    if let Some(space)=table.spaces.iter_mut().flatten().find(|s|s.root==root){
+        space.dynamic_hint=address+rounded as u64;
     }
     Some(address)
 }
@@ -1197,6 +1207,7 @@ pub fn unmap_user_anonymous(owner: ProcessId, root: u64, address: u64, length: u
     let Some(slot) = table.mappings.iter_mut().find(|slot| slot.as_ref().is_some_and(|r|
         r.owner == owner && r.root == root && r.dynamic && r.user_start == address && r.length == rounded)) else { return false; };
     let Some(record) = slot.take() else { return false; };
+    if let Some(space)=table.spaces.iter_mut().flatten().find(|s|s.root==root){space.dynamic_hint=space.dynamic_hint.min(address);}
     for offset in (0..rounded).step_by(PAGE_SIZE) {
         let _ = paging::unmap_user_page(root, address + offset as u64);
     }

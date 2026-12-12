@@ -149,6 +149,7 @@ pub struct PhysicalFrameAllocator<const MAX_REGIONS: usize> {
     frame_count: usize,
     metadata_bytes: usize,
     metadata_physical_start: u64,
+    next_free: usize,
     free_frames: usize,
     used_frames: usize,
     stats: PhysicalMemoryStats,
@@ -165,6 +166,7 @@ impl<const MAX_REGIONS: usize> PhysicalFrameAllocator<MAX_REGIONS> {
             frame_count: 0,
             metadata_bytes: 0,
             metadata_physical_start: 0,
+            next_free: 0,
             free_frames: 0,
             used_frames: 0,
             stats: PhysicalMemoryStats {
@@ -288,13 +290,14 @@ impl<const MAX_REGIONS: usize> PhysicalFrameAllocator<MAX_REGIONS> {
             return Err(MemoryError::NotInitialized);
         }
 
-        let mut index = 0usize;
+        let mut index = self.next_free;
         while index < self.frame_count {
             if unsafe { *self.metadata.add(index) } == FrameState::Free {
                 unsafe { *self.metadata.add(index) = FrameState::Allocated };
                 self.free_frames = self.free_frames.saturating_sub(1);
                 self.used_frames = self.used_frames.saturating_add(1);
-                self.refresh_stats();
+                self.next_free=index+1;
+                self.publish_frame_counts();
                 return Ok(PhysFrame {
                     start: (index as u64).saturating_mul(PAGE_SIZE as u64),
                 });
@@ -302,6 +305,7 @@ impl<const MAX_REGIONS: usize> PhysicalFrameAllocator<MAX_REGIONS> {
             index += 1;
         }
 
+        self.next_free=self.frame_count;
         Err(MemoryError::OutOfMemory)
     }
 
@@ -322,7 +326,8 @@ impl<const MAX_REGIONS: usize> PhysicalFrameAllocator<MAX_REGIONS> {
                 unsafe { *self.metadata.add(index) = FrameState::Free };
                 self.free_frames = self.free_frames.saturating_add(1);
                 self.used_frames = self.used_frames.saturating_sub(1);
-                self.refresh_stats();
+                self.next_free=self.next_free.min(index);
+                self.publish_frame_counts();
                 Ok(())
             }
             FrameState::Free => Err(MemoryError::DoubleFree),
@@ -424,6 +429,7 @@ impl<const MAX_REGIONS: usize> PhysicalFrameAllocator<MAX_REGIONS> {
         self.frame_count = 0;
         self.metadata_bytes = 0;
         self.metadata_physical_start = 0;
+        self.next_free = 0;
         self.free_frames = 0;
         self.used_frames = 0;
         self.stats = Self::new().stats;
@@ -597,13 +603,11 @@ impl<const MAX_REGIONS: usize> PhysicalFrameAllocator<MAX_REGIONS> {
         }
         self.free_frames = free;
         self.used_frames = used;
+        // Reservations and initialization can change the lowest free frame.
+        self.next_free = 0;
+        self.publish_frame_counts();
         self.stats.total_frame_count = self.frame_count;
-        self.stats.free_frame_count = self.free_frames;
-        self.stats.used_frame_count = self.used_frames;
         self.stats.frame_count = self.frame_count;
-        self.stats.free_frames = self.free_frames;
-        self.stats.used_frames = self.used_frames;
-        self.stats.allocated_frames = self.used_frames;
         self.stats.metadata_bytes = self.metadata_bytes;
         self.stats.metadata_physical_start = self.metadata_physical_start;
         self.stats.metadata_physical_end = self
@@ -623,6 +627,14 @@ impl<const MAX_REGIONS: usize> PhysicalFrameAllocator<MAX_REGIONS> {
         self.stats.acpi_bytes = self.live_bytes_for(PhysicalRegionKind::Acpi);
         self.stats.bootloader_reclaimable_bytes =
             self.live_bytes_for(PhysicalRegionKind::BootloaderReclaimable);
+    }
+
+    fn publish_frame_counts(&mut self){
+        self.stats.free_frame_count=self.free_frames;
+        self.stats.used_frame_count=self.used_frames;
+        self.stats.free_frames=self.free_frames;
+        self.stats.used_frames=self.used_frames;
+        self.stats.allocated_frames=self.used_frames;
     }
 
     fn live_bytes_for(&self, kind: PhysicalRegionKind) -> u64 {
