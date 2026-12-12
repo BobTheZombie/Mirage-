@@ -4,7 +4,10 @@ ENTRY(_start)
 
 KERNEL_PHYS_BASE = 0x00200000;
 KERNEL_VIRT_BASE = 0xffffffff80000000;
-KERNEL_STACK_SIZE = 0x00010000;
+/* QFS mount builds a bounded 256-record metadata cache. Keep large
+ * mount-time state copies off the 16 KiB per-CPU interrupt stacks. */
+/* BSP handles large bounded scheduler/futex scratch arrays outside IRQ stacks. */
+KERNEL_STACK_SIZE = 0x00800000;
 
 PHDRS
 {

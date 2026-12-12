@@ -40,7 +40,7 @@ pub fn parse_root_spec(input: &str) -> Option<RootSpec<'_>> {
 }
 
 pub fn valid_device(name: &str) -> bool {
-    matches!(name, "sata0" | "nvme0n1" | "atapi0")
+    matches!(name, "sata0" | "nvme0n1" | "atapi0" | "usb0")
         || name.starts_with("sata0p")
         || name.starts_with("nvme0n1p")
         || name.starts_with("atapi0p")

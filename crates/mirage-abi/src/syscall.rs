@@ -18,6 +18,19 @@
 
 pub const SYSCALL_MAX_ARGS: usize = 6;
 
+/// Fixed descriptor slots per process in the current kernel configuration.
+/// Shared with the C SDK's RLIMIT_NOFILE and getdtablesize implementations.
+pub const MIRAGE_OPEN_MAX: usize = 64;
+
+/// Base userspace VM page size for the x86_64 Mirage ABI.
+pub const MIRAGE_PAGE_SIZE: usize = 4096;
+
+/// Maximum number of non-null argv entries accepted by native execve.
+pub const MIRAGE_MAX_EXEC_ARGS: usize = 64;
+
+/// Maximum hostname bytes, not including the terminating NUL.
+pub const MIRAGE_HOST_NAME_MAX: usize = 64;
+
 /// High bit set on a trap return value means the low bits carry a
 /// [`SyscallErrorCode`] instead of a successful result.
 pub const MIRAGE_SYSCALL_ERROR_BIT: u64 = 1 << 63;
@@ -59,6 +72,8 @@ pub enum SyscallErrorCode {
     UnsupportedFilesystem = 26,
     NameTooLong = 27,
     TimedOut = 28,
+    BrokenPipe = 29,
+    Interrupted = 30,
 }
 
 impl SyscallErrorCode {
@@ -92,6 +107,8 @@ impl SyscallErrorCode {
             Self::UnsupportedFilesystem => MIRAGE_ENOTSUP,
             Self::NameTooLong => MIRAGE_ENAMETOOLONG,
             Self::TimedOut => MIRAGE_ETIMEDOUT,
+            Self::BrokenPipe => MIRAGE_EPIPE,
+            Self::Interrupted => MIRAGE_EINTR,
         }
     }
 }
@@ -118,6 +135,7 @@ pub const MIRAGE_EINVAL: i32 = 22;
 pub const MIRAGE_ENOSPC: i32 = 28;
 pub const MIRAGE_EROFS: i32 = 30;
 pub const MIRAGE_EMLINK: i32 = 31;
+pub const MIRAGE_EPIPE: i32 = 32;
 pub const MIRAGE_ENAMETOOLONG: i32 = 36;
 pub const MIRAGE_ENOSYS: i32 = 38;
 pub const MIRAGE_ENOTSUP: i32 = 95;
@@ -183,6 +201,7 @@ pub enum SyscallNumber {
     GetPpid = 104,
     SetPgid = 105,
     Setsid = 106,
+    GetPgid = 107,
 
     // Credential syscalls (120-139).
     GetUid = 120,
@@ -198,6 +217,9 @@ pub enum SyscallNumber {
     RtSigprocmask = 141,
     Kill = 142,
     RtSigreturn = 143,
+    Siglongjmp = 144,
+    Sigaltstack = 145,
+    Sigdepth = 146,
 
     // Time syscalls (160-179).
     ClockGettime = 160,
@@ -235,6 +257,26 @@ pub enum SyscallNumber {
     SetThreadArea = 242,
     ArchPrctl = 243,
     Yield = 244,
+    // User virtual mappings; separate from legacy kernel memory-service ABI.
+    UserMap = 260,
+    UserUnmap = 261,
+    Statvfs = 262,
+    Umask = 263,
+    Fchown = 264,
+    StatvfsTyped = 265,
+    Uname = 266,
+    Sethostname = 267,
+    Gettid = 268,
+    ThreadExit = 269,
+    Utimensat = 270,
+    Sync = 271,
+    SchedSetaffinity = 272,
+    SchedGetaffinity = 273,
+    SchedGetcpu = 274,
+    Times = 275,
+    Alarm = 276,
+    RtSigsuspend = 277,
+    Fchmod = 278,
 }
 
 impl SyscallNumber {
@@ -296,6 +338,7 @@ impl SyscallNumber {
             104 => Some(Self::GetPpid),
             105 => Some(Self::SetPgid),
             106 => Some(Self::Setsid),
+            107 => Some(Self::GetPgid),
             120 => Some(Self::GetUid),
             121 => Some(Self::GetEuid),
             122 => Some(Self::SetUid),
@@ -307,6 +350,9 @@ impl SyscallNumber {
             141 => Some(Self::RtSigprocmask),
             142 => Some(Self::Kill),
             143 => Some(Self::RtSigreturn),
+            144 => Some(Self::Siglongjmp),
+            145 => Some(Self::Sigaltstack),
+            146 => Some(Self::Sigdepth),
             160 => Some(Self::ClockGettime),
             161 => Some(Self::Nanosleep),
             162 => Some(Self::TimerCreate),
@@ -334,6 +380,25 @@ impl SyscallNumber {
             242 => Some(Self::SetThreadArea),
             243 => Some(Self::ArchPrctl),
             244 => Some(Self::Yield),
+            260 => Some(Self::UserMap),
+            261 => Some(Self::UserUnmap),
+            262 => Some(Self::Statvfs),
+            263 => Some(Self::Umask),
+            264 => Some(Self::Fchown),
+            265 => Some(Self::StatvfsTyped),
+            266 => Some(Self::Uname),
+            267 => Some(Self::Sethostname),
+            268 => Some(Self::Gettid),
+            269 => Some(Self::ThreadExit),
+            270 => Some(Self::Utimensat),
+            271 => Some(Self::Sync),
+            272 => Some(Self::SchedSetaffinity),
+            273 => Some(Self::SchedGetaffinity),
+            274 => Some(Self::SchedGetcpu),
+            275 => Some(Self::Times),
+            276 => Some(Self::Alarm),
+            277 => Some(Self::RtSigsuspend),
+            278 => Some(Self::Fchmod),
             _ => None,
         }
     }
@@ -363,6 +428,14 @@ pub const MIRAGE_SYSCALL_UNLINKAT: u64 = SyscallNumber::UnlinkAt.raw();
 pub const MIRAGE_SYSCALL_RENAMEAT2: u64 = SyscallNumber::RenameAt2.raw();
 pub const MIRAGE_SYSCALL_FTRUNCATE: u64 = SyscallNumber::Ftruncate.raw();
 pub const MIRAGE_SYSCALL_FSYNC: u64 = SyscallNumber::Fsync.raw();
+pub const MIRAGE_SYSCALL_SYNC: u64 = SyscallNumber::Sync.raw();
+pub const MIRAGE_SYSCALL_SCHED_SETAFFINITY: u64 = SyscallNumber::SchedSetaffinity.raw();
+pub const MIRAGE_SYSCALL_SCHED_GETAFFINITY: u64 = SyscallNumber::SchedGetaffinity.raw();
+pub const MIRAGE_SYSCALL_SCHED_GETCPU: u64 = SyscallNumber::SchedGetcpu.raw();
+pub const MIRAGE_SYSCALL_TIMES: u64 = SyscallNumber::Times.raw();
+pub const MIRAGE_SYSCALL_ALARM: u64 = SyscallNumber::Alarm.raw();
+pub const MIRAGE_SYSCALL_RT_SIGSUSPEND: u64 = SyscallNumber::RtSigsuspend.raw();
+pub const MIRAGE_SYSCALL_FCHMOD: u64 = SyscallNumber::Fchmod.raw();
 pub const MIRAGE_SYSCALL_MOUNT: u64 = SyscallNumber::Mount.raw();
 pub const MIRAGE_SYSCALL_CHDIR: u64 = SyscallNumber::Chdir.raw();
 pub const MIRAGE_SYSCALL_FCHDIR: u64 = SyscallNumber::Fchdir.raw();
@@ -385,6 +458,7 @@ pub const MIRAGE_SYSCALL_WAIT4: u64 = SyscallNumber::Wait4.raw();
 pub const MIRAGE_SYSCALL_GETPPID: u64 = SyscallNumber::GetPpid.raw();
 pub const MIRAGE_SYSCALL_SETPGID: u64 = SyscallNumber::SetPgid.raw();
 pub const MIRAGE_SYSCALL_SETSID: u64 = SyscallNumber::Setsid.raw();
+pub const MIRAGE_SYSCALL_GETPGID: u64 = SyscallNumber::GetPgid.raw();
 pub const MIRAGE_SYSCALL_GETUID: u64 = SyscallNumber::GetUid.raw();
 pub const MIRAGE_SYSCALL_GETEUID: u64 = SyscallNumber::GetEuid.raw();
 pub const MIRAGE_SYSCALL_SETUID: u64 = SyscallNumber::SetUid.raw();
@@ -396,6 +470,9 @@ pub const MIRAGE_SYSCALL_RT_SIGACTION: u64 = SyscallNumber::RtSigaction.raw();
 pub const MIRAGE_SYSCALL_RT_SIGPROCMASK: u64 = SyscallNumber::RtSigprocmask.raw();
 pub const MIRAGE_SYSCALL_KILL: u64 = SyscallNumber::Kill.raw();
 pub const MIRAGE_SYSCALL_RT_SIGRETURN: u64 = SyscallNumber::RtSigreturn.raw();
+pub const MIRAGE_SYSCALL_SIGLONGJMP: u64 = SyscallNumber::Siglongjmp.raw();
+pub const MIRAGE_SYSCALL_SIGALTSTACK: u64 = SyscallNumber::Sigaltstack.raw();
+pub const MIRAGE_SYSCALL_SIGDEPTH: u64 = SyscallNumber::Sigdepth.raw();
 pub const MIRAGE_SYSCALL_CLOCK_GETTIME: u64 = SyscallNumber::ClockGettime.raw();
 pub const MIRAGE_SYSCALL_NANOSLEEP: u64 = SyscallNumber::Nanosleep.raw();
 pub const MIRAGE_SYSCALL_TIMER_CREATE: u64 = SyscallNumber::TimerCreate.raw();
@@ -423,6 +500,17 @@ pub const MIRAGE_SYSCALL_FUTEX: u64 = SyscallNumber::Futex.raw();
 pub const MIRAGE_SYSCALL_SET_THREAD_AREA: u64 = SyscallNumber::SetThreadArea.raw();
 pub const MIRAGE_SYSCALL_ARCH_PRCTL: u64 = SyscallNumber::ArchPrctl.raw();
 pub const MIRAGE_SYSCALL_YIELD: u64 = SyscallNumber::Yield.raw();
+pub const MIRAGE_SYSCALL_USER_MAP: u64 = SyscallNumber::UserMap.raw();
+pub const MIRAGE_SYSCALL_USER_UNMAP: u64 = SyscallNumber::UserUnmap.raw();
+pub const MIRAGE_SYSCALL_STATVFS: u64 = SyscallNumber::Statvfs.raw();
+pub const MIRAGE_SYSCALL_UMASK: u64 = SyscallNumber::Umask.raw();
+pub const MIRAGE_SYSCALL_FCHOWN: u64 = SyscallNumber::Fchown.raw();
+pub const MIRAGE_SYSCALL_UTIMENSAT: u64 = SyscallNumber::Utimensat.raw();
+pub const MIRAGE_SYSCALL_STATVFS_TYPED: u64 = SyscallNumber::StatvfsTyped.raw();
+pub const MIRAGE_SYSCALL_UNAME: u64 = SyscallNumber::Uname.raw();
+pub const MIRAGE_SYSCALL_SETHOSTNAME: u64 = SyscallNumber::Sethostname.raw();
+pub const MIRAGE_SYSCALL_GETTID: u64 = SyscallNumber::Gettid.raw();
+pub const MIRAGE_SYSCALL_THREAD_EXIT: u64 = SyscallNumber::ThreadExit.raw();
 
 // Userspace-friendly aliases. Keep these in the shared ABI crate so no_std
 // runtime code does not duplicate the kernel's table.

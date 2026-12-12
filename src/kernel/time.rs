@@ -2,6 +2,8 @@
 //! clock abstraction.
 
 use core::sync::atomic::{AtomicU64, Ordering};
+#[cfg(all(target_os = "none", not(test)))]
+use crate::arch::x86_64::clock::{self, PIT_DIVISOR, PIT_HZ};
 
 use crate::arch::x86_64::clock::HARDWARE_CLOCK;
 
@@ -44,12 +46,19 @@ impl MonotonicTimestamp {
 
 pub struct KernelTime {
     last_tick: AtomicU64,
+    irq_base: AtomicU64,
+    // u64::MAX means no validated RTC epoch. Published after the anchor.
+    rtc_epoch: AtomicU64,
+    rtc_anchor_ticks: AtomicU64,
 }
 
 impl KernelTime {
     pub const fn new() -> Self {
         Self {
             last_tick: AtomicU64::new(0),
+            irq_base: AtomicU64::new(0),
+            rtc_epoch: AtomicU64::new(u64::MAX),
+            rtc_anchor_ticks: AtomicU64::new(0),
         }
     }
 
@@ -58,27 +67,68 @@ impl KernelTime {
         HARDWARE_CLOCK.reset();
         HARDWARE_CLOCK.mark_calibrated();
         self.last_tick.store(0, Ordering::SeqCst);
+        self.rtc_epoch.store(u64::MAX, Ordering::Release);
+        self.irq_base.store(0, Ordering::Relaxed);
+        #[cfg(all(target_os = "none", not(test)))]
+        {
+            self.irq_base.store(clock::start_pit(), Ordering::Release);
+            if let Some(epoch) = crate::arch::x86_64::rtc::read_utc_epoch() {
+                self.rtc_anchor_ticks.store(self.now().ticks(), Ordering::Relaxed);
+                self.rtc_epoch.store(epoch, Ordering::Release);
+                crate::kprintln!("[clock] CMOS RTC UTC epoch={} PIT={}/{} Hz", epoch, PIT_HZ, PIT_DIVISOR);
+            } else {
+                crate::kprintln!("[clock] CMOS RTC unavailable; realtime disabled");
+            }
+        }
     }
 
     pub fn tick(&self) -> MonotonicTimestamp {
-        let ticks = HARDWARE_CLOCK.tick();
-        self.last_tick.store(ticks, Ordering::SeqCst);
-        MonotonicTimestamp::new(ticks, HARDWARE_CLOCK.frequency())
+        #[cfg(all(target_os = "none", not(test)))]
+        { self.now() }
+        #[cfg(not(all(target_os = "none", not(test))))]
+        {
+            let ticks = HARDWARE_CLOCK.tick();
+            self.last_tick.store(ticks, Ordering::SeqCst);
+            MonotonicTimestamp::new(ticks, HARDWARE_CLOCK.frequency())
+        }
     }
 
     pub fn advance_ticks(&self, ticks: u64) -> MonotonicTimestamp {
-        let total = HARDWARE_CLOCK.advance(ticks);
-        self.last_tick.store(total, Ordering::SeqCst);
-        MonotonicTimestamp::new(total, HARDWARE_CLOCK.frequency())
+        #[cfg(all(target_os = "none", not(test)))]
+        { let _ = ticks; self.now() }
+        #[cfg(not(all(target_os = "none", not(test))))]
+        {
+            let total = HARDWARE_CLOCK.advance(ticks);
+            self.last_tick.store(total, Ordering::SeqCst);
+            MonotonicTimestamp::new(total, HARDWARE_CLOCK.frequency())
+        }
     }
 
     pub fn now(&self) -> MonotonicTimestamp {
-        let ticks = HARDWARE_CLOCK.now();
-        MonotonicTimestamp::new(ticks, HARDWARE_CLOCK.frequency())
+        #[cfg(all(target_os = "none", not(test)))]
+        {
+            let ticks = crate::arch::x86_64::timer_ticks()
+                .saturating_sub(self.irq_base.load(Ordering::Acquire))
+                .saturating_mul(PIT_DIVISOR);
+            MonotonicTimestamp::new(ticks, PIT_HZ)
+        }
+        #[cfg(not(all(target_os = "none", not(test))))]
+        { MonotonicTimestamp::new(HARDWARE_CLOCK.now(), HARDWARE_CLOCK.frequency()) }
     }
 
     pub fn uptime_ticks(&self) -> u64 {
-        HARDWARE_CLOCK.now()
+        self.now().ticks()
+    }
+
+    pub fn realtime_nanos(&self) -> Option<u128> {
+        let epoch = self.rtc_epoch.load(Ordering::Acquire);
+        if epoch == u64::MAX { return None; }
+        let now = self.now();
+        let elapsed = MonotonicTimestamp::new(
+            now.ticks().saturating_sub(self.rtc_anchor_ticks.load(Ordering::Relaxed)),
+            now.frequency(),
+        );
+        Some(epoch as u128 * 1_000_000_000 + elapsed.as_nanos())
     }
 }
 

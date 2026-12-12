@@ -248,6 +248,33 @@ pub static EXECUTABLE_ADDRESS: LimineRequest<ExecutableAddressResponse> =
 #[link_section = ".requests"]
 pub static MODULES: LimineRequest<ModuleResponse> = LimineRequest::new(MODULE_REQUEST);
 
+// Limine MP protocol, opt-in because the loader may change APIC mode.
+#[cfg(all(feature="hw-smp-probe",target_os="none",not(feature="emergency-boot")))]
+#[repr(C)]
+pub struct MpInfo {
+    pub processor_id:u32,pub lapic_id:u32,
+    reserved:u64,
+    pub goto_address:core::sync::atomic::AtomicU64,
+    pub extra_argument:core::sync::atomic::AtomicU64,
+}
+#[cfg(all(feature="hw-smp-probe",target_os="none",not(feature="emergency-boot")))]
+#[repr(C)]
+pub struct MpResponse {
+    pub revision:u64,pub flags:u32,pub bsp_lapic_id:u32,
+    pub cpu_count:u64,pub cpus:*const *const MpInfo,
+}
+#[cfg(all(feature="hw-smp-probe",target_os="none",not(feature="emergency-boot")))]
+#[repr(C)]
+struct MpRequest {request:LimineRequest<MpResponse>,flags:u64}
+#[cfg(all(feature="hw-smp-probe",target_os="none",not(feature="emergency-boot")))]
+#[used]
+#[link_section=".requests"]
+static MP:MpRequest=MpRequest{request:LimineRequest::new(limine_request_id(0x95a6_7b81_9a1b_857e,0xa0b6_1b72_3b6a_73e0)),flags:if cfg!(feature="hw-x2apic"){1}else{0}};
+#[cfg(all(feature="hw-smp-probe",target_os="none",not(feature="emergency-boot")))]
+pub fn mp_response()->Option<&'static MpResponse>{MP.request.response()}
+#[cfg(all(feature="hw-smp-probe",target_os="none",not(feature="emergency-boot")))]
+const _:()={assert!(core::mem::offset_of!(MpInfo,goto_address)==16);assert!(core::mem::offset_of!(MpInfo,extra_argument)==24);assert!(core::mem::size_of::<MpResponse>()==32);};
+
 #[used]
 #[link_section = ".requests_end_marker"]
 static REQUESTS_END_MARKER: [u64; 2] = LIMINE_REQUESTS_END_MARKER;

@@ -75,11 +75,7 @@
     ISR_NOERR __mirage_isr_irq14, 46
     ISR_NOERR __mirage_isr_irq15, 47
     ISR_NOERR __mirage_isr_syscall_trap, 128
-
-    .section .bss
-    .align 8
-__mirage_scheduler_rsp:
-    .quad 0
+    ISR_NOERR __mirage_isr_ap_dispatch_timer, 226
 
     .section .text
     .global __mirage_interrupt_entry
@@ -112,6 +108,13 @@ __mirage_interrupt_entry:
         mov [rsp + 128], rax
         mov [rsp + 208], rax
         and qword ptr [rsp + 208], 3
+        /* Native SYSCALL has already swapped GS. Other ring-3 traps must do it here. */
+        cmp qword ptr [rsp + 208], 3
+        jne 8f
+        cmp qword ptr [rsp + 216 + 8], 0x5cca11
+        je 8f
+        swapgs
+8:
         mov rax, [rsp + 216 + 32]
         mov [rsp + 136], rax
         mov rax, [rsp + 216 + 40]
@@ -134,8 +137,7 @@ __mirage_interrupt_entry:
         or rax, rdx
         mov [rsp + 176], rax
 
-        mov rax, [rsp + 192]
-        cmp rax, 128
+        cmp qword ptr [rsp + 208], 3
         jne 1f
         mov ecx, 0xc0000102
         jmp 2f
@@ -147,26 +149,115 @@ __mirage_interrupt_entry:
         or rax, rdx
         mov [rsp + 184], rax
 
+        /* Save FP state before any compiled Rust runs. Keep CpuContext
+           at its original address and align the call stack explicitly. */
+        mov rbx, rsp
+        /* Choose the format from the current CPU's state, not just the
+           BSP policy. R12 is already saved in CpuContext and callee-saved
+           across the Rust callback. Preserve the exact old FXSAVE path. */
+        xor r12d,r12d
+        cmp qword ptr [rip+__mirage_xstate_mask],0
+        je .Ltrap_fxsave
+        mov rax,cr4
+        test rax,0x40000
+        jz .Ltrap_fxsave
+        mov r12d,1
+        and rsp,-64
+        sub rsp,832
+        /* XSAVE does not initialize all reserved header bytes. */
         mov rdi, rsp
-        mov rsi, [rip + __mirage_current_core]
-        mov rdx, [rip + __mirage_current_thread]
+        xor eax, eax
+        mov ecx, 104
+        rep stosq
+        mov eax, 7
+        xor edx, edx
+        xsave64 [rsp]
+        jmp .Ltrap_fp_saved
+.Ltrap_fxsave:
+        and rsp,-16
+        sub rsp,512
+        fxsave64 [rsp]
+.Ltrap_fp_saved:
+        /* Do not execute kernel Rust with user-controlled FP exception masks. */
+        fninit
+        sub rsp, 16
+        mov dword ptr [rsp], 0x1f80
+        ldmxcsr [rsp]
+        add rsp, 16
+        mov rdi, rbx
+        /* Kernel-mode traps may precede per-CPU GS initialization. */
+        mov rsi, -1
+        xor edx, edx
+        cmp qword ptr [rbx + 208], 3
+        jne 9f
+        mov rsi, gs:[24]
+        mov rdx, gs:[32]
+9:
         call __mirage_arch_save_trap_frame
 
-        mov rax, [rsp + 192]
+        /* Only a user-mode trap may unwind a dispatched user slice. */
+        cmp qword ptr [rbx + 208], 3
+        jne 4f
+        mov rax, [rbx + 192]
         cmp rax, 32
         je 3f
         cmp rax, 128
+        je 3f
+        cmp rax, 226
+        je 3f
+        cmp rax, 13
+        je 3f
+        cmp rax, 14
         jne 4f
 3:
-        mov rax, [rip + __mirage_scheduler_rsp]
+        mov rax, gs:[16]
         test rax, rax
         je 4f
-        mov qword ptr [rip + __mirage_scheduler_rsp], 0
+        mov qword ptr gs:[16], 0
+        mov rdi, gs:[40]
+        test rdi, rdi
+        jz 7f
+        mov rsi, rsp
+        mov ecx, 64
+        test r12d,r12d
+        jz .Lcopy_fx
+        mov ecx,104
+.Lcopy_fx:
+        rep movsq
+        mov r9, gs:[48]
+        test r12d,r12d
+        jz .Lkernel_fxrestore
+        mov r8,rax
+        mov eax,7
+        xor edx,edx
+        xrstor64 [r9]
+        mov rax,r8
+        jmp 7f
+.Lkernel_fxrestore:
+        fxrstor64 [r9]
+7:
         mov rsp, rax
+        pop r15
+        pop r14
+        pop r13
+        pop r12
+        pop rbp
+        pop rbx
+        popfq
         ret
 
 4:
-        cmp qword ptr [rsp + 200], 0x5cca11
+        test r12d,r12d
+        jz .Ltrap_fxrestore
+        mov eax,7
+        xor edx,edx
+        xrstor64 [rsp]
+        jmp .Ltrap_fp_restored
+.Ltrap_fxrestore:
+        fxrstor64 [rsp]
+.Ltrap_fp_restored:
+        mov rsp, rbx
+        cmp qword ptr [rsp + 208], 3
         jne 5f
         swapgs
 5:
@@ -250,9 +341,28 @@ __mirage_context_save:
     .global __mirage_context_restore
     .type __mirage_context_restore,@function
 __mirage_context_restore:
-        lea rax, [rip + __mirage_scheduler_rsp]
-        mov [rax], rsp
+        pushfq
+        cli
+        push rbx
+        push rbp
+        push r12
+        push r13
+        push r14
+        push r15
+        mov gs:[16], rsp
 
+        mov r9, gs:[48]
+        test r9, r9
+        jz 6f
+        cmp qword ptr [rip+__mirage_xstate_mask],0
+        je .Ldispatch_fxsave
+        mov eax,7
+        xor edx,edx
+        xsave64 [r9]
+        jmp 6f
+.Ldispatch_fxsave:
+        fxsave64 [r9]
+6:
         mov rax, [rdi + 176]
         mov rdx, rax
         shr rdx, 32
@@ -269,15 +379,7 @@ __mirage_context_restore:
         and rax, 3
         cmp rax, 3
         jne 1f
-        cmp qword ptr [rdi + 200], 0x5cca11
-        jne 2f
-        mov rax, [rdi + 120]
-        mov rdx, rax
-        shl rdx, 16
-        sar rdx, 16
-        cmp rdx, rax
-        jne 2f
-        jmp 3f
+        jmp 2f
 
 1:
         mov rax, [rdi + 152]
@@ -303,6 +405,18 @@ __mirage_context_restore:
         push rax
         mov rax, [rdi + 120]
         push rax
+        mov r9, gs:[40]
+        test r9, r9
+        jz 6f
+        cmp qword ptr [rip+__mirage_xstate_mask],0
+        je .Luser_fxrestore
+        mov eax,7
+        xor edx,edx
+        xrstor64 [r9]
+        jmp 6f
+.Luser_fxrestore:
+        fxrstor64 [r9]
+6:
         swapgs
 4:
         mov rbx, [rdi + 8]
@@ -322,26 +436,6 @@ __mirage_context_restore:
         mov rdi, [rdi + 40]
         iretq
 
-3:
-        mov rbx, [rdi + 8]
-        mov rdx, [rdi + 24]
-        mov rsi, [rdi + 32]
-        mov rbp, [rdi + 48]
-        mov r8,  [rdi + 56]
-        mov r9,  [rdi + 64]
-        mov r10, [rdi + 72]
-        mov r12, [rdi + 88]
-        mov r13, [rdi + 96]
-        mov r14, [rdi + 104]
-        mov r15, [rdi + 112]
-        mov rsp, [rdi + 144]
-        mov rcx, [rdi + 120]
-        mov r11, [rdi + 136]
-        mov rax, [rdi + 0]
-        mov rdi, [rdi + 40]
-        swapgs
-        sysretq
-
     .global __mirage_return_to_user_mode
     .type __mirage_return_to_user_mode,@function
 __mirage_return_to_user_mode:
@@ -351,3 +445,9 @@ __mirage_return_to_user_mode:
     .type __mirage_return_to_kernel_mode,@function
 __mirage_return_to_kernel_mode:
         jmp __mirage_context_restore
+
+    /* A LAPIC spurious interrupt has no ISR bit and must not receive EOI. */
+    .global __mirage_isr_apic_spurious
+    .type __mirage_isr_apic_spurious,@function
+__mirage_isr_apic_spurious:
+    iretq

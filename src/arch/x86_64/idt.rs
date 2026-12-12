@@ -70,6 +70,9 @@ static mut IDT: [IdtEntry; IDT_ENTRIES] = [IdtEntry::missing(); IDT_ENTRIES];
 #[cfg(not(any(test, feature = "qfs-std")))]
 extern "C" {
     fn __mirage_isr_divide_error();
+    fn __mirage_isr_apic_spurious();
+    #[cfg(all(feature="hw-smp-mtss",target_os="none",not(feature="emergency-boot"),not(test)))]
+    fn __mirage_isr_ap_dispatch_timer();
     fn __mirage_isr_debug();
     fn __mirage_isr_non_maskable();
     fn __mirage_isr_breakpoint();
@@ -113,6 +116,8 @@ core::arch::global_asm!(include_str!("entry.S"));
 
 #[cfg(any(test, feature = "qfs-std"))]
 extern "C" fn __mirage_isr_divide_error() {}
+#[cfg(any(test, feature = "qfs-std"))]
+extern "C" fn __mirage_isr_apic_spurious() {}
 #[cfg(any(test, feature = "qfs-std"))]
 extern "C" fn __mirage_isr_debug() {}
 #[cfg(any(test, feature = "qfs-std"))]
@@ -349,6 +354,17 @@ pub fn initialize() {
             user_trap_gate,
         );
 
+        set_gate(super::apic::SPURIOUS_VECTOR, __mirage_isr_apic_spurious as usize, 0, kernel_gate);
+        #[cfg(all(feature="hw-smp-probe",target_os="none",not(feature="emergency-boot"),not(test)))]
+        {
+            use super::smp_probe as workers;
+            set_gate(workers::WORKER_TIMER_VECTOR,workers::__mirage_ap_worker_timer as usize,0,kernel_gate);
+            set_gate(workers::WORKER_IPI_VECTOR,workers::__mirage_ap_worker_ipi as usize,0,kernel_gate);
+            #[cfg(all(feature="hw-smp-mtss",target_os="none",not(feature="emergency-boot"),not(test)))]
+            set_gate(0xe2,__mirage_isr_ap_dispatch_timer as usize,gdt::INTERRUPT_IST_INDEX,kernel_gate);
+            #[cfg(all(feature="hw-smp-next",target_os="none",not(feature="emergency-boot"),not(test)))]
+            set_gate(0xe3,workers::__mirage_ap_tlb_ipi as usize,0,kernel_gate);
+        }
         load();
         msr::enable_syscall_entry(
             __mirage_syscall_entry as usize,
@@ -362,6 +378,8 @@ unsafe fn set_gate(vector: u8, handler: usize, ist: u8, options: u8) {
     IDT[vector as usize].set(handler, gdt::KERNEL_CODE_SELECTOR, ist, options);
 }
 
+#[cfg(all(feature="hw-smp-probe",target_os="none",not(feature="emergency-boot"),not(test)))]
+pub(super) fn load_on_ap(){unsafe{load();} msr::enable_syscall_entry(__mirage_syscall_entry as usize,gdt::KERNEL_CODE_SELECTOR,gdt::USER_CODE_SELECTOR);}
 unsafe fn load() {
     #[cfg(not(any(test, feature = "qfs-std")))]
     {
@@ -393,6 +411,8 @@ fn dispatch_interrupt_with_context(vector: u64, error_code: u64, context: Option
     );
 
     match vector as u8 {
+        #[cfg(all(feature="hw-smp-mtss",target_os="none",not(feature="emergency-boot"),not(test)))]
+        0xe2 => super::smp_probe::ack_dispatch_timer(),
         vector if vector == pic::TIMER_VECTOR => {
             TIMER_TICKS.fetch_add(1, Ordering::SeqCst);
             irq::end_of_interrupt(vector);
@@ -422,8 +442,10 @@ fn dispatch_interrupt_with_context(vector: u64, error_code: u64, context: Option
                 context,
                 None,
             );
-            crate::kprintln!("x86_64: general protection fault is fatal; halting safely");
-            halt_safely();
+            if context.is_none_or(|frame| frame.privilege_mode == PrivilegeMode::Kernel) {
+                crate::kprintln!("x86_64: kernel general protection fault is fatal; halting safely");
+                halt_safely();
+            }
         }
         PAGE_FAULT_VECTOR => {
             let cr2 = read_cr2();

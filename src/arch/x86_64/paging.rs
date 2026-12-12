@@ -1,6 +1,15 @@
 //! Early x86_64 page table construction from bootloader memory information.
 
 use core::sync::atomic::{AtomicBool, Ordering};
+#[cfg(feature="hw-smp-next")]
+static MAPPING_EPOCH:core::sync::atomic::AtomicU64=core::sync::atomic::AtomicU64::new(0);
+#[cfg(feature="hw-smp-next")]
+pub(super) fn mapping_epoch()->u64{MAPPING_EPOCH.load(Ordering::Acquire)}
+#[inline]
+fn note_mapping_change(){
+    #[cfg(feature="hw-smp-next")]
+    MAPPING_EPOCH.fetch_add(1,Ordering::Release);
+}
 
 use super::boot::{BootInfo, MemoryRegionKind};
 use crate::kernel::memory::MemoryProtection;
@@ -602,6 +611,7 @@ pub fn map_kernel_page(
 }
 
 pub fn map_page(virt: u64, phys: u64, flags: PageFlags) -> Result<(), PagingError> {
+    note_mapping_change();
     validate_page_alignment(virt, phys)?;
     if flags.bits() & !SUPPORTED_PAGE_FLAGS != 0 {
         return Err(PagingError::UnsupportedFlags);
@@ -623,6 +633,7 @@ pub fn map_page(virt: u64, phys: u64, flags: PageFlags) -> Result<(), PagingErro
 }
 
 pub fn unmap_page(virt: u64) -> Result<u64, PagingError> {
+    note_mapping_change();
     validate_page_alignment(virt, 0)?;
     unsafe {
         if ACTIVE_PML4.is_null() {
@@ -658,7 +669,7 @@ pub fn walk_kernel_page_tables(virtual_address: u64) -> Option<PageTableWalk> {
         let pml4e = (*ACTIVE_PML4).entries[index(virtual_address, 39)];
         if pml4e & PRESENT == 0 {
             return Some(PageTableWalk {
-                cr3: CURRENT_ADDRESS_SPACE_ROOT,
+                cr3: KERNEL_PML4_PHYSICAL,
                 pml4e,
                 pdpte: 0,
                 pde: 0,
@@ -670,7 +681,7 @@ pub fn walk_kernel_page_tables(virtual_address: u64) -> Option<PageTableWalk> {
         let pdpte = (*pdpt).entries[index(virtual_address, 30)];
         if pdpte & PRESENT == 0 {
             return Some(PageTableWalk {
-                cr3: CURRENT_ADDRESS_SPACE_ROOT,
+                cr3: KERNEL_PML4_PHYSICAL,
                 pml4e,
                 pdpte,
                 pde: 0,
@@ -682,7 +693,7 @@ pub fn walk_kernel_page_tables(virtual_address: u64) -> Option<PageTableWalk> {
         let pde = (*pd).entries[index(virtual_address, 21)];
         if pde & PRESENT == 0 {
             return Some(PageTableWalk {
-                cr3: CURRENT_ADDRESS_SPACE_ROOT,
+                cr3: KERNEL_PML4_PHYSICAL,
                 pml4e,
                 pdpte,
                 pde,
@@ -698,7 +709,7 @@ pub fn walk_kernel_page_tables(virtual_address: u64) -> Option<PageTableWalk> {
             None
         };
         Some(PageTableWalk {
-            cr3: CURRENT_ADDRESS_SPACE_ROOT,
+            cr3: KERNEL_PML4_PHYSICAL,
             pml4e,
             pdpte,
             pde,
@@ -795,6 +806,9 @@ pub fn kernel_address_space_root() -> u64 {
 }
 
 pub fn current_address_space_root() -> u64 {
+    #[cfg(not(test))]
+    { read_cr3() & ADDRESS_MASK }
+    #[cfg(test)]
     unsafe { CURRENT_ADDRESS_SPACE_ROOT }
 }
 
@@ -808,10 +822,12 @@ pub fn switch_address_space(root: u64) -> Option<()> {
         if target == 0 {
             return None;
         }
-        if CURRENT_ADDRESS_SPACE_ROOT != target {
-            load_cr3(target);
-            CURRENT_ADDRESS_SPACE_ROOT = target;
-        }
+        // Hardware CR3 is CPU-local. Reload on every handoff to discard
+        // stale non-global user translations even when the root is unchanged.
+        #[cfg(not(test))]
+        load_cr3(target);
+        #[cfg(test)]
+        { CURRENT_ADDRESS_SPACE_ROOT = target; }
         Some(())
     }
 }
@@ -833,6 +849,7 @@ pub fn create_user_address_space() -> Option<u64> {
 }
 
 pub fn destroy_user_address_space(root: u64) {
+    note_mapping_change();
     if root == 0 || root == unsafe { KERNEL_PML4_PHYSICAL } {
         return;
     }
@@ -892,6 +909,7 @@ pub fn map_user_page(
     physical: u64,
     protection: MemoryProtection,
 ) -> Option<()> {
+    note_mapping_change();
     if root == 0
         || virtual_address >= 0x0000_8000_0000_0000
         || virtual_address & (PAGE_SIZE - 1) != 0
@@ -910,6 +928,7 @@ pub fn map_user_page(
 }
 
 pub fn unmap_user_page(root: u64, virtual_address: u64) -> Option<u64> {
+    note_mapping_change();
     let pt = user_leaf_table(root, virtual_address)?;
     unsafe {
         let slot = index(virtual_address, 12);
@@ -918,6 +937,10 @@ pub fn unmap_user_page(root: u64, virtual_address: u64) -> Option<u64> {
             return None;
         }
         (*pt).entries[slot] = 0;
+        #[cfg(not(test))]
+        if current_address_space_root() == root {
+            core::arch::asm!("invlpg [{}]", in(reg) virtual_address, options(nostack, preserves_flags));
+        }
         Some(entry & ADDRESS_MASK)
     }
 }

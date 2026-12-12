@@ -150,6 +150,10 @@ pub trait FileSystem {
         Ok(File::with_flags(metadata.id, flags).with_path(path))
     }
 
+    fn open_with_mode(&self,path: Path<'_>,flags: OpenFlags,_mode: Permissions,credentials: Credentials) -> Result<File,VfsError> {
+        self.open(path,flags,credentials)
+    }
+
     fn close(&self, _file: File) -> Result<(), VfsError> {
         Ok(())
     }
@@ -167,6 +171,7 @@ pub trait FileSystem {
         if !file.mode().can_write() {
             return Err(VfsError::PermissionDenied);
         }
+        if file.is_append() { file.seek(self.lookup_inode(file.inode())?.size); }
         let bytes = self.pwrite(file, data, file.cursor())?;
         file.advance(bytes);
         Ok(bytes)
@@ -244,6 +249,20 @@ pub trait FileSystem {
         &self,
         _path: Path<'_>,
         _mode: u16,
+        _credentials: Credentials,
+    ) -> Result<(), VfsError> {
+        Err(VfsError::Unsupported)
+    }
+
+    fn fchmod(&self, _file: &File, _mode: u16, _credentials: Credentials) -> Result<(), VfsError> {
+        Err(VfsError::Unsupported)
+    }
+
+    fn fchown(
+        &self,
+        _file: &File,
+        _uid: u16,
+        _gid: u16,
         _credentials: Credentials,
     ) -> Result<(), VfsError> {
         Err(VfsError::Unsupported)

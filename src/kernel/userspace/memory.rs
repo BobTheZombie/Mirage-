@@ -92,6 +92,10 @@ pub fn allocate_user_stack(
     address_space: AddressSpaceId,
     size: usize,
 ) -> Result<UserStack, MmError> {
+    allocate_user_stack_for(ProcessId::new(1), address_space, size)
+}
+
+pub fn allocate_user_stack_for(owner: ProcessId, address_space: AddressSpaceId, size: usize) -> Result<UserStack, MmError> {
     if address_space.raw() == 0 {
         return Err(MmError::AddressSpaceUnavailable);
     }
@@ -103,7 +107,7 @@ pub fn allocate_user_stack(
         .checked_sub(aligned as u64)
         .ok_or(MmError::InvalidAddress)?;
     memory::mmap_user_fixed(
-        ProcessId::new(1),
+        owner,
         address_space.raw(),
         bottom,
         aligned,

@@ -127,9 +127,11 @@ for path in \
 # Stage 3: rootfs staging.
 for path in \
     /usr/bin/m1-terminal \
+    /usr/bin/terminator-rs \
     /etc/spider/units/default.target \
     /etc/spider/units/basic.target \
-    /etc/spider/units/m1-terminal.service
+    /etc/spider/units/m1-terminal.service \
+    /etc/spider/units/terminator-rs.service
  do
     require_host_file "$rootfs_staging$path" "rootfs staging"
  done
@@ -138,28 +140,47 @@ require_absent_host_path "$rootfs_staging/spider-rt/sbin/m1-terminal" "m1-termin
 # Stage 4: ISO root staging.
 for path in \
     /spider-rt.img \
+    /rootfs.img \
     /usr/bin/m1-terminal \
+    /usr/bin/terminator-rs \
     /etc/spider/units/default.target \
     /etc/spider/units/basic.target \
-    /etc/spider/units/m1-terminal.service
+    /etc/spider/units/m1-terminal.service \
+    /etc/spider/units/terminator-rs.service
  do
     require_host_file "$iso_root$path" "ISO root staging"
  done
 require_absent_host_path "$iso_root/spider-rt/sbin/m1-terminal" "m1-terminal must not be packaged under /spider-rt"
+
+require_absent_host_path "$runtime_tree/spider-rt/sbin/terminator-rs" "terminator-rs belongs in rootfs"
+require_absent_host_path "$rootfs_staging/spider-rt/sbin/terminator-rs" "terminator-rs belongs in rootfs"
+if command -v debugfs >/dev/null 2>&1 && [ -f "$iso_root/rootfs.img" ]; then
+    for path in /usr/bin/m1-terminal /usr/bin/terminator-rs /etc/spider/units/default.target /etc/spider/units/basic.target /etc/spider/units/m1-terminal.service /etc/spider/units/terminator-rs.service; do
+        if ! debugfs -R "stat $path" "$iso_root/rootfs.img" 2>/dev/null | grep -q '^Inode:'; then
+            err "rootfs module is missing $path"
+        fi
+    done
+else
+    err "debugfs and rootfs.img required for root module validation"
+fi
 
 # Stage 5: generated ISO, using Rock Ridge/POSIX paths from xorriso.
 require_host_file "$ISO" "ISO image"
 build_iso_file_list
 for path in \
     /spider-rt.img \
+    /rootfs.img \
     /usr/bin/m1-terminal \
+    /usr/bin/terminator-rs \
     /etc/spider/units/default.target \
     /etc/spider/units/basic.target \
-    /etc/spider/units/m1-terminal.service
+    /etc/spider/units/m1-terminal.service \
+    /etc/spider/units/terminator-rs.service
  do
     require_list_path "$iso_file_list" "ISO '$ISO'" "$path"
  done
 require_iso_absent /spider-rt/sbin/m1-terminal "ISO '$ISO' incorrectly contains m1-terminal under /spider-rt"
 
+require_iso_absent /spider-rt/sbin/terminator-rs "terminator-rs belongs in rootfs"
 [ "$fail" -eq 0 ] || exit 1
 printf 'boot runtime validation passed\n'

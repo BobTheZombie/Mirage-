@@ -31,6 +31,7 @@ pub mod syscall;
 pub mod thread;
 pub mod time;
 pub mod timer;
+mod tty_line;
 pub mod userspace;
 
 use crate::arch::x86_64::{
@@ -104,7 +105,7 @@ pub const MESSAGE_DEPTH: usize = 16;
 // core kernel service devices registered during BootInfoApplied. A full QEMU
 // boot with one module-backed rootfs and ATAPI media can exceed twelve slots.
 pub const MAX_DEVICES: usize = 24;
-pub const MAX_OPEN_FILES: usize = 64;
+pub const MAX_OPEN_FILES: usize = syscall::MIRAGE_OPEN_MAX;
 pub const MAX_KERNEL_PIPES: usize = 32;
 pub const MAX_KERNEL_EVENTFDS: usize = 32;
 const PIPE_BUFFER_BYTES: usize = 4096;
@@ -120,6 +121,7 @@ const F_DUPFD: u64 = 0;
 const F_GETFD: u64 = 1;
 const F_SETFD: u64 = 2;
 const F_GETFL: u64 = 3;
+const F_SETFL: u64 = 4;
 const F_DUPFD_CLOEXEC: u64 = 1030;
 const FD_CLOEXEC: u64 = 1;
 const O_CLOEXEC_RAW: u64 = 0o02000000;
@@ -233,6 +235,49 @@ pub struct MiragePollFd {
     pub revents: i16,
 }
 
+/// Native LP64 statvfs ABI, mirrored by libmirage/sys/statvfs.h.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MirageStatvfs {
+    bsize: u64, frsize: u64, blocks: u64, bfree: u64, bavail: u64,
+    files: u64, ffree: u64, favail: u64, fsid: u64, flag: u64, namemax: u64,
+}
+const _: () = assert!(core::mem::size_of::<MirageStatvfs>() == 88);
+
+// Versioned extension; never write beyond the legacy 88-byte payload.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MirageStatvfsTyped {
+    usage: MirageStatvfs,
+    fs_type: u64,
+    basetype: [u8; 16],
+}
+const _: () = assert!(core::mem::size_of::<MirageStatvfsTyped>() == 112);
+
+const UTS_LEN: usize = mirage_abi::syscall::MIRAGE_HOST_NAME_MAX + 1;
+
+const fn uts_field(text: &str) -> [u8; UTS_LEN] {
+    let mut field = [0; UTS_LEN];
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && i < UTS_LEN - 1 {
+        field[i] = bytes[i];
+        i += 1;
+    }
+    field
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MirageUtsname {
+    sysname: [u8; UTS_LEN],
+    nodename: [u8; UTS_LEN],
+    release: [u8; UTS_LEN],
+    version: [u8; UTS_LEN],
+    machine: [u8; UTS_LEN],
+}
+const _: () = assert!(core::mem::size_of::<MirageUtsname>() == 5 * UTS_LEN);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RootMountSource {
     BuiltInBlockQfs,
@@ -259,8 +304,10 @@ impl RootFileSystem {
         &mut self,
         read_only: bool,
         device: &'static dyn crate::kernel::device::BlockStorageDevice,
+        device_id: u16,
     ) -> Result<(), VfsError> {
-        let next = QfsFileSystem::new_on_block_device(read_only, device);
+        let mut next = QfsFileSystem::new_on_block_device(read_only, device);
+        next.set_device_id(device_id);
         next.refresh_from_block_device()?;
         *self = Self::Qfs(next);
         Ok(())
@@ -325,10 +372,22 @@ impl FileSystem for RootFileSystem {
             Self::Ext4(fs) => fs.open(path, flags, credentials),
         }
     }
+    fn open_with_mode(&self,path: Path<'_>,flags: fs::OpenFlags,mode: fs::Permissions,credentials: FsCredentials) -> Result<fs::File,VfsError> {
+        match self {
+            Self::Qfs(fs)=>fs.open_with_mode(path,flags,mode,credentials),
+            Self::Ext4(fs)=>fs.open_with_mode(path,flags,mode,credentials),
+        }
+    }
     fn close(&self, file: crate::kernel::fs::File) -> Result<(), VfsError> {
         match self {
             Self::Qfs(fs) => fs.close(file),
             Self::Ext4(fs) => fs.close(file),
+        }
+    }
+    fn write(&self, file: &mut fs::File, data: &[u8]) -> Result<usize, VfsError> {
+        match self {
+            Self::Qfs(fs) => fs.write(file, data),
+            Self::Ext4(fs) => fs.write(file, data),
         }
     }
     fn pread(
@@ -442,6 +501,25 @@ impl FileSystem for RootFileSystem {
             Self::Ext4(fs) => fs.chmod(path, mode, credentials),
         }
     }
+    fn fchmod(&self, file: &crate::kernel::fs::File, mode: u16, credentials: FsCredentials) -> Result<(), VfsError> {
+        match self {
+            Self::Qfs(fs) => fs.fchmod(file, mode, credentials),
+            Self::Ext4(fs) => fs.fchmod(file, mode, credentials),
+        }
+    }
+    fn fchown(
+        &self,
+        file: &crate::kernel::fs::File,
+        uid: u16,
+        gid: u16,
+        credentials: FsCredentials,
+    ) -> Result<(), VfsError> {
+        match self {
+            Self::Qfs(fs) => fs.fchown(file, uid, gid, credentials),
+            Self::Ext4(fs) => fs.fchown(file, uid, gid, credentials),
+        }
+    }
+
     fn chown(
         &self,
         path: Path<'_>,
@@ -708,6 +786,8 @@ pub enum KernelError {
     FileTableFull,
     Filesystem(VfsError),
     TimedOut,
+    BrokenPipe,
+    Interrupted,
     Loader(crate::kernel::userspace::LoadError),
 }
 
@@ -854,6 +934,17 @@ pub struct Kernel<const MAX_PROC: usize, const MSG_DEPTH: usize> {
     devices: DeviceManager<MAX_DEVICES>,
     service_registry: ServiceRegistry<MAX_SERVICE_REGISTRATIONS, MAX_DEVICE_CLAIMS>,
     root_fs: RootFileSystem,
+    hostname: [u8; UTS_LEN],
+    boot_runtime_image: Option<crate::kernel::boot_runtime::BootRuntimeRamFs>,
+    terminal_owner: Option<ProcessId>,
+    terminal_foreground: Option<ProcessId>,
+    terminal_job_group: Option<ProcessGroupId>,
+    terminal_controller: Option<ProcessId>,
+    terminal_line: tty_line::TerminalLine,
+    terminal_input_epoch:u64,
+    boot_dispatcher_pid: Option<ProcessId>,
+    boot_m1_pid: Option<ProcessId>,
+    pid1_syscall_seen: bool,
     open_files: FileTable<MAX_OPEN_FILES>,
     core_states: [CpuCoreState; cpu::MAX_CORES],
     thread_table: [Option<ThreadControlBlock>; MAX_THREADS],
@@ -908,6 +999,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         let thread = ThreadId::new(decision.next.raw());
         let index = self.locate_thread(thread).ok()?;
         let tcb = self.thread_table[index]?;
+        if self.process_table[self.locate_process(tcb.process).ok()?].is_some_and(|p|p.job_stopped){return None;}
         Some(Self::schedule_record(tcb.id, tcb.process, tcb.priority))
     }
 
@@ -980,6 +1072,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
     }
 
     fn set_process_ready_via_mtss(&mut self, pid: ProcessId, index: usize) -> KernelResult<()> {
+        if self.process_table[index].is_some_and(|p| p.job_stopped) {return Ok(());}
         self.mtss_mark_process_ready(pid)?;
         if let Some(pcb) = self.process_table[index].as_mut() {
             pcb.state = ProcessState::Ready;
@@ -1016,6 +1109,17 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             devices: DeviceManager::new(),
             service_registry: ServiceRegistry::new(),
             root_fs: RootFileSystem::new(),
+            hostname: uts_field("mirage"),
+            boot_runtime_image: None,
+            terminal_owner: None,
+            terminal_foreground: None,
+            terminal_job_group: None,
+            terminal_controller: None,
+            terminal_line: tty_line::TerminalLine::new(),
+            terminal_input_epoch:0,
+            boot_dispatcher_pid: None,
+            boot_m1_pid: None,
+            pid1_syscall_seen: false,
             open_files: FileTable::new(),
             core_states: [CpuCoreState::new(); cpu::MAX_CORES],
             thread_table: [None; MAX_THREADS],
@@ -1052,8 +1156,13 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         self.mtss_initialized = false;
         self.mtss_ticks = 0;
         self.pending_mtss_decision = None;
+        self.hostname = uts_field("mirage");
         self.security.reset();
         self.devices.reset();
+        self.boot_runtime_image = None;
+        self.boot_dispatcher_pid = None;
+        self.boot_m1_pid = None;
+        self.pid1_syscall_seen = false;
         self.service_registry.reset();
         self.open_files.clear();
         self.timers.reset();
@@ -1121,10 +1230,29 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         Ok(())
     }
 
+    pub fn install_boot_runtime_image(&mut self, runtime: crate::kernel::boot_runtime::BootRuntimeRamFs) {
+        self.boot_runtime_image = Some(runtime);
+    }
+
     pub fn mount_root_from_boot_sources(
         &mut self,
         modules: BootModules,
     ) -> KernelResult<RootMountSource> {
+        // Explicit QFS root build selects a named hardware namespace before
+        // the ISO's read-only recovery module. Never silently fall back.
+        if cfg!(feature="qfs-root-nvme") {
+            let mut descriptors=[EMPTY_DEVICE_DESCRIPTOR;MAX_DEVICES];
+            let count=self.devices.enumerate(&mut descriptors);
+            for descriptor in &descriptors[..count] {
+                if descriptor.kind==DeviceKind::BlockStorage && descriptor.name=="nvme0n1" {
+                    let device=self.devices.block_storage_static(descriptor.id).map_err(|_|KernelError::Filesystem(VfsError::NoDevice))?;
+                    self.root_fs.mount_qfs(false,device,descriptor.id.raw()).map_err(KernelError::Filesystem)?;
+                    crate::kprintln!("[QFS] writable native root mounted on nvme0n1");
+                    return Ok(RootMountSource::DiscoveredBlockQfs);
+                }
+            }
+            return Err(KernelError::Filesystem(VfsError::NoDevice));
+        }
         let mut index = 0u64;
         while index < modules.len() {
             if let Some(module) = modules.module(index) {
@@ -1133,7 +1261,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                         .configure(module.base.0 as *const u8, module.size as usize);
                     if self
                         .root_fs
-                        .mount_qfs(true, &BOOT_MODULE_BLOCK_DEVICE)
+                        .mount_qfs(true, &BOOT_MODULE_BLOCK_DEVICE, 0)
                         .is_ok()
                     {
                         return Ok(RootMountSource::BootModuleQfs { index });
@@ -1156,7 +1284,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                     if self.root_fs.mount_ext4(device).is_ok() {
                         return Ok(RootMountSource::DiscoveredBlockExt4);
                     }
-                    if self.root_fs.mount_qfs(false, device).is_ok() {
+                    if self.root_fs.mount_qfs(false, device, descriptor.id.raw()).is_ok() {
                         return Ok(RootMountSource::DiscoveredBlockQfs);
                     }
                 }
@@ -1168,10 +1296,10 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         if self.root_fs.mount_ext4(built_in).is_ok() {
             return Ok(RootMountSource::DiscoveredBlockExt4);
         }
-        if self.root_fs.mount_qfs(false, built_in).is_ok() {
+        if self.root_fs.mount_qfs(false, built_in, 0).is_ok() {
             return Ok(RootMountSource::DiscoveredBlockQfs);
         }
-        Ok(RootMountSource::BuiltInBlockQfs)
+        Err(KernelError::Filesystem(VfsError::NotFound))
     }
 
     pub fn bootstrap_userspace_init(&mut self) -> KernelResult<(ProcessId, &'static str)> {
@@ -1213,12 +1341,17 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
     }
 
     pub fn bring_up_secondary_cores(&mut self, count: usize) {
-        let mut brought_online = 0usize;
-        let mut idx = 1usize;
-        while idx < cpu::MAX_CORES && brought_online < count {
-            self.core_states[idx].online();
-            brought_online += 1;
-            idx += 1;
+        #[cfg(test)]
+        {
+            let mut idx=1usize;
+            while idx<cpu::MAX_CORES && idx<=count{self.core_states[idx].online();idx+=1;}
+        }
+        #[cfg(not(test))]
+        {
+            // Until AP startup, private GDT/TSS, TLB shootdowns, and SMP
+            // MTSS dispatch ownership are available, never mark logical
+            // slots as actual hardware CPUs or dispatch on the BSP as APs.
+            let _=count;
         }
     }
 
@@ -1250,6 +1383,15 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             .init_with_idle(kernel_stack)
             .map_err(map_core_mtss_error)?;
 
+        #[cfg(all(feature="hw-smp-mtss",target_os="none",not(feature="emergency-boot"),not(test)))]
+        {
+            let online=x86_64::executor_mask();
+            self.mtss_scheduler.set_executor_set(online);
+            for cpu in 0..cpu::MAX_CORES {
+                self.core_states[cpu].online=online.contains(cpu);
+                self.mtss_scheduler.set_cpu_node(cpu,x86_64::executor_node(cpu));
+            }
+        }
         self.mtss_initialized = true;
 
         Ok(MtssInitReport {
@@ -1284,7 +1426,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
     /// switching, syscall entry, and capability checks remain kernel-owned.
     pub fn kernel_schedule_next(&mut self) -> Option<KernelThreadScheduleRecord> {
         if let Some(decision) = self.pending_mtss_decision.take() {
-            return Some(decision);
+            if self.locate_process(decision.process).ok().and_then(|i|self.process_table[i]).is_some_and(|p|!p.job_stopped && p.state!=ProcessState::Zombie){return Some(decision);}
         }
         self.mtss_scheduler
             .pick_next()
@@ -1322,6 +1464,15 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         self.admit_pid1_through_mtss(image, parsed)
     }
 
+    /// Reserve the conventional init PID before boot services allocate tasks.
+    pub fn reserve_boot_pid1(&mut self) -> KernelResult<()> {
+        if self.next_pid != 1 || self.locate_process(ProcessId::new(1)).is_ok() {
+            return Err(KernelError::InvalidArgument);
+        }
+        self.next_pid = 2;
+        Ok(())
+    }
+
     fn admit_pid1_through_mtss(
         &mut self,
         image: &[u8],
@@ -1329,6 +1480,9 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
     ) -> KernelResult<ProcessId> {
         #[cfg(test)]
         let _ = image;
+        if self.locate_process(ProcessId::new(1)).is_ok() {
+            return Err(KernelError::InvalidArgument);
+        }
         let entry_point = parsed.entry.0;
         self.dump_pid1_elf_diagnostics(parsed, false, 0, false);
         #[cfg(test)]
@@ -1348,7 +1502,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             })?;
         #[cfg(not(test))]
         let stack_top = self
-            .build_pid1_initial_stack(address_space_root, stack)
+            .build_pid1_initial_stack(address_space_root, stack, b"spider-rs\0")
             .map_err(KernelError::Loader)?;
         #[cfg(test)]
         let stack_top = 0x0000_7fff_feff_ffc0;
@@ -1380,7 +1534,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         #[cfg(test)]
         let kernel_stack_top: u64 = 0x0000_0000_0001_0000;
         #[cfg(not(test))]
-        let kernel_stack_top = x86_64::kernel_stack_top(0).saturating_sub(0x4000);
+        let kernel_stack_top = x86_64::kernel_stack_top(0);
         if kernel_stack_top == 0 {
             return Err(KernelError::InvalidArgument);
         }
@@ -1415,19 +1569,16 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             )
             .map_err(map_core_mtss_error)?;
 
-        let pid = self.spawn_task(SpawnTaskRequest {
-            parent: None,
-            entry_point,
-            priority: ProcessPriority::Normal,
-            credentials: Credentials::system(),
-        })?;
-        if pid.raw() != mtss_task.raw() {
-            return Err(KernelError::InvalidArgument);
-        }
-        let index = self.locate_process(pid)?;
-        if let Some(pcb) = self.process_table[index].as_mut() {
-            pcb.address_space_root = address_space_root;
-        }
+        // Admit the reserved PID with its actual CR3 and initial user frame
+        // before adding it to the runnable scheduler queue.
+        if mtss_task.raw() != 1 { return Err(KernelError::InvalidArgument); }
+        self.next_pid = self.next_pid.max(2);
+        let pid = self.create_process_task_with_pid(
+            ProcessId::new(1), entry_point, ProcessPriority::Normal, None,
+            Credentials::system(),
+            Some(CpuContext::new(entry_point, stack_top, PrivilegeMode::User)),
+            address_space_root,
+        )?;
         self.configure_pid1_user_frame(pid, entry_point, stack_top)?;
         Ok(pid)
     }
@@ -1580,6 +1731,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         &self,
         address_space_root: u64,
         stack: crate::kernel::userspace::memory::UserStack,
+        argv: &[u8],
     ) -> Result<u64, crate::kernel::userspace::LoadError> {
         let region = crate::kernel::memory::find_user_mapping(
             address_space_root,
@@ -1589,7 +1741,6 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         )
         .ok_or(crate::kernel::userspace::LoadError::StackBuildFailed)?;
         let mut sp = stack.top.0 & !0xf;
-        let argv = b"spider-rs\0";
         sp = sp
             .checked_sub(argv.len() as u64)
             .ok_or(crate::kernel::userspace::LoadError::StackBuildFailed)?;
@@ -1692,7 +1843,31 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         pid: ProcessId,
         status: ExitStatus,
     ) -> Option<ProcessExitReport> {
+        let before=self.nonorphan_groups();
         if let Ok(index) = self.locate_process(pid) {
+            if self.terminal_controller == Some(pid) {
+                self.terminal_controller = None;
+                self.terminal_job_group = None;
+                self.terminal_foreground = None;
+            } else if self.terminal_foreground == Some(pid) {
+                self.terminal_foreground = self.terminal_job_group.and_then(|group|
+                    self.process_table.iter().flatten()
+                    .find(|p| p.pid != pid && p.process_group == group && p.state != ProcessState::Zombie)
+                    .map(|p| p.pid));
+                if self.terminal_foreground.is_none() {
+                    self.terminal_job_group = None;
+                    self.terminal_foreground = self.terminal_controller;
+                }
+            }
+            if self.terminal_owner == Some(pid) {
+                self.terminal_foreground = None;
+                self.terminal_owner = None;
+                self.terminal_line = tty_line::TerminalLine::new();
+                self.terminal_job_group = None;
+                self.terminal_controller = None;
+                #[cfg(feature = "hw-framebuffer")]
+                crate::arch::x86_64::framebuffer_console::release_terminal();
+            }
             if let Some(pcb) = self.process_table[index].as_ref() {
                 if pcb.state == ProcessState::Zombie {
                     return None;
@@ -1712,10 +1887,20 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                 let _ = self.mtss_scheduler.reap_task(Self::mtss_task_id(pid));
             }
             self.remove_threads_for_process(pid);
+            // Never free the page tables currently loaded in CR3.
+            #[cfg(not(test))]
+            if self.process_table[index].as_ref().is_some_and(|pcb|
+                pcb.address_space_root == x86_64::paging::current_address_space_root()) {
+                let _ = x86_64::paging::switch_address_space(0);
+            }
             memory::release_process(pid);
             self.security.revoke_task(pid);
             self.timers.release_process(pid);
             self.futexes.remove_owner(self.futex_owner_for_process(pid));
+            let init=ProcessId::new(1);
+            let adopt=if pid!=init && self.locate_process(init).ok().and_then(|i|self.process_table[i]).is_some_and(|p|p.state!=ProcessState::Zombie){Some(init)}else{None};
+            for child in self.process_table.iter_mut().flatten(){if child.parent==Some(pid){child.parent=adopt;}}
+            self.notify_new_orphans(&before);
             let _ = self.queue_signal_to_parent(pid, SIGCHLD);
             let _ = self.wake_parent_child_waiters(pid);
             return Some(ProcessExitReport { pid, status });
@@ -1729,6 +1914,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                 let _ = self
                     .mtss_scheduler
                     .exit_thread(Self::mtss_thread_id(thread));
+                self.timers.release_thread(thread);
                 self.futexes.remove_thread(thread);
                 self.remove_thread_from_cores(thread);
                 self.thread_table[index] = None;
@@ -2000,12 +2186,17 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             SyscallNumber::RenameAt2 => self.syscall_renameat2(context),
             SyscallNumber::Ftruncate => self.syscall_ftruncate(context),
             SyscallNumber::Fsync => self.syscall_fsync(context),
+            SyscallNumber::Sync => match &self.root_fs {
+                RootFileSystem::Qfs(fs) => fs.sync_volume().map(|_|0).map_err(KernelError::Filesystem),
+                RootFileSystem::Ext4(_) => Ok(0),
+            },
             SyscallNumber::Mount => self.syscall_mount(context),
             SyscallNumber::Chdir => self.syscall_chdir(context),
             SyscallNumber::Fchdir => self.syscall_fchdir(context),
             SyscallNumber::Getcwd => self.syscall_getcwd(context),
             SyscallNumber::Faccessat => self.syscall_faccessat(context),
             SyscallNumber::Fchmodat => self.syscall_fchmodat(context),
+            SyscallNumber::Fchmod => self.syscall_fchmod(context),
             SyscallNumber::Fchownat => self.syscall_fchownat(context),
             SyscallNumber::Symlinkat => self.syscall_symlinkat(context),
             SyscallNumber::Readlinkat => self.syscall_readlinkat(context),
@@ -2021,6 +2212,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             SyscallNumber::GetPpid => self.syscall_getppid(context),
             SyscallNumber::SetPgid => self.syscall_setpgid(context),
             SyscallNumber::Setsid => self.syscall_setsid(context),
+            SyscallNumber::GetPgid => self.syscall_getpgid(context),
             SyscallNumber::GetUid => self.syscall_getuid(context),
             SyscallNumber::GetEuid => self.syscall_geteuid(context),
             SyscallNumber::SetUid => self.syscall_setuid(context),
@@ -2030,8 +2222,12 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             SyscallNumber::SetGroups => self.syscall_setgroups(context),
             SyscallNumber::RtSigaction => self.syscall_rt_sigaction(context),
             SyscallNumber::RtSigprocmask => self.syscall_rt_sigprocmask(context),
+            SyscallNumber::RtSigsuspend => self.syscall_rt_sigsuspend(context),
             SyscallNumber::Kill => self.syscall_kill(context),
             SyscallNumber::RtSigreturn => self.syscall_rt_sigreturn(context),
+            SyscallNumber::Siglongjmp => self.syscall_siglongjmp(context),
+            SyscallNumber::Sigaltstack => self.syscall_sigaltstack(context),
+            SyscallNumber::Sigdepth => {let i=self.locate_thread(context.thread.ok_or(KernelError::UnknownThread)?)?;let t=self.thread_table[i].ok_or(KernelError::UnknownThread)?;if t.process!=context.caller{return Err(KernelError::InvalidArgument);} Ok(t.signal_depth as u64)},
             SyscallNumber::ClockGettime => self.syscall_clock_gettime(context),
             SyscallNumber::Nanosleep => self.syscall_nanosleep(context),
             SyscallNumber::TimerCreate => self.syscall_timer_create(context),
@@ -2059,6 +2255,30 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             SyscallNumber::SetThreadArea => self.syscall_set_thread_area(context),
             SyscallNumber::ArchPrctl => self.syscall_arch_prctl(context),
             SyscallNumber::Yield => self.syscall_yield(context),
+            SyscallNumber::UserMap => self.syscall_user_map(context),
+            SyscallNumber::UserUnmap => self.syscall_user_unmap(context),
+            SyscallNumber::Statvfs => self.syscall_statvfs(context),
+            SyscallNumber::StatvfsTyped => self.syscall_statvfs_typed(context),
+            SyscallNumber::Uname => self.syscall_uname(context),
+            SyscallNumber::Sethostname => self.syscall_sethostname(context),
+            SyscallNumber::Gettid => self.syscall_gettid(context),
+            SyscallNumber::SchedSetaffinity => self.syscall_affinity(context,true),
+            SyscallNumber::SchedGetaffinity => self.syscall_affinity(context,false),
+            SyscallNumber::SchedGetcpu => {
+                let tid=context.thread.ok_or(KernelError::UnknownThread)?;
+                Ok(self.core_states.iter().position(|c|c.current_thread==Some(tid)).unwrap_or(0) as u64)
+            },
+            SyscallNumber::ThreadExit => self.syscall_thread_exit(context),
+            SyscallNumber::Umask => self.syscall_umask(context),
+            SyscallNumber::Fchown => self.syscall_fchown(context),
+            SyscallNumber::Utimensat => self.syscall_utimensat(context),
+            SyscallNumber::Times => self.syscall_times(context),
+            SyscallNumber::Alarm => {
+                self.ensure_process_exists(context.caller)?;
+                let seconds=u32::try_from(context.arg(0)).map_err(|_|KernelError::InvalidArgument)?;
+                self.timers.set_alarm(context.caller,KERNEL_TIME.now().as_nanos(),seconds)
+                    .map(u64::from).map_err(map_timer_error)
+            },
         }
     }
 
@@ -2113,11 +2333,81 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             ProcessPath::from_path(path),
             argv,
             envp,
-            decode_credentials(context.arg(5))?,
+            self.current_credentials(context.caller)?,
             image,
         );
 
         self.exec_task(request, context.thread)?;
+        Ok(0)
+    }
+
+    fn syscall_affinity(&mut self,context:SyscallContext,set:bool)->KernelResult<u64>{
+        use mirage_mtss::mtss::CpuSet;
+        if context.arg(1)<32 {return Err(KernelError::InvalidArgument);}
+        let tid=if context.arg(0)==0{context.thread.ok_or(KernelError::UnknownThread)?}else{ThreadId::new(context.arg(0))};
+        let t=self.thread_table[self.locate_thread(tid)?].as_ref().ok_or(KernelError::UnknownThread)?;
+        if t.process!=context.caller {return Err(KernelError::InvalidArgument);}
+        let mtid=Self::mtss_thread_id(tid);
+        let online=self.mtss_scheduler.executor_set();
+        if set{
+            let words=read_user_value::<[u64;4]>(context.arg(2))?;
+            let allowed=CpuSet::from_words(words).intersection(online);
+            if allowed.is_empty(){return Err(KernelError::InvalidArgument);}
+            self.mtss_scheduler.set_thread_affinity(mtid,allowed).map_err(map_mtss_error)?;
+            Ok(0)
+        }else{
+            let allowed=self.mtss_scheduler.thread_affinity(mtid).map_err(map_mtss_error)?.intersection(online);
+            write_user_value(context.arg(2),allowed.words())?;
+            Ok(0)
+        }
+    }
+
+    fn syscall_gettid(&self, context: SyscallContext) -> KernelResult<u64> {
+        let thread = context.thread.ok_or(KernelError::UnknownThread)?;
+        let tcb = self.thread_table[self.locate_thread(thread)?].ok_or(KernelError::UnknownThread)?;
+        if tcb.process != context.caller { return Err(KernelError::UnknownThread); }
+        Ok(thread.raw())
+    }
+
+    /// Exit only the calling thread. The optional aligned completion word
+    /// is published after MTSS removal, so a joiner cannot free a live stack.
+    /// All hardware executors have joined before the BSP handles syscalls.
+    fn syscall_thread_exit(&mut self, context: SyscallContext) -> KernelResult<u64> {
+        let thread = context.thread.ok_or(KernelError::UnknownThread)?;
+        let index = self.locate_thread(thread)?;
+        let tcb = self.thread_table[index].ok_or(KernelError::UnknownThread)?;
+        if tcb.process != context.caller { return Err(KernelError::UnknownThread); }
+        let pindex = self.locate_process(context.caller)?;
+        let last = self.process_table[pindex].ok_or(KernelError::UnknownProcess)?.thread_count <= 1;
+        let address = context.arg(1);
+        let key = if address == 0 { None } else { Some(self.futex_key(context.caller, address)?) };
+        if last {
+            self.exit_task(context.caller, ExitStatus::exited(context.arg(0) as i32));
+            return Ok(0);
+        }
+        let id = Self::mtss_thread_id(thread);
+        self.mtss_scheduler.exit_thread(id).map_err(map_mtss_error)?;
+        self.mtss_scheduler.reap_thread(id).map_err(map_mtss_error)?;
+        self.timers.release_thread(thread);
+        self.futexes.remove_thread(thread);
+        self.remove_thread_from_cores(thread);
+        self.thread_table[index] = None;
+        self.update_process_thread_count(context.caller, false);
+        if !self.has_runnable_thread(context.caller) {
+            let _ = self.set_process_blocked_via_mtss(context.caller, pindex);
+        }
+        if self.pending_mtss_decision.is_some_and(|d| d.thread == thread) {
+            self.pending_mtss_decision = None;
+        }
+        if let Some(key) = key {
+            // Release publication occurs after the last possible worker
+            // instruction and before the joiner can return to userspace.
+            core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+            write_user_value(address, 1u32)?;
+            let mut woken = [None; MAX_THREADS];
+            let count = self.futexes.wake(key, MAX_THREADS, &mut woken);
+            self.wake_futex_threads(&woken, count, 0)?;
+        }
         Ok(0)
     }
 
@@ -2161,7 +2451,23 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             .unwrap_or(0))
     }
 
+    fn syscall_getpgid(&self, context: SyscallContext) -> KernelResult<u64> {
+        let pid = if context.arg(0) == 0 { context.caller } else { ProcessId::new(context.arg(0)) };
+        let pcb = self.process_table[self.locate_process(pid)?].ok_or(KernelError::UnknownProcess)?;
+        Ok(pcb.process_group.raw())
+    }
+
+    fn terminal_can_read(&self, pid: ProcessId) -> bool {
+        let Some(owner) = self.terminal_owner else { return false; };
+        if let Some(group) = self.terminal_job_group {
+            let Some(pcb) = self.locate_process(pid).ok().and_then(|i| self.process_table[i]) else { return false; };
+            let Some(terminal) = self.locate_process(owner).ok().and_then(|i| self.process_table[i]) else { return false; };
+            pcb.session == terminal.session && pcb.process_group == group
+        } else { self.terminal_foreground.unwrap_or(owner) == pid }
+    }
+
     fn syscall_setpgid(&mut self, context: SyscallContext) -> KernelResult<u64> {
+        let before=self.nonorphan_groups();
         let target = if context.arg(0) == 0 {
             context.caller
         } else {
@@ -2177,6 +2483,9 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             .as_ref()
             .ok_or(KernelError::UnknownProcess)?
             .session;
+        if pgid.raw() != target.raw() && !self.process_table.iter().flatten().any(|p| p.session == caller_session && p.process_group == pgid && p.state != ProcessState::Zombie) {
+            return Err(KernelError::InvalidArgument);
+        }
         let target_index = self.locate_process(target)?;
         let target_pcb = self.process_table[target_index]
             .as_mut()
@@ -2184,14 +2493,16 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         if target != context.caller && target_pcb.parent != Some(context.caller) {
             return Err(KernelError::InvalidArgument);
         }
-        if target_pcb.session != caller_session {
+        if target_pcb.session != caller_session || target_pcb.session.raw() == target.raw() {
             return Err(KernelError::InvalidArgument);
         }
         target_pcb.set_process_group(pgid);
+        self.notify_new_orphans(&before);
         Ok(0)
     }
 
     fn syscall_setsid(&mut self, context: SyscallContext) -> KernelResult<u64> {
+        let before=self.nonorphan_groups();
         let index = self.locate_process(context.caller)?;
         let sid = SessionId::new(context.caller.raw());
         let pgid = ProcessGroupId::new(context.caller.raw());
@@ -2203,7 +2514,39 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         }
         pcb.set_session(sid);
         pcb.set_process_group(pgid);
+        self.notify_new_orphans(&before);
         Ok(sid.raw())
+    }
+
+    fn syscall_uname(&self, context: SyscallContext) -> KernelResult<u64> {
+        self.ensure_process_exists(context.caller)?;
+        if context.arg(0) == 0 { return Err(KernelError::InvalidPointer); }
+        let info = MirageUtsname {
+            sysname: uts_field("Mirage"),
+            nodename: self.hostname,
+            release: uts_field(env!("CARGO_PKG_VERSION")),
+            version: uts_field(concat!("Mirage kernel ", env!("CARGO_PKG_VERSION"))),
+            machine: uts_field("x86_64"),
+        };
+        write_user_value(context.arg(0), info)?;
+        Ok(0)
+    }
+
+    fn syscall_sethostname(&mut self, context: SyscallContext) -> KernelResult<u64> {
+        if self.process_credentials(context.caller)?.euid != 0 {
+            return Err(KernelError::Filesystem(VfsError::PermissionDenied));
+        }
+        let length = context.arg(1);
+        if length >= UTS_LEN as u64 { return Err(KernelError::InvalidArgument); }
+        if length != 0 && context.arg(0) == 0 { return Err(KernelError::InvalidPointer); }
+        let mut next = [0; UTS_LEN];
+        if length != 0 {
+            let bytes = user_slice(context.arg(0), length as usize)?;
+            let used = bytes.iter().position(|&byte| byte == 0).unwrap_or(bytes.len());
+            next[..used].copy_from_slice(&bytes[..used]);
+        }
+        self.hostname = next;
+        Ok(0)
     }
 
     fn syscall_getuid(&self, context: SyscallContext) -> KernelResult<u64> {
@@ -2280,72 +2623,173 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
 
     fn syscall_rt_sigaction(&mut self, context: SyscallContext) -> KernelResult<u64> {
         let signal = context.arg(0) as usize;
-        if signal == 0 || signal > crate::kernel::process::MAX_SIGNAL_NUMBER {
-            return Err(KernelError::InvalidArgument);
-        }
-        let new_action = context.arg(1) as *const SignalAction;
-        let old_action = context.arg(2) as *mut SignalAction;
+        if signal == 0 || signal > crate::kernel::process::MAX_SIGNAL_NUMBER { return Err(KernelError::InvalidArgument); }
         let index = self.locate_process(context.caller)?;
-        let pcb = self.process_table[index]
-            .as_mut()
-            .ok_or(KernelError::UnknownProcess)?;
-        if !old_action.is_null() {
-            unsafe { old_action.write(pcb.signal_actions[signal]) };
-        }
-        if !new_action.is_null() {
-            pcb.signal_actions[signal] = unsafe { new_action.read() };
+        let pcb = self.process_table[index].as_ref().ok_or(KernelError::UnknownProcess)?;
+        let root = pcb.address_space_root;
+        let old = pcb.signal_actions[signal];
+        let new = if context.arg(1) != 0 {
+            if matches!(signal,9|19) { return Err(KernelError::InvalidArgument); }
+            let action = read_user_value::<SignalAction>(context.arg(1))?;
+            if action.flags & !(crate::kernel::process::SA_NOCLDSTOP|0x08000000|0x40000000|0x80000000) != 0 { return Err(KernelError::InvalidArgument); }
+            if action.handler > 1 && (!memory::find_user_mapping_protection(root, action.handler, 1).is_some_and(|p| p.execute)
+                || !memory::find_user_mapping_protection(root, context.arg(3), 1).is_some_and(|p| p.execute)) {
+                return Err(KernelError::InvalidPointer);
+            }
+            Some(action)
+        } else { None };
+        if context.arg(2) != 0 { write_user_value(context.arg(2), old)?; }
+        if let Some(action) = new {
+            let pcb = self.process_table[index].as_mut().ok_or(KernelError::UnknownProcess)?;
+            pcb.signal_actions[signal] = action;
+            pcb.signal_restorers[signal] = if action.handler > 1 { context.arg(3) } else { 0 };
         }
         Ok(0)
     }
 
     fn syscall_rt_sigprocmask(&mut self, context: SyscallContext) -> KernelResult<u64> {
-        let how = context.arg(0);
-        let new_mask = context.arg(1) as *const SignalMask;
-        let old_mask = context.arg(2) as *mut SignalMask;
         let thread = context.thread.ok_or(KernelError::UnknownThread)?;
         let index = self.locate_thread(thread)?;
-        let tcb = self.thread_table[index]
-            .as_mut()
-            .ok_or(KernelError::UnknownThread)?;
-        if !old_mask.is_null() {
-            unsafe { old_mask.write(tcb.signal_mask) };
-        }
-        if !new_mask.is_null() {
-            let requested = unsafe { new_mask.read() };
-            let mask = match how {
-                0 => SignalMask::from_bits(tcb.signal_mask.bits() | requested.bits()),
-                1 => SignalMask::from_bits(tcb.signal_mask.bits() & !requested.bits()),
+        let tcb = self.thread_table[index].as_mut().ok_or(KernelError::UnknownThread)?;
+        if tcb.process != context.caller { return Err(KernelError::InvalidArgument); }
+        let old = tcb.signal_mask;
+        let requested = if context.arg(1) != 0 {
+            let requested = read_user_value::<SignalMask>(context.arg(1))?;
+            let mut mask = match context.arg(0) {
+                0 => SignalMask::from_bits(old.bits() | requested.bits()),
+                1 => SignalMask::from_bits(old.bits() & !requested.bits()),
                 2 => requested,
                 _ => return Err(KernelError::InvalidArgument),
             };
-            tcb.set_signal_mask(mask);
-        }
+            mask.remove(9); mask.remove(19);
+            Some(mask)
+        } else { None };
+        if context.arg(2) != 0 { write_user_value(context.arg(2), old)?; }
+        if let Some(mask) = requested { tcb.set_signal_mask(mask); }
         Ok(0)
     }
 
+    fn syscall_rt_sigsuspend(&mut self, context: SyscallContext) -> KernelResult<u64> {
+        let thread=context.thread.ok_or(KernelError::UnknownThread)?;
+        let ti=self.locate_thread(thread)?;
+        let t=self.thread_table[ti].ok_or(KernelError::UnknownThread)?;
+        if t.process!=context.caller || t.suspend_mask.is_some(){return Err(KernelError::InvalidArgument);}
+        if context.arg(0)==0{return Err(KernelError::InvalidPointer);}
+        let mut temporary=read_user_value::<SignalMask>(context.arg(0))?;
+        temporary.remove(SIGKILL);temporary.remove(19);
+        let pi=self.locate_process(context.caller)?;
+        let p=self.process_table[pi].ok_or(KernelError::UnknownProcess)?;
+        let pending=p.pending_signals.any_unmasked(temporary,|_|true);
+        // BSP owns both signal queue and scheduling transitions, so no
+        // signal can be inserted between the mask update and blocking.
+        let tcb=self.thread_table[ti].as_mut().ok_or(KernelError::UnknownThread)?;
+        tcb.suspend_mask=Some(tcb.signal_mask);
+        tcb.signal_mask=temporary;
+        if !pending{
+            if let Err(e)=self.block_thread(thread){
+                if let Some(t)=self.thread_table[ti].as_mut(){t.signal_mask=t.suspend_mask.take().unwrap_or(t.signal_mask);}
+                return Err(e);
+            }
+        }
+        // The saved return value is exposed only after a handler runs.
+        // Signal return restores the pre-suspend mask from its saved frame.
+        Err(KernelError::Interrupted)
+    }
+
     fn syscall_kill(&mut self, context: SyscallContext) -> KernelResult<u64> {
-        self.send_signal(context.arg(0) as i64, context.arg(1) as u8)
+        if context.arg(1) > crate::kernel::process::MAX_SIGNAL_NUMBER as u64 { return Err(KernelError::InvalidArgument); }
+        self.send_signal(context.caller, context.arg(0) as i64, context.arg(1) as u8)
     }
 
     fn syscall_rt_sigreturn(&mut self, context: SyscallContext) -> KernelResult<u64> {
         let thread = context.thread.ok_or(KernelError::UnknownThread)?;
         let index = self.locate_thread(thread)?;
-        self.thread_table[index]
-            .as_mut()
-            .ok_or(KernelError::UnknownThread)?
-            .finish_signal();
+        let tcb = self.thread_table[index].as_mut().ok_or(KernelError::UnknownThread)?;
+        if tcb.process != context.caller { return Err(KernelError::InvalidArgument); }
+        let (saved, mask, _) = tcb.pop_signal_frame().ok_or(KernelError::InvalidArgument)?;
+        tcb.context = saved;
+        tcb.signal_mask = mask;
+        tcb.finish_signal();
         Ok(0)
     }
 
-    fn syscall_clock_gettime(&self, context: SyscallContext) -> KernelResult<u64> {
-        let out = user_out_ptr::<MirageTimespec>(context.arg(1))?;
-        let nanos = KERNEL_TIME.now().as_nanos();
-        unsafe {
-            out.write(MirageTimespec {
-                tv_sec: (nanos / 1_000_000_000) as i64,
-                tv_nsec: (nanos % 1_000_000_000) as i64,
-            });
+    // Restore only the userspace integer ABI registers, never selectors,
+    // flags, CR3 or other privileged state from an untrusted jump buffer.
+    fn syscall_sigaltstack(&mut self,ctx:SyscallContext)->KernelResult<u64>{
+        // Native stack_t: sp, flags (32-bit plus padding), size.
+        let i=self.locate_thread(ctx.thread.ok_or(KernelError::UnknownThread)?)?;
+        let t=self.thread_table[i].ok_or(KernelError::UnknownThread)?;
+        if t.process!=ctx.caller{return Err(KernelError::InvalidArgument);}
+        let root=self.process_table[self.locate_process(ctx.caller)?].ok_or(KernelError::UnknownProcess)?.address_space_root;
+        let active=t.on_signal_altstack(t.context.rsp);
+        let new=if ctx.arg(0)!=0 {
+            if active{return Err(KernelError::InvalidArgument);}
+            let v=read_user_value::<[u64;3]>(ctx.arg(0))?;
+            match v[1] as u32 {
+                2=>Some((0,0)),
+                0=>{if v[2]<8192 || v[0].checked_add(v[2]).is_none() ||
+                    !memory::find_user_mapping_protection(root,v[0],usize::try_from(v[2]).map_err(|_|KernelError::InvalidArgument)?).is_some_and(|p|p.read&&p.write) {
+                    return Err(KernelError::InvalidPointer);
+                } Some((v[0],v[2]))},
+                _=>return Err(KernelError::InvalidArgument),
+            }
+        }else{None};
+        if ctx.arg(1)!=0 {write_user_value(ctx.arg(1),[t.signal_alt_base,if active{1}else if t.signal_alt_size==0{2}else{0},t.signal_alt_size])?;}
+        if let Some((base,size))=new{let t=self.thread_table[i].as_mut().ok_or(KernelError::UnknownThread)?;t.signal_alt_base=base;t.signal_alt_size=size;}
+        Ok(0)
+    }
+
+    fn syscall_siglongjmp(&mut self,ctx:SyscallContext)->KernelResult<u64>{
+        let thread=ctx.thread.ok_or(KernelError::UnknownThread)?;
+        let i=self.locate_thread(thread)?;
+        let current=self.thread_table[i].ok_or(KernelError::UnknownThread)?;
+        if current.process!=ctx.caller || current.context.privilege_mode!=PrivilegeMode::User{return Err(KernelError::InvalidArgument);}
+        let root=self.process_table[self.locate_process(ctx.caller)?].ok_or(KernelError::UnknownProcess)?.address_space_root;
+        let ptr=ctx.arg(0);
+        let mut bytes=[0u8;88];
+        if !memory::find_user_mapping_protection(root,ptr,88).is_some_and(|p|p.read)
+            || !memory::copy_from_user(root,ptr,&mut bytes){return Err(KernelError::InvalidPointer);}
+        let mut j=[0u64;11];
+        for (i,chunk) in bytes.chunks_exact(8).enumerate(){j[i]=u64::from_le_bytes(chunk.try_into().map_err(|_|KernelError::InvalidArgument)?);}
+        let sp=j[6];let ip=j[7];
+        if j[8]>1 || sp&7!=0 || !memory::find_user_mapping_protection(root,ip,1).is_some_and(|p|p.execute)
+            || !sp.checked_sub(8).and_then(|p|memory::find_user_mapping_protection(root,p,8)).is_some_and(|p|p.read&&p.write) {
+            return Err(KernelError::InvalidPointer);
         }
+        let t=self.thread_table[i].as_mut().ok_or(KernelError::UnknownThread)?;
+        if j[10]>t.signal_depth as u64{return Err(KernelError::InvalidArgument);}
+        while t.signal_depth>j[10] as usize {
+            let (_,mask,_)=t.pop_signal_frame().ok_or(KernelError::InvalidArgument)?;
+            t.signal_mask=mask;
+        }
+        if j[8]!=0 {let mut mask=SignalMask::from_bits(j[9]);mask.remove(9);mask.remove(19);t.signal_mask=mask;}
+        t.context.rbx=j[0];t.context.rbp=j[1];t.context.r12=j[2];t.context.r13=j[3];
+        t.context.r14=j[4];t.context.r15=j[5];t.context.rsp=sp;t.context.rip=ip;
+        let value=ctx.arg(1) as u32;
+        t.context.rax=if value==0{1}else{value as u64};
+        t.context.clear_trap();
+        Ok(0)
+    }
+
+    fn syscall_times(&self,context:SyscallContext)->KernelResult<u64>{
+        // Native clock_t is signed LP64. 100 Hz accounting, independent
+        // of the PIT's divisor. Kernel time is not separately metered yet.
+        let pcb=self.process_table[self.locate_process(context.caller)?].as_ref().ok_or(KernelError::UnknownProcess)?;
+        let ticks=|ns:u128| (ns/10_000_000).min(i64::MAX as u128) as i64;
+        if context.arg(0)!=0{
+            write_user_value(context.arg(0),[ticks(pcb.user_time_ns),0,ticks(pcb.waited_user_time_ns),0])?;
+        }
+        Ok(ticks(KERNEL_TIME.now().as_nanos()) as u64)
+    }
+
+    fn syscall_clock_gettime(&self, context: SyscallContext) -> KernelResult<u64> {
+        let nanos = match context.arg(0) {
+            0 => KERNEL_TIME.realtime_nanos().ok_or(KernelError::Filesystem(VfsError::Unsupported))?,
+            1 => KERNEL_TIME.now().as_nanos(),
+            _ => return Err(KernelError::InvalidArgument),
+        };
+        validate_user_access(context.arg(1),core::mem::size_of::<MirageTimespec>(),true)?;
+        write_user_value(context.arg(1), nanos_to_timespec(nanos))?;
         Ok(0)
     }
 
@@ -2363,8 +2807,15 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         self.timers
             .add_sleep(context.caller, context.thread, wake_deadline)
             .map_err(map_timer_error)?;
-        let process_index = self.locate_process(context.caller)?;
-        self.block_process_at_index(context.caller, process_index);
+        if let Some(thread) = context.thread {
+            if let Err(error) = self.block_thread(thread) {
+                self.timers.release_thread(thread);
+                return Err(error);
+            }
+        } else {
+            let process_index = self.locate_process(context.caller)?;
+            self.block_process_at_index(context.caller, process_index);
+        }
 
         if context.arg(1) != 0 {
             write_user_value(
@@ -2395,6 +2846,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         const TIMER_ABSTIME: u64 = 1;
 
         let timer_id = context.arg(0);
+        if timer_id==0{return Err(KernelError::InvalidArgument);}
         let flags = context.arg(1);
         if flags & !TIMER_ABSTIME != 0 {
             return Err(KernelError::InvalidArgument);
@@ -2429,6 +2881,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
     }
 
     fn syscall_timer_gettime(&mut self, context: SyscallContext) -> KernelResult<u64> {
+        if context.arg(0)==0{return Err(KernelError::InvalidArgument);}
         let _ = user_out_ptr::<MirageItimerspec>(context.arg(1))?;
         let timer = self
             .timers
@@ -2442,6 +2895,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
     }
 
     fn syscall_timer_delete(&mut self, context: SyscallContext) -> KernelResult<u64> {
+        if context.arg(0)==0{return Err(KernelError::InvalidArgument);}
         self.timers
             .delete_timer(context.caller, context.arg(0))
             .map_err(map_timer_error)?;
@@ -2521,12 +2975,15 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             }
             F_GETFL => {
                 let description = self.fd_description(context.caller, fd)?;
-                Ok(self
-                    .open_files
-                    .get(description)
-                    .map_err(map_file_table_error)?
-                    .flags()
-                    .bits() as u64)
+                Ok(self.open_files.status_flags(description).map_err(map_file_table_error)? as u64)
+            }
+            F_SETFL => {
+                let description=self.fd_description(context.caller,fd)?;
+                let raw=context.arg(2);
+                // Only mutable O_APPEND and O_NONBLOCK; tolerate immutable F_GETFL bits.
+                if raw & !(0o400000|0o200000|0o4000|0o2000|3) != 0 {return Err(KernelError::InvalidArgument);}
+                self.open_files.set_status_flags(description,raw as u32).map_err(map_file_table_error)?;
+                Ok(0)
             }
             _ => Err(KernelError::InvalidArgument),
         }
@@ -2537,7 +2994,66 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         let request = context.arg(1);
         let arg = context.arg(2);
         let object = self.fd_object(context.caller, fd)?;
+        if matches!(object,DescriptorObject::Device(h) if h.is_null()){
+            if request==FIONREAD{write_user_value(arg,0i32)?;return Ok(0);}
+            return Err(KernelError::InvalidArgument);
+        }
         match request {
+            // Console descriptor identity, independent of framebuffer presence.
+            0x6d01 => if matches!(object, DescriptorObject::Console(_)) { Ok(0) } else { Err(KernelError::InvalidArgument) },
+            // Native fixed-layout termios, not Linux's kernel struct.
+            0x5401 | 0x5402 | 0x5403 | 0x5404 => {
+                if !matches!(object, DescriptorObject::Console(_)) { return Err(KernelError::InvalidArgument); }
+                let owner=self.terminal_owner.ok_or(KernelError::InvalidArgument)?;
+                let terminal=self.process_table[self.locate_process(owner)?].ok_or(KernelError::UnknownProcess)?;
+                let caller=self.process_table[self.locate_process(context.caller)?].ok_or(KernelError::UnknownProcess)?;
+                if terminal.session != caller.session { return Err(KernelError::InvalidArgument); }
+                if request==0x5401 {write_user_value(arg,self.terminal_line.settings)?;}
+                else {
+                    if context.caller!=owner && !self.terminal_can_read(context.caller) {self.background_terminal_signal(context,22)?;}
+                    let settings=read_user_value::<tty_line::Termios>(arg)?;
+                    if !settings.supported(){return Err(KernelError::InvalidArgument);}
+                    if request==0x5404 {
+                        self.terminal_line.flush();
+                        let mut byte=[0u8;1];
+                        for _ in 0..256 {if input::read_terminal_input(&mut byte)==0{break;}}
+                    }
+                    if !self.terminal_line.configure(settings){return Err(KernelError::InvalidArgument);}
+                }
+                Ok(0)
+            }
+            // TIOCGPGRP/TIOCSPGRP: same-session foreground process group.
+            0x540f | 0x5410 => {
+                if !matches!(object, DescriptorObject::Console(_)) { return Err(KernelError::InvalidArgument); }
+                let owner = self.terminal_owner.ok_or(KernelError::InvalidArgument)?;
+                let active = self.terminal_foreground.unwrap_or(owner);
+                let caller = self.process_table[self.locate_process(context.caller)?].ok_or(KernelError::UnknownProcess)?;
+                let foreground = self.process_table[self.locate_process(active)?].ok_or(KernelError::UnknownProcess)?;
+                let terminal_owner = self.process_table[self.locate_process(owner)?].ok_or(KernelError::UnknownProcess)?;
+                if caller.session != terminal_owner.session { return Err(KernelError::InvalidArgument); }
+                if request == 0x540f {
+                    write_user_value(arg, self.terminal_job_group.unwrap_or(foreground.process_group).raw() as i32)?;
+                } else {
+                    if context.caller != owner && context.caller != active && self.terminal_controller != Some(context.caller) { return Err(KernelError::InvalidArgument); }
+                    let pgid = read_user_value::<i32>(arg)?;
+                    if pgid <= 0 { return Err(KernelError::InvalidArgument); }
+                    let target = self.process_table.iter().flatten().find(|p| p.session == caller.session &&
+                        p.process_group.raw() == pgid as u64 && p.state != ProcessState::Zombie &&
+                        (p.pid == caller.pid || p.parent == Some(caller.pid) || p.pid == owner))
+                        .map(|p| p.pid).ok_or(KernelError::UnknownProcess)?;
+                    self.terminal_controller = if context.caller == owner { None } else { Some(context.caller) };
+                    self.terminal_job_group = Some(ProcessGroupId::new(pgid as u64));
+                    self.terminal_foreground = if target == owner { None } else { Some(target) };
+                }
+                Ok(0)
+            }
+            #[cfg(feature = "hw-framebuffer")]
+            0x5413 => {
+                if !matches!(object, DescriptorObject::Console(_)) { return Err(KernelError::InvalidArgument); }
+                let size = crate::arch::x86_64::framebuffer_console::terminal_geometry().ok_or(KernelError::InvalidArgument)?;
+                write_user_value(arg, size)?;
+                Ok(0)
+            }
             FIONREAD => {
                 let out = user_out_ptr::<u32>(arg)?;
                 let available = match object {
@@ -2637,6 +3153,8 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                     return Err(map_file_table_error(error));
                 }
             };
+        self.open_files.set_status_flags(read_description,flags as u32).map_err(map_file_table_error)?;
+        self.open_files.set_status_flags(write_description,flags as u32).map_err(map_file_table_error)?;
         let read_fd = match self
             .process_files_mut(context.caller)?
             .open(read_description, descriptor_flags)
@@ -2705,6 +3223,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                 return Err(map_file_table_error(error));
             }
         };
+        self.open_files.set_status_flags(description,flags as u32).map_err(map_file_table_error)?;
         match self
             .process_files_mut(context.caller)?
             .open(description, descriptor_flags_from_raw(flags))
@@ -3011,6 +3530,22 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
 
     fn syscall_spawn(&mut self, context: SyscallContext) -> KernelResult<u64> {
         let resolved = copy_user_path_with_len(context.arg(0), context.arg(1) as usize)?;
+        #[cfg(not(test))]
+        if context.caller.raw() == 1 && resolved.as_str() == crate::kernel::boot_runtime::BOOTRT_MOUNTED_DISPATCHER {
+            let image = self.boot_runtime_image.as_ref().and_then(|fs| fs.file_bytes(resolved.as_str()))
+                .ok_or(KernelError::Filesystem(VfsError::NotFound))?;
+            return match self.spawn_boot_dispatcher(context.caller, image) {
+                Ok(pid) => {
+                    self.boot_dispatcher_pid = Some(pid);
+                    crate::kprintln!("[pid1] dispatcher admitted pid={}", pid.raw());
+                    Ok(pid.raw())
+                }
+                Err(error) => {
+                    crate::kprintln!("[pid1] dispatcher spawn failed: {:?}", error);
+                    Err(error)
+                }
+            };
+        }
         let path = resolved.as_path()?;
         let stat = match self.root_fs.stat(path) {
             Ok(stat) => stat,
@@ -3036,16 +3571,83 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             context.arg(5) as usize,
             MAX_EXEC_ENVS,
         )?;
-        self.spawn_loaded_task(
-            context.caller,
-            &resolved,
-            stat,
-            argv,
-            envp,
-            ProcessPriority::Normal,
+        // Only the boot dispatcher may designate GNU Bash as the system
+        // console. Ordinary Bash invocations must not acquire the tty.
+        let bash_console = self.boot_dispatcher_pid == Some(context.caller)
+            && matches!(resolved.as_str(), "/bin/bash" | "/usr/bin/bash");
+        let terminal = resolved.as_str() == "/usr/bin/terminator-rs" || bash_console;
+        if terminal {
+            self.security.authorize_service_control(context.caller)
+                .map_err(KernelError::SecurityViolation)?;
+            if self.terminal_owner.is_some() { return Err(KernelError::InvalidArgument); }
+        }
+        let foreground = self.terminal_owner == Some(context.caller);
+        if foreground && self.terminal_foreground.is_some() { return Err(KernelError::InvalidArgument); }
+        let child = self.spawn_loaded_task(
+            context.caller, &resolved, stat, argv, envp, ProcessPriority::Normal,
             self.current_credentials(context.caller)?,
-        )
-        .map(|pid| pid.raw())
+        )?;
+        if foreground {
+            self.terminal_job_group = None;
+            self.terminal_controller = None;
+            self.terminal_foreground = Some(child);
+        }
+        if self.boot_dispatcher_pid == Some(context.caller)
+            && resolved.as_str() == "/usr/bin/m1-terminal" {
+            self.boot_m1_pid = Some(child);
+        }
+        if terminal {
+            let index = self.locate_process(child)?;
+            let mut files = self.process_table[index].as_ref().ok_or(KernelError::UnknownProcess)?.files;
+            // A dispatcher should not pass an unrelated file as stdin.
+            if files.get(0).is_ok() {
+                let _ = self.exit_process(child, ExitStatus::exited(1));
+                return Err(KernelError::InvalidArgument);
+            }
+            if let Err(error) = self.ensure_console_descriptor(&mut files, 0, ConsoleDescriptor::Stdin) {
+                self.exit_process(child, ExitStatus::exited(1));
+                return Err(error);
+            }
+            self.process_table[index].as_mut().ok_or(KernelError::UnknownProcess)?.files = files;
+            if bash_console {
+                // Bash's current no-Readline build needs the kernel to echo,
+                // edit and deliver complete lines. Preserve the legacy raw
+                // discipline for Terminator's userspace line editor.
+                let mut settings = tty_line::Termios::raw();
+                settings.iflag = tty_line::ICRNL;
+                settings.lflag = tty_line::ICANON | tty_line::ECHO | tty_line::ISIG;
+                self.terminal_line = tty_line::TerminalLine::new();
+                debug_assert!(settings.supported());
+                let _ = self.terminal_line.configure(settings);
+            }
+            self.terminal_owner = Some(child);
+        }
+        Ok(child.raw())
+    }
+
+    // Narrow boot-runtime executable source, authorized as a child of PID1.
+    // Construct the actual address space and user frame before MTSS admission.
+    #[cfg(not(test))]
+    fn spawn_boot_dispatcher(&mut self, parent: ProcessId, image: &[u8]) -> KernelResult<ProcessId> {
+        use crate::kernel::userspace::{elf_loader, memory as user_memory};
+        let parsed = elf_loader::parse_elf64(image).map_err(KernelError::Loader)?;
+        elf_loader::validate_elf64(image).map_err(KernelError::Loader)?;
+        let credentials = self.current_credentials(parent)?;
+        self.ensure_process_exists(parent)?;
+        self.authorize_task_creation(parent, credentials)?;
+        let pid = self.allocate_pid();
+        let root = memory::create_user_address_space(pid).ok_or(KernelError::AllocationFailed)?;
+        let result = (|| {
+            self.map_pid1_elf_image(pid, root, image, parsed)?;
+            let stack = user_memory::allocate_user_stack_for(pid, mirage_mtss::AddressSpaceId::new(root), 0x20_000)
+                .map_err(|_| KernelError::Loader(elf_loader::LoadError::StackBuildFailed))?;
+            let sp = self.build_pid1_initial_stack(root, stack, b"spider-rsd\0").map_err(KernelError::Loader)?;
+            self.preflight_pid1_user_entry(root, parsed.entry.0, sp)?;
+            self.create_process_task_with_pid(pid, parsed.entry.0, ProcessPriority::Normal,
+                Some(parent), credentials, Some(CpuContext::new(parsed.entry.0, sp, PrivilegeMode::User)), root)
+        })();
+        if result.is_err() { memory::destroy_user_address_space(root); }
+        result
     }
 
     #[cfg(test)]
@@ -3235,6 +3837,26 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             .map(|written| written as u64)
     }
 
+    fn syscall_user_map(&self, context: SyscallContext) -> KernelResult<u64> {
+        if !matches!(context.arg(1), 1 | 3) { return Err(KernelError::InvalidArgument); }
+        let protection = MemoryProtection::from_bits(context.arg(1) as u32);
+        self.security.authorize_memory_mapping(context.caller, protection)
+            .map_err(KernelError::SecurityViolation)?;
+        let root = self.process_table[self.locate_process(context.caller)?]
+            .as_ref().ok_or(KernelError::UnknownProcess)?.address_space_root;
+        memory::map_user_anonymous(context.caller, root, context.arg(0) as usize, protection)
+            .ok_or(KernelError::AllocationFailed)
+    }
+
+    fn syscall_user_unmap(&self, context: SyscallContext) -> KernelResult<u64> {
+        self.security.authorize_memory_service(context.caller).map_err(KernelError::SecurityViolation)?;
+        let root = self.process_table[self.locate_process(context.caller)?]
+            .as_ref().ok_or(KernelError::UnknownProcess)?.address_space_root;
+        if memory::unmap_user_anonymous(context.caller, root, context.arg(0), context.arg(1) as usize) {
+            Ok(0)
+        } else { Err(KernelError::InvalidArgument) }
+    }
+
     fn syscall_mmap(&self, context: SyscallContext) -> KernelResult<u64> {
         let length = context.arg(0) as usize;
         let protection = MemoryProtection::from_bits(context.arg(1) as u32);
@@ -3310,11 +3932,38 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         let raw_flags = open_flags_from_libc(context.arg(2) as u32);
         let descriptor_flags = DescriptorFlags::from_open_flags(raw_flags);
         let credentials = self.fs_credentials_for(context.caller)?;
-        let file = self
-            .root_fs
-            .open(path, raw_flags.without_descriptor_flags(), credentials)
-            .map_err(KernelError::Filesystem)?;
-        let description = self.open_files.insert(file).map_err(map_file_table_error)?;
+        let description = if fs::null::matches(path.as_str()) {
+            let flags=context.arg(2) as u32;
+            if flags & 0o200000 != 0 {return Err(KernelError::Filesystem(VfsError::NotDirectory));}
+            if flags & 0o300 == 0o300 {return Err(KernelError::Filesystem(VfsError::AlreadyExists));}
+            let mode=match flags&3 {
+                0=>fs::FileMode::ReadOnly,1=>fs::FileMode::WriteOnly,2=>fs::FileMode::ReadWrite,
+                _=>return Err(KernelError::InvalidArgument),
+            };
+            self.open_files.insert_object(DescriptorObject::Device(fs::DeviceHandle::null(mode)))
+                .map_err(map_file_table_error)?
+        } else if fs::console::matches(path.as_str()) {
+            let flags=context.arg(2) as u32;
+            if flags & fs::O_DIRECTORY != 0 {return Err(KernelError::Filesystem(VfsError::NotDirectory));}
+            if flags & (fs::O_CREAT|fs::O_EXCL) == (fs::O_CREAT|fs::O_EXCL) {return Err(KernelError::Filesystem(VfsError::AlreadyExists));}
+            // Opening the console never acquires a controlling terminal or
+            // bypasses the foreground/session checks in read and ioctl.
+            let console=match flags&3 {
+                0=>ConsoleDescriptor::Stdin,1=>ConsoleDescriptor::Stdout,2=>ConsoleDescriptor::ReadWrite,
+                _=>return Err(KernelError::InvalidArgument),
+            };
+            self.open_files.insert_object(DescriptorObject::Console(console)).map_err(map_file_table_error)?
+        } else {
+            let mask = self.process_files(context.caller)?.umask().bits() as u32;
+            let mode = permissions_from_libc_mode(context.arg(3) as u32 & !mask,credentials.uid,credentials.gid);
+            let file = self.root_fs.open_with_mode(path,raw_flags.without_descriptor_flags(),mode,credentials)
+                .map_err(KernelError::Filesystem)?;
+            match self.open_files.insert(file) {
+                Ok(id)=>id,
+                Err(error)=>{let _=self.root_fs.close(file);return Err(map_file_table_error(error));}
+            }
+        };
+        self.open_files.set_status_flags(description,context.arg(2) as u32).map_err(map_file_table_error)?;
         match self
             .process_files_mut(context.caller)?
             .open(description, descriptor_flags)
@@ -3337,8 +3986,17 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
     }
 
     fn syscall_read(&mut self, context: SyscallContext) -> KernelResult<u64> {
-        let buffer = user_slice_mut(context.arg(1), context.arg(2) as usize)?;
         let description = self.fd_description(context.caller, context.arg(0) as usize)?;
+        if let DescriptorObject::Device(handle)=self.open_files.get_object(description).map_err(map_file_table_error)? {
+            if let Some(mode)=handle.null_mode(){
+                if !mode.can_read(){return Err(KernelError::Filesystem(VfsError::InvalidHandle));}
+                
+                if context.arg(2)>isize::MAX as u64{return Err(KernelError::InvalidArgument);}
+                validate_user_access(context.arg(1),context.arg(2) as usize,true)?;
+                return Ok(0);
+            }
+        }
+        let buffer = user_slice_mut(context.arg(1), context.arg(2) as usize)?;
         match self
             .open_files
             .get_object(description)
@@ -3363,6 +4021,9 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                     .get_mut(endpoint.id().raw())
                     .and_then(Option::as_mut)
                     .ok_or(KernelError::InvalidArgument)?;
+                if !buffer.is_empty() && pipe.len == 0 && pipe.writers != 0 {
+                    return Err(KernelError::MessageQueueEmpty);
+                }
                 Ok(pipe.read(buffer) as u64)
             }
             DescriptorObject::EventFd(id) => {
@@ -3375,7 +4036,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                     .and_then(Option::as_mut)
                     .ok_or(KernelError::InvalidArgument)?;
                 if eventfd.counter == 0 {
-                    return Ok(0);
+                    return Err(KernelError::MessageQueueEmpty);
                 }
                 let value = if eventfd.semaphore {
                     eventfd.counter -= 1;
@@ -3390,7 +4051,43 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             }
             DescriptorObject::Device(handle) => self
                 .device_read(context.caller, handle.id(), buffer)
-                .map(|read| read as u64),
+                .map(|read| read as u64).map_err(|e|match e{KernelError::DeviceFault(DriverError::Busy)=>KernelError::MessageQueueEmpty,other=>other}),
+            DescriptorObject::Console(ConsoleDescriptor::Stdin | ConsoleDescriptor::ReadWrite)
+                if self.terminal_can_read(context.caller) =>
+            {
+                if buffer.is_empty() {return Ok(0);}
+                // Argument 3 selects waitable POSIX input; the original raw
+                // Terminator polling API continues to return zero on no input.
+                let waitable=context.arg(3)==1;
+                if self.terminal_line.canonical() {
+                    while !self.terminal_line.ready() {
+                        let mut byte=[0u8;1];
+                        if input::read_terminal_input(&mut byte)==0 {break;}
+                        match self.terminal_line.push(byte[0]) {
+                            tty_line::InputAction::Echo(c)=>self.echo_terminal(&[c]),
+                            tty_line::InputAction::Erase(n)=>{for _ in 0..n{self.echo_terminal(b"\x08 \x08");}},
+                            tty_line::InputAction::Signal(sig)=>{self.signal_terminal_group(context.caller,sig);return Err(KernelError::Interrupted);},
+                            tty_line::InputAction::None=>{}
+                        }
+                    }
+                    if let Some(n)=self.terminal_line.read(buffer){return Ok(n as u64);}
+                } else {
+                    let now=KERNEL_TIME.now().as_nanos();
+                    let nonblock=self.open_files.status_flags(description).map_err(map_file_table_error)? as u64 & O_NONBLOCK_RAW!=0;
+                    while !self.terminal_line.raw_full(){
+                        let mut byte=[0u8;1];
+                        if input::read_terminal_input(&mut byte)==0{break;}
+                        match self.terminal_line.raw_push(byte[0],now){
+                            tty_line::InputAction::Echo(c)=>self.echo_terminal(&[c]),
+                            tty_line::InputAction::Signal(sig)=>{self.signal_terminal_group(context.caller,sig);return Err(KernelError::Interrupted);},
+                            _=>{}
+                        }
+                    }
+                    if let Some(n)=self.terminal_line.raw_read(buffer,now,nonblock,!waitable){return Ok(n as u64);}
+                }
+                if waitable || self.open_files.status_flags(description).map_err(map_file_table_error)? as u64 & O_NONBLOCK_RAW !=0 {Err(KernelError::MessageQueueEmpty)} else {Ok(0)}
+            }
+            DescriptorObject::Console(ConsoleDescriptor::Stdin | ConsoleDescriptor::ReadWrite)=>self.background_terminal_signal(context,21),
             DescriptorObject::Socket(_) | DescriptorObject::Console(_) => {
                 Err(KernelError::InvalidArgument)
             }
@@ -3398,8 +4095,17 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
     }
 
     fn syscall_write(&mut self, context: SyscallContext) -> KernelResult<u64> {
-        let data = user_slice(context.arg(1), context.arg(2) as usize)?;
         let description = self.fd_description(context.caller, context.arg(0) as usize)?;
+        if let DescriptorObject::Device(handle)=self.open_files.get_object(description).map_err(map_file_table_error)? {
+            if let Some(mode)=handle.null_mode(){
+                if !mode.can_write(){return Err(KernelError::Filesystem(VfsError::InvalidHandle));}
+                
+                if context.arg(2)>isize::MAX as u64{return Err(KernelError::InvalidArgument);}
+                validate_user_access(context.arg(1),context.arg(2) as usize,false)?;
+                return Ok(context.arg(2));
+            }
+        }
+        let data = user_slice(context.arg(1), context.arg(2) as usize)?;
         match self
             .open_files
             .get_object(description)
@@ -3424,8 +4130,14 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                     .get_mut(endpoint.id().raw())
                     .and_then(Option::as_mut)
                     .ok_or(KernelError::InvalidArgument)?;
+                if data.is_empty(){return Ok(0);}
                 if pipe.readers == 0 {
-                    return Err(KernelError::InvalidArgument);
+                    let _=self.queue_signal(context.caller,13);
+                    return Err(KernelError::BrokenPipe);
+                }
+                if !data.is_empty() && (pipe.len == PIPE_BUFFER_BYTES ||
+                    (data.len() <= PIPE_BUFFER_BYTES && data.len() > PIPE_BUFFER_BYTES - pipe.len)) {
+                    return Err(KernelError::MessageQueueEmpty);
                 }
                 Ok(pipe.write(data) as u64)
             }
@@ -3444,17 +4156,51 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                     .get_mut(id.raw())
                     .and_then(Option::as_mut)
                     .ok_or(KernelError::InvalidArgument)?;
-                eventfd.counter = eventfd
-                    .counter
-                    .checked_add(value)
-                    .ok_or(KernelError::InvalidArgument)?;
+                let next=eventfd.counter.checked_add(value).filter(|n|*n!=u64::MAX).ok_or(KernelError::MessageQueueEmpty)?;
+                eventfd.counter=next;
                 Ok(8)
             }
             DescriptorObject::Device(handle) => self
                 .device_write(context.caller, handle.id(), data)
-                .map(|written| written as u64),
+                .map(|written| written as u64).map_err(|e|match e{KernelError::DeviceFault(DriverError::Busy)=>KernelError::MessageQueueEmpty,other=>other}),
+            DescriptorObject::Console(ConsoleDescriptor::Stdin) => Err(KernelError::InvalidArgument),
             DescriptorObject::Console(console) => {
-                self.write_console_descriptor(console, data);
+                if !data.is_empty() && self.terminal_line.settings.lflag & tty_line::TOSTOP!=0 &&
+                    self.terminal_owner!=Some(context.caller) && !self.terminal_can_read(context.caller) {
+                    self.background_terminal_signal(context,22)?;
+                }
+                if (self.terminal_owner == Some(context.caller) || self.terminal_can_read(context.caller)) && !data.is_empty() {
+                    #[cfg(feature = "hw-framebuffer")]
+                    crate::arch::x86_64::framebuffer_console::write_terminal(data);
+                    // Keep serial as a usable terminal; form-feed clears it with ANSI.
+                    let mut start = 0;
+                    for (i, &byte) in data.iter().enumerate() {
+                        if byte == 0x0c {
+                            if let Ok(text) = core::str::from_utf8(&data[start..i]) {
+                                x86_64::uart16550::early_print(format_args!("{}", text));
+                            }
+                            x86_64::uart16550::early_print(format_args!("\x1b[2J\x1b[H"));
+                            start = i + 1;
+                        }
+                    }
+                    if let Ok(text) = core::str::from_utf8(&data[start..]) {
+                        x86_64::uart16550::early_print(format_args!("{}", text));
+                    }
+                } else {
+                    self.write_console_descriptor(console, data);
+                }
+                // Milestones reflect actual output from the authorized boot
+                // processes, not the existence of an ELF or a queued task.
+                use crate::kernel::kso::{kso_transition, KsoBootNode, KsoState};
+                if self.boot_dispatcher_pid == Some(context.caller)
+                    && data == b"SYSTEM DISPATCHER [ONLINE]\n" {
+                    kso_transition(KsoBootNode::SystemDispatcher, KsoState::Online, "running");
+                }
+                if self.boot_m1_pid == Some(context.caller)
+                    && data == crate::supervisor::pid1::M1_TERMINAL_OUTPUT.as_bytes() {
+                    kso_transition(KsoBootNode::M1Terminal, KsoState::Online, "running");
+                    kso_transition(KsoBootNode::Userspace, KsoState::Online, "running");
+                }
                 Ok(data.len() as u64)
             }
             DescriptorObject::Socket(_) => Err(KernelError::InvalidArgument),
@@ -3462,8 +4208,17 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
     }
 
     fn syscall_pread64(&self, context: SyscallContext) -> KernelResult<u64> {
-        let buffer = user_slice_mut(context.arg(1), context.arg(2) as usize)?;
         let description = self.fd_description(context.caller, context.arg(0) as usize)?;
+        if let DescriptorObject::Device(handle)=self.open_files.get_object(description).map_err(map_file_table_error)? {
+            if let Some(mode)=handle.null_mode(){
+                if !mode.can_read(){return Err(KernelError::Filesystem(VfsError::InvalidHandle));}
+                if context.arg(3)>i64::MAX as u64{return Err(KernelError::InvalidArgument);}
+                if context.arg(2)>isize::MAX as u64{return Err(KernelError::InvalidArgument);}
+                validate_user_access(context.arg(1),context.arg(2) as usize,true)?;
+                return Ok(0);
+            }
+        }
+        let buffer = user_slice_mut(context.arg(1), context.arg(2) as usize)?;
         let file = self
             .open_files
             .get(description)
@@ -3475,8 +4230,17 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
     }
 
     fn syscall_pwrite64(&self, context: SyscallContext) -> KernelResult<u64> {
-        let data = user_slice(context.arg(1), context.arg(2) as usize)?;
         let description = self.fd_description(context.caller, context.arg(0) as usize)?;
+        if let DescriptorObject::Device(handle)=self.open_files.get_object(description).map_err(map_file_table_error)? {
+            if let Some(mode)=handle.null_mode(){
+                if !mode.can_write(){return Err(KernelError::Filesystem(VfsError::InvalidHandle));}
+                if context.arg(3)>i64::MAX as u64{return Err(KernelError::InvalidArgument);}
+                if context.arg(2)>isize::MAX as u64{return Err(KernelError::InvalidArgument);}
+                validate_user_access(context.arg(1),context.arg(2) as usize,false)?;
+                return Ok(context.arg(2));
+            }
+        }
+        let data = user_slice(context.arg(1), context.arg(2) as usize)?;
         let file = self
             .open_files
             .get(description)
@@ -3492,6 +4256,9 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         let offset = context.arg(1) as i64;
         let whence = context.arg(2);
         let description = self.fd_description(context.caller, fd)?;
+        if matches!(self.open_files.get_object(description).map_err(map_file_table_error)?,DescriptorObject::Device(h) if h.is_null()){
+            return if matches!(whence,SEEK_SET|SEEK_CUR|SEEK_END){Ok(0)}else{Err(KernelError::InvalidArgument)};
+        }
         let file = self
             .open_files
             .get(description)
@@ -3525,25 +4292,144 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         self.syscall_newfstatat(context)
     }
 
+    fn statvfs_info(&self, context: SyscallContext) -> KernelResult<MirageStatvfsTyped> {
+        // All currently mounted paths refer to the single root filesystem.
+        // Validate the requested path or descriptor before reporting usage.
+        self.ensure_process_exists(context.caller)?;
+        if context.arg(1) == 0 {
+            let description = self.fd_description(context.caller, context.arg(0) as usize)?;
+            let object=self.open_files.get_object(description).map_err(map_file_table_error)?;
+            if !matches!(object, DescriptorObject::Device(h) if h.is_null()) && !matches!(object,DescriptorObject::Console(_)) {
+                let file = self.open_files.get(description).map_err(map_file_table_error)?;
+                self.root_fs.fstat(&file).map_err(KernelError::Filesystem)?;
+            }
+        } else {
+            let path = self.resolve_user_path(context.caller, context.arg(0), context.arg(1))?;
+            if !fs::is_builtin_device(path.as_path()?.as_str()) {
+                self.root_fs.stat(path.as_path()?).map_err(KernelError::Filesystem)?;
+            }
+        }
+        if let RootFileSystem::Qfs(fs)=&self.root_fs {
+            let (blocks,free,files,free_files)=fs.usage().ok_or(KernelError::Filesystem(VfsError::Unsupported))?;
+            let sb=fs.super_block();
+            let usage=MirageStatvfs {
+                bsize: u64::from(sb.block_size), frsize: u64::from(sb.block_size), blocks,
+                bfree:free,bavail:free,files,ffree:free_files,favail:free_files,
+                fsid:sb.device,flag:if sb.read_only{1}else{0},namemax:fs::QFS_NAME_BYTES as u64,
+            };
+            let mut basetype=[0u8;16];basetype[..3].copy_from_slice(b"qfs");
+            return Ok(MirageStatvfsTyped{usage,fs_type:0x514653,basetype});
+        }
+        let RootFileSystem::Ext4(fs) = &self.root_fs else {
+            return Err(KernelError::Filesystem(VfsError::Unsupported));
+        };
+        let sb = &fs.superblock;
+        let size = sb.block_size().map_err(|_| KernelError::Filesystem(VfsError::InvalidSuperblock))? as u64;
+        let free = sb.free_blocks_count;
+        let info = MirageStatvfs {
+            bsize: size, frsize: size, blocks: sb.blocks_count, bfree: free,
+            bavail: free.saturating_sub(sb.reserved_blocks_count),
+            files: sb.inodes_count as u64, ffree: sb.free_inodes_count as u64,
+            favail: sb.free_inodes_count as u64,
+            fsid: self.root_fs.super_block().device,
+            flag: if fs.is_read_only() { 1 } else { 0 },
+            namemax: 32, // native VFS component limit, not ext4's disk limit
+        };
+        let mut basetype = [0u8; 16];
+        basetype[..4].copy_from_slice(b"ext4");
+        Ok(MirageStatvfsTyped { usage: info, fs_type: 0xef53, basetype })
+    }
+
+    fn syscall_statvfs(&self, context: SyscallContext) -> KernelResult<u64> {
+        let info = self.statvfs_info(context)?;
+        write_user_value(context.arg(2), info.usage)?;
+        Ok(0)
+    }
+
+    fn syscall_statvfs_typed(&self, context: SyscallContext) -> KernelResult<u64> {
+        let info = self.statvfs_info(context)?;
+        write_user_value(context.arg(2), info)?;
+        Ok(0)
+    }
+
     fn syscall_newfstatat(&self, context: SyscallContext) -> KernelResult<u64> {
         let path_ptr = context.arg(1);
         let out = user_out_ptr::<CStat>(context.arg(2))?;
         let stat = if path_ptr == 0 {
             let description = self.fd_description(context.caller, context.arg(0) as usize)?;
-            let file = self
-                .open_files
-                .get(description)
-                .map_err(map_file_table_error)?;
-            self.root_fs.fstat(&file)
+            let object=self.open_files.get_object(description).map_err(map_file_table_error)?;
+            if matches!(object,DescriptorObject::Device(h) if h.is_null()){
+                fs::null::stat()
+            }else if matches!(object,DescriptorObject::Console(_)){
+                fs::console::stat()
+            }else if let DescriptorObject::Pipe(endpoint)=object{
+                // Both ends and all duplicates of an anonymous pipe share
+                // an inode identity. Never interpret a pipe as a VFS file.
+                let id=endpoint.id().raw();
+                self.pipes.get(id).and_then(Option::as_ref)
+                    .ok_or(KernelError::Filesystem(VfsError::InvalidHandle))?;
+                let credentials=self.fs_credentials_for(context.caller)?;
+                CStat{
+                    st_dev:0, st_ino:0x8000_0000_0000_0000u64 | id as u64,
+                    st_mode:0o010600, st_nlink:1,
+                    st_uid:credentials.uid as _, st_gid:credentials.gid as _,
+                    st_rdev:0, st_size:0, st_blksize:PIPE_BUFFER_BYTES as _,
+                    st_blocks:0, st_atime:0, st_atime_nsec:0,
+                    st_mtime:0, st_mtime_nsec:0, st_ctime:0, st_ctime_nsec:0,
+                }
+            }else{
+                let file=self.open_files.get(description).map_err(map_file_table_error)?;
+                match &self.root_fs {
+                    RootFileSystem::Qfs(fs) => fs.c_fstat(&file).map_err(KernelError::Filesystem)?,
+                    RootFileSystem::Ext4(fs) => CStat::from_kernel(fs.fstat(&file).map_err(KernelError::Filesystem)?),
+                }
+            }
         } else {
             let path_buf = self.resolve_user_path(context.caller, context.arg(0), path_ptr)?;
-            self.root_fs.stat(path_buf.as_path()?)
-        }
-        .map_err(KernelError::Filesystem)?;
-        unsafe { out.write(CStat::from_kernel(stat)) };
+            let path=path_buf.as_path()?;
+            if fs::null::matches(path.as_str()){fs::null::stat()}
+            else if fs::console::matches(path.as_str()){fs::console::stat()}
+            else { match &self.root_fs {
+                RootFileSystem::Qfs(fs) => fs.c_stat(path).map_err(KernelError::Filesystem)?,
+                RootFileSystem::Ext4(fs) => CStat::from_kernel(fs.stat(path).map_err(KernelError::Filesystem)?),
+            }}
+        };
+        unsafe { out.write(stat) };
         Ok(0)
     }
 
+    fn syscall_utimensat(&self,context:SyscallContext)->KernelResult<u64>{
+        use fs::qfs_format::{QfsTimeChange,QfsTimestamp};
+        const NOFOLLOW:u64=0x100;
+        let flags=context.arg(3);
+        if flags&!NOFOLLOW!=0||(context.arg(1)==0&&flags!=0){return Err(KernelError::InvalidArgument);}
+        let mut changes=[QfsTimeChange::Now;2];
+        if context.arg(2)!=0{
+            let values=user_slice_typed::<MirageTimespec>(context.arg(2),2)?;
+            for i in 0..2{
+                changes[i]=match values[i].tv_nsec{
+                    1073741823=>QfsTimeChange::Now,
+                    1073741822=>QfsTimeChange::Omit,
+                    n if (0..1_000_000_000).contains(&n)=>QfsTimeChange::Exact(QfsTimestamp{sec:values[i].tv_sec,nsec:n as u32}),
+                    _=>return Err(KernelError::InvalidArgument),
+                };
+            }
+        }
+        let credentials=self.fs_credentials_for(context.caller)?;
+        let path_buf;
+        let (path,inode)=if context.arg(1)==0{
+            let desc=self.fd_description(context.caller,context.arg(0) as usize)?;
+            let file=self.open_files.get(desc).map_err(map_file_table_error)?;
+            (None,Some(file.inode()))
+        }else{
+            path_buf=self.resolve_user_path(context.caller,context.arg(0),context.arg(1))?;
+            (Some(path_buf.as_path()?),None)
+        };
+        match &self.root_fs{
+            RootFileSystem::Qfs(qfs)=>qfs.set_times(path,inode,changes,flags&NOFOLLOW!=0,credentials).map(|_|0).map_err(KernelError::Filesystem),
+            RootFileSystem::Ext4(_)=>Err(KernelError::Filesystem(VfsError::ReadOnly)),
+        }
+    }
     fn syscall_getdents64(&mut self, context: SyscallContext) -> KernelResult<u64> {
         let entries = user_slice_mut_typed::<CDirEntry>(context.arg(1), context.arg(2) as usize)?;
         let fd = context.arg(0) as usize;
@@ -3553,30 +4439,40 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             .get(description)
             .map_err(map_file_table_error)?;
         let mut cursor = file.cursor() as usize;
+        let virtual_dev=file.path()=="/dev";
         let mut written = 0usize;
         while written < entries.len() {
+            if virtual_dev&&cursor<2 {
+                entries[written]=if cursor==0{fs::null::dirent()}else{fs::console::dirent()};
+                cursor+=1;written+=1;continue;
+            }
             let mut kernel_entry = [DirEntry::empty(); 1];
             let count = self
                 .root_fs
-                .readdir_inode(file.inode(), cursor, &mut kernel_entry)
+                .readdir_inode(file.inode(), cursor-if virtual_dev{2}else{0}, &mut kernel_entry)
                 .map_err(KernelError::Filesystem)?;
-            if count == 0 {
-                break;
-            }
+            if count == 0 {break;}
             cursor += count;
+            if virtual_dev&&matches!(kernel_entry[0].name(),"null"|"console"){continue;}
             entries[written] = CDirEntry::from_kernel(&kernel_entry[0], cursor);
             written += 1;
         }
         self.open_files
             .get_mut(description)
             .map_err(map_file_table_error)?
-            .advance(written);
+            .seek(cursor as u64);
         Ok(written as u64)
+    }
+
+    fn syscall_umask(&mut self, context: SyscallContext) -> KernelResult<u64> {
+        let mask = fs::Permissions::new((context.arg(0) & 0o777) as u16, 0, 0);
+        Ok(self.process_files_mut(context.caller)?.set_umask(mask).bits() as u64)
     }
 
     fn syscall_mkdirat(&self, context: SyscallContext) -> KernelResult<u64> {
         let path_buf = self.resolve_user_path(context.caller, context.arg(0), context.arg(1))?;
         let path = path_buf.as_path()?;
+        if fs::is_builtin_device(path_buf.as_path()?.as_str()){return Err(KernelError::Filesystem(VfsError::AlreadyExists));}
         let requested = context.arg(2) as u32;
         let umask = self.process_files(context.caller)?.umask().bits() as u32;
         let credentials = self.fs_credentials_for(context.caller)?;
@@ -3590,6 +4486,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
     fn syscall_unlinkat(&self, context: SyscallContext) -> KernelResult<u64> {
         let path_buf = self.resolve_user_path(context.caller, context.arg(0), context.arg(1))?;
         let path = path_buf.as_path()?;
+        if fs::is_builtin_device(path_buf.as_path()?.as_str()){return Err(KernelError::Filesystem(VfsError::ReadOnly));}
         let flags = context.arg(2);
         let result = if (flags & AT_REMOVEDIR) != 0 {
             self.root_fs
@@ -3606,6 +4503,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             self.resolve_user_path(context.caller, context.arg(0), context.arg(1))?;
         let new_path_buf =
             self.resolve_user_path(context.caller, context.arg(2), context.arg(3))?;
+        if fs::is_builtin_device(old_path_buf.as_path()?.as_str())||fs::is_builtin_device(new_path_buf.as_path()?.as_str()){return Err(KernelError::Filesystem(VfsError::ReadOnly));}
         let flags = context.arg(4);
         if flags & !RENAME_NOREPLACE != 0 {
             return Err(KernelError::InvalidArgument);
@@ -3720,6 +4618,9 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         {
             return Err(KernelError::InvalidArgument);
         }
+        if fs::is_builtin_device(path_buf.as_path()?.as_str()){
+            return if mode & fs::X_OK != 0 {Err(KernelError::Filesystem(VfsError::PermissionDenied))}else{Ok(0)};
+        }
         let stat = self
             .root_fs
             .stat(path_buf.as_path()?)
@@ -3761,6 +4662,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
 
     fn syscall_fchmodat(&self, context: SyscallContext) -> KernelResult<u64> {
         let path_buf = self.resolve_user_path(context.caller, context.arg(0), context.arg(1))?;
+        if fs::is_builtin_device(path_buf.as_path()?.as_str()){return Err(KernelError::Filesystem(VfsError::ReadOnly));}
         self.root_fs
             .chmod(
                 path_buf.as_path()?,
@@ -3771,8 +4673,45 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             .map_err(KernelError::Filesystem)
     }
 
+    fn syscall_fchmod(&self, context: SyscallContext) -> KernelResult<u64> {
+        let description=self.fd_description(context.caller,context.arg(0) as usize)?;
+        let object=self.open_files.get_object(description).map_err(map_file_table_error)?;
+        let file=match object {
+            DescriptorObject::Regular(file)=>file,
+            DescriptorObject::Device(h) if h.is_null()=>return Err(KernelError::Filesystem(VfsError::ReadOnly)),
+            DescriptorObject::Console(_)=>return Err(KernelError::Filesystem(VfsError::ReadOnly)),
+            _=>return Err(KernelError::Filesystem(VfsError::Unsupported)),
+        };
+        self.root_fs.fchmod(&file,context.arg(1) as u16,self.fs_credentials_for(context.caller)?)
+            .map(|_|0).map_err(KernelError::Filesystem)
+    }
+
+    fn syscall_fchown(&self, context: SyscallContext) -> KernelResult<u64> {
+        let description = self.fd_description(context.caller, context.arg(0) as usize)?;
+        let object = self.open_files.get_object(description).map_err(map_file_table_error)?;
+        let file = match object {
+            DescriptorObject::Regular(file) => file,
+            DescriptorObject::Device(h) if h.is_null() => return Err(KernelError::Filesystem(VfsError::ReadOnly)),
+            DescriptorObject::Console(_) => return Err(KernelError::Filesystem(VfsError::ReadOnly)),
+            _ => return Err(KernelError::Filesystem(VfsError::Unsupported)),
+        };
+        let uid = context.arg(1);
+        let gid = context.arg(2);
+        // POSIX (uid_t)-1 / (gid_t)-1 retain the corresponding existing ID.
+        if (uid > u16::MAX as u64 && uid != u32::MAX as u64)
+            || (gid > u16::MAX as u64 && gid != u32::MAX as u64) {
+            return Err(KernelError::InvalidArgument);
+        }
+        let stat = self.root_fs.fstat(&file).map_err(KernelError::Filesystem)?;
+        let uid = if uid == u32::MAX as u64 { stat.uid } else { uid as u16 };
+        let gid = if gid == u32::MAX as u64 { stat.gid } else { gid as u16 };
+        self.root_fs.fchown(&file, uid, gid, self.fs_credentials_for(context.caller)?)
+            .map(|_| 0).map_err(KernelError::Filesystem)
+    }
+
     fn syscall_fchownat(&self, context: SyscallContext) -> KernelResult<u64> {
         let path_buf = self.resolve_user_path(context.caller, context.arg(0), context.arg(1))?;
+        if fs::is_builtin_device(path_buf.as_path()?.as_str()){return Err(KernelError::Filesystem(VfsError::ReadOnly));}
         self.root_fs
             .chown(
                 path_buf.as_path()?,
@@ -3789,6 +4728,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         Path::new_unchecked_rooted(target).map_err(map_path_error)?;
         let link_path_buf =
             self.resolve_user_path(context.caller, context.arg(1), context.arg(2))?;
+        if fs::is_builtin_device(link_path_buf.as_path()?.as_str()){return Err(KernelError::Filesystem(VfsError::AlreadyExists));}
         self.root_fs
             .symlink(
                 target,
@@ -3801,6 +4741,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
 
     fn syscall_readlinkat(&self, context: SyscallContext) -> KernelResult<u64> {
         let path_buf = self.resolve_user_path(context.caller, context.arg(0), context.arg(1))?;
+        if fs::is_builtin_device(path_buf.as_path()?.as_str()){return Err(KernelError::Filesystem(VfsError::InvalidArgument));}
         let buffer = user_slice_mut(context.arg(2), context.arg(3) as usize)?;
         self.root_fs
             .readlink(path_buf.as_path()?, buffer)
@@ -3813,6 +4754,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             self.resolve_user_path(context.caller, context.arg(0), context.arg(1))?;
         let new_path_buf =
             self.resolve_user_path(context.caller, context.arg(2), context.arg(3))?;
+        if fs::is_builtin_device(old_path_buf.as_path()?.as_str())||fs::is_builtin_device(new_path_buf.as_path()?.as_str()){return Err(KernelError::Filesystem(VfsError::ReadOnly));}
         let flags = context.arg(4);
         if flags & !AT_SYMLINK_FOLLOW != 0 {
             return Err(KernelError::InvalidArgument);
@@ -3876,7 +4818,9 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                 resolved.truncate_to_root(root_len);
             }
         }
-        resolved.as_path()?;
+        if fs::is_builtin_device(resolved.as_path()?.as_str())&&raw.ends_with('/') {
+            return Err(KernelError::Filesystem(VfsError::NotDirectory));
+        }
         Ok(resolved)
     }
 
@@ -3899,6 +4843,8 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         address_space_root: u64,
     ) -> KernelResult<()> {
         let index = self.locate_process(pid)?;
+        let retained_affinity=current_thread.or_else(||self.first_thread_for_process(pid))
+            .and_then(|t|self.mtss_scheduler.thread_affinity(Self::mtss_thread_id(t)).ok());
         if let Some(pcb) = self.process_table[index].as_mut() {
             pcb.set_exec_image(entry_point, address_space_root);
             pcb.thread_count = 0;
@@ -3965,9 +4911,10 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             .ok_or(KernelError::UnknownProcess)?;
         let priority = pcb.priority;
         let parent = pcb.parent;
-        self.mtss_create_task(pid, parent, address_space_root, priority)
-            .and_then(|_| self.mtss_create_thread(pid, thread_id, priority))
-            .and_then(|_| self.mtss_enqueue_thread(thread_id))?;
+        self.mtss_create_task(pid, parent, address_space_root, priority)?;
+        self.mtss_create_thread(pid, thread_id, priority)?;
+        if let Some(mask)=retained_affinity {self.mtss_scheduler.set_thread_affinity(Self::mtss_thread_id(thread_id),mask).map_err(map_mtss_error)?;}
+        self.mtss_enqueue_thread(thread_id)?;
         self.set_process_ready_via_mtss(pid, index)
     }
 
@@ -3980,6 +4927,9 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         options: u64,
     ) -> KernelResult<u64> {
         const WNOHANG: u64 = 1;
+        const WUNTRACED: u64 = 2;
+        const WCONTINUED: u64 = 8;
+        if options & !(WNOHANG|WUNTRACED|WCONTINUED) != 0 {return Err(KernelError::InvalidArgument);}
         let parent_index = self.locate_process(parent)?;
         let parent_pgid = self.process_table[parent_index]
             .as_ref()
@@ -3998,9 +4948,24 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                             write_user_value::<i32>(status_ptr, status.raw())?;
                         }
                         let pid = pcb.pid;
+                        if let Some(p)=self.process_table[parent_index].as_mut(){
+                            p.waited_user_time_ns=p.waited_user_time_ns.saturating_add(pcb.user_time_ns).saturating_add(pcb.waited_user_time_ns);
+                        }
                         self.clear_child_wait(parent, current_thread);
                         self.reap_process_at(idx);
                         return Ok(pid.raw());
+                    }
+                    let report = if options & WUNTRACED != 0 && pcb.stop_report.is_some() {
+                        Some(((pcb.stop_report.unwrap() as i32)<<8)|0x7f)
+                    } else if options & WCONTINUED != 0 && pcb.continue_report {Some(0xffff)}
+                    else {None};
+                    if let Some(status)=report {
+                        if status_ptr!=0 {write_user_value(status_ptr,status)?;}
+                        if let Some(child)=self.process_table[idx].as_mut() {
+                            if status==0xffff {child.continue_report=false;} else {child.stop_report=None;}
+                        }
+                        self.clear_child_wait(parent,current_thread);
+                        return Ok(pcb.pid.raw());
                     }
                 }
             }
@@ -4121,76 +5086,225 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         Ok(())
     }
 
-    fn queue_signal(&mut self, pid: ProcessId, signal: u8) -> KernelResult<()> {
-        let index = self.locate_process(pid)?;
-        self.process_table[index]
-            .as_mut()
-            .ok_or(KernelError::UnknownProcess)?
-            .queue_signal(signal)
-            .map_err(|_| KernelError::InvalidArgument)
+    // SA_NOCLDSTOP suppresses SIGCHLD on stop/continue, not wait reports
+    // or the exit notification.
+    fn notify_parent_job_change(&mut self, child: ProcessId) -> KernelResult<()> {
+        let i = self.locate_process(child)?;
+        if let Some(parent) = self.process_table[i].as_ref().and_then(|p| p.parent) {
+            let j = self.locate_process(parent)?;
+            let p = self.process_table[j].as_ref().ok_or(KernelError::UnknownProcess)?;
+            if p.signal_actions[SIGCHLD as usize].flags & crate::kernel::process::SA_NOCLDSTOP == 0 {
+                self.queue_signal(parent, SIGCHLD)?;
+            }
+        }
+        Ok(())
     }
 
-    fn send_signal(&mut self, selector: i64, signal: u8) -> KernelResult<u64> {
-        if signal == 0 {
-            self.ensure_process_exists(ProcessId::new(selector as u64))?;
-            return Ok(0);
+    fn group_orphaned(&self,session:SessionId,group:ProcessGroupId)->bool {
+        !self.process_table.iter().flatten().any(|p|{
+            if p.session!=session || p.process_group!=group || p.state==ProcessState::Zombie{return false;}
+            p.parent.and_then(|id|self.locate_process(id).ok()).and_then(|i|self.process_table[i])
+                .is_some_and(|parent|parent.state!=ProcessState::Zombie && parent.session==session && parent.process_group!=group)
+        })
+    }
+    fn nonorphan_groups(&self)->[Option<(SessionId,ProcessGroupId)>;MAX_PROC] {
+        let mut out=[None;MAX_PROC];let mut n=0;
+        for p in self.process_table.iter().flatten(){
+            let key=(p.session,p.process_group);
+            if p.state!=ProcessState::Zombie && !out[..n].contains(&Some(key)) && !self.group_orphaned(key.0,key.1){out[n]=Some(key);n+=1;}
         }
-        let mut delivered = 0u64;
-        if selector > 0 {
-            self.queue_signal(ProcessId::new(selector as u64), signal)?;
-            return Ok(0);
-        }
-        let target_group = if selector == 0 {
-            None
-        } else {
-            Some(ProcessGroupId::new((-selector) as u64))
-        };
-        let mut idx = 0usize;
-        while idx < MAX_PROC {
-            if let Some(pcb) = self.process_table[idx] {
-                let matches = target_group
-                    .map(|pgid| pcb.process_group == pgid)
-                    .unwrap_or(true);
-                if matches && pcb.state != ProcessState::Zombie {
-                    if self.queue_signal(pcb.pid, signal).is_ok() {
-                        delivered += 1;
+        out
+    }
+    fn notify_new_orphans(&mut self,before:&[Option<(SessionId,ProcessGroupId)>;MAX_PROC]){
+        for (session,group) in before.iter().flatten().copied(){
+            if !self.group_orphaned(session,group) || !self.process_table.iter().flatten().any(|p|p.session==session&&p.process_group==group&&p.job_stopped){continue;}
+            for sig in [1,18]{
+                for i in 0..MAX_PROC {
+                    if let Some(p)=self.process_table[i]{
+                        if p.session==session&&p.process_group==group&&p.state!=ProcessState::Zombie{let _=self.queue_signal(p.pid,sig);}
                     }
                 }
             }
-            idx += 1;
         }
-        if delivered == 0 {
-            Err(KernelError::UnknownProcess)
-        } else {
-            Ok(0)
+    }
+
+    fn stop_job(&mut self, pid: ProcessId, signal:u8) -> KernelResult<()> {
+        let index=self.locate_process(pid)?;
+        let pcb=self.process_table[index].ok_or(KernelError::UnknownProcess)?;
+        if pcb.job_stopped || pcb.state==ProcessState::Zombie {return Ok(());}
+        for i in 0..Self::THREAD_CAPACITY {
+            if let Some(t)=self.thread_table[i] {
+                if t.process==pid && matches!(t.state,ThreadState::Ready|ThreadState::Running) {
+                    self.block_thread(t.id)?;
+                    if let Some(t)=self.thread_table[i].as_mut(){t.job_resume_ready=true;}
+                }
+            }
         }
+        self.set_process_blocked_via_mtss(pid,index)?;
+        if let Some(p)=self.process_table[index].as_mut() {
+            p.job_stopped=true;p.stop_report=Some(signal);p.continue_report=false;
+        }
+        if self.pending_mtss_decision.is_some_and(|d|d.process==pid){self.pending_mtss_decision=None;}
+        let _=self.wake_parent_child_waiters(pid);
+        let _=self.notify_parent_job_change(pid);
+        Ok(())
+    }
+
+    fn continue_job(&mut self,pid:ProcessId)->KernelResult<()> {
+        let index=self.locate_process(pid)?;
+        let p=self.process_table[index].as_mut().ok_or(KernelError::UnknownProcess)?;
+        if !p.job_stopped{return Ok(());}
+        p.job_stopped=false;p.continue_report=true;p.stop_report=None;
+        // Restore only threads runnable when stopped or subsequently woken.
+        for i in 0..Self::THREAD_CAPACITY {
+            if let Some(t)=self.thread_table[i] {
+                if t.process==pid && t.job_resume_ready {
+                    self.wake_thread(t.id)?;
+                    if let Some(t)=self.thread_table[i].as_mut(){t.job_resume_ready=false;}
+                }
+            }
+        }
+        let _=self.wake_parent_child_waiters(pid);
+        let _=self.notify_parent_job_change(pid);
+        Ok(())
+    }
+
+    fn queue_signal(&mut self, pid: ProcessId, signal: u8) -> KernelResult<()> {
+        if signal==0 || signal as usize>crate::kernel::process::MAX_SIGNAL_NUMBER{return Err(KernelError::InvalidArgument);}
+        let index = self.locate_process(pid)?;
+        let pcb=self.process_table[index].ok_or(KernelError::UnknownProcess)?;
+        if pcb.state==ProcessState::Zombie{return Err(KernelError::UnknownProcess);}
+        if signal==18 {
+            if let Some(p)=self.process_table[index].as_mut(){p.pending_signals.discard(&[19,20,21,22]);}
+            self.continue_job(pid)?;
+            if pcb.signal_actions[18].handler<=1{return Ok(());}
+        } else if matches!(signal,19..=22) {
+            if let Some(p)=self.process_table[index].as_mut(){p.pending_signals.discard(&[18]);}
+            if signal==19{return self.stop_job(pid,signal);}
+        }
+        if signal==SIGKILL {
+            self.exit_process(pid,ExitStatus::signaled(signal));return Ok(());
+        }
+        if pcb.signal_actions[signal as usize].handler==1 || (pcb.signal_actions[signal as usize].handler==0 && matches!(signal,SIGCHLD|18|23|28)){return Ok(());}
+        if matches!(signal,20..=22) && pcb.signal_actions[signal as usize].handler==0 && self.group_orphaned(pcb.session,pcb.process_group){return Ok(());}
+        // Default stop of an entirely blocked process need not first awaken
+        // its unrelated futex, child-wait, or timer operation.
+        if matches!(signal,20..=22) && pcb.signal_actions[signal as usize].handler==0 &&
+            pcb.state==ProcessState::Blocked && !pcb.job_stopped &&
+            self.thread_table.iter().flatten().any(|t|t.process==pid && !t.signal_mask.contains(signal)) {
+            return self.stop_job(pid,signal);
+        }
+        self.process_table[index].as_mut().ok_or(KernelError::UnknownProcess)?
+            .queue_signal(signal).map_err(|_| KernelError::InvalidArgument)?;
+        // Make one eligible suspend waiter runnable. The pending signal
+        // stays process-owned until a checkpoint consumes it. If a sibling
+        // consumes it first, the waiter reblocks rather than returning early.
+        let waiter=self.thread_table.iter().flatten().find(|t|
+            t.process==pid && t.state==ThreadState::Blocked && t.suspend_mask.is_some()
+            && t.signal_depth<t.signal_frames.len() && !t.signal_mask.contains(signal)).map(|t|t.id);
+        if let Some(tid)=waiter{self.wake_thread(tid)?;}
+        if !pcb.job_stopped && !(pcb.signal_actions[signal as usize].handler==0 && matches!(signal,SIGCHLD|18|23|28)) {
+            for i in 0..Self::THREAD_CAPACITY {
+                if let Some(t)=self.thread_table[i] {
+                    if t.process==pid && t.io_wait.is_some() && (signal==SIGKILL||!t.signal_mask.contains(signal)) {
+                        if let Some(tcb)=self.thread_table[i].as_mut(){tcb.io_wait=None;}
+                        self.write_thread_syscall_result(t.id,encode_syscall_error(KernelError::Interrupted));
+                        self.wake_thread(t.id)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn send_signal(&mut self, caller: ProcessId, selector: i64, signal: u8) -> KernelResult<u64> {
+        let from = self.process_table[self.locate_process(caller)?].ok_or(KernelError::UnknownProcess)?;
+        let mut found = false;
+        let mut permitted = false;
+        let mut delivered = false;
+        for idx in 0..MAX_PROC {
+            let Some(pcb) = self.process_table[idx] else { continue; };
+            let matches = match selector {
+                n if n > 0 => pcb.pid.raw() == n as u64,
+                0 => pcb.process_group == from.process_group,
+                -1 => pcb.pid.raw() != 1 && pcb.pid != caller,
+                n => pcb.process_group.raw() == n.unsigned_abs(),
+            };
+            if !matches || pcb.state == ProcessState::Zombie { continue; }
+            found = true;
+            if pcb.pid != caller && (pcb.pid.raw() == 1 || pcb.session != from.session ||
+                (from.credentials.euid != pcb.credentials.uid && from.credentials.euid != pcb.credentials.euid)) { continue; }
+            permitted = true;
+            if signal == 0 || self.queue_signal(pcb.pid, signal).is_ok() { delivered = true; }
+        }
+        if delivered { Ok(0) }
+        else if permitted { Err(KernelError::MessageQueueFull) }
+        else if found { Err(KernelError::SecurityViolation(IsolationError::PolicyViolation)) }
+        else { Err(KernelError::UnknownProcess) }
     }
 
     fn deliver_signal_checkpoint(&mut self, pid: ProcessId, thread: ThreadId) -> KernelResult<()> {
         let thread_index = self.locate_thread(thread)?;
-        let mask = self.thread_table[thread_index]
-            .as_ref()
-            .ok_or(KernelError::UnknownThread)?
-            .signal_mask;
+        let tcb = self.thread_table[thread_index].ok_or(KernelError::UnknownThread)?;
         let process_index = self.locate_process(pid)?;
-        let Some(signal) = self.process_table[process_index]
-            .as_mut()
-            .ok_or(KernelError::UnknownProcess)?
-            .take_deliverable_signal(mask)
-        else {
-            return Ok(());
+        // Defer catchable signals only at the bounded nesting limit.
+        let mask = if tcb.signal_depth==tcb.signal_frames.len() { SignalMask::from_bits(u64::MAX) } else { tcb.signal_mask };
+        // When suspended, discard ignored signals and continue checking
+        // the queue before returning to userspace. An ignored signal must
+        // not complete sigsuspend, even if another signal is pending.
+        let (signal,pcb,action)=loop {
+            let Some(signal)=self.process_table[process_index].as_mut()
+                .ok_or(KernelError::UnknownProcess)?.take_deliverable_signal(mask) else {
+                    if tcb.suspend_mask.is_some() && tcb.state!=ThreadState::Blocked{self.block_thread(thread)?;}
+                    return Ok(());
+                };
+            let pcb=self.process_table[process_index].ok_or(KernelError::UnknownProcess)?;
+            let action=pcb.signal_actions[signal as usize];
+            if signal==SIGKILL{
+                self.exit_process(pid,ExitStatus::signaled(signal));return Ok(());
+            }
+            let ignored=action.handler==1 || (action.handler==0 && matches!(signal,SIGCHLD|18|23|28))
+                || (action.handler==0 && matches!(signal,20..=22) && self.group_orphaned(pcb.session,pcb.process_group));
+            if ignored{
+                if tcb.suspend_mask.is_some(){continue;}
+                return Ok(());
+            }
+            if action.handler==0 && matches!(signal,19..=22){return self.stop_job(pid,signal);}
+            break (signal,pcb,action);
         };
-        let action = self.process_table[process_index]
-            .as_ref()
-            .ok_or(KernelError::UnknownProcess)?
-            .signal_actions[signal as usize];
-        if action.handler == 0 && matches!(signal, SIGKILL | SIGTERM) {
-            self.exit_process(pid, ExitStatus::signaled(signal));
-            return Ok(());
+        if action.handler == 0 {
+            self.exit_process(pid, ExitStatus::signaled(signal)); return Ok(());
         }
+        let restorer = pcb.signal_restorers[signal as usize];
+        let root = pcb.address_space_root;
+        // Preserve the SysV red zone and enter a one-argument handler with
+        // RSP % 16 == 8. Restorer returns through a privileged saved context.
+        let on_alt=tcb.on_signal_altstack(tcb.context.rsp);
+        let use_alt=action.flags&0x08000000!=0 && tcb.signal_alt_size!=0;
+        let top=if use_alt&&!on_alt{tcb.signal_alt_base.saturating_add(tcb.signal_alt_size)}else{tcb.context.rsp};
+        let Some(sp) = top.checked_sub(136).map(|s| (s & !15).saturating_sub(8)) else {
+            self.exit_process(pid, ExitStatus::signaled(11)); return Ok(());
+        };
+        if !memory::find_user_mapping_protection(root, action.handler, 1).is_some_and(|p| p.execute)
+            || !memory::find_user_mapping_protection(root, restorer, 1).is_some_and(|p| p.execute)
+            || ((use_alt||on_alt) && sp<tcb.signal_alt_base)
+            || !memory::find_user_mapping_protection(root,sp,8).is_some_and(|p|p.write)
+            || !memory::copy_to_user(root, sp, &restorer.to_le_bytes()) {
+            self.exit_process(pid, ExitStatus::signaled(11)); return Ok(());
+        }
+        if action.flags&0x80000000!=0 {if let Some(p)=self.process_table[process_index].as_mut(){p.signal_actions[signal as usize]=SignalAction::DEFAULT;p.signal_restorers[signal as usize]=0;}}
         if let Some(tcb) = self.thread_table[thread_index].as_mut() {
+            let restore_mask=tcb.suspend_mask.take().unwrap_or(tcb.signal_mask);
+            tcb.signal_frames[tcb.signal_depth]=Some((tcb.context,restore_mask,signal));
+            tcb.signal_depth+=1;
+            let mut mask = SignalMask::from_bits(tcb.signal_mask.bits() | action.mask.bits());
+            if action.flags&0x40000000==0{mask.insert(signal);} mask.remove(SIGKILL);mask.remove(19);
+            tcb.signal_mask = mask;
+            tcb.context.rsp = sp;
+            tcb.context.clear_trap();
             tcb.deliver_signal(signal, action.handler);
         }
+        if tcb.suspend_mask.is_some() && tcb.state==ThreadState::Blocked{self.wake_thread(thread)?;}
         Ok(())
     }
 
@@ -4310,6 +5424,70 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             .get(fd)
             .map(|descriptor| descriptor.description())
             .map_err(map_process_file_table_error)
+    }
+
+    pub fn terminal_active(&self) -> bool { self.terminal_owner.is_some() }
+
+    fn pump_terminal_input(&mut self,now:u128) {
+        let Some(pid)=self.terminal_foreground.or(self.terminal_owner) else{return;};
+        // Never steal input from the original raw Terminator polling mode.
+        if self.terminal_line.settings.lflag & (tty_line::ISIG|tty_line::ICANON)==0 &&
+            !self.thread_table.iter().flatten().any(|t| t.io_wait.is_some() && self.terminal_can_read(t.process) &&
+                t.io_wait.is_some_and(|w|!w.write && matches!(self.fd_object(t.process,w.fd),Ok(DescriptorObject::Console(ConsoleDescriptor::Stdin | ConsoleDescriptor::ReadWrite))))) {return;}
+        for _ in 0..256 {
+            if self.terminal_line.canonical() && self.terminal_line.ready(){break;}
+            if !self.terminal_line.canonical() && self.terminal_line.raw_full(){break;}
+            let mut b=[0;1];if input::read_terminal_input(&mut b)==0{break;}
+            let action=if self.terminal_line.canonical(){self.terminal_line.push(b[0])}else{self.terminal_line.raw_push(b[0],now)};
+            match action {
+                tty_line::InputAction::Echo(c)=>self.echo_terminal(&[c]),
+                tty_line::InputAction::Erase(n)=>{for _ in 0..n{self.echo_terminal(b"\x08 \x08");}},
+                tty_line::InputAction::Signal(s)=>{self.signal_terminal_group(pid,s);break;},
+                _=>{}
+            }
+        }
+    }
+
+    // Signal the caller's group only if it belongs to the terminal session.
+    fn background_terminal_signal(&mut self,ctx:SyscallContext,sig:u8)->KernelResult<u64>{
+        let owner=self.terminal_owner.ok_or(KernelError::InvalidArgument)?;
+        let terminal=self.process_table[self.locate_process(owner)?].ok_or(KernelError::UnknownProcess)?;
+        let caller=self.process_table[self.locate_process(ctx.caller)?].ok_or(KernelError::UnknownProcess)?;
+        if caller.session!=terminal.session{return Err(KernelError::Filesystem(VfsError::Io));}
+        let blocked=ctx.thread.and_then(|id|self.locate_thread(id).ok()).and_then(|i|self.thread_table[i]).is_some_and(|t|t.signal_mask.contains(sig));
+        if blocked || caller.signal_actions[sig as usize].handler==1 {
+            // SIGTTOU may be blocked/ignored by the shell when reclaiming tty.
+            return if sig==22{Ok(0)}else{Err(KernelError::Filesystem(VfsError::Io))};
+        }
+        if self.group_orphaned(caller.session,caller.process_group){return Err(KernelError::Filesystem(VfsError::Io));}
+        for i in 0..MAX_PROC {
+            if let Some(p)=self.process_table[i] {
+                if p.session==caller.session && p.process_group==caller.process_group && p.state!=ProcessState::Zombie {
+                    let _=self.queue_signal(p.pid,sig);
+                }
+            }
+        }
+        Err(KernelError::Interrupted)
+    }
+
+    fn echo_terminal(&self, bytes:&[u8]) {
+        #[cfg(feature="hw-framebuffer")]
+        crate::arch::x86_64::framebuffer_console::write_terminal(bytes);
+        if let Ok(text)=core::str::from_utf8(bytes){x86_64::uart16550::early_print(format_args!("{}",text));}
+    }
+
+    fn signal_terminal_group(&mut self, caller:ProcessId, signal:u8) {
+        // Only reached through authorized foreground input. Kernel-generated
+        // terminal signals target the foreground job, not the reader alone.
+        if let Some(group)=self.terminal_job_group {
+            for i in 0..MAX_PROC {
+                if let Some(p)=self.process_table[i] {
+                    if p.process_group==group && p.state!=ProcessState::Zombie {
+                        let _=self.queue_signal(p.pid,signal);
+                    }
+                }
+            }
+        } else {let _=self.queue_signal(caller,signal);}
     }
 
     fn ensure_process_console_descriptors(
@@ -4598,16 +5776,18 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                     None => revents |= POLLNVAL,
                 }
             }
-            DescriptorObject::Device(_)
-            | DescriptorObject::Socket(_)
-            | DescriptorObject::Console(_) => {
-                if events & (POLLIN | POLLPRI) != 0 {
-                    revents |= events & (POLLIN | POLLPRI);
-                }
-                if events & POLLOUT != 0 {
-                    revents |= POLLOUT;
+            DescriptorObject::Console(ConsoleDescriptor::Stdin | ConsoleDescriptor::ReadWrite) => {
+                if matches!(object,DescriptorObject::Console(ConsoleDescriptor::ReadWrite)){revents|=events&POLLOUT;}
+                if self.terminal_line.canonical() && self.terminal_line.ready() ||
+                   !self.terminal_line.canonical() && self.terminal_line.raw_ready(1,KERNEL_TIME.now().as_nanos()) {
+                    revents|=events&(POLLIN|POLLPRI);
                 }
             }
+            DescriptorObject::Console(_) => {revents|=events&POLLOUT;}
+            DescriptorObject::Device(h) if h.is_null() => {revents|=events&(POLLIN|POLLOUT);}
+            // No device/socket readiness contract yet. Do not report readiness
+            // just because an asynchronous service handle exists.
+            DescriptorObject::Device(_) | DescriptorObject::Socket(_) => {revents|=POLLERR;}
         }
         revents
     }
@@ -4646,10 +5826,102 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                     .add_sleep(pid, thread, wake_deadline)
                     .map_err(map_timer_error)?;
             }
-            let process_index = self.locate_process(pid)?;
-            self.block_process_at_index(pid, process_index);
+            if let Some(thread) = thread {
+                if let Err(error) = self.block_thread(thread) {
+                    self.timers.release_thread(thread);
+                    return Err(error);
+                }
+            } else {
+                let process_index = self.locate_process(pid)?;
+                self.block_process_at_index(pid, process_index);
+            }
         }
         Ok(ready)
+    }
+
+    // Wait records are owned by TCBs. A blocked syscall returns EAGAIN only
+    // after readiness changes, at which point libc revalidates the user buffer.
+    fn register_io_wait(&mut self,ctx:SyscallContext,write:bool)->KernelResult<()> {
+        if ctx.arg(3)!=1{return Ok(());} // legacy raw API
+        let Some(thread)=ctx.thread else{return Ok(());};
+        let id=self.fd_description(ctx.caller,ctx.arg(0) as usize)?;
+        if self.open_files.status_flags(id).map_err(map_file_table_error)? as u64 & O_NONBLOCK_RAW!=0{return Ok(());}
+        let object=self.open_files.get_object(id).map_err(map_file_table_error)?;
+        if !matches!(object,DescriptorObject::Pipe(_)|DescriptorObject::EventFd(_)|DescriptorObject::Device(_)|DescriptorObject::Console(ConsoleDescriptor::Stdin | ConsoleDescriptor::ReadWrite)){return Ok(());}
+        let i=self.locate_thread(thread)?;
+        let t=self.thread_table[i].ok_or(KernelError::UnknownThread)?;
+        let p=self.process_table[self.locate_process(ctx.caller)?].ok_or(KernelError::UnknownProcess)?;
+        if p.pending_signals.any_unmasked(t.signal_mask,|s|{
+            let h=p.signal_actions[s as usize].handler;
+            h!=1 && !(h==0 && matches!(s,SIGCHLD|18|23|28))
+        }) {return Err(KernelError::Interrupted);}
+        let event_increment=if write && matches!(object,DescriptorObject::EventFd(_)){let data=user_slice(ctx.arg(1),8)?;u64::from_ne_bytes(data.try_into().map_err(|_|KernelError::InvalidArgument)?)}else{0};
+        let generation=self.open_files.generation(id).map_err(map_file_table_error)?;
+        self.block_thread(thread)?;
+        if let Some(t)=self.thread_table[i].as_mut(){t.io_wait=Some(crate::kernel::thread::IoWait{fd:ctx.arg(0) as usize,write,bytes:ctx.arg(2) as usize,description:id.raw(),generation,event_increment});}
+        Ok(())
+    }
+
+    fn service_io_waiters(&mut self,console_tick:bool) {
+        for i in 0..Self::THREAD_CAPACITY {
+            let Some(t)=self.thread_table[i] else{continue;};
+            let Some(wait)=t.io_wait else{continue;};
+            let (fd,write,n)=(wait.fd,wait.write,wait.bytes);
+            if self.locate_process(t.process).ok().and_then(|i|self.process_table[i]).is_some_and(|p|p.job_stopped){continue;}
+            let valid=self.fd_description(t.process,fd).ok().is_some_and(|id|id.raw()==wait.description && self.open_files.generation(id).ok()==Some(wait.generation));
+            let ready=if !valid || t.state!=ThreadState::Blocked {true} else {
+                match self.fd_object(t.process,fd){
+                    Ok(DescriptorObject::Pipe(e))=>self.pipes.get(e.id().raw()).and_then(|p|*p).map(|p|{
+                        if write {p.readers==0 || (PIPE_BUFFER_BYTES-p.len)>=core::cmp::min(n,PIPE_BUFFER_BYTES) || (n>PIPE_BUFFER_BYTES && p.len<PIPE_BUFFER_BYTES)}
+                        else {p.is_readable()}
+                    }).unwrap_or(true),
+                    Ok(DescriptorObject::EventFd(e))=>self.eventfds.get(e.raw()).and_then(|p|*p).map(|p|if write{p.counter.checked_add(wait.event_increment).is_some_and(|v|v!=u64::MAX)}else{p.is_readable()}).unwrap_or(true),
+                    // Input is buffered on the tick; no runnable console
+                    // waiter until data, EOF, timeout or foreground change.
+                    Ok(DescriptorObject::Console(_))=>!self.terminal_can_read(t.process) || (console_tick && if self.terminal_line.canonical(){self.terminal_line.ready()}else{self.terminal_line.raw_ready(n,KERNEL_TIME.now().as_nanos())}),
+                    Ok(DescriptorObject::Device(_))=>console_tick, // explicit Busy; bounded retry on tick
+                    _=>true,
+                }
+            };
+            if ready {
+                if let Some(tcb)=self.thread_table[i].as_mut(){tcb.io_wait=None;}
+                if !valid{self.write_thread_syscall_result(t.id,encode_syscall_error(KernelError::Filesystem(VfsError::InvalidHandle)));}
+                if self.wake_thread(t.id).is_err(){if let Some(tcb)=self.thread_table[i].as_mut(){tcb.io_wait=Some(wait);}}
+            }
+        }
+    }
+
+    // IRQ producer publishes only an epoch; scheduler drains input and wakes
+    // waiters outside interrupt context, without borrowing the kernel in IRQ.
+    pub fn service_terminal_irq(&mut self){
+        let epoch=input::terminal_input_epoch();
+        if epoch!=self.terminal_input_epoch {
+            self.terminal_input_epoch=epoch;
+            self.pump_terminal_input(KERNEL_TIME.now().as_nanos());
+            self.service_io_waiters(true);
+        }
+    }
+
+    /// Dispatch a real MTSS selection without advancing the hardware clock.
+    /// Only the BSP is supported during early cooperative bring-up.
+    pub fn dispatch_cooperative(&mut self) -> bool {
+        if !self.mtss_initialized || !self.core_states[0].online {
+            return false;
+        }
+        #[cfg(feature = "qfs-writeback")]
+        if let RootFileSystem::Qfs(fs) = &self.root_fs {
+            fs.service_writeback(KERNEL_TIME.now().as_nanos());
+        }
+        #[cfg(all(feature="hw-smp-mtss",target_os="none",not(feature="emergency-boot"),not(test)))]
+        { self.run_batch() }
+        #[cfg(not(all(feature="hw-smp-mtss",target_os="none",not(feature="emergency-boot"),not(test))))]
+        {
+            self.service_io_waiters(false);
+            let Some(next) = self.kernel_schedule_next() else { return false; };
+            self.pending_mtss_decision = Some(next);
+            self.run_core(0);
+            true
+        }
     }
 
     pub fn tick(&mut self) {
@@ -4657,24 +5929,39 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         device::system_timer().tick();
         let timestamp = KERNEL_TIME.tick();
         let now_ns = timestamp.as_nanos();
+        #[cfg(feature = "qfs-writeback")]
+        if let RootFileSystem::Qfs(fs) = &self.root_fs { fs.service_writeback(now_ns); }
         self.wake_expired_timeouts(now_ns);
         self.wake_expired_futexes(now_ns);
-        let mut core_index = 0usize;
-        while core_index < cpu::MAX_CORES {
-            if self.core_states[core_index].online {
-                self.run_core(core_index);
+        self.pump_terminal_input(now_ns);
+        self.service_io_waiters(true);
+        // The BSP owns selection, completion and all VM edits; APs execute
+        // independent user slices simultaneously between batch barriers.
+        #[cfg(all(feature="hw-smp-mtss",target_os="none",not(feature="emergency-boot"),not(test)))]
+        {self.run_batch();}
+        #[cfg(not(all(feature="hw-smp-mtss",target_os="none",not(feature="emergency-boot"),not(test))))]
+        {
+            let mut core_index = 0usize;
+            while core_index < cpu::MAX_CORES {
+                if self.core_states[core_index].online { self.run_core(core_index); }
+                core_index += 1;
             }
-            core_index += 1;
         }
     }
 
     fn wake_expired_timeouts(&mut self, now_ns: u128) {
         while let Some(expired) = self.timers.expire_sleep(now_ns) {
-            let _ = self.wake_process_for_timeout(expired.process);
+            if let Some(thread) = expired.thread {
+                // Sleep and timed poll belong to one TCB, not all siblings.
+                let _ = self.wake_thread(thread);
+            } else {
+                let _ = self.wake_process_for_timeout(expired.process);
+            }
         }
 
         while let Some(expired) = self.timers.expire_timer(now_ns) {
-            let _ = self.wake_process_for_timeout(expired.owner);
+            if expired.id==0 {let _=self.queue_signal(expired.owner,14);}
+            else {let _ = self.wake_process_for_timeout(expired.owner);}
         }
     }
 
@@ -4704,7 +5991,11 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
     }
 
     fn run_core(&mut self, core_index: usize) {
+        self.service_terminal_irq();
+        self.service_io_waiters(false);
         if let Some(scheduled) = self.kernel_schedule_next() {
+            #[cfg(all(feature="hw-smp-mtss",target_os="none",not(feature="emergency-boot"),not(test)))]
+            let core_index = x86_64::next_dispatch_cpu();
             let thread_index = match self.locate_thread(scheduled.thread) {
                 Ok(idx) => idx,
                 Err(_) => {
@@ -4728,7 +6019,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             }
 
             let _ = self.deliver_signal_checkpoint(scheduled.process, scheduled.thread);
-            if self.locate_thread(scheduled.thread).is_err() {
+            if self.locate_thread(scheduled.thread).ok().and_then(|i|self.thread_table[i]).is_none_or(|t|t.state==ThreadState::Blocked) || self.process_table[process_index].is_some_and(|p|p.job_stopped) {
                 self.core_states[core_index].idle_cycle();
                 return;
             }
@@ -4748,20 +6039,23 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
 
             let mut terminated = false;
             let mut run_outcome = ThreadRunOutcome::TimeSliceComplete;
+            let mut elapsed_ns=0;
             if let Some(entry) = self.thread_table.get_mut(thread_index) {
                 if let Some(thread) = entry.as_mut() {
                     if thread.state == ThreadState::Terminated {
                         *entry = None;
                         terminated = true;
                     } else {
-                        run_outcome = x86_64::run_thread_slice(ThreadSliceRunContext {
+                        let start=KERNEL_TIME.now().as_nanos();
+                        run_outcome = x86_64::run_thread_slice_with_fpu(ThreadSliceRunContext {
                             core_index,
                             thread: scheduled.thread,
                             process: scheduled.process,
                             address_space_root,
                             kernel_stack_top,
                             context: &mut thread.context,
-                        });
+                        }, &mut thread.fpu);
+                        elapsed_ns=KERNEL_TIME.now().as_nanos().saturating_sub(start);
                         if run_outcome != ThreadRunOutcome::UserEntryInvalid {
                             thread.mark_running();
                             thread.accumulate_cpu_time(1);
@@ -4776,90 +6070,329 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                 return;
             }
 
-            self.set_process_running_via_mtss(scheduled.process, process_index)
-                .unwrap_or_else(|_| {
-                    self.handle_isolation_fault(scheduled.process, IsolationError::PolicyViolation)
-                });
-            if let Some(pcb) = self.process_table[process_index].as_mut() {
-                pcb.cpu_time = pcb.cpu_time.saturating_add(1);
+            if run_outcome!=ThreadRunOutcome::UserEntryInvalid{
+                if let Some(p)=self.process_table[process_index].as_mut(){p.user_time_ns=p.user_time_ns.saturating_add(elapsed_ns);}
             }
-
-            match run_outcome {
-                ThreadRunOutcome::Syscall(trap) => {
-                    let context =
-                        SyscallContext::new(scheduled.process, Some(trap.thread), trap.args);
-                    let result = self
-                        .handle_syscall(trap.number, context)
-                        .unwrap_or_else(encode_syscall_error);
-                    if !self.syscall_trap_target_can_resume(scheduled.process, trap.thread) {
-                        self.core_states[core_index].finish_cycle();
-                        if let Some(next) = self.kernel_schedule_next() {
-                            self.pending_mtss_decision = Some(next);
-                        } else {
-                            self.core_states[core_index].idle_cycle();
-                        }
-                        return;
-                    }
-                    self.write_thread_syscall_result(trap.thread, result);
-                    let _ = self.deliver_signal_checkpoint(scheduled.process, trap.thread);
-                    if !self.syscall_trap_target_can_resume(scheduled.process, trap.thread) {
-                        self.core_states[core_index].finish_cycle();
-                        if let Some(next) = self.kernel_schedule_next() {
-                            self.pending_mtss_decision = Some(next);
-                        } else {
-                            self.core_states[core_index].idle_cycle();
-                        }
-                        return;
-                    }
-                }
-                ThreadRunOutcome::TimerPreempted | ThreadRunOutcome::TimeSliceComplete => {}
-                ThreadRunOutcome::UserEntryInvalid => {
-                    self.handle_isolation_fault(scheduled.process, IsolationError::PolicyViolation);
-                }
-            }
-
-            let mut requeue_thread = false;
-            if let Some(entry) = self.thread_table.get_mut(thread_index) {
-                if let Some(thread) = entry.as_mut() {
-                    if thread.state == ThreadState::Running {
-                        thread.mark_ready();
-                    }
-                    requeue_thread = thread.state == ThreadState::Ready;
-                }
-            }
-
-            let process_has_runnable_threads = self.has_runnable_thread(scheduled.process);
-            if let Some(pcb) = self.process_table[process_index].as_ref() {
-                if pcb.state == ProcessState::Running {
-                    if process_has_runnable_threads {
-                        let _ = self.set_process_ready_via_mtss(scheduled.process, process_index);
-                    } else {
-                        let _ = self.set_process_blocked_via_mtss(scheduled.process, process_index);
-                    }
-                }
-            }
-
-            self.core_states[core_index].finish_cycle();
-
-            if requeue_thread {
-                match self.kernel_yield_current(scheduled) {
-                    Ok(Some(next)) => {
-                        // MTSS has already selected the next runnable thread. The
-                        // single-slice core loop defers dispatching that exact MTSS
-                        // decision until the next scheduler tick, where
-                        // `kernel_schedule_next` will expose only MTSS-selected
-                        // threads to the architecture backend.
-                        self.pending_mtss_decision = Some(next);
-                    }
-                    Ok(None) => {}
-                    Err(_) => {
-                        self.core_states[core_index].idle_cycle();
-                    }
-                }
-            }
+            self.finish_core_slice(core_index, scheduled, thread_index, process_index, run_outcome, false);
         } else {
             self.core_states[core_index].idle_cycle();
         }
+    }
+
+    fn finish_core_slice(&mut self, core_index:usize, scheduled:KernelThreadScheduleRecord,
+        thread_index:usize, process_index:usize, run_outcome:ThreadRunOutcome, batch:bool) {
+        if run_outcome == ThreadRunOutcome::UserEntryInvalid {
+            crate::kprintln!("[dispatch] user entry rejected pid={} thread={} cpu={}", scheduled.process.raw(), scheduled.thread.raw(), core_index);
+            if let Some(t) = self.thread_table[thread_index].as_ref() {
+                let c = &t.context;
+                crate::kprintln!("[dispatch] rip={:#x} rsp={:#x} fsbase={:#x} gsbase={:#x} cs={:#x} ss={:#x} vector={} error={:#x}",
+                    c.rip,c.rsp,c.fs_base,c.gs_base,c.cs,c.ss,c.trap_vector,c.error_code);
+            }
+            if scheduled.process.raw() == 1 {
+                crate::kernel::kso::kso_transition(crate::kernel::kso::KsoBootNode::Pid1,
+                    crate::kernel::kso::KsoState::Failed, "user entry rejected");
+            }
+            self.handle_isolation_fault(scheduled.process, IsolationError::PolicyViolation);
+            self.core_states[core_index].finish_cycle();
+            return;
+        }
+
+        self.set_process_running_via_mtss(scheduled.process, process_index)
+            .unwrap_or_else(|_| {
+                self.handle_isolation_fault(scheduled.process, IsolationError::PolicyViolation)
+            });
+        if let Some(pcb) = self.process_table[process_index].as_mut() {
+            pcb.cpu_time = pcb.cpu_time.saturating_add(1);
+        }
+
+        match run_outcome {
+            ThreadRunOutcome::Syscall(trap) => {
+                if scheduled.process.raw() == 1 && !self.pid1_syscall_seen {
+                    self.pid1_syscall_seen = true;
+                    crate::kprintln!("[pid1] first ring3 syscall number={}", trap.number);
+                    crate::kernel::kso::kso_transition(crate::kernel::kso::KsoBootNode::Pid1,
+                        crate::kernel::kso::KsoState::Online, "running");
+                }
+                let context =
+                    SyscallContext::new(scheduled.process, Some(trap.thread), trap.args);
+                #[cfg(feature = "qfs-smp-trace")]
+                let trace = matches!(SyscallNumber::from_raw(trap.number),
+                    Some(SyscallNumber::OpenAt | SyscallNumber::Close |
+                        SyscallNumber::Read | SyscallNumber::Write |
+                        SyscallNumber::Pread64 | SyscallNumber::Pwrite64 |
+                        SyscallNumber::Lseek | SyscallNumber::NewFstatAt |
+                        SyscallNumber::Getdents64 | SyscallNumber::Ftruncate |
+                        SyscallNumber::Fsync | SyscallNumber::UnlinkAt |
+                        SyscallNumber::Clone | SyscallNumber::Futex |
+                        SyscallNumber::ThreadExit | SyscallNumber::Wait4 |
+                        SyscallNumber::Execve | SyscallNumber::Exit));
+                #[cfg(feature = "qfs-smp-trace")]
+                if trace {
+                    crate::kprintln!("[QFS-SMP] enter cpu={} pid={} tid={} nr={} a0={:#x} a1={:#x} a2={:#x}",
+                        core_index, scheduled.process.raw(), trap.thread.raw(), trap.number,
+                        context.arg(0), context.arg(1), context.arg(2));
+                }
+                let mut outcome = self.handle_syscall(trap.number, context);
+                #[cfg(feature = "qfs-smp-trace")]
+                if trace {
+                    crate::kprintln!("[QFS-SMP] exit cpu={} pid={} tid={} nr={} result={:?}",
+                        core_index, scheduled.process.raw(), trap.thread.raw(), trap.number, outcome);
+                }
+                if matches!(outcome,Err(KernelError::MessageQueueEmpty)) && matches!(SyscallNumber::from_raw(trap.number),Some(SyscallNumber::Read|SyscallNumber::Write)) {
+                    if let Err(e)=self.register_io_wait(SyscallContext::new(scheduled.process,Some(trap.thread),trap.args),trap.number==SyscallNumber::Write.raw()){outcome=Err(e);}
+                }
+                let replaced_context = outcome.is_ok() && matches!(SyscallNumber::from_raw(trap.number), Some(SyscallNumber::Execve | SyscallNumber::RtSigreturn | SyscallNumber::Siglongjmp));
+                let exec_replaced = outcome.is_ok() && trap.number == SyscallNumber::Execve.raw();
+                let result = outcome.unwrap_or_else(encode_syscall_error);
+                if self.process_table[process_index].is_some_and(|p|p.job_stopped) && !replaced_context {self.write_thread_syscall_result(trap.thread,result);}
+                if !self.syscall_trap_target_can_resume(scheduled.process, trap.thread) {
+                    self.core_states[core_index].finish_cycle();
+                    if !batch {
+                        if let Some(next) = self.kernel_schedule_next() {
+                            self.pending_mtss_decision = Some(next);
+                        } else {
+                            self.core_states[core_index].idle_cycle();
+                        }
+                    }
+                    return;
+                }
+                if exec_replaced {
+                    // exec rebuilt and enqueued the MTSS task; the old
+                    // running scheduler record must not be yielded again.
+                    self.core_states[core_index].finish_cycle();
+                    if !batch { self.pending_mtss_decision = self.kernel_schedule_next(); }
+                    return;
+                }
+                if !replaced_context { self.write_thread_syscall_result(trap.thread, result); }
+                let _ = self.deliver_signal_checkpoint(scheduled.process, trap.thread);
+                if !self.syscall_trap_target_can_resume(scheduled.process, trap.thread) {
+                    self.core_states[core_index].finish_cycle();
+                    if !batch {
+                        if let Some(next) = self.kernel_schedule_next() {
+                            self.pending_mtss_decision = Some(next);
+                        } else {
+                            self.core_states[core_index].idle_cycle();
+                        }
+                    }
+                    return;
+                }
+            }
+            ThreadRunOutcome::TimerPreempted | ThreadRunOutcome::TimeSliceComplete => {}
+            ThreadRunOutcome::UserEntryInvalid => {
+                self.handle_isolation_fault(scheduled.process, IsolationError::PolicyViolation);
+            }
+        }
+
+        let mut requeue_thread = false;
+        if let Some(entry) = self.thread_table.get_mut(thread_index) {
+            if let Some(thread) = entry.as_mut() {
+                if thread.state == ThreadState::Running {
+                    thread.mark_ready();
+                }
+                requeue_thread = thread.state == ThreadState::Ready;
+            }
+        }
+
+        let process_has_runnable_threads = self.has_runnable_thread(scheduled.process);
+        if let Some(pcb) = self.process_table[process_index].as_ref() {
+            if pcb.state == ProcessState::Running {
+                if process_has_runnable_threads {
+                    let _ = self.set_process_ready_via_mtss(scheduled.process, process_index);
+                } else {
+                    let _ = self.set_process_blocked_via_mtss(scheduled.process, process_index);
+                }
+            }
+        }
+
+        self.core_states[core_index].finish_cycle();
+
+        if requeue_thread {
+            if batch {
+                // No new decision may occupy current while other completed
+                // reservations still await lifecycle/syscall processing.
+                let _ = self.mtss_scheduler.requeue_current();
+                return;
+            }
+            match self.kernel_yield_current(scheduled) {
+                Ok(Some(next)) => {
+                    // MTSS has already selected the next runnable thread. The
+                    // single-slice core loop defers dispatching that exact MTSS
+                    // decision until the next scheduler tick, where
+                    // `kernel_schedule_next` will expose only MTSS-selected
+                    // threads to the architecture backend.
+                    self.pending_mtss_decision = Some(next);
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    self.core_states[core_index].idle_cycle();
+                }
+            }
+        }
+    }
+
+    #[cfg(all(feature="hw-smp-mtss",target_os="none",not(feature="emergency-boot"),not(test)))]
+    fn run_batch(&mut self)->bool {
+        use x86_64::paging;
+        self.service_terminal_irq();
+        self.service_io_waiters(false);
+        let available=x86_64::executor_mask();
+        // Hardware admission, not workload occupancy, determines online CPUs.
+        for core in 0..cpu::MAX_CORES {
+            self.core_states[core].online = available.contains(core);
+        }
+        #[cfg(feature="hw-smp-next")]
+        self.mtss_scheduler.set_executor_set(available);
+        let first=x86_64::next_dispatch_cpu();
+        let mut selected:[Option<(KernelThreadScheduleRecord,u64)>;cpu::MAX_CORES]=[None;cpu::MAX_CORES];
+        // Stage only metadata. No AP is permitted to execute yet; signal
+        // delivery and security checks may change other process lifetimes.
+        for offset in 0..cpu::MAX_CORES {
+            let core=(first+offset)%cpu::MAX_CORES;
+            if !available.contains(core) {continue;}
+            #[cfg(feature="hw-smp-next")]
+            let next=self.pending_mtss_decision.take().or_else(||self.mtss_scheduler.pick_next_on(core).ok().flatten().and_then(|d|self.schedule_record_from_mtss(d)));
+            #[cfg(not(feature="hw-smp-next"))]
+            let next=self.kernel_schedule_next();
+            let Some(scheduled)=next else{
+                #[cfg(feature="hw-smp-next")]
+                if let Some(tid)=self.mtss_scheduler.current(){let _=self.mtss_scheduler.exit_thread(tid);continue;}
+                continue;
+            };
+            let tid=Self::mtss_thread_id(scheduled.thread);
+            if !self.mtss_scheduler.thread_affinity(tid).is_ok_and(|set|set.contains(core)){
+                let _=self.mtss_scheduler.requeue_current();continue;
+            }
+            let Ok(pi)=self.locate_process(scheduled.process) else{
+                let _=self.mtss_scheduler.exit_thread(tid);continue;
+            };
+            if self.locate_thread(scheduled.thread).is_err(){
+                let _=self.mtss_scheduler.exit_thread(tid);continue;
+            }
+            if let Err(reason)=self.security.enforce_isolation(scheduled.process){
+                self.handle_isolation_fault(scheduled.process,reason);continue;
+            }
+            let _=self.deliver_signal_checkpoint(scheduled.process,scheduled.thread);
+            let Some(p)=self.process_table[pi] else{let _=self.mtss_scheduler.exit_thread(tid);continue;};
+            if p.pid!=scheduled.process || p.state==ProcessState::Zombie
+                || self.locate_thread(scheduled.thread).is_err(){let _=self.mtss_scheduler.exit_thread(tid);continue;}
+            if p.job_stopped || self.locate_thread(scheduled.thread).ok().and_then(|i|self.thread_table[i]).is_some_and(|t|t.state==ThreadState::Blocked){let _=self.mtss_scheduler.block_thread(tid);continue;}
+            let root=p.address_space_root;
+            if root==0 {self.handle_isolation_fault(scheduled.process,IsolationError::PolicyViolation);continue;}
+            // The next backend permits distinct threads on the same root:
+            // all executors are joined before any syscall or VM mutation.
+            // The original tested backend retains the single-root restriction.
+            #[cfg(not(feature="hw-smp-next"))]
+            if selected.iter().flatten().any(|(s,r)|s.process==scheduled.process || *r==root){
+                let _=self.mtss_scheduler.requeue_current();continue;
+            }
+            if self.mtss_scheduler.reserve_current_on(core,tid).is_err(){
+                let _=self.mtss_scheduler.requeue_current();continue;
+            }
+            selected[core]=Some((scheduled,root));
+        }
+        // Revalidate after all signal delivery and copy complete register
+        // images into owned architecture mailboxes. No TCB borrow crosses CPUs.
+        let mut mask=mirage_mtss::mtss::CpuSet::EMPTY;
+        for core in 0..cpu::MAX_CORES {
+            let Some((s,root))=selected[core] else{continue;};
+            let tid=Self::mtss_thread_id(s.thread);
+            let pi=self.locate_process(s.process).ok();
+            let ti=self.locate_thread(s.thread).ok();
+            let valid=pi.and_then(|i|self.process_table[i]).is_some_and(|p|!p.job_stopped && p.state!=ProcessState::Zombie && p.address_space_root==root)
+                && ti.and_then(|i|self.thread_table[i].as_ref()).is_some_and(|t|t.process==s.process && matches!(t.state,ThreadState::Ready|ThreadState::Running))
+                && self.mtss_scheduler.reserved_on(core)==Some(tid);
+            if !valid {
+                if self.mtss_scheduler.resume_reserved_on(core,tid).is_ok(){
+                    if let (Some(ti),Some(pi))=(ti,pi){
+                        let runnable=self.thread_table[ti].as_ref().is_some_and(|t|matches!(t.state,ThreadState::Ready|ThreadState::Running))
+                            && self.process_table[pi].is_some_and(|p|!p.job_stopped && p.state!=ProcessState::Zombie);
+                        if runnable{let _=self.mtss_scheduler.requeue_current();}
+                        else{let _=self.mtss_scheduler.block_thread(tid);}
+                    }else{let _=self.mtss_scheduler.exit_thread(tid);}
+                }
+                selected[core]=None;continue;
+            }
+            let t=self.thread_table[ti.unwrap()].as_ref().unwrap();
+            let p=self.process_table[pi.unwrap()].as_ref().unwrap();
+            let identity=x86_64::DispatchIdentity{parent:p.parent.map(|v|v.raw()).unwrap_or(0),group:p.process_group.raw(),uid:p.credentials.uid,euid:p.credentials.euid,gid:p.credentials.gid};
+            x86_64::stage_dispatch(core,s.thread,s.process,root,t.context,t.fpu,identity);
+            self.core_states[core].set_kernel_stack_top(x86_64::kernel_stack_top(core));
+            self.core_states[core].start_thread(s.thread);
+            mask.insert(core);
+        }
+        if mask.is_empty() {return false;}
+        #[cfg(feature="hw-smp-next")]
+        {
+            use core::sync::atomic::{AtomicBool,Ordering};
+            static SHARED_REPORTED:AtomicBool=AtomicBool::new(false);
+            static STEAL_REPORTED:AtomicBool=AtomicBool::new(false);
+            let shared=(0..cpu::MAX_CORES).any(|a|selected[a].is_some_and(|(_,root)|
+                (a+1..cpu::MAX_CORES).any(|b|selected[b].is_some_and(|(_,other)|root==other))));
+            if shared && !SHARED_REPORTED.swap(true,Ordering::Relaxed){
+                crate::kprintln!("[MTSS-SMP] shared-root batch admitted mask={:#x}",mask);
+            }
+            let steals=self.mtss_scheduler.work_steals();
+            if steals!=0 && !STEAL_REPORTED.swap(true,Ordering::Relaxed){
+                crate::kprintln!("[MTSS-SMP] work stealing observed count={}",steals);
+            }
+        }
+        // All running address spaces are quiescent when this call returns.
+        // No syscalls, unmap/free, signal writes or process state changes
+        // occur between publication and joining all the selected executors.
+        x86_64::execute_dispatch_batch(mask);
+        let mut outcomes:[Option<ThreadRunOutcome>;cpu::MAX_CORES]=[None;cpu::MAX_CORES];
+        // First save ALL completed hardware images before any syscall may
+        // signal, exec, reap or otherwise modify another selected process.
+        for core in 0..cpu::MAX_CORES {
+            if !mask.contains(core) {continue;}
+            let (s,_)=selected[core].unwrap();
+            let (context,fpu,outcome,elapsed_ns)=x86_64::collect_dispatch(core);
+            if outcome!=ThreadRunOutcome::UserEntryInvalid{
+                if let Ok(i)=self.locate_process(s.process){if let Some(p)=self.process_table[i].as_mut(){p.user_time_ns=p.user_time_ns.saturating_add(elapsed_ns);}}
+            }
+            if let Ok(i)=self.locate_thread(s.thread) {
+                if let Some(t)=self.thread_table[i].as_mut(){
+                    t.context=context;t.fpu=fpu;
+                    if outcome!=ThreadRunOutcome::UserEntryInvalid{t.mark_running();t.accumulate_cpu_time(1);}
+                }
+            }
+            outcomes[core]=Some(outcome);
+        }
+        // Only the BSP services syscalls. Restore the matching user CR3
+        // before a handler that dereferences that process's virtual pointers.
+        for core in 0..cpu::MAX_CORES {
+            let Some(outcome)=outcomes[core] else{continue;};
+            let (s,root)=selected[core].unwrap();
+            let tid=Self::mtss_thread_id(s.thread);
+            let (Ok(ti),Ok(pi))=(self.locate_thread(s.thread),self.locate_process(s.process)) else{
+                self.core_states[core].finish_cycle();continue;
+            };
+            if self.mtss_scheduler.resume_reserved_on(core,tid).is_err(){
+                self.core_states[core].finish_cycle();continue;
+            }
+            if !self.process_table[pi].is_some_and(|p|!p.job_stopped && p.state!=ProcessState::Zombie && p.address_space_root==root){
+                if self.process_table[pi].is_some_and(|p|!p.job_stopped && p.state!=ProcessState::Zombie){
+                    if let Some(t)=self.thread_table[ti].as_mut(){t.mark_ready();}
+                    let _=self.mtss_scheduler.requeue_current();
+                }else{let _=self.mtss_scheduler.block_thread(tid);}
+                self.core_states[core].finish_cycle();continue;
+            }
+            if outcome!=ThreadRunOutcome::UserEntryInvalid{let _=self.mtss_scheduler.charge_current_slice();}
+            let outcome=if paging::switch_address_space(root).is_some(){outcome}else{ThreadRunOutcome::UserEntryInvalid};
+            self.finish_core_slice(core,s,ti,pi,outcome,true);
+            // Requeue or block/exit must release the single completion slot
+            // before the next physical completion may be attached.
+            if self.mtss_scheduler.current()==Some(tid){
+                let state=self.locate_thread(s.thread).ok().and_then(|i|self.thread_table[i].as_ref()).map(|t|t.state);
+                match state{
+                    Some(ThreadState::Ready|ThreadState::Running)=>{let _=self.mtss_scheduler.requeue_current();}
+                    Some(ThreadState::Blocked)=>{let _=self.mtss_scheduler.block_thread(tid);}
+                    _=>{let _=self.mtss_scheduler.exit_thread(tid);}
+                }
+            }
+            let _=paging::switch_address_space(0);
+        }
+        true
     }
 
     fn syscall_trap_target_can_resume(&self, pid: ProcessId, thread: ThreadId) -> bool {
@@ -4869,7 +6402,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         };
         if self.process_table[process_index]
             .as_ref()
-            .map(|pcb| pcb.state == ProcessState::Zombie)
+            .map(|pcb| pcb.state == ProcessState::Zombie || pcb.job_stopped)
             .unwrap_or(true)
         {
             return false;
@@ -4968,6 +6501,11 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
 
     fn wake_thread(&mut self, thread: ThreadId) -> KernelResult<()> {
         let index = self.locate_thread(thread)?;
+        let owner=self.thread_table[index].ok_or(KernelError::UnknownThread)?.process;
+        if self.process_table[self.locate_process(owner)?].is_some_and(|p| p.job_stopped) {
+            if let Some(t)=self.thread_table[index].as_mut(){t.job_resume_ready=true;}
+            return Ok(());
+        }
         let mut process = None;
         if let Some(tcb) = self.thread_table[index].as_mut() {
             if tcb.state == ThreadState::Blocked {
@@ -5046,6 +6584,10 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
     }
 
     fn make_threads_ready(&mut self, pid: ProcessId) -> KernelResult<()> {
+        if self.process_table[self.locate_process(pid)?].is_some_and(|p| p.job_stopped) {
+            for t in self.thread_table.iter_mut().flatten(){if t.process==pid && t.state==ThreadState::Blocked{t.job_resume_ready=true;}}
+            return Ok(());
+        }
         let mut idx = 0usize;
         while idx < Self::THREAD_CAPACITY {
             if let Some(entry) = self.thread_table.get_mut(idx) {
@@ -5308,13 +6850,11 @@ fn exec_vector_metadata(ptr: u64, max_entries: usize) -> KernelResult<ExecVector
         return Ok(ExecVectorMetadata::empty());
     }
 
-    let entries = user_slice_typed::<u64>(ptr, max_entries + 1)?;
-    let mut count = 0usize;
-    while count < entries.len() {
-        if entries[count] == 0 {
+    for count in 0..=max_entries {
+        let address = ptr.checked_add((count * 8) as u64).ok_or(KernelError::InvalidPointer)?;
+        if read_user_value::<u64>(address)? == 0 {
             return Ok(ExecVectorMetadata::new(ptr, count, false));
         }
-        count += 1;
     }
 
     Ok(ExecVectorMetadata::new(ptr, max_entries, true))
@@ -5672,6 +7212,8 @@ fn syscall_error_code(error: KernelError) -> SyscallErrorCode {
         KernelError::FileTableFull => SyscallErrorCode::OutOfMemory,
         KernelError::Filesystem(error) => vfs_syscall_error_code(error),
         KernelError::TimedOut => SyscallErrorCode::TimedOut,
+        KernelError::BrokenPipe => SyscallErrorCode::BrokenPipe,
+        KernelError::Interrupted => SyscallErrorCode::Interrupted,
         KernelError::Loader(_) => SyscallErrorCode::InvalidArgument,
     }
 }
@@ -6154,6 +7696,36 @@ mod tests {
     }
 
     #[test]
+    fn pipe_fstat_survives_dup2_and_close() {
+        let mut kernel = boot_kernel();
+        let pid = kernel.spawn_initial_process(Credentials::system()).unwrap();
+        let mut fds = [-1i32; 2];
+        kernel.handle_syscall(SyscallNumber::Pipe2.raw(),
+            SyscallContext::new(pid,None,[fds.as_mut_ptr() as u64,0,0,0,0,0])).unwrap();
+        let mut input = core::mem::MaybeUninit::<CStat>::uninit();
+        let mut output = core::mem::MaybeUninit::<CStat>::uninit();
+        kernel.handle_syscall(SyscallNumber::NewFstatAt.raw(),
+            SyscallContext::new(pid,None,[fds[0] as u64,0,input.as_mut_ptr() as u64,0,0,0])).unwrap();
+        kernel.handle_syscall(SyscallNumber::Dup2.raw(),
+            SyscallContext::new(pid,None,[fds[1] as u64,1,0,0,0,0])).unwrap();
+        kernel.handle_syscall(SyscallNumber::Close.raw(),
+            SyscallContext::new(pid,None,[fds[1] as u64,0,0,0,0,0])).unwrap();
+        kernel.handle_syscall(SyscallNumber::NewFstatAt.raw(),
+            SyscallContext::new(pid,None,[1,0,output.as_mut_ptr() as u64,0,0,0])).unwrap();
+        let (input,output) = unsafe { (input.assume_init(),output.assume_init()) };
+        assert_eq!(input.st_mode & 0o170000,0o010000);
+        assert_eq!(output.st_mode & 0o170000,0o010000);
+        assert_eq!(input.st_ino,output.st_ino);
+        let data=b"pipe metadata";
+        assert_eq!(kernel.handle_syscall(SyscallNumber::Write.raw(),
+            SyscallContext::new(pid,None,[1,data.as_ptr() as u64,data.len() as u64,0,0,0])).unwrap(),data.len() as u64);
+        let mut received=[0u8;13];
+        assert_eq!(kernel.handle_syscall(SyscallNumber::Read.raw(),
+            SyscallContext::new(pid,None,[fds[0] as u64,received.as_mut_ptr() as u64,received.len() as u64,0,0,0])).unwrap(),data.len() as u64);
+        assert_eq!(&received,data);
+    }
+
+    #[test]
     fn syscall_write_stdout_console_descriptor_accepts_bytes() {
         let mut kernel = boot_kernel();
         let pid = kernel.spawn_initial_process(Credentials::system()).unwrap();
@@ -6193,6 +7765,44 @@ mod tests {
                 .unwrap(),
             bytes.len() as u64
         );
+    }
+
+    #[test]
+    fn uname_and_hostname_use_kernel_identity() {
+        let mut kernel = boot_kernel();
+        let pid = kernel.spawn_initial_process(Credentials::system()).unwrap();
+        let mut info = MirageUtsname {
+            sysname: [0; UTS_LEN], nodename: [0; UTS_LEN],
+            release: [0; UTS_LEN], version: [0; UTS_LEN], machine: [0; UTS_LEN],
+        };
+        let name = b"mirage-test";
+        let set = SyscallContext::new(pid, None, [name.as_ptr() as u64, name.len() as u64, 0, 0, 0, 0]);
+        kernel.handle_syscall(SyscallNumber::Sethostname.raw(), set).unwrap();
+        let get = SyscallContext::new(pid, None, [&mut info as *mut MirageUtsname as u64, 0, 0, 0, 0, 0]);
+        kernel.handle_syscall(SyscallNumber::Uname.raw(), get).unwrap();
+        assert_eq!(info.sysname, uts_field("Mirage"));
+        assert_eq!(info.machine, uts_field("x86_64"));
+        assert_eq!(info.release, uts_field(env!("CARGO_PKG_VERSION")));
+        assert_eq!(info.nodename, uts_field("mirage-test"));
+        let too_long = SyscallContext::new(pid, None, [name.as_ptr() as u64, UTS_LEN as u64, 0, 0, 0, 0]);
+        assert!(kernel.handle_syscall(SyscallNumber::Sethostname.raw(), too_long).is_err());
+        assert_eq!(kernel.hostname, uts_field("mirage-test"));
+    }
+
+    #[test]
+    fn umask_is_process_scoped_and_masks_permission_bits() {
+        let mut kernel = boot_kernel();
+        let pid = kernel.spawn_initial_process(Credentials::system()).unwrap();
+        let ctx = |mask| SyscallContext::new(pid, None, [mask, 0, 0, 0, 0, 0]);
+        assert_eq!(kernel.handle_syscall(SyscallNumber::Umask.raw(), ctx(0o170077)).unwrap(), 0o022);
+        assert_eq!(kernel.handle_syscall(SyscallNumber::Umask.raw(), ctx(0o027)).unwrap(), 0o077);
+        let inherited = kernel.inherit_process_file_table(pid).unwrap();
+        assert_eq!(inherited.umask().bits(), 0o027);
+        kernel.release_inherited_prefix(&inherited, MAX_OPEN_FILES);
+        assert_eq!(kernel.handle_syscall(SyscallNumber::Umask.raw(), ctx(0o022)).unwrap(), 0o027);
+        let bad = kernel.handle_syscall(SyscallNumber::Fchown.raw(),
+            SyscallContext::new(pid, None, [99, 0, 0, 0, 0, 0])).unwrap_err();
+        assert_eq!(syscall_error_code(bad), SyscallErrorCode::BadFileDescriptor);
     }
 
     #[test]
@@ -6301,6 +7911,34 @@ mod tests {
         assert!(matches!(error, KernelError::InvalidPointer));
         assert_eq!(syscall_error_code(error), SyscallErrorCode::BadAddress);
         assert_eq!(process_state(&kernel, child), ProcessState::Zombie);
+    }
+
+    #[test]
+    fn default_sigchld_preserves_wait_registers_and_exit_status() {
+        let mut kernel = boot_kernel();
+        let parent = kernel.spawn_initial_process(Credentials::system()).unwrap();
+        let child = kernel
+            .spawn_child_process(parent, 0, ProcessPriority::Normal, Credentials::system())
+            .unwrap();
+        let thread = first_thread(&kernel, parent);
+        let mut status = -1i32;
+        let args = [child.raw(), &mut status as *mut i32 as u64, 1, 0, 0, 0];
+        let index = kernel.locate_thread(thread).unwrap();
+        kernel.thread_table[index].as_mut().unwrap().context.stage_syscall_trap(
+            SyscallNumber::Wait4.raw(), args);
+        assert_eq!(kernel.handle_syscall(SyscallNumber::Wait4.raw(),
+            SyscallContext::new(parent, Some(thread), args)).unwrap(), 0);
+        kernel.exit_process(child, ExitStatus::exited(7)).unwrap();
+        kernel.deliver_signal_checkpoint(parent, thread).unwrap();
+        let context = &kernel.thread_table[index].as_ref().unwrap().context;
+        assert_eq!(context.syscall_args(), args);
+        assert_eq!(context.syscall_number(), SyscallNumber::Wait4.raw());
+        assert_eq!(kernel.thread_table[index].as_ref().unwrap().active_signal, None);
+        assert_eq!(process_state(&kernel, child), ProcessState::Zombie);
+        assert_eq!(kernel.handle_syscall(SyscallNumber::Wait4.raw(),
+            SyscallContext::new(parent, Some(thread), args)).unwrap(), child.raw());
+        assert_eq!(status, ExitStatus::exited(7).raw());
+        assert!(matches!(kernel.locate_process(child), Err(KernelError::UnknownProcess)));
     }
 
     #[test]
@@ -6817,6 +8455,27 @@ mod tests {
     }
 
     #[test]
+    fn single_thread_exit_reclaims_mtss_slot_and_notifies_joiner() {
+        let mut kernel = boot_kernel();
+        let pid = kernel.spawn_initial_process(Credentials::system()).unwrap();
+        let main = first_thread(&kernel, pid);
+        for _ in 0..270 {
+            let worker = kernel.clone_thread(CloneTaskRequest::legacy_thread(
+                pid, Some(main), 0, ProcessPriority::Normal)).unwrap();
+            let mut completed = 0u32;
+            let ctx = SyscallContext::new(pid, Some(worker),
+                [0, &mut completed as *mut u32 as u64, 0, 0, 0, 0]);
+            assert_eq!(kernel.handle_syscall(SyscallNumber::Gettid.raw(), ctx).unwrap(), worker.raw());
+            kernel.handle_syscall(SyscallNumber::ThreadExit.raw(), ctx).unwrap();
+            assert_eq!(completed, 1);
+            assert!(kernel.locate_thread(worker).is_err());
+            assert!(kernel.locate_thread(main).is_ok());
+            assert_eq!(kernel.process_table[kernel.locate_process(pid).unwrap()].unwrap().thread_count, 1);
+            assert_ne!(process_state(&kernel, pid), ProcessState::Zombie);
+        }
+    }
+
+    #[test]
     fn nanosleep_blocks_until_kernel_time_deadline() {
         let mut kernel = boot_kernel();
         let pid = kernel.spawn_initial_process(Credentials::system()).unwrap();
@@ -7006,6 +8665,58 @@ mod tests {
             Err(KernelError::InvalidArgument)
         ));
         assert_eq!(process_state(&kernel, pid), ProcessState::Ready);
+    }
+
+    #[test]
+    fn sigsuspend_blocks_and_unmasked_signal_wakes_waiter() {
+        let mut kernel=boot_kernel();
+        let pid=kernel.spawn_initial_process(Credentials::system()).unwrap();
+        let tid=kernel.first_thread_for_process(pid).unwrap();
+        let ti=kernel.locate_thread(tid).unwrap();
+        let pi=kernel.locate_process(pid).unwrap();
+        let mut original=SignalMask::EMPTY;
+        original.insert(10);
+        kernel.thread_table[ti].as_mut().unwrap().signal_mask=original;
+        let mut temporary=SignalMask::EMPTY;
+        temporary.insert(12);
+        temporary.insert(9);
+        let ctx=SyscallContext::new(pid,Some(tid),[&temporary as *const SignalMask as u64,0,0,0,0,0]);
+        assert!(matches!(kernel.handle_syscall(SyscallNumber::RtSigsuspend.raw(),ctx),Err(KernelError::Interrupted)));
+        let t=kernel.thread_table[ti].unwrap();
+        assert_eq!(t.suspend_mask,Some(original));
+        assert!(t.signal_mask.contains(12));
+        assert!(!t.signal_mask.contains(9));
+        assert_eq!(t.state,ThreadState::Blocked);
+        kernel.queue_signal(pid,12).unwrap();
+        assert_eq!(kernel.thread_table[ti].unwrap().state,ThreadState::Blocked);
+        kernel.queue_signal(pid,10).unwrap();
+        assert_eq!(kernel.thread_table[ti].unwrap().state,ThreadState::Ready);
+        // Simulate another eligible thread consuming that process signal.
+        let mask=kernel.thread_table[ti].unwrap().signal_mask;
+        assert_eq!(kernel.process_table[pi].as_mut().unwrap().take_deliverable_signal(mask),Some(10));
+        kernel.deliver_signal_checkpoint(pid,tid).unwrap();
+        assert_eq!(kernel.thread_table[ti].unwrap().state,ThreadState::Blocked);
+        assert_eq!(kernel.thread_table[ti].unwrap().suspend_mask,Some(original));
+    }
+
+    #[test]
+    fn times_reports_user_and_reaped_child_ticks() {
+        let mut kernel=boot_kernel();
+        let parent=kernel.spawn_initial_process(Credentials::system()).unwrap();
+        let child=kernel.spawn_child_process(parent,0,ProcessPriority::Normal,Credentials::user()).unwrap();
+        let pi=kernel.locate_process(parent).unwrap();
+        let ci=kernel.locate_process(child).unwrap();
+        kernel.process_table[pi].as_mut().unwrap().user_time_ns=25_000_000;
+        kernel.process_table[ci].as_mut().unwrap().user_time_ns=40_000_000;
+        kernel.process_table[ci].as_mut().unwrap().waited_user_time_ns=10_000_000;
+        let mut values=[-1i64;4];
+        let call=SyscallContext::new(parent,None,[values.as_mut_ptr() as u64,0,0,0,0,0]);
+        kernel.handle_syscall(SyscallNumber::Times.raw(),call).unwrap();
+        assert_eq!(values,[2,0,0,0]);
+        kernel.exit_process(child,ExitStatus::exited(23)).unwrap();
+        assert_eq!(kernel.wait_for_child(parent,None,child.raw() as i64,0,0).unwrap(),child.raw());
+        kernel.handle_syscall(SyscallNumber::Times.raw(),SyscallContext::new(parent,None,[values.as_mut_ptr() as u64,0,0,0,0,0])).unwrap();
+        assert_eq!(values,[2,0,5,0]);
     }
 
     #[test]

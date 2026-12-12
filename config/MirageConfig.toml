@@ -467,3 +467,27 @@ visible_if = ["CONFIG_MIRAGE_MTSS_SCHEDULER_MODULES"]
 type = "bool"
 cargo_feature = "supervisor-renoir-mtss-policy"
 
+
+[[options]]
+symbol = "CONFIG_MIRAGE_HW_INTEL_WIFI"
+prompt = "Intel AX200 wireless discovery and firmware preparation"
+category = "Hardware"
+default = false
+help = "Identify AX200 PCI devices; firmware upload and wireless transport are not implemented."
+depends_on = ["CONFIG_MIRAGE_ARCH_X86_64"]
+selects = ["CONFIG_MIRAGE_HW_PCI"]
+visible_if = []
+type = "bool"
+cargo_feature = "hw-intel-wifi"
+
+[[options]]
+symbol = "CONFIG_MIRAGE_HW_DELL_INSPIRON_5505"
+prompt = "Dell Inspiron 5505 Renoir laptop profile"
+category = "Hardware"
+default = false
+help = "Select the conservative Renoir laptop bring-up profile with PCI, ACPI, framebuffer, PS/2 input, Intel AX200 discovery, and AMDGPU inventory. Experimental storage, USB, APIC, and EC drivers remain opt-in."
+depends_on = ["CONFIG_MIRAGE_ARCH_X86_64"]
+selects = ["CONFIG_MIRAGE_HW_RYZEN_4500U", "CONFIG_MIRAGE_HW_AMD64", "CONFIG_MIRAGE_HW_RYZEN", "CONFIG_MIRAGE_HW_RENOIR", "CONFIG_MIRAGE_HW_AMD_SOC", "CONFIG_MIRAGE_HW_AMD_CHIPSET", "CONFIG_MIRAGE_HW_PCI", "CONFIG_MIRAGE_HW_ACPI", "CONFIG_MIRAGE_HW_AMD_IOMMU", "CONFIG_MIRAGE_HW_RENOIR_KERNEL_BOOT", "CONFIG_MIRAGE_HW_FRAMEBUFFER", "CONFIG_MIRAGE_HW_PS2_KEYBOARD", "CONFIG_MIRAGE_HW_INTEL_WIFI", "CONFIG_MIRAGE_HW_AMDGPU_RENOIR", "CONFIG_MIRAGE_MTSS_SCHEDULER_MODULES", "CONFIG_MIRAGE_MTSS_SCHED_AMD_ZEN2_RENOIR", "CONFIG_MIRAGE_SUPERVISOR_RENOIR_MTSS_POLICY"]
+visible_if = []
+type = "bool"
+cargo_feature = "hw-dell-inspiron-5505"

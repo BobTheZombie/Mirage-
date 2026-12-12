@@ -9,6 +9,7 @@ pub const MAX_SIGNAL_NUMBER: usize = 64;
 pub const SIGKILL: u8 = 9;
 pub const SIGTERM: u8 = 15;
 pub const SIGCHLD: u8 = 17;
+pub const SA_NOCLDSTOP: u64 = 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProcessCredentials {
@@ -78,7 +79,7 @@ impl ProcessCredentials {
 }
 
 /// Maximum argument pointers recorded for one exec request.
-pub const MAX_EXEC_ARGS: usize = 64;
+pub const MAX_EXEC_ARGS: usize = mirage_abi::syscall::MIRAGE_MAX_EXEC_ARGS;
 /// Maximum environment pointers recorded for one exec request.
 pub const MAX_EXEC_ENVS: usize = 64;
 
@@ -535,6 +536,7 @@ impl ExitStatus {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(transparent)]
 pub struct SignalMask {
     bits: u64,
 }
@@ -570,6 +572,7 @@ impl SignalMask {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
 pub struct SignalAction {
     pub handler: u64,
     pub mask: SignalMask,
@@ -617,6 +620,16 @@ impl PendingSignalQueue {
         Err(SignalQueueError::Full)
     }
 
+    pub fn any_unmasked(&self,mask:SignalMask,mut accept:impl FnMut(u8)->bool)->bool {
+        self.signals.iter().flatten().copied().any(|s|(s==SIGKILL||!mask.contains(s))&&accept(s))
+    }
+
+    pub fn discard(&mut self, signals: &[u8]) {
+        for slot in &mut self.signals {
+            if slot.is_some_and(|s| signals.contains(&s)) { *slot=None; }
+        }
+    }
+
     pub fn take_unmasked(&mut self, mask: SignalMask) -> Option<u8> {
         let mut idx = 0usize;
         while idx < MAX_PENDING_SIGNALS {
@@ -651,12 +664,19 @@ pub struct ProcessControlBlock<const MAX_FD: usize> {
     pub entry_point: u64,
     pub address_space_root: u64,
     pub cpu_time: u128,
+    /// Coarse elapsed user execution time (ns), measured at dispatch boundaries.
+    pub user_time_ns: u128,
+    pub waited_user_time_ns: u128,
     pub security_label: SecurityLabel,
     pub credentials: ProcessCredentials,
     pub thread_count: u16,
     pub exit_status: Option<ExitStatus>,
+    pub job_stopped: bool,
+    pub stop_report: Option<u8>,
+    pub continue_report: bool,
     pub files: ProcessFileTable<MAX_FD>,
     pub signal_actions: [SignalAction; MAX_SIGNAL_NUMBER + 1],
+    pub signal_restorers: [u64; MAX_SIGNAL_NUMBER + 1],
     pub pending_signals: PendingSignalQueue,
     pub child_wait: Option<ChildWaitSelector>,
 }
@@ -681,12 +701,18 @@ impl<const MAX_FD: usize> ProcessControlBlock<MAX_FD> {
             entry_point,
             address_space_root: 0,
             cpu_time: 0,
+            user_time_ns: 0,
+            waited_user_time_ns: 0,
             security_label: SecurityLabel::public(),
             credentials: ProcessCredentials::new(0, 0, 0, 0),
             thread_count: 0,
             exit_status: None,
+            job_stopped: false,
+            stop_report: None,
+            continue_report: false,
             files: ProcessFileTable::new(),
             signal_actions: [SignalAction::DEFAULT; MAX_SIGNAL_NUMBER + 1],
+            signal_restorers: [0; MAX_SIGNAL_NUMBER + 1],
             pending_signals: PendingSignalQueue::new(),
             child_wait: None,
         }
@@ -708,12 +734,19 @@ impl<const MAX_FD: usize> ProcessControlBlock<MAX_FD> {
     pub fn mark_zombie(&mut self, status: ExitStatus) {
         self.state = ProcessState::Zombie;
         self.exit_status = Some(status);
+        self.job_stopped = false;
+        self.stop_report = None;
+        self.continue_report = false;
     }
 
     pub fn set_exec_image(&mut self, entry_point: u64, address_space_root: u64) {
         self.entry_point = entry_point;
         self.address_space_root = address_space_root;
-        self.pending_signals.clear();
+        // Exec resets caught dispositions, retains explicit ignore and pending signals.
+        for (i, action) in self.signal_actions.iter_mut().enumerate() {
+            if action.handler != 1 { *action = SignalAction::DEFAULT; }
+            self.signal_restorers[i] = 0;
+        }
     }
 
     pub fn set_process_group(&mut self, pgid: ProcessGroupId) {

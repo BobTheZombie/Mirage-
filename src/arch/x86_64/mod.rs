@@ -25,16 +25,21 @@ use crate::kernel::cpu::MAX_CORES;
 use crate::kernel::memory;
 use crate::kernel::process::ProcessId;
 use crate::kernel::syscall::{SyscallFrame, SYSCALL_MAX_ARGS};
-use crate::kernel::thread::{CpuContext, ThreadId, SYSCALL_TRAP_VECTOR, TIMER_INTERRUPT_VECTOR};
+use crate::kernel::thread::{CpuContext, FpuState, ThreadId, SYSCALL_TRAP_VECTOR, TIMER_INTERRUPT_VECTOR};
 
 #[cfg(feature = "hw-laptop-hotkeys")]
 pub mod acpi_ec;
 pub mod acpi_madt;
+#[cfg(any(test,feature="hw-numa"))]
+mod numa;
 #[cfg(feature = "hw-ahci")]
 pub mod ahci;
+#[cfg(feature = "hw-nvme")]
+pub mod nvme;
 pub mod apic;
 pub mod boot;
 pub mod clock;
+pub mod rtc;
 pub mod device;
 pub mod early_console;
 pub mod early_debug;
@@ -58,6 +63,8 @@ pub mod pic;
 pub mod ps2_keyboard;
 #[cfg(all(not(test), not(feature = "qfs-std"), target_os = "none"))]
 pub mod seed_rs;
+#[cfg(all(feature="hw-smp-probe",target_os="none",not(feature="emergency-boot"),not(test)))]
+mod smp_probe;
 pub mod uart16550;
 #[cfg(feature = "hw-usb-hid")]
 pub mod xhci_keyboard;
@@ -99,6 +106,11 @@ pub struct ThreadSliceRunContext<'a> {
 pub struct PerCpuState {
     pub kernel_stack_top: u64,
     pub user_rsp: u64,
+    pub scheduler_rsp:u64,
+    pub core_index:u64,
+    pub thread_raw:u64,
+    pub user_fx:u64,
+    pub kernel_fx:u64,
 }
 
 impl PerCpuState {
@@ -106,10 +118,64 @@ impl PerCpuState {
         Self {
             kernel_stack_top: 0,
             user_rsp: 0,
+            scheduler_rsp:0,core_index:u64::MAX,thread_raw:0,user_fx:0,kernel_fx:0,
         }
     }
 }
 
+// Assembly reads this mask on trap entry. Publish only after the BSP
+// has enabled the exact layout; APs must configure it before loading IDT.
+#[no_mangle]
+static __mirage_xstate_mask:AtomicU64=AtomicU64::new(0);
+#[cfg(all(feature="hw-smp-next",target_os="none",not(test)))]
+fn configure_avx_xstate()->bool {
+    use core::arch::x86_64::{__cpuid,__cpuid_count};
+    let leaf=unsafe{__cpuid(1)};
+    if unsafe{__cpuid(0)}.eax<0xd || leaf.ecx&((1<<26)|(1<<28))!=((1<<26)|(1<<28)){return false;}
+    let d=unsafe{__cpuid_count(0xd,0)};
+    let ymm=unsafe{__cpuid_count(0xd,2)};
+    if d.eax&7!=7 || ymm.eax!=256 || ymm.ebx!=576{return false;}
+    unsafe{
+        let mut cr4:u64;
+        core::arch::asm!("mov {}, cr4",out(reg) cr4,options(nostack));
+        cr4|=1<<18;
+        core::arch::asm!("mov cr4, {}",in(reg) cr4,options(nostack));
+        core::arch::asm!("xsetbv",in("ecx") 0u32,in("eax") 7u32,in("edx") 0u32,options(nostack));
+    }
+    // Only x87/SSE/YMM enabled, standard (not compacted) layout.
+    if unsafe{__cpuid_count(0xd,0)}.ebx==832{return true;}
+    disable_avx_xstate();
+    false
+}
+#[cfg(all(feature="hw-smp-next",target_os="none",not(test)))]
+fn disable_avx_xstate(){
+    unsafe{
+        let mut cr4:u64;
+        core::arch::asm!("mov {}, cr4",out(reg) cr4,options(nostack));
+        if cr4&(1<<18)!=0{
+            // Remove all nonlegacy enabled state before hiding OSXSAVE.
+            core::arch::asm!("xsetbv",in("ecx") 0u32,in("eax") 3u32,in("edx") 0u32,options(nostack));
+            cr4&=!(1<<18);
+            core::arch::asm!("mov cr4, {}",in(reg) cr4,options(nostack));
+        }
+    }
+}
+#[cfg(all(feature="hw-smp-next",target_os="none",not(test)))]
+fn init_bsp_xstate(){
+    interrupts::without_interrupts(||{
+        #[cfg(feature="hw-smp-avx")]
+        if configure_avx_xstate(){__mirage_xstate_mask.store(7,Ordering::Release);}
+        else{disable_avx_xstate();}
+        #[cfg(not(feature="hw-smp-avx"))]
+        disable_avx_xstate();
+    });
+    crate::kprintln!("[MTSS-XSTATE] mask={:#x} (0=FXSAVE, 7=XSAVE AVX)",__mirage_xstate_mask.load(Ordering::Acquire));
+}
+#[cfg(all(feature="hw-smp-next",target_os="none",not(test)))]
+fn init_ap_xstate()->bool {
+    if __mirage_xstate_mask.load(Ordering::Acquire)==0{disable_avx_xstate();true}
+    else{configure_avx_xstate()}
+}
 static INITIALISED: AtomicBool = AtomicBool::new(false);
 
 /// Version of the internal assembly/Rust CpuContext frame contract.
@@ -123,7 +189,12 @@ pub const CPU_CONTEXT_ABI_VERSION: u64 = 1;
 pub static __mirage_current_core: AtomicUsize = AtomicUsize::new(usize::MAX);
 #[no_mangle]
 pub static __mirage_current_thread: AtomicU64 = AtomicU64::new(0);
-static CURRENT_CONTEXT: AtomicUsize = AtomicUsize::new(0);
+static CURRENT_CONTEXT: [AtomicUsize;MAX_CORES] = [const {AtomicUsize::new(0)};MAX_CORES];
+static CURRENT_THREAD: [AtomicU64;MAX_CORES] = [const {AtomicU64::new(0)};MAX_CORES];
+static USER_TIMER_TRAPS:AtomicU64=AtomicU64::new(0);
+pub fn user_timer_traps()->u64{USER_TIMER_TRAPS.load(Ordering::Acquire)}
+static DISPATCH_CLAIMS:mirage_mtss::dispatch_claim::DispatchClaims<MAX_CORES,{crate::kernel::thread::MAX_THREADS}>=mirage_mtss::dispatch_claim::DispatchClaims::new();
+const _:()={assert!(core::mem::offset_of!(PerCpuState,scheduler_rsp)==16);assert!(core::mem::offset_of!(PerCpuState,core_index)==24);assert!(core::mem::offset_of!(PerCpuState,thread_raw)==32);assert!(core::mem::offset_of!(PerCpuState,user_fx)==40);assert!(core::mem::offset_of!(PerCpuState,kernel_fx)==48);};
 static mut PER_CPU: [PerCpuState; MAX_CORES] = [PerCpuState::new(); MAX_CORES];
 
 /// Perform one-time CPU and memory initialisation.
@@ -158,6 +229,12 @@ pub fn init_architecture(boot_info: &BootInfo) {
         setup_memory_layout(boot_info);
         initialize_framebuffer_console(boot_info);
         configure_interrupts(boot_info);
+        #[cfg(all(feature="hw-smp-probe",target_os="none",not(test)))]
+        {
+            #[cfg(feature="hw-numa")]
+            numa::discover(boot_info);
+            smp_probe::run();
+        }
         let mut platform_registry = initialize_platform_probes(boot_info);
         initialize_storage_hardware(boot_info, &platform_registry);
         initialize_input_hardware(boot_info, &mut platform_registry);
@@ -212,9 +289,48 @@ fn initialize_framebuffer_console(_boot_info: &BootInfo) {
 /// Control comes back only after an interrupt or syscall entry stub saves a new
 /// frame in the same context. Unit tests use the same register ABI by staging a
 /// trap frame in the thread context before invoking the scheduler.
-pub fn run_thread_slice(mut run_context: ThreadSliceRunContext<'_>) -> ThreadRunOutcome {
-    let timer_epoch = idt::timer_ticks();
+pub fn run_thread_slice(run_context: ThreadSliceRunContext<'_>) -> ThreadRunOutcome {
+    run_thread_slice_with_fpu(run_context, &mut FpuState::new())
+}
 
+pub fn run_thread_slice_with_fpu(run_context: ThreadSliceRunContext<'_>, fpu: &mut FpuState) -> ThreadRunOutcome {
+    #[cfg(all(feature="hw-smp-mtss",target_os="none",not(feature="emergency-boot"),not(test)))]
+    if run_context.core_index != 0 {
+        return smp_probe::dispatch_remote(run_context, fpu);
+    }
+    run_local_thread_slice(run_context, fpu)
+}
+
+#[cfg(all(feature="hw-smp-mtss",target_os="none",not(feature="emergency-boot"),not(test)))]
+pub fn next_dispatch_cpu() -> usize { smp_probe::next_dispatch_cpu() }
+
+#[cfg(all(feature="hw-smp-mtss",target_os="none",not(feature="emergency-boot"),not(test)))]
+pub(crate) fn executor_mask()->mirage_mtss::mtss::CpuSet {smp_probe::executor_mask()}
+#[cfg(all(feature="hw-smp-mtss",target_os="none",not(feature="emergency-boot"),not(test)))]
+pub(crate) fn executor_node(cpu:usize)->u32{smp_probe::executor_node(cpu)}
+#[cfg(all(feature="hw-smp-mtss",target_os="none",not(feature="emergency-boot"),not(test)))]
+pub(crate) fn stage_dispatch(core:usize,thread:ThreadId,process:ProcessId,root:u64,context:CpuContext,fpu:FpuState,identity:DispatchIdentity){
+    smp_probe::stage_dispatch(core,thread,process,root,context,fpu,Some(identity));
+}
+
+/// Immutable, BSP-authorized snapshot. No live kernel borrow crosses a CPU.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) struct DispatchIdentity {pub parent:u64,pub group:u64,pub uid:u16,pub euid:u16,pub gid:u16}
+impl DispatchIdentity {
+    pub(crate) fn query(self,number:crate::kernel::syscall::SyscallNumber,arg0:u64,pid:u64)->Option<u64>{
+        use crate::kernel::syscall::SyscallNumber::*;
+        match number{
+            GetPpid=>Some(self.parent),GetUid=>Some(self.uid as u64),GetEuid=>Some(self.euid as u64),GetGid=>Some(self.gid as u64),
+            GetPgid if arg0==0||arg0==pid=>Some(self.group),_=>None,
+        }
+    }
+}
+#[cfg(all(feature="hw-smp-mtss",target_os="none",not(feature="emergency-boot"),not(test)))]
+pub(crate) fn execute_dispatch_batch(mask:mirage_mtss::mtss::CpuSet){smp_probe::execute_dispatch_batch(mask);}
+#[cfg(all(feature="hw-smp-mtss",target_os="none",not(feature="emergency-boot"),not(test)))]
+pub(crate) fn collect_dispatch(core:usize)->(CpuContext,FpuState,ThreadRunOutcome,u128){smp_probe::collect_dispatch(core)}
+
+fn run_local_thread_slice(mut run_context: ThreadSliceRunContext<'_>, fpu: &mut FpuState) -> ThreadRunOutcome {
     #[cfg(not(test))]
     if run_context.context.privilege_mode == crate::kernel::thread::PrivilegeMode::User
         && run_context.context.sanitize_user_return_frame().is_none()
@@ -222,7 +338,9 @@ pub fn run_thread_slice(mut run_context: ThreadSliceRunContext<'_>) -> ThreadRun
         return ThreadRunOutcome::UserEntryInvalid;
     }
 
-    enter_thread_slice(&mut run_context);
+    if !enter_thread_slice_checked(&mut run_context, fpu) {
+        return ThreadRunOutcome::UserEntryInvalid;
+    }
 
     match run_context.context.trap_vector {
         SYSCALL_TRAP_VECTOR => ThreadRunOutcome::Syscall(SyscallTrap {
@@ -230,11 +348,12 @@ pub fn run_thread_slice(mut run_context: ThreadSliceRunContext<'_>) -> ThreadRun
             number: SyscallFrame::from_cpu_context(run_context.context).number,
             args: SyscallFrame::from_cpu_context(run_context.context).args,
         }),
-        TIMER_INTERRUPT_VECTOR => {
+        13 | 14 => ThreadRunOutcome::UserEntryInvalid,
+        TIMER_INTERRUPT_VECTOR | 0xe2 => {
+            USER_TIMER_TRAPS.fetch_add(1,Ordering::Release);
             run_context.context.clear_trap();
             ThreadRunOutcome::TimerPreempted
         }
-        _ if idt::timer_ticks() != timer_epoch => ThreadRunOutcome::TimerPreempted,
         _ => ThreadRunOutcome::TimeSliceComplete,
     }
 }
@@ -260,36 +379,57 @@ pub fn switch_to_thread(mut run_context: ThreadSliceRunContext<'_>) {
 /// [`CpuContext`] trap frame, then calls back into Rust to copy that frame into
 /// the running [`ThreadControlBlock`].
 pub fn enter_thread_slice(run_context: &mut ThreadSliceRunContext<'_>) {
-    prepare_core_entry_state(run_context.core_index, run_context.kernel_stack_top);
+    let _ = enter_thread_slice_checked(run_context, &mut FpuState::new());
+}
 
-    __mirage_current_core.store(run_context.core_index, Ordering::SeqCst);
-    __mirage_current_thread.store(run_context.thread.raw(), Ordering::SeqCst);
-    CURRENT_CONTEXT.store(
-        run_context.context as *mut CpuContext as usize,
-        Ordering::SeqCst,
-    );
+fn enter_thread_slice_checked(run_context: &mut ThreadSliceRunContext<'_>, fpu: &mut FpuState) -> bool {
+    let mut kernel_fpu = FpuState::new();
+    // Do not allow a kernel-mode IRQ to race publication of a user context.
+    interrupts::without_interrupts(|| {
+    if run_context.core_index>=MAX_CORES{return false;}
+    let core=run_context.core_index;
+    let Some(_claim)=DISPATCH_CLAIMS.try_claim(core,run_context.thread.raw()) else{return false;};
+    prepare_core_entry_state(core, run_context.kernel_stack_top);
+
+    // Legacy telemetry describes BSP only, never another CPU's context.
+    if core==0 || cfg!(test){
+        __mirage_current_core.store(core, Ordering::SeqCst);
+        __mirage_current_thread.store(run_context.thread.raw(), Ordering::SeqCst);
+    }
+    CURRENT_THREAD[core].store(run_context.thread.raw(),Ordering::Release);
+    CURRENT_CONTEXT[core].store(run_context.context as *mut CpuContext as usize,Ordering::Release);
+    #[cfg(not(test))]
+    unsafe{PER_CPU[core].thread_raw=run_context.thread.raw();
+        PER_CPU[core].user_fx=fpu as *mut FpuState as u64;
+        PER_CPU[core].kernel_fx=&mut kernel_fpu as *mut FpuState as u64;
+    }
+    #[cfg(test)]
+    let _ = (fpu, &mut kernel_fpu);
 
     #[cfg(not(test))]
-    {
-        if paging::switch_address_space(run_context.address_space_root).is_some() {
-            unsafe {
-                __mirage_context_restore(run_context.context as *mut CpuContext);
-            }
-        }
-    }
+    let entered = if paging::switch_address_space(run_context.address_space_root).is_some() {
+        unsafe { __mirage_context_restore(run_context.context as *mut CpuContext); }
+        true
+    } else {
+        false
+    };
 
     #[cfg(test)]
-    {
-        let _ = (
-            run_context.process,
-            run_context.address_space_root,
-            run_context.kernel_stack_top,
-        );
-    }
+    let entered = {
+        let _ = (run_context.process, run_context.address_space_root, run_context.kernel_stack_top);
+        true
+    };
 
-    CURRENT_CONTEXT.store(0, Ordering::SeqCst);
-    __mirage_current_thread.store(0, Ordering::SeqCst);
-    __mirage_current_core.store(usize::MAX, Ordering::SeqCst);
+    CURRENT_CONTEXT[core].store(0,Ordering::Release);
+    CURRENT_THREAD[core].store(0,Ordering::Release);
+    #[cfg(not(test))]
+    unsafe{PER_CPU[core].thread_raw=0;PER_CPU[core].user_fx=0;PER_CPU[core].kernel_fx=0;}
+    if core==0 || cfg!(test){
+        __mirage_current_thread.store(0, Ordering::SeqCst);
+        __mirage_current_core.store(usize::MAX, Ordering::SeqCst);
+    }
+    entered
+    })
 }
 
 /// Rust callback used by x86_64 trap entry to persist the hardware frame.
@@ -299,8 +439,8 @@ pub extern "C" fn __mirage_arch_save_trap_frame(
     core_index: usize,
     thread_raw: u64,
 ) {
-    let context_ptr = CURRENT_CONTEXT.load(Ordering::SeqCst) as *mut CpuContext;
-    if !frame.is_null() && !context_ptr.is_null() {
+    let context_ptr=if core_index<MAX_CORES && thread_raw!=0 && CURRENT_THREAD[core_index].load(Ordering::Acquire)==thread_raw {CURRENT_CONTEXT[core_index].load(Ordering::Acquire) as *mut CpuContext}else{core::ptr::null_mut()};
+    if !frame.is_null() && !context_ptr.is_null() && unsafe { (*frame).privilege_mode == crate::kernel::thread::PrivilegeMode::User } {
         unsafe {
             *context_ptr = *frame;
         }
@@ -335,6 +475,9 @@ fn initialize_per_cpu_state() {
         unsafe {
             PER_CPU[idx].kernel_stack_top = gdt::kernel_stack_top(idx);
             PER_CPU[idx].user_rsp = 0;
+            PER_CPU[idx].core_index=idx as u64;
+            PER_CPU[idx].scheduler_rsp=0;
+            PER_CPU[idx].thread_raw=0;
         }
         idx += 1;
     }
@@ -354,8 +497,9 @@ fn prepare_core_entry_state(core_index: usize, kernel_stack_top: u64) {
     };
     unsafe {
         PER_CPU[index].kernel_stack_top = stack_top;
+        PER_CPU[index].core_index=index as u64;
     }
-    gdt::set_tss_rsp0(stack_top);
+    gdt::set_core_tss_rsp0(index,stack_top);
     msr::write_gs_base(per_cpu_state_ptr(index));
     msr::write_kernel_gs_base(per_cpu_state_ptr(index));
 }
@@ -378,6 +522,8 @@ pub fn timer_tick_pending(last_observed_tick: &mut u64) -> bool {
 
 /// Poll all registered early keyboard paths for the ESC debug-shell hotkey.
 pub fn poll_debug_shell_hotkey() -> bool {
+    #[cfg(feature = "hw-usb-hid")]
+    xhci_keyboard::poll_configured_hid_keyboards();
     #[cfg(feature = "hw-ps2-keyboard")]
     PS2_KEYBOARD_DRIVER.poll_hardware();
     #[cfg(feature = "hw-laptop-hotkeys")]
@@ -907,34 +1053,40 @@ fn scan_pci_devices(mut visitor: impl FnMut(PciProbeDevice)) {
         }
     }
 
-    // Only bus 0 is trusted until bridge enumeration is implemented.
-    let bus = 0u8;
-    let mut device = 0u8;
-    while device < 32 {
-        let function0 = PciProbeFunction {
-            bus,
-            device,
-            function: 0,
-        };
-        if let Some(device0) = pci_probe_function(function0) {
-            crate::boot_trace_substep!("[renoir 03]", "PCI device read");
-            visitor(device0);
-            if pci_is_multifunction(device0.header_type) {
-                let mut function = 1u8;
-                while function < 8 {
-                    if let Some(found) = pci_probe_function(PciProbeFunction {
-                        bus,
-                        device,
-                        function,
-                    }) {
-                        crate::boot_trace_substep!("[renoir 03]", "PCI device read");
-                        visitor(found);
+    // Follow configured PCI-to-PCI bridges. Each bus is visited at most once.
+    let mut pending = [false; 256];
+    let mut visited = [false; 256];
+    pending[0] = true;
+    while let Some(bus_index) = pending.iter().position(|&p| p) {
+        pending[bus_index] = false;
+        if visited[bus_index] { continue; }
+        visited[bus_index] = true;
+        let bus = bus_index as u8;
+        for device in 0..32u8 {
+            let f0 = PciProbeFunction { bus, device, function: 0 };
+            let Some(first) = pci_probe_function(f0) else { continue; };
+            let functions = if pci_is_multifunction(first.header_type) {8} else {1};
+            for function in 0..functions {
+                let f = PciProbeFunction { bus, device, function };
+                let found = if function == 0 { first } else {
+                    let Some(found) = pci_probe_function(f) else { continue; };
+                    found
+                };
+                if found.class == 6 && found.subclass == 4 && found.header_type & 0x7f == 1 {
+                    let buses = pci_probe_read_u32(f, 0x18);
+                    let secondary = ((buses >> 8) & 255) as usize;
+                    let subordinate = ((buses >> 16) & 255) as usize;
+                    if secondary != 0 && secondary <= subordinate && !visited[secondary] {
+                        pending[secondary] = true;
                     }
-                    function += 1;
                 }
+                #[cfg(feature = "hw-intel-wifi")]
+                if crate::kernel::services::network::intel_wifi::matches(found.vendor_id, found.device_id, found.class, found.subclass) {
+                    crate::kprintln!("[intel-wifi] AX200 detected {:02x}:{:02x}.{}; transport not initialized", bus, device, function);
+                }
+                visitor(found);
             }
         }
-        device += 1;
     }
 }
 
@@ -963,6 +1115,9 @@ fn initialize_platform_probes(
     scan_pci_devices(|device| {
         crate::kernel::platform::register_platform_device(&mut registry, device.platform_device());
     });
+
+    #[cfg(feature = "hw-dell-inspiron-5505")]
+    platform::inspiron5505::report(&registry);
 
     if boot_info.rsdp.is_some() {
         crate::kernel::platform::register_platform_device(
@@ -1112,16 +1267,26 @@ fn initialize_storage_hardware(
     if nvme_present {
         boot_phase_detected(BootPhase::Nvme);
         boot_phase_start(BootPhase::Nvme);
-        print_block_descriptor_diagnostic("nvme", 0, 0);
-        // Kernel policy is honest: discovering PCIe NVMe hardware is not the same as
-        // registering a namespace. The hardware driver crates contain bounded queue
-        // mechanics, but this early arch path does not claim Online until a namespace
-        // is registered through the block layer.
-        boot_phase_failed(
-            BootPhase::Nvme,
-            "NVMe controller detected; namespace registration not wired in this boot path",
-        );
-        boot_phase_skipped(BootPhase::NvmeNamespace, "no NVMe namespace registered");
+        #[cfg(feature = "hw-nvme")]
+        match nvme::bring_up(platform, boot_info.hhdm_offset) {
+            Ok(ns) => {
+                boot_phase_online(BootPhase::Nvme);
+                boot_phase_detected(BootPhase::NvmeNamespace);
+                boot_phase_start(BootPhase::NvmeNamespace);
+                // A real LBA0 read completed; logical registration follows during BootInfoApplied.
+                crate::kprintln!("[nvme] namespace {} read verified, logical registration pending", ns.nsid);
+                print_block_descriptor_diagnostic("nvme", ns.block_size, ns.block_count);
+            }
+            Err(reason) => {
+                boot_phase_failed(BootPhase::Nvme, reason);
+                boot_phase_skipped(BootPhase::NvmeNamespace, "no readable namespace");
+            }
+        }
+        #[cfg(not(feature = "hw-nvme"))]
+        {
+            boot_phase_skipped(BootPhase::Nvme, "hw-nvme feature disabled");
+            boot_phase_skipped(BootPhase::NvmeNamespace, "hw-nvme feature disabled");
+        }
     } else {
         boot_phase_skipped(BootPhase::Nvme, "NVMe controller not present");
         boot_phase_skipped(BootPhase::NvmeNamespace, "NVMe controller not present");
@@ -1228,7 +1393,13 @@ fn initialize_storage_hardware(
         boot_phase_skipped(BootPhase::OpticalDisk, "AHCI controller not present");
     }
 
-    if sata_online {
+    let nvme_online = {
+        #[cfg(feature = "hw-nvme")]
+        { nvme::namespace().is_some() }
+        #[cfg(not(feature = "hw-nvme"))]
+        { false }
+    };
+    if sata_online || nvme_online {
         boot_phase_online(BootPhase::M2Storage);
     } else if nvme_present || ahci_present {
         boot_phase_skipped(
@@ -1662,6 +1833,7 @@ mod tests {
         );
         assert_eq!(__mirage_current_core.load(Ordering::SeqCst), usize::MAX);
         assert_eq!(__mirage_current_thread.load(Ordering::SeqCst), 0);
-        assert_eq!(CURRENT_CONTEXT.load(Ordering::SeqCst), 0);
+        assert_eq!(CURRENT_CONTEXT[1].load(Ordering::SeqCst), 0);
+        assert_eq!(CURRENT_THREAD[1].load(Ordering::SeqCst), 0);
     }
 }

@@ -140,31 +140,28 @@ impl<const NPROC: usize, const MSG_DEPTH: usize> Kernel<NPROC, MSG_DEPTH> {
     ) -> KernelResult<ProcessId> {
         self.ensure_process_exists(parent)?;
         self.authorize_task_creation(parent, credentials)?;
-        let child = self.create_process_task(0, priority, Some(parent), credentials, None)?;
-        let image = match self.load_exec_image(child, resolved, stat, argv, envp) {
-            Ok(image) => image,
-            Err(error) => {
-                self.rollback_process_shell(child);
-                return Err(error);
-            }
-        };
-        let child_index = self.locate_process(child)?;
-        if let Some(pcb) = self.process_table[child_index].as_mut() {
-            if pcb.address_space_root != 0 && pcb.address_space_root != image.address_space_root {
-                memory::destroy_user_address_space(pcb.address_space_root);
-            }
-            pcb.entry_point = image.entry_point;
-            pcb.address_space_root = image.address_space_root;
-            pcb.state = ProcessState::Ready;
+        // Load the image and establish the actual user frame before admission.
+        let child = self.allocate_pid();
+        let image = self.load_exec_image_for(child, parent, resolved, stat, argv, envp)?;
+        // The generic loader has already checked the executable entry mapping.
+        // Check aligned user stack and mapping before admission as well.
+        if image.stack_pointer & 0xf != 0 ||
+            memory::find_user_mapping_protection(image.address_space_root, image.stack_pointer.saturating_sub(8), 8)
+                .map(|p| p.read && p.write) != Some(true)
+        {
+            memory::destroy_user_address_space(image.address_space_root);
+            return Err(KernelError::InvalidArgument);
         }
-        let thread = self
-            .first_thread_for_process(child)
-            .ok_or(KernelError::UnknownThread)?;
-        let thread_index = self.locate_thread(thread)?;
-        if let Some(tcb) = self.thread_table[thread_index].as_mut() {
-            tcb.replace_exec_image(image.entry_point, image.stack_pointer);
+        let context = CpuContext::new(image.entry_point, image.stack_pointer, crate::kernel::thread::PrivilegeMode::User);
+        let result=self.create_process_task_with_pid(child, image.entry_point, priority, Some(parent),
+            credentials, Some(context), image.address_space_root);
+        if let Err(ref error)=result {
+            crate::kprintln!("[spawn] pid={} admission failed: {:?}",child.raw(),error);
+            // Fresh loader-owned root: destroy is idempotent if admission
+            // already removed it. Do not leak mapped images on failed spawn.
+            memory::destroy_user_address_space(image.address_space_root);
         }
-        Ok(child)
+        result
     }
 
     /// Fork the caller into a new process and preserve POSIX return semantics:
@@ -183,6 +180,8 @@ impl<const NPROC: usize, const MSG_DEPTH: usize> Kernel<NPROC, MSG_DEPTH> {
             .as_ref()
             .ok_or(KernelError::UnknownProcess)?;
         let template = self.fork_context(parent, current_thread)?;
+        let source_thread = current_thread.or_else(|| self.first_thread_for_process(parent));
+        let source = source_thread.and_then(|id| self.locate_thread(id).ok()).and_then(|i| self.thread_table[i]);
         let child = self.create_process_task(
             template.rip,
             parent_pcb.priority,
@@ -191,7 +190,23 @@ impl<const NPROC: usize, const MSG_DEPTH: usize> Kernel<NPROC, MSG_DEPTH> {
             Some(template),
         )?;
         if let Some(child_thread) = self.first_thread_for_process(child) {
+            if let Some(mask)=source_thread.and_then(|t|self.mtss_scheduler.thread_affinity(Self::mtss_thread_id(t)).ok()){
+                self.mtss_scheduler.set_thread_affinity(Self::mtss_thread_id(child_thread),mask).map_err(super::map_mtss_error)?;
+            }
             self.write_thread_syscall_result(child_thread, 0);
+            if let (Some(src), Ok(i)) = (source, self.locate_thread(child_thread)) {
+                if let Some(tcb) = self.thread_table[i].as_mut() {
+                    tcb.fpu = src.fpu;
+                    tcb.signal_mask = src.signal_mask;
+                    tcb.active_signal = src.active_signal;
+                    // fork inherits the calling thread's signal frames and alternate
+                    // stack registration in its cloned address space.
+                    tcb.signal_frames = src.signal_frames;
+                    tcb.signal_depth = src.signal_depth;
+                    tcb.signal_alt_base = src.signal_alt_base;
+                    tcb.signal_alt_size = src.signal_alt_size;
+                }
+            }
         }
         Ok(child)
     }
@@ -202,13 +217,17 @@ impl<const NPROC: usize, const MSG_DEPTH: usize> Kernel<NPROC, MSG_DEPTH> {
         request: ExecRequest,
         current_thread: Option<ThreadId>,
     ) -> KernelResult<()> {
-        self.supervisor_authorize_exec(&request)?;
+        let old_root = self.process_table[self.locate_process(request.caller)?]
+            .as_ref().ok_or(KernelError::UnknownProcess)?.address_space_root;
+        let old_credentials = self.current_credentials(request.caller)?;
+        if let Err(error) = self.supervisor_authorize_exec(&request) {
+            if request.image.address_space_root != old_root {
+                memory::destroy_user_address_space(request.image.address_space_root);
+            }
+            return Err(error);
+        }
         let closed = self.process_files_mut(request.caller)?.close_on_exec();
         self.release_description_ids(&closed);
-        let old_root = self.process_table[self.locate_process(request.caller)?]
-            .as_ref()
-            .ok_or(KernelError::UnknownProcess)?
-            .address_space_root;
         self.replace_process_image(
             request.caller,
             current_thread,
@@ -221,11 +240,14 @@ impl<const NPROC: usize, const MSG_DEPTH: usize> Kernel<NPROC, MSG_DEPTH> {
                 crate::arch::x86_64::paging::switch_address_space(request.image.address_space_root);
             memory::destroy_user_address_space(old_root);
         }
-        self.security
-            .register_task(request.caller, request.requested_credentials)
-            .map_err(KernelError::SecurityViolation)?;
-        if let Some(pcb) = self.process_table[self.locate_process(request.caller)?].as_mut() {
-            pcb.update_credentials(request.requested_credentials);
+        // Normal exec retains its existing domain; explicitly authorized
+        // internal supervisor requests may still change credentials.
+        if old_credentials != request.requested_credentials {
+            self.security.register_task(request.caller, request.requested_credentials)
+                .map_err(KernelError::SecurityViolation)?;
+            if let Some(pcb) = self.process_table[self.locate_process(request.caller)?].as_mut() {
+                pcb.update_credentials(request.requested_credentials);
+            }
         }
         Ok(())
     }
@@ -246,6 +268,26 @@ impl<const NPROC: usize, const MSG_DEPTH: usize> Kernel<NPROC, MSG_DEPTH> {
         }
 
         let source_context = self.clone_source_context(request)?;
+        if request.is_thread_group_clone() {
+            let root = self.process_table[self.locate_process(request.caller)?]
+                .ok_or(KernelError::UnknownProcess)?.address_space_root;
+            if root != 0 {
+                if !memory::find_user_mapping_protection(root, request.entry_point, 1).is_some_and(|p| p.execute) {
+                    return Err(KernelError::InvalidPointer);
+                }
+                if let Some(stack) = request.child_stack {
+                    let bottom = stack.checked_sub(16).ok_or(KernelError::InvalidPointer)?;
+                    if stack & 15 != 0 || !memory::validate_user_range(root, bottom, 16, true) {
+                        return Err(KernelError::InvalidPointer);
+                    }
+                }
+                if let Some(tls) = request.tls_base {
+                    if !memory::validate_user_range(root, tls, 8, true) {
+                        return Err(KernelError::InvalidPointer);
+                    }
+                }
+            }
+        }
         let created_process = !request.is_thread_group_clone();
         let pid = if created_process {
             let credentials = self.current_credentials(request.caller)?;
@@ -281,6 +323,14 @@ impl<const NPROC: usize, const MSG_DEPTH: usize> Kernel<NPROC, MSG_DEPTH> {
         };
         if let Err(error) = mtss_task_result
             .and_then(|_| self.mtss_create_thread(pid, thread, request.priority))
+            .and_then(|_| {
+                if let Some(parent)=request.current_thread {
+                    if let Ok(mask)=self.mtss_scheduler.thread_affinity(Self::mtss_thread_id(parent)) {
+                        self.mtss_scheduler.set_thread_affinity(Self::mtss_thread_id(thread),mask).map_err(super::map_mtss_error)?;
+                    }
+                }
+                Ok(())
+            })
             .and_then(|_| self.mtss_enqueue_thread(thread))
         {
             self.rollback_thread_creation(thread);
@@ -306,7 +356,7 @@ impl<const NPROC: usize, const MSG_DEPTH: usize> Kernel<NPROC, MSG_DEPTH> {
         self.wait_for_child(parent, None, selector, status_ptr, options)
     }
 
-    fn authorize_task_creation(
+    pub(super) fn authorize_task_creation(
         &self,
         parent: ProcessId,
         requested: Credentials,
@@ -347,9 +397,19 @@ impl<const NPROC: usize, const MSG_DEPTH: usize> Kernel<NPROC, MSG_DEPTH> {
         creds: Credentials,
         context_template: Option<CpuContext>,
     ) -> KernelResult<ProcessId> {
-        let slot = self.find_free_slot().ok_or(KernelError::ProcessTableFull)?;
         let pid = self.allocate_pid();
+        self.create_process_task_with_pid(pid, entry_point, priority, parent, creds, context_template, 0)
+    }
+
+    pub(super) fn create_process_task_with_pid(
+        &mut self, pid: ProcessId, entry_point: u64, priority: ProcessPriority,
+        parent: Option<ProcessId>, creds: Credentials, context_template: Option<CpuContext>,
+        address_space_root: u64,
+    ) -> KernelResult<ProcessId> {
+        let slot = self.find_free_slot().ok_or(KernelError::ProcessTableFull)?;
+        if self.locate_process(pid).is_ok() { return Err(KernelError::InvalidArgument); }
         let mut pcb = ProcessControlBlock::new(pid, entry_point, priority, parent);
+        pcb.address_space_root = address_space_root;
         pcb.update_credentials(creds);
         if let Some(parent_pid) = parent {
             pcb.files = self.inherit_process_file_table(parent_pid)?;
@@ -358,7 +418,8 @@ impl<const NPROC: usize, const MSG_DEPTH: usize> Kernel<NPROC, MSG_DEPTH> {
                 pcb.process_group = parent_pcb.process_group;
                 pcb.session = parent_pcb.session;
                 pcb.signal_actions = parent_pcb.signal_actions;
-                if parent_pcb.address_space_root != 0 {
+                pcb.signal_restorers = parent_pcb.signal_restorers;
+                if pcb.address_space_root == 0 && parent_pcb.address_space_root != 0 {
                     pcb.address_space_root =
                         memory::clone_user_address_space(pid, parent_pcb.address_space_root)
                             .ok_or(KernelError::AllocationFailed)?;
@@ -448,6 +509,7 @@ impl<const NPROC: usize, const MSG_DEPTH: usize> Kernel<NPROC, MSG_DEPTH> {
         let parent_process_group = parent_pcb.process_group;
         let parent_session = parent_pcb.session;
         let parent_signal_actions = parent_pcb.signal_actions;
+        let parent_signal_restorers = parent_pcb.signal_restorers;
         let parent_address_space_root = parent_pcb.address_space_root;
         let mut pcb =
             ProcessControlBlock::new(pid, context.rip, request.priority, Some(request.caller));
@@ -461,6 +523,7 @@ impl<const NPROC: usize, const MSG_DEPTH: usize> Kernel<NPROC, MSG_DEPTH> {
         pcb.session = parent_session;
         if request.shares_signal_handlers() {
             pcb.signal_actions = parent_signal_actions;
+            pcb.signal_restorers = parent_signal_restorers;
         }
         if request.shares_address_space() {
             pcb.address_space_root = memory::share_user_address_space(parent_address_space_root)
@@ -546,6 +609,9 @@ impl<const NPROC: usize, const MSG_DEPTH: usize> Kernel<NPROC, MSG_DEPTH> {
 
         let mut tcb = ThreadControlBlock::new(id, pid, context.rip, priority, context.rsp);
         tcb.context = context;
+        if let Some(source) = request.current_thread.and_then(|id| self.locate_thread(id).ok()).and_then(|i| self.thread_table[i]) {
+            tcb.fpu = source.fpu;
+        }
         tcb.signal_mask = self
             .source_signal_mask(request.current_thread)
             .unwrap_or(crate::kernel::process::SignalMask::EMPTY);

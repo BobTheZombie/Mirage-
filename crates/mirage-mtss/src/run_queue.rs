@@ -129,19 +129,14 @@ impl<Record: Copy, const MAX: usize> RunQueue<Record, MAX> {
     }
 
     pub fn remove_matching(&mut self, mut matches: impl FnMut(Record) -> bool) -> usize {
-        let mut removed = 0usize;
-        let mut idx = 0;
-        while idx < MAX {
-            if let Some(entry) = self.queue[idx] {
-                if matches(entry) {
-                    self.queue[idx] = None;
-                    if self.len > 0 {
-                        self.len -= 1;
-                    }
-                    removed += 1;
-                }
-            }
-            idx += 1;
+        // Compact by rotating surviving entries in FIFO order. A sparse
+        // ring can otherwise overwrite a live entry when tail wraps.
+        let original = self.len;
+        let mut removed = 0;
+        for _ in 0..original {
+            let Some(entry) = self.next() else { break; };
+            if matches(entry) { removed += 1; }
+            else { self.enqueue(entry).expect("removed one queue slot"); }
         }
         removed
     }
@@ -154,6 +149,10 @@ where
     Process: Copy + PartialEq,
     Priority: Copy,
 {
+    pub fn contains_thread(&self,thread:Thread)->bool {
+        self.queue.iter().flatten().any(|entry|entry.thread==thread)
+    }
+
     pub fn contains_process(&self, process: Process) -> bool {
         let mut idx = 0;
         while idx < MAX {
@@ -174,4 +173,17 @@ where
     pub fn remove_process(&mut self, process: Process) -> usize {
         self.remove_matching(|entry| entry.process == process)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn removal_preserves_wrapped_fifo_capacity() {
+    let mut q=RunQueue::<u32,4>::new();
+    for n in 0..4 { q.enqueue(n).unwrap(); }
+    assert_eq!(q.next(),Some(0));
+    q.enqueue(4).unwrap();
+    assert_eq!(q.remove_matching(|n|n==2),1);
+    q.enqueue(5).unwrap();
+    for n in [1,3,4,5] { assert_eq!(q.next(),Some(n)); }
+    assert!(q.is_empty());
 }

@@ -246,7 +246,8 @@ impl Supervisor {
                 report.launch_blocker = Some("unsupported Spider-rs ELF architecture");
                 return report;
             }
-            Err(_) => {
+            Err(error) => {
+                crate::kprintln!("[pid1-loader] ELF validation rejected image: {:?}, bytes={}", error, image.len());
                 report.handoff_state =
                     SpiderPid1HandoffState::Failed(SpiderPid1HandoffError::InvalidElf);
                 report.launch_blocker = Some("Spider-rs ELF preflight failed");
@@ -267,7 +268,8 @@ impl Supervisor {
                 report.launch_blocker = Some("PID1 stack preflight failed");
                 return report;
             }
-            Err(_) => {
+            Err(error) => {
+                crate::kprintln!("[pid1-loader] kernel task admission failed: {:?}", error);
                 report.handoff_state =
                     SpiderPid1HandoffState::Failed(SpiderPid1HandoffError::ProcessCreateFailed);
                 report.launch_blocker = Some("PID1 process creation failed");
@@ -299,7 +301,7 @@ impl Supervisor {
         report.admitted_through_mtss = true;
         report.handoff_state = SpiderPid1HandoffState::Runnable;
         report.dispatcher_state =
-            SpiderDispatcherState::Pending("user-mode transition not implemented");
+            SpiderDispatcherState::Pending("awaiting first userspace syscall and dispatcher initialization");
         report
     }
 }

@@ -1,3 +1,4 @@
+SMP_CPUS ?= 6
 RUSTUP ?= rustup
 CARGO ?= $(shell $(RUSTUP) which cargo 2>/dev/null || which cargo)
 RUSTC ?= $(shell $(RUSTUP) which rustc 2>/dev/null || which rustc)
@@ -15,12 +16,16 @@ CONFIG_BUILD_ENV := $(CONFIG_OUT_DIR)/build_flags.env
 MIRAGECONFIG := $(CARGO) run -q -p mirageconfig --
 TARGET_JSON_SOURCE := targets/x86_64-mirage.json
 TARGET_JSON = $(BUILD_DIR)/targets/x86_64-mirage.json
+USER_TARGET_JSON := $(BUILD_DIR)/targets/x86_64-mirage-user.json
+USER_TARGET_JSON_SOURCE := targets/x86_64-mirage-user.json
 CARGO_JSON_TARGET_SPEC_FLAG := $(shell RUSTC_BOOTSTRAP=$(RUSTC_BOOTSTRAP) $(CARGO) -Z help 2>/dev/null | sed -n "s/.*-Z json-target-spec.*/-Z json-target-spec/p")
 UNSTABLE_OPTIONS_FLAG := -Z unstable-options
 KERNEL_ELF := target/x86_64-mirage/release/mirage-kernel
-SPIDER_RS_ELF := target/x86_64-mirage/release/spider-rs
-SPIDER_RSD_ELF := target/x86_64-mirage/release/spider-rsd
-M1_TERMINAL_ELF := target/x86_64-mirage/release/m1-terminal
+SPIDER_RS_ELF := target/x86_64-mirage-user/release/spider-rs
+SPIDER_RSD_ELF := target/x86_64-mirage-user/release/spider-rsd
+M1_TERMINAL_ELF := target/x86_64-mirage-user/release/m1-terminal
+TERMINATOR_RS_ELF := target/x86_64-mirage-user/release/terminator-rs
+SMP_TEST_ELF := target/x86_64-mirage-user/release/smp-test
 # Backward-compatible manual feature variables. Leave empty to use mirage.conf.
 KERNEL_FEATURES ?=
 QEMU_FEATURES ?=
@@ -41,32 +46,55 @@ spider-rs: userspace-spider-rs
 	cp $(SPIDER_RS_ELF) $(BUILD_DIR)/userspace/spider-rs
 	cp $(SPIDER_RSD_ELF) $(BUILD_DIR)/userspace/spider-rsd
 	cp $(M1_TERMINAL_ELF) $(BUILD_DIR)/userspace/m1-terminal
+	cp $(TERMINATOR_RS_ELF) $(BUILD_DIR)/userspace/terminator-rs
+	cp $(SMP_TEST_ELF) $(BUILD_DIR)/userspace/smp-test
 
 spider-rs-clean:
 	rm -f $(BUILD_DIR)/userspace/spider-rs
 	rm -rf $(BUILD_DIR)/spider-rt $(BUILD_DIR)/spider-rt.img
 
-spider-rs-check: rust-src check-rust-src $(TARGET_JSON)
-	RUSTC=$(RUSTC) RUSTC_BOOTSTRAP=$(RUSTC_BOOTSTRAP) $(CARGO) check --release -p spider-rs --bins --no-default-features \
-		--target $(TARGET_JSON) \
+spider-rs-check: rust-src check-rust-src $(USER_TARGET_JSON)
+	+RUSTC=$(RUSTC) RUSTC_BOOTSTRAP=$(RUSTC_BOOTSTRAP) $(CARGO) check --release -p spider-rs --bins --no-default-features \
+		--target $(USER_TARGET_JSON) \
 		$(CARGO_JSON_TARGET_SPEC_FLAG) \
 		$(UNSTABLE_OPTIONS_FLAG) \
 		-Z build-std=core,alloc,compiler_builtins \
 		-Z build-std-features=compiler-builtins-mem
 
-userspace-spider-rs: rust-src check-rust-src $(TARGET_JSON)
-	RUSTC=$(RUSTC) RUSTC_BOOTSTRAP=$(RUSTC_BOOTSTRAP) $(CARGO) build --release -p spider-rs --bins --no-default-features \
-		--target $(TARGET_JSON) \
+userspace-spider-rs: rust-src check-rust-src $(USER_TARGET_JSON)
+	+RUSTC=$(RUSTC) RUSTC_BOOTSTRAP=$(RUSTC_BOOTSTRAP) $(CARGO) build --release -p spider-rs --bins --no-default-features \
+		--target $(USER_TARGET_JSON) \
 		$(CARGO_JSON_TARGET_SPEC_FLAG) \
 		$(UNSTABLE_OPTIONS_FLAG) \
 		-Z build-std=core,alloc,compiler_builtins \
 		-Z build-std-features=compiler-builtins-mem
+	python3 tools/check-user-elf.py $(SPIDER_RS_ELF) $(SPIDER_RSD_ELF) $(M1_TERMINAL_ELF) $(TERMINATOR_RS_ELF) $(SMP_TEST_ELF)
 
 install-spider-rs: spider-rs
 	rm -rf $(BUILD_DIR)/rootfs/spider-rt
 	mkdir -p $(BUILD_DIR)/rootfs/usr/bin $(BUILD_DIR)/rootfs/etc/spider/units $(BUILD_DIR)/rootfs/usr/lib/spider/units
 	cp $(BUILD_DIR)/userspace/m1-terminal $(BUILD_DIR)/rootfs/usr/bin/m1-terminal
-	cp userspace/spider-rs/units/default.target userspace/spider-rs/units/basic.target userspace/spider-rs/units/m1-terminal.service $(BUILD_DIR)/rootfs/etc/spider/units/
+	cp $(BUILD_DIR)/userspace/terminator-rs $(BUILD_DIR)/rootfs/usr/bin/terminator-rs
+	cp $(BUILD_DIR)/userspace/smp-test $(BUILD_DIR)/rootfs/usr/bin/smp-test
+	chmod 0755 $(BUILD_DIR)/rootfs/usr/bin/m1-terminal $(BUILD_DIR)/rootfs/usr/bin/terminator-rs $(BUILD_DIR)/rootfs/usr/bin/smp-test
+	cp userspace/spider-rs/units/default.target userspace/spider-rs/units/basic.target userspace/spider-rs/units/m1-terminal.service userspace/spider-rs/units/terminator-rs.service $(BUILD_DIR)/rootfs/etc/spider/units/
+
+.PHONY: boot-rootfs-image
+FIRMWARE_DIR ?= /lib/firmware
+.PHONY: install-intel-firmware
+install-intel-firmware:
+	python3 tools/stage-intel-firmware.py "$(FIRMWARE_DIR)" "$(BUILD_DIR)/rootfs/usr/lib/firmware"
+
+boot-rootfs-image: install-spider-rs install-gnu-programs
+	mkdir -p $(BUILD_DIR)/rootfs/etc $(BUILD_DIR)/rootfs/dev
+	@test -e $(BUILD_DIR)/rootfs/etc/passwd || printf '%s\n' 'root:x:0:0:root:/:/bin/sh' > $(BUILD_DIR)/rootfs/etc/passwd
+	@test -e $(BUILD_DIR)/rootfs/etc/group || printf '%s\n' 'root:x:0:' > $(BUILD_DIR)/rootfs/etc/group
+	@test -e $(BUILD_DIR)/rootfs/etc/hosts || printf '%s\n' '127.0.0.1 localhost' '::1 localhost' > $(BUILD_DIR)/rootfs/etc/hosts
+	@test -e $(BUILD_DIR)/rootfs/etc/services || printf '%s\n' 'ssh 22/tcp' 'domain 53/tcp' 'domain 53/udp' 'http 80/tcp' 'https 443/tcp' > $(BUILD_DIR)/rootfs/etc/services
+	printf '%s\n' '# Mirage ISO: single read-only ext4 boot module' 'rootfs / ext4 ro 0 0' > $(BUILD_DIR)/rootfs/etc/mtab
+	rm -f $(BUILD_DIR)/rootfs.img
+	truncate -s $(GNU_ROOTFS_SIZE) $(BUILD_DIR)/rootfs.img
+	mkfs.ext4 -q -F -b 4096 -O none,filetype,extent,sparse_super,large_file -d $(BUILD_DIR)/rootfs $(BUILD_DIR)/rootfs.img
 
 spider-rt-tree: spider-rs
 	rm -rf $(BUILD_DIR)/spider-rt
@@ -76,7 +104,7 @@ spider-rt-tree: spider-rs
 	printf 'name=spider-rt\nentry=/spider-rt/sbin/spider-rs\n' > $(BUILD_DIR)/spider-rt/manifest
 
 spider-rt-image: spider-rt-tree
-	$(CARGO) run -q -p mk-runtime-image -- $(BUILD_DIR)/spider-rt $(BUILD_DIR)/spider-rt.img --name spider-rt --entry /spider-rt/sbin/spider-rs
+	+$(CARGO) run -q -p mk-runtime-image -- $(BUILD_DIR)/spider-rt $(BUILD_DIR)/spider-rt.img --name spider-rt --entry /spider-rt/sbin/spider-rs
 
 validate-boot-runtime: spider-rt-image install-spider-rs
 	tools/validate-boot-runtime.sh
@@ -166,11 +194,13 @@ check-rust-src:
 		exit 1; \
 	fi
 
-target-json: $(TARGET_JSON)
+target-json: $(TARGET_JSON) $(USER_TARGET_JSON)
 
 FORCE:
 
 $(TARGET_JSON): $(TARGET_JSON_SOURCE) FORCE
+$(USER_TARGET_JSON): $(USER_TARGET_JSON_SOURCE) FORCE
+$(TARGET_JSON) $(USER_TARGET_JSON):
 	@set -eu; \
 	mkdir -p "$(@D)"; \
 	cp "$<" "$@.tmp.json"; \
@@ -183,7 +213,7 @@ $(TARGET_JSON): $(TARGET_JSON_SOURCE) FORCE
 	fi
 
 kernel: config-generate rust-src check-rust-src $(TARGET_JSON)
-	@set -eu; \
+	+@set -eu; \
 	if [ -n "$${MIRAGE_FEATURES:-}" ]; then \
 		echo "Using manual MIRAGE_FEATURES override instead of mirage.conf"; \
 		features="$$MIRAGE_FEATURES"; \
@@ -204,7 +234,7 @@ kernel: config-generate rust-src check-rust-src $(TARGET_JSON)
 		-Z build-std-features=compiler-builtins-mem
 
 qemu-kernel: config-generate rust-src check-rust-src $(TARGET_JSON)
-	@set -eu; \
+	+@set -eu; \
 	if [ "$${MIRAGE_FULL_BOOT:-0}" = "1" ]; then \
 		features="$${MIRAGE_FEATURES:-full-boot hw-framebuffer hw-ahci hw-i8042 hw-ps2-keyboard bootdiag-serial}"; \
 		echo "Using explicit full-boot QEMU feature mode: $$features"; \
@@ -243,13 +273,14 @@ $(LIMINE_BIN):
 
 image: config-generate iso
 
-iso: config-generate qemu-kernel runtime-images install-spider-rs limine
+iso: config-generate qemu-kernel runtime-images boot-rootfs-image limine
 	rm -rf $(ISO_ROOT)
 	mkdir -p $(ISO_ROOT)/boot/limine $(ISO_ROOT)/EFI/BOOT
 	cp $(KERNEL_ELF) $(ISO_ROOT)/boot/mirage-kernel
 	./tools/verify-seed-rs-elf.sh $(KERNEL_ELF) $(ISO_ROOT)/boot/mirage-kernel
 	cp boot/limine/limine.conf $(ISO_ROOT)/boot/limine/limine.conf
 	cp $(BUILD_DIR)/spider-rt.img $(ISO_ROOT)/spider-rt.img
+	cp $(BUILD_DIR)/rootfs.img $(ISO_ROOT)/rootfs.img
 	cp -a $(BUILD_DIR)/rootfs/. $(ISO_ROOT)/
 	cp $(LIMINE_DIR)/limine-bios.sys $(ISO_ROOT)/boot/limine/
 	cp $(LIMINE_DIR)/limine-bios-cd.bin $(ISO_ROOT)/boot/limine/
@@ -390,18 +421,59 @@ distclean: clean
 		echo "Preserved $(CONFIG_FILE) (use CONFIG_CLEAN=1 to remove it)"; \
 	fi
 
+# Build a NEW QFS root disk atomically; keep the ISO recovery module Ext4.
+# The explicit qfs-root-nvme kernel feature selects only nvme0n1.
+QFS_ROOT_SECTORS ?= 262657
+QFS_ROOT_IMAGE := $(BUILD_DIR)/qfs-root.img
+.PHONY: qfs-root-image qemu-smp-qfs qemu-smp-qfs-reuse
+qfs-root-image: boot-rootfs-image
+	rm -rf $(BUILD_DIR)/qfs-staging
+	mkdir -p $(BUILD_DIR)/qfs-staging
+	cp -a $(BUILD_DIR)/rootfs/. $(BUILD_DIR)/qfs-staging/
+	mkdir -p $(BUILD_DIR)/qfs-staging/tmp
+	chmod 0777 $(BUILD_DIR)/qfs-staging/tmp
+	printf '%s\n' '# Mirage native QFS root' 'nvme0n1 / qfs rw 0 0' > $(BUILD_DIR)/qfs-staging/etc/mtab
+	rm -f $(QFS_ROOT_IMAGE).new
+	+$(CARGO) run --features qfs-std --bin qfsprogs -- mkfs $(QFS_ROOT_IMAGE).new --sectors $(QFS_ROOT_SECTORS)
+	+$(CARGO) run --features qfs-std --bin qfsprogs -- populate $(QFS_ROOT_IMAGE).new $(BUILD_DIR)/qfs-staging
+	+$(CARGO) run --features qfs-std --bin qfsprogs -- fsck $(QFS_ROOT_IMAGE).new
+	mv $(QFS_ROOT_IMAGE).new $(QFS_ROOT_IMAGE)
+
+qemu-smp-qfs: qfs-root-image
+	+$(MAKE) qemu-smp-qfs-reuse
+
+# Build the real upstream Bash port together with GNU coreutils on QFS.
+.PHONY: qemu-smp-qfs-bash
+qemu-smp-qfs-bash:
+	+$(MAKE) qemu-smp-qfs GNU_FULL_PORTS="coreutils bash"
+
+
+qemu-smp-qfs-reuse:
+	test -f $(QFS_ROOT_IMAGE)
+	MIRAGE_REUSE_IMAGE=0 MIRAGE_FEATURES="full-boot hw-framebuffer hw-ps2-keyboard bootdiag-serial hw-smp-next qfs-root-nvme $(if $(filter 1,$(QFS_SMP_TRACE)),qfs-smp-trace) $(if $(filter 1,$(QFS_WRITEBACK)),qfs-writeback) $(if $(filter 1,$(SMP_X2APIC)),hw-x2apic) $(if $(filter 1,$(SMP_NUMA)),hw-numa) $(if $(filter 1,$(NVME_MULTIQUEUE)),nvme-multiqueue)" MIRAGE_QEMU_EXTRA_ARGS="-smp $(SMP_CPUS) -drive file=$(QFS_ROOT_IMAGE),if=none,id=qfsroot,format=raw -device nvme,drive=qfsroot,serial=mirage-qfs-root" tools/run-qemu.sh
+
+# Enable MTSS-serviced QFS writeback on an existing disposable root image.
+# Preserve guest data; the ordinary qemu-smp-qfs target creates a new image.
+.PHONY: qemu-smp-qfs-mtss qfs-mtss-check
+qemu-smp-qfs-mtss:
+	+$(MAKE) qemu-smp-qfs-reuse QFS_WRITEBACK=1
+
+qfs-mtss-check:
+	+$(CARGO) test -p mirage-mtss deferred_work
+	+$(CARGO) test --features qfs-std,qfs-writeback --lib qfs
+
 qfs-image:
 	mkdir -p $(BUILD_DIR)
-	$(CARGO) run --features qfs-std --bin qfsprogs -- mkfs $(BUILD_DIR)/qfs.img
-	$(CARGO) run --features qfs-std --bin qfsprogs -- fsck $(BUILD_DIR)/qfs.img
+	+$(CARGO) run --features qfs-std --bin qfsprogs -- mkfs $(BUILD_DIR)/qfs.img
+	+$(CARGO) run --features qfs-std --bin qfsprogs -- fsck $(BUILD_DIR)/qfs.img
 
 $(BUILD_DIR)/sata-qfs.img:
 	mkdir -p $(BUILD_DIR)
-	$(CARGO) run --features qfs-std --bin qfsprogs -- mkfs $@
+	+$(CARGO) run --features qfs-std --bin qfsprogs -- mkfs $@
 
 $(BUILD_DIR)/nvme-qfs.img:
 	mkdir -p $(BUILD_DIR)
-	$(CARGO) run --features qfs-std --bin qfsprogs -- mkfs $@
+	+$(CARGO) run --features qfs-std --bin qfsprogs -- mkfs $@
 
 
 $(BUILD_DIR)/sata.img:
@@ -430,7 +502,9 @@ ext4-image: spider-rs
 	mkdir -p $(BUILD_DIR)/ext4-staging/spider-rt/sbin $(BUILD_DIR)/ext4-staging/etc/spider/units $(BUILD_DIR)/ext4-staging/usr/lib/spider/units $(BUILD_DIR)/ext4-staging/usr/bin; \
 	cp $(BUILD_DIR)/userspace/spider-rs $(BUILD_DIR)/ext4-staging/spider-rt/sbin/spider-rs; \
 	cp $(BUILD_DIR)/userspace/spider-rsd $(BUILD_DIR)/ext4-staging/spider-rt/sbin/spider-rsd; \
-	cp userspace/spider-rs/units/* $(BUILD_DIR)/ext4-staging/etc/spider/units/; \
+	cp $(BUILD_DIR)/userspace/m1-terminal $(BUILD_DIR)/userspace/terminator-rs $(BUILD_DIR)/ext4-staging/usr/bin/; \
+	chmod 0755 $(BUILD_DIR)/ext4-staging/usr/bin/m1-terminal $(BUILD_DIR)/ext4-staging/usr/bin/terminator-rs; \
+	cp userspace/spider-rs/units/default.target userspace/spider-rs/units/basic.target userspace/spider-rs/units/m1-terminal.service userspace/spider-rs/units/terminator-rs.service $(BUILD_DIR)/ext4-staging/etc/spider/units/; \
 	printf '#!/bin/sh\necho hello from GNU/Mirage ext4 rootfs\n' > $(BUILD_DIR)/ext4-staging/usr/bin/hello; \
 	chmod +x $(BUILD_DIR)/ext4-staging/usr/bin/hello; \
 	truncate -s $(EXT4_ROOT_SIZE) $(EXT4_ROOT_IMAGE); \
@@ -481,3 +555,130 @@ qemu-spider-bootrt: install-spider-rs image
 
 qemu-spider-rt: runtime-images image
 	MIRAGE_REUSE_IMAGE=1 MIRAGE_ISO_IMAGE=$(ISO_IMAGE) tools/run-qemu.sh
+
+# GNU/POSIX bootstrap C SDK (separate from the kernel Rust libc).
+.PHONY: gnu-sysroot gnu-sysroot-check
+gnu-sysroot:
+	$(MAKE) -C userspace/libmirage SYSROOT=$(abspath $(BUILD_DIR)/sysroot) OBJDIR=$(abspath $(BUILD_DIR)/libmirage) all
+gnu-sysroot-check:
+	$(MAKE) -C userspace/libmirage SYSROOT=$(abspath $(BUILD_DIR)/sysroot) OBJDIR=$(abspath $(BUILD_DIR)/libmirage) check
+
+# Safe starting profile: do not silently enable unverified MMIO/IRQ paths.
+.PHONY: inspiron5505-iso
+inspiron5505-iso:
+	MIRAGE_FEATURES="full-boot hw-dell-inspiron-5505 bootdiag-serial" $(MAKE) iso
+
+# Native GNU bootstrap ports; pinned release archives are fetched and verified.
+GNU_SOURCE_DIR ?= $(CURDIR)/sources
+GNU_ROOTFS_SIZE ?= 128M
+GNU_OFFLINE ?= 0
+.PHONY: gnu-sources gnu-sources-all gnu-port-source
+gnu-sources:
+	python3 tools/gnu-fetch.py --directory "$(abspath $(GNU_SOURCE_DIR))" --offline $(GNU_OFFLINE) hello coreutils
+gnu-sources-all:
+	python3 tools/gnu-fetch.py --directory "$(abspath $(GNU_SOURCE_DIR))" --offline $(GNU_OFFLINE) --extract hello coreutils grep sed bash python binutils gcc
+gnu-port-source:
+	@test -n "$(strip $(GNU_PORT))" || { echo "error: GNU_PORT must name a package" >&2; exit 1; }
+	python3 tools/gnu-fetch.py --directory "$(abspath $(GNU_SOURCE_DIR))" --offline $(GNU_OFFLINE) --extract "$(GNU_PORT)"
+# Optional full upstream ports; failed configure/build/ELF validation aborts ISO creation.
+GNU_FULL_PORTS ?=
+# Optional native toolchain staging: binutils or gcc (which includes binutils).
+GNU_TOOLCHAIN ?=
+.PHONY: gnu-programs install-gnu-programs
+gnu-programs: gnu-sysroot-check gnu-sources
+	$(MAKE) -C userspace/gnu ROOT=$(CURDIR) BUILD=$(abspath $(BUILD_DIR)) SOURCE_DIR=$(abspath $(GNU_SOURCE_DIR)) all
+install-gnu-programs: gnu-programs
+	python3 tools/gnu-port-stage.py --clean "$(abspath $(BUILD_DIR))"
+	mkdir -p $(BUILD_DIR)/rootfs/usr/bin
+	install -m755 $(BUILD_DIR)/libmirage/gnu-smoke $(BUILD_DIR)/libmirage/posix-process $(BUILD_DIR)/libmirage/pthread-smoke $(BUILD_DIR)/libmirage/math-smoke $(BUILD_DIR)/libmirage/stdio-buffer-smoke $(BUILD_DIR)/libmirage/smp-scale-smoke $(BUILD_DIR)/gnu/bin/hello $(BUILD_DIR)/gnu/bin/true $(BUILD_DIR)/gnu/bin/false $(addprefix $(BUILD_DIR)/gnu/bin/,echo printenv basename dirname) $(BUILD_DIR)/rootfs/usr/bin/
+	+@set -e; $(foreach port,$(GNU_FULL_PORTS),echo "Installing GNU port: $(port)"; $(MAKE) gnu-port-install GNU_PORT="$(port)";) :
+	+@case "$(GNU_TOOLCHAIN)" in "" ) ;; binutils) $(MAKE) gnu-binutils ;; gcc) $(MAKE) gnu-gcc ;; *) echo "invalid GNU_TOOLCHAIN" >&2; exit 1 ;; esac
+
+# Experimental cross-configure probe for upstream packages (not an ISO dependency).
+GNU_PORT ?= coreutils
+.PHONY: gnu-port-probe
+gnu-port-probe: gnu-sysroot gnu-port-source
+	python3 tools/gnu-port-probe.py "$(GNU_PORT)" "$(abspath $(GNU_SOURCE_DIR))" "$(abspath $(BUILD_DIR))"
+
+# Build the production port after configure. Coreutils 8.32's recursive
+# all target also builds gnulib-tests (including CPU-accounting benchmarks).
+# Keep the upstream all target and its generated-source prerequisites, but
+# restrict its top-level SUBDIRS to the production directories. Staging
+# still requires and validates every configured bin_PROGRAMS executable.
+.PHONY: gnu-port-build
+gnu-port-build: gnu-port-probe
+ifeq ($(GNU_PORT),coreutils)
+	$(MAKE) -C "$(BUILD_DIR)/ports/coreutils" all SUBDIRS="po ."
+else
+	$(MAKE) -C "$(BUILD_DIR)/ports/$(GNU_PORT)" all
+endif
+
+# Explicit build-only target for upstream test/benchmark development.
+# Do not run target tests under the build host's Linux ABI.
+.PHONY: gnu-coreutils-test-build
+gnu-coreutils-test-build:
+	$(MAKE) gnu-port-build GNU_PORT=coreutils
+	$(MAKE) -C "$(BUILD_DIR)/ports/coreutils/gnulib-tests" all
+
+.PHONY: gnu-port-install
+gnu-port-install: gnu-port-build
+	python3 tools/gnu-port-stage.py "$(GNU_PORT)" "$(abspath $(BUILD_DIR))"
+
+.PHONY: posix-host-check
+posix-host-check: gnu-sysroot-check
+	+$(CARGO) test -p mirage-mtss
+	+$(CARGO) test -p mirage --lib
+	python3 -m unittest discover -s tools/tests -p 'test_gnu_fetch.py'
+
+.PHONY: inspiron5505-smp-probe-iso qemu-smp-probe
+inspiron5505-smp-probe-iso:
+	MIRAGE_FEATURES="full-boot hw-dell-inspiron-5505 bootdiag-serial hw-smp-probe" $(MAKE) iso
+qemu-smp-probe:
+	MIRAGE_REUSE_IMAGE=0 MIRAGE_FEATURES="full-boot hw-framebuffer hw-ps2-keyboard bootdiag-serial hw-smp-probe" MIRAGE_QEMU_EXTRA_ARGS="-smp $(SMP_CPUS)" tools/run-qemu.sh
+
+.PHONY: qemu-smp-mtss
+qemu-smp-mtss:
+	MIRAGE_REUSE_IMAGE=0 MIRAGE_FEATURES="full-boot hw-framebuffer hw-ps2-keyboard bootdiag-serial hw-smp-mtss" MIRAGE_QEMU_EXTRA_ARGS="-smp $(SMP_CPUS)" tools/run-qemu.sh
+
+.PHONY: qemu-smp-next inspiron5505-smp-mtss-iso
+qemu-smp-next:
+	MIRAGE_REUSE_IMAGE=0 MIRAGE_FEATURES="full-boot hw-framebuffer hw-ps2-keyboard bootdiag-serial hw-smp-next" MIRAGE_QEMU_EXTRA_ARGS="-smp $(SMP_CPUS)" tools/run-qemu.sh
+inspiron5505-smp-mtss-iso:
+	MIRAGE_FEATURES="full-boot hw-dell-inspiron-5505 bootdiag-serial hw-smp-next" $(MAKE) iso
+
+.PHONY: qemu-smp-avx inspiron5505-smp-avx-iso
+qemu-smp-avx:
+	MIRAGE_REUSE_IMAGE=0 MIRAGE_FEATURES="full-boot hw-framebuffer hw-ps2-keyboard bootdiag-serial hw-smp-avx" MIRAGE_QEMU_EXTRA_ARGS="-smp $(SMP_CPUS)" tools/run-qemu.sh
+inspiron5505-smp-avx-iso:
+	MIRAGE_FEATURES="full-boot hw-dell-inspiron-5505 bootdiag-serial hw-smp-avx" $(MAKE) iso
+
+# Real upstream ports. Fail on missing ABI or missing configured executables;
+# no host ELF substitution, no partial-package success.
+.PHONY: gnu-full-coreutils gnu-bash gnu-full-userspace qemu-gnu-full
+gnu-full-coreutils:
+	$(MAKE) gnu-port-install GNU_PORT=coreutils
+gnu-bash:
+	$(MAKE) gnu-port-install GNU_PORT=bash
+gnu-full-userspace:
+	$(MAKE) gnu-full-coreutils
+	$(MAKE) gnu-bash
+qemu-gnu-full:
+	$(MAKE) qemu-smp-next GNU_FULL_PORTS="coreutils bash"
+
+# Experimental GNU development tools. Keep build-host cross executables out
+# of rootfs; the native staging script verifies Mirage CRT identity.
+.PHONY: gnu-binutils-source gnu-toolchain-sources gnu-cross-toolchain gnu-binutils gnu-gcc qemu-smp-qfs-binutils qemu-smp-qfs-gcc
+gnu-binutils-source:
+	python3 tools/gnu-fetch.py --directory "$(abspath $(GNU_SOURCE_DIR))" --offline $(GNU_OFFLINE) --extract binutils
+gnu-toolchain-sources:
+	python3 tools/gnu-fetch.py --directory "$(abspath $(GNU_SOURCE_DIR))" --offline $(GNU_OFFLINE) --extract binutils gcc
+gnu-cross-toolchain: gnu-sysroot gnu-toolchain-sources
+	python3 tools/gnu-toolchain.py bootstrap "$(abspath $(GNU_SOURCE_DIR))" "$(abspath $(BUILD_DIR))"
+gnu-binutils: gnu-sysroot gnu-binutils-source
+	python3 tools/gnu-toolchain.py binutils "$(abspath $(GNU_SOURCE_DIR))" "$(abspath $(BUILD_DIR))" --stage
+gnu-gcc: gnu-binutils gnu-toolchain-sources
+	python3 tools/gnu-toolchain.py gcc "$(abspath $(GNU_SOURCE_DIR))" "$(abspath $(BUILD_DIR))" --stage
+qemu-smp-qfs-binutils:
+	+$(MAKE) qemu-smp-qfs GNU_FULL_PORTS="coreutils bash" GNU_TOOLCHAIN=binutils
+qemu-smp-qfs-gcc:
+	+$(MAKE) qemu-smp-qfs GNU_FULL_PORTS="coreutils bash" GNU_TOOLCHAIN=gcc

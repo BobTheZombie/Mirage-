@@ -1,0 +1,216 @@
+//! Minimal real xHCI Bulk-Only Transport. One direct-attached USB 2 high-speed
+//! SCSI-transparent disk, LUN 0, READ CAPACITY(10) and READ(10). Read-only.
+//! DMA is identity-mapped and permanently pinned; no hotplug/reset recovery.
+use super::*;
+use crate::kernel::device::BlockStorageDevice;
+use core::sync::atomic::{fence, Ordering};
+
+static mut OUT_RING: XhciAlignedPageU64<64> = XhciAlignedPageU64([0; 64]);
+static mut IN_RING: XhciAlignedPageU64<64> = XhciAlignedPageU64([0; 64]);
+static mut DATA: XhciPage = XhciPage([0; XHCI_PAGE_SIZE]);
+static DISK: crate::kernel::sync::SpinLock<Option<Disk>> = crate::kernel::sync::SpinLock::new(None);
+
+struct Disk {
+    slot: u8, in_dci: u8, out_dci: u8,
+    head: [usize; 2], cycle: [bool; 2],
+    tag: u32, sectors: u64, size: usize, failed: bool,
+}
+
+fn error() -> UsbKbdError { UsbKbdError::InvalidMmio("USB BOT transfer/protocol failure") }
+fn dci(endpoint: u8) -> u8 { (endpoint & 15) * 2 + u8::from(endpoint & 0x80 != 0) }
+fn cbw(tag: u32, len: u32, cdb: &[u8]) -> [u8; 31] {
+    let mut b = [0; 31];
+    b[..4].copy_from_slice(&0x43425355u32.to_le_bytes());
+    b[4..8].copy_from_slice(&tag.to_le_bytes());
+    b[8..12].copy_from_slice(&len.to_le_bytes());
+    b[12] = 0x80;
+    b[14] = cdb.len() as u8;
+    b[15..15+cdb.len()].copy_from_slice(cdb);
+    b
+}
+fn valid_csw(b: &[u8; 13], tag: u32) -> bool {
+    b[..4] == 0x53425355u32.to_le_bytes() &&
+    b[4..8] == tag.to_le_bytes() && b[8..12] == [0; 4] && b[12] == 0
+}
+fn read_cdb(lba: u32) -> [u8; 10] {
+    let mut cdb = [0; 10]; cdb[0] = 0x28;
+    cdb[2..6].copy_from_slice(&lba.to_be_bytes()); cdb[8] = 1; cdb
+}
+
+unsafe fn transfer(c: &mut XhciController, hids: &mut [Option<HidDeviceRecord>], disk: &mut Disk,
+                   input: bool, bytes: &mut [u8]) -> Result<(), UsbKbdError> {
+    if bytes.is_empty() || bytes.len() > XHCI_PAGE_SIZE { return Err(error()); }
+    let i = usize::from(input);
+    let ring = if input { core::ptr::addr_of_mut!(IN_RING.0) } else { core::ptr::addr_of_mut!(OUT_RING.0) } as *mut u64;
+    let data = core::ptr::addr_of_mut!(DATA.0) as *mut u8;
+    let phys = dma_address(data as u64)?;
+    let ring_phys = dma_address(ring as u64)?;
+    if !input { core::ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len()); }
+    let head = disk.head[i]; let cycle = u64::from(disk.cycle[i]);
+    if head == 30 {
+        core::ptr::write_volatile(ring.add(62), ring_phys);
+        core::ptr::write_volatile(ring.add(63), (6u64 << 42) | (1 << 33) | (cycle << 32));
+    }
+    core::ptr::write_volatile(ring.add(head*2), phys);
+    fence(Ordering::SeqCst);
+    core::ptr::write_volatile(ring.add(head*2+1), bytes.len() as u64 | ((1u64 << 10 | 1 << 5 | cycle) << 32));
+    fence(Ordering::SeqCst);
+    let endpoint = if input { disk.in_dci } else { disk.out_dci };
+    mmio_write32((c.doorbells as *mut u8).add(disk.slot as usize * 4), 0, endpoint as u32);
+    for _ in 0..EVENT_POLL_LIMIT {
+        let event = core::ptr::addr_of!(XHCI_EVENT_RING.0) .cast::<u64>().add(c.event_index*2);
+        let word = core::ptr::read_volatile(event.add(1));
+        let control = (word >> 32) as u32;
+        if control & 1 != u32::from(c.event_cycle) { core::hint::spin_loop(); continue; }
+        fence(Ordering::SeqCst);
+        let typ = (control >> 10) & 63;
+        if typ == 34 { acknowledge_event(c)?; continue; }
+        let slot = (control >> 24) as u8;
+        let ep = ((control >> 16) & 31) as u8;
+        if typ == 32 && slot == disk.slot && ep == endpoint {
+            let pointer = core::ptr::read_volatile(event);
+            acknowledge_event(c)?;
+            if pointer != ring_phys + (head*16) as u64 || (word as u32 >> 24) != 1 ||
+                word as u32 & 0x00ff_ffff != 0 { return Err(error()); }
+            disk.head[i] += 1;
+            if disk.head[i] == 31 { disk.head[i] = 0; disk.cycle[i] = !disk.cycle[i]; }
+            if input { core::ptr::copy_nonoverlapping(data, bytes.as_mut_ptr(), bytes.len()); }
+            return Ok(());
+        }
+        if typ == 32 {
+            if let Some(hid) = hids.iter_mut().flatten().find(|h| h.polling_live && h.slot_id == slot && dci(h.interrupt_in_endpoint) == ep) {
+                poll_hid_keyboard_once(c, hid)?;
+                continue;
+            }
+        }
+        return Err(error());
+    }
+    Err(UsbKbdError::Timeout("USB BOT transfer"))
+}
+
+unsafe fn command(c: &mut XhciController, hids: &mut [Option<HidDeviceRecord>], disk: &mut Disk,
+                  cdb: &[u8], data: &mut [u8]) -> Result<(), UsbKbdError> {
+    disk.tag = disk.tag.wrapping_add(1);
+    let tag = disk.tag;
+    let mut request = cbw(tag, data.len() as u32, cdb);
+    transfer(c,hids,disk,false,&mut request)?;
+    transfer(c,hids,disk,true,data)?;
+    let mut status = [0; 13];
+    transfer(c,hids,disk,true,&mut status)?;
+    if !valid_csw(&status,tag) { return Err(error()); }
+    Ok(())
+}
+
+unsafe fn configure(c: &mut XhciController, dev: UsbDeviceRecord, disk: &Disk) -> Result<(), UsbKbdError> {
+    ep0_control_no_data(c,dev.id,dev.slot_id,0,9,dev.configuration_value as u16,0,"USB BOT SET_CONFIGURATION")?;
+    let index = (dev.id-1) as usize;
+    let context = &mut XHCI_INPUT_CONTEXTS[index];
+    context.0.fill(0);
+    let stride = c.context_size as usize / 8;
+    for i in 0..stride {
+        context.0[stride+i] = core::ptr::read_volatile(core::ptr::addr_of!(XHCI_DEVICE_CONTEXTS[index].0[i]));
+    }
+    let entries = disk.in_dci.max(disk.out_dci);
+    let slot_word = context.0[stride] as u32;
+    write_context_u32(c,context,1,0,(slot_word & !(31 << 27)) | ((entries as u32) << 27));
+    write_context_u32(c,context,1,3,0);
+    write_context_u32(c,context,0,1,1 | (1u32 << disk.in_dci) | (1u32 << disk.out_dci));
+    for (endpoint,typ,ring,packet) in [
+        (disk.out_dci,2u32,core::ptr::addr_of_mut!(OUT_RING.0),dev.bulk_out_max_packet_size),
+        (disk.in_dci,6u32,core::ptr::addr_of_mut!(IN_RING.0),dev.bulk_in_max_packet_size),
+    ] {
+        (*ring).fill(0);
+        let phys = dma_address(ring as u64)?;
+        (*ring)[62] = phys;
+        (*ring)[63] = (6u64 << 42) | (1 << 33) | (1 << 32);
+        let ctx = endpoint as usize+1;
+        write_context_u32(c,context,ctx,1,(3<<1)|(typ<<3)|((packet as u32)<<16));
+        write_context_u32(c,context,ctx,2,(phys as u32)|1);
+        write_context_u32(c,context,ctx,3,(phys>>32) as u32);
+        write_context_u32(c,context,ctx,4,packet as u32);
+    }
+    let phys = dma_address(context.0.as_ptr() as u64)?;
+    let event = submit_command_and_wait_raw(c,phys,0,(12<<10)|((dev.slot_id as u64)<<24),"USB BOT Configure Endpoint")?;
+    if event.slot_id != dev.slot_id { return Err(error()); }
+    Ok(())
+}
+
+pub(super) fn probe() {
+    let mut stack = USB_DRIVER_STACK.lock();
+    let mut state = DISK.lock();
+    if state.is_some() { return; }
+    let Some(dev) = stack.devices.iter().flatten().copied().find(|d|
+        d.is_mass_storage_bot_candidate && !d.is_hid_boot_keyboard_candidate &&
+        d.port_speed == 3 && d.bulk_in_max_packet_size == 512 && d.bulk_out_max_packet_size == 512 &&
+        d.bulk_in_endpoint & 0x80 != 0 && d.bulk_out_endpoint & 0x80 == 0 &&
+        d.bulk_in_endpoint & 15 != 0 && d.bulk_out_endpoint & 15 != 0) else { return; };
+    let Some(mut controller) = stack.xhci else { return; };
+    let mut disk = Disk {slot:dev.slot_id,in_dci:dci(dev.bulk_in_endpoint),out_dci:dci(dev.bulk_out_endpoint),
+        head:[0;2],cycle:[true;2],tag:0,sectors:0,size:0,failed:false};
+    let result = (|| unsafe {
+        configure(&mut controller,dev,&disk)?;
+        let mut capacity = [0u8;8];
+        command(&mut controller,&mut stack.hids,&mut disk,&[0x25,0,0,0,0,0,0,0,0,0],&mut capacity)?;
+        let last = u32::from_be_bytes(capacity[..4].try_into().map_err(|_|error())?);
+        let size = u32::from_be_bytes(capacity[4..].try_into().map_err(|_|error())?) as usize;
+        if last == u32::MAX || !matches!(size,512|4096) { return Err(error()); }
+        disk.sectors = last as u64 + 1; disk.size = size;
+        let mut sample = [0u8;4096];
+        command(&mut controller,&mut stack.hids,&mut disk,&read_cdb(0),&mut sample[..size])?;
+        Ok::<(),UsbKbdError>(())
+    })();
+    stack.xhci = Some(controller);
+    if result.is_ok() {
+        for record in stack.storage_devices.iter_mut().flatten() {
+            if record.slot_id == dev.slot_id { record.bot_ready = true; }
+        }
+        crate::kprintln!("USB STORAGE [ONLINE] usb0 blocks={} block_size={}",disk.sectors,disk.size);
+    } else {
+        disk.failed = true;
+        crate::kprintln!("USB STORAGE [FAILED: BOT capacity/read probe]");
+    }
+    // Even on failure do not re-use DMA rings without a controller reset.
+    *state = Some(disk);
+}
+
+pub fn usb_storage_ready() -> bool { DISK.lock().as_ref().is_some_and(|d| !d.failed) }
+pub struct UsbBotDriver;
+pub static USB_BOT_DRIVER: UsbBotDriver = UsbBotDriver;
+impl DeviceDriver for UsbBotDriver {
+    fn kind(&self)->DeviceKind { DeviceKind::BlockStorage }
+    fn name(&self)->&'static str { "usb0" }
+    fn security(&self)->DeviceSecurity { DeviceSecurity::new(SecurityClass::Confidential,true) }
+    fn as_block_storage(&self)->Option<&dyn BlockStorageDevice> { Some(self) }
+}
+impl BlockStorageDevice for UsbBotDriver {
+    fn sector_size(&self)->usize { DISK.lock().as_ref().filter(|d|!d.failed).map(|d|d.size).unwrap_or(512) }
+    fn sector_count(&self)->u64 { DISK.lock().as_ref().filter(|d|!d.failed).map(|d|d.sectors).unwrap_or(0) }
+    fn read_sectors(&self, first:u64, buffer:&mut [u8])->Result<usize,DeviceError> {
+        let mut stack=USB_DRIVER_STACK.lock();
+        let mut state=DISK.lock();
+        let disk=state.as_mut().filter(|d|!d.failed).ok_or(DeviceError::NotFound)?;
+        if buffer.is_empty() || buffer.len()%disk.size!=0 { return Err(DeviceError::BufferTooSmall); }
+        if first.checked_add((buffer.len()/disk.size) as u64).map_or(true,|end|end>disk.sectors) { return Err(DeviceError::Unsupported); }
+        let mut c=stack.xhci.ok_or(DeviceError::NotFound)?;
+        let size=disk.size;
+        for (i,chunk) in buffer.chunks_exact_mut(size).enumerate() {
+            if unsafe { command(&mut c,&mut stack.hids,disk,&read_cdb((first+i as u64) as u32),chunk) }.is_err() {
+                stack.xhci=Some(c); disk.failed=true; return Err(DeviceError::Unsupported);
+            }
+        }
+        stack.xhci=Some(c); Ok(buffer.len())
+    }
+    fn write_sectors(&self,_:u64,_:&[u8])->Result<usize,DeviceError> { Err(DeviceError::Unsupported) }
+    fn flush(&self)->Result<(),DeviceError> { Ok(()) }
+    fn discard(&self,_:u64,_:u64)->Result<(),DeviceError> { Err(DeviceError::Unsupported) }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test] fn bot_wire_layout() {
+        let c=read_cdb(0x12345678); assert_eq!(&c[2..6],&[0x12,0x34,0x56,0x78]); assert_eq!(c[8],1);
+        let b=cbw(7,512,&c); assert_eq!(&b[..4],b"USBC"); assert_eq!(b[12],0x80); assert_eq!(b[14],10);
+        let mut s=[0;13]; s[..4].copy_from_slice(b"USBS"); s[4]=7;
+        assert!(valid_csw(&s,7)); s[8]=1; assert!(!valid_csw(&s,7));
+    }
+}

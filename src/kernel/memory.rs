@@ -16,13 +16,16 @@ use crate::arch::x86_64::{boot::BootInfo, paging};
 use crate::kernel::process::ProcessId;
 use crate::kernel::sync::SpinLock;
 
-pub const PAGE_SIZE: usize = 4096;
+pub const PAGE_SIZE: usize = mirage_abi::syscall::MIRAGE_PAGE_SIZE;
 pub const DEFAULT_HEAP_BYTES: usize = 128 * 1024;
-pub const EARLY_HEAP_BYTES: usize = 16 * 1024 * 1024;
-pub const MAX_ALLOCATION_RECORDS: usize = 512;
+// Reserve virtual address space only; physical pages are committed on demand.
+// User mappings (including pthread stacks and TLS) also use this backing heap.
+// 196 default 128 KiB worker stacks alone exceed the former 16 MiB reservation.
+pub const EARLY_HEAP_BYTES: usize = 16 * 1024 * 1024 * 1024;
+pub const MAX_ALLOCATION_RECORDS: usize = 8192;
 pub const MAX_PHYSICAL_REGIONS: usize = 128;
 pub const MAX_ADDRESS_SPACES: usize = 64;
-pub const MAX_USER_MAPPINGS: usize = 2048;
+pub const MAX_USER_MAPPINGS: usize = 16384;
 pub const EARLY_HEAP_BASE: usize = 0xffff_9000_0000_0000;
 pub const KERNEL_PROCESS_ID: ProcessId = ProcessId::new(0);
 
@@ -787,6 +790,7 @@ pub struct AddressSpace {
     pub owner: ProcessId,
     pub root: u64,
     pub references: usize,
+    dynamic_hint: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -797,6 +801,7 @@ struct UserMappingRecord {
     kernel_start: usize,
     length: usize,
     protection: MemoryProtection,
+    dynamic: bool,
 }
 
 impl UserMappingRecord {
@@ -959,6 +964,7 @@ pub fn create_user_address_space(owner: ProcessId) -> Option<u64> {
                 owner,
                 root,
                 references: 1,
+                dynamic_hint: USER_DYNAMIC_BASE,
             });
             return Some(root);
         }
@@ -990,18 +996,27 @@ pub fn clone_user_address_space(owner: ProcessId, parent_root: u64) -> Option<u6
         return create_user_address_space(owner);
     }
     let child_root = create_user_address_space(owner)?;
-    let mappings = ADDRESS_SPACES.lock().mappings;
     let mut idx = 0usize;
     while idx < MAX_USER_MAPPINGS {
-        if let Some(mapping) = mappings[idx] {
+        let mapping = { ADDRESS_SPACES.lock().mappings[idx] };
+        if let Some(mapping) = mapping {
             if mapping.root == parent_root {
-                let child = mmap_user_fixed(
+                let Some(child) = mmap_user_fixed(
                     owner,
                     child_root,
                     mapping.user_start,
                     mapping.length,
                     mapping.protection,
-                )?;
+                ) else {
+                    destroy_user_address_space(child_root);
+                    return None;
+                };
+                if mapping.dynamic {
+                    if let Some(record) = ADDRESS_SPACES.lock().mappings.iter_mut().flatten()
+                        .find(|r| r.root == child_root && r.user_start == mapping.user_start) {
+                        record.dynamic = true;
+                    }
+                }
                 unsafe {
                     ptr::copy_nonoverlapping(
                         mapping.kernel_start as *const u8,
@@ -1075,13 +1090,34 @@ pub fn mmap_user_fixed(
     {
         return None;
     }
-    let actual_size = align_up_u64(length as u64) as usize;
-    let region = mmap_for(owner, actual_size, protection)?;
+    let actual_size = length.checked_add(PAGE_SIZE - 1)? & !(PAGE_SIZE - 1);
+    let end = virtual_address.checked_add(actual_size as u64)?;
+    if end > 0x0000_8000_0000_0000 {
+        return None;
+    }
+    {
+        let table = ADDRESS_SPACES.lock();
+        if !table.spaces.iter().flatten().any(|space| space.root == address_space_root && space.owner == owner)
+            || table.mappings.iter().flatten().any(|r| r.root == address_space_root
+                && virtual_address < r.user_start + r.length as u64 && r.user_start < end) {
+            return None;
+        }
+    }
+    // The kernel alias is a writable, non-executable backing allocation.
+    // The separate user PTE and mapping record enforce the requested access.
+    let mut region = mmap_for(owner, actual_size, MemoryProtection::read_write())?;
+    region.protection = protection;
     let mut offset = 0usize;
     while offset < actual_size {
         let kernel_va = region.as_ptr() as u64 + offset as u64;
-        let physical = paging::translate_kernel_address(kernel_va)
-            .unwrap_or_else(|| paging::active_translator().physical_for_virtual(kernel_va));
+        let Some(physical) = paging::translate_kernel_address(kernel_va) else {
+            // Do not guess a physical frame for an unmapped kernel heap address.
+            for mapped_offset in (0..offset).step_by(PAGE_SIZE) {
+                let _ = paging::unmap_user_page(address_space_root, virtual_address + mapped_offset as u64);
+            }
+            let _ = munmap(region);
+            return None;
+        };
         if paging::map_user_page(
             address_space_root,
             virtual_address + offset as u64,
@@ -1090,6 +1126,9 @@ pub fn mmap_user_fixed(
         )
         .is_none()
         {
+            for mapped_offset in (0..offset).step_by(PAGE_SIZE) {
+                let _ = paging::unmap_user_page(address_space_root, virtual_address + mapped_offset as u64);
+            }
             let _ = munmap(region);
             return None;
         }
@@ -1106,13 +1145,75 @@ pub fn mmap_user_fixed(
                 kernel_start: region.as_ptr() as usize,
                 length: actual_size,
                 protection,
+                dynamic: false,
             });
             return Some(region);
         }
         idx += 1;
     }
+    drop(table);
+    for mapped_offset in (0..actual_size).step_by(PAGE_SIZE) {
+        let _ = paging::unmap_user_page(address_space_root, virtual_address + mapped_offset as u64);
+    }
     let _ = munmap(region);
     None
+}
+
+// Dedicated anonymous mapping window. Keep all returned pointers in ring 3.
+// Serialized by the current single-core syscall dispatcher; SMP will need
+// an address-space mutation lock spanning reservation and page-table updates.
+const USER_DYNAMIC_BASE: u64 = 0x0000_0010_0000_0000;
+const USER_DYNAMIC_END: u64 = 0x0000_0011_0000_0000;
+pub fn map_user_anonymous(owner: ProcessId, root: u64, length: usize, protection: MemoryProtection) -> Option<u64> {
+    if length == 0 || !protection.read || protection.execute { return None; }
+    let rounded = length.checked_add(PAGE_SIZE - 1)? & !(PAGE_SIZE - 1);
+    let address = {
+        let table = ADDRESS_SPACES.lock();
+        let space=table.spaces.iter().flatten().find(|s|s.root==root&&s.owner==owner&&s.references==1)?;
+        let mut candidate = space.dynamic_hint;
+        let mut wrapped=false;
+        loop {
+            let end = candidate.checked_add(rounded as u64)?;
+            if end > USER_DYNAMIC_END {
+                if wrapped || candidate==USER_DYNAMIC_BASE{return None;}
+                candidate=USER_DYNAMIC_BASE;wrapped=true;continue;
+            }
+            if let Some(next) = table.mappings.iter().flatten().filter(|r| r.root == root
+                && candidate < r.user_start + r.length as u64 && r.user_start < end)
+                .map(|r| r.user_start + r.length as u64).max() {
+                candidate = next;
+            } else { break candidate; }
+        }
+    };
+    let region = mmap_user_fixed(owner, root, address, rounded, protection)?;
+    // Never expose stale bytes from recycled kernel backing allocations.
+    unsafe { ptr::write_bytes(region.as_ptr(), 0, rounded); }
+    let mut table=ADDRESS_SPACES.lock();
+    if let Some(record) = table.mappings.iter_mut().flatten()
+        .find(|r| r.root == root && r.user_start == address) {
+        record.dynamic = true;
+    }
+    if let Some(space)=table.spaces.iter_mut().flatten().find(|s|s.root==root){
+        space.dynamic_hint=address+rounded as u64;
+    }
+    Some(address)
+}
+
+pub fn unmap_user_anonymous(owner: ProcessId, root: u64, address: u64, length: usize) -> bool {
+    let Some(rounded) = length.checked_add(PAGE_SIZE - 1).map(|n| n & !(PAGE_SIZE - 1)) else { return false; };
+    if rounded == 0 { return false; }
+    let mut table = ADDRESS_SPACES.lock();
+    if !table.spaces.iter().flatten().any(|s| s.root == root && s.owner == owner && s.references == 1) { return false; }
+    let Some(slot) = table.mappings.iter_mut().find(|slot| slot.as_ref().is_some_and(|r|
+        r.owner == owner && r.root == root && r.dynamic && r.user_start == address && r.length == rounded)) else { return false; };
+    let Some(record) = slot.take() else { return false; };
+    if let Some(space)=table.spaces.iter_mut().flatten().find(|s|s.root==root){space.dynamic_hint=space.dynamic_hint.min(address);}
+    for offset in (0..rounded).step_by(PAGE_SIZE) {
+        let _ = paging::unmap_user_page(root, address + offset as u64);
+    }
+    drop(table);
+    NonNull::new(record.kernel_start as *mut u8)
+        .is_some_and(|p| MEMORY_MANAGER.lock().munmap_ptr_for(owner, p, rounded))
 }
 
 pub fn find_user_mapping(

@@ -124,3 +124,7 @@ const _: () = assert!(core::mem::size_of::<NetworkSocketRequest>() <= 64);
 const _: () = assert!(core::mem::size_of::<NetworkSockaddrRequest>() <= 64);
 const _: () = assert!(core::mem::size_of::<NetworkSendmsgRequest>() <= 64);
 const _: () = assert!(core::mem::size_of::<NetworkRecvmsgRequest>() <= 64);
+
+// Portable packet codec and firmware preparation; no hardware authority.
+pub mod wire;
+pub mod intel_wifi;

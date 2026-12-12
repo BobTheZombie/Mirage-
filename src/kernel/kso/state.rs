@@ -634,13 +634,12 @@ pub fn maybe_launch_pid1<const NPROC: usize, const MSG_DEPTH: usize>(
     kso_transition(
         KsoBootNode::Pid1,
         KsoState::Degraded,
-        "runnable; ring3 transition not implemented",
+        "runnable; ring3 entry awaiting first dispatch",
     );
-    kso_transition(KsoBootNode::SystemDispatcher, KsoState::Starting, "started");
     kso_transition(
         KsoBootNode::SystemDispatcher,
         KsoState::WaitingDeps,
-        "user-mode transition not implemented",
+        "user-mode entry awaiting execution",
     );
     kso_transition(
         KsoBootNode::M1Terminal,
@@ -655,11 +654,11 @@ pub fn maybe_launch_pid1<const NPROC: usize, const MSG_DEPTH: usize>(
     crate::kprintln!("SPIDER-RS ELF [OK]");
     crate::kprintln!("SPIDER-RS PID1 [CREATED]");
     crate::kprintln!("SPIDER-RS PID1 [RUNNABLE]");
-    crate::kprintln!("SPIDER-RS PID1 [ PENDING: ring3 transition not implemented ]");
+    crate::kprintln!("SPIDER-RS PID1 [ PENDING: ring3 entry awaiting first dispatch ]");
     deps.dispatcher_started = false;
     deps.dispatcher_pending = true;
-    crate::kprintln!("SPIDER-RSD [PENDING: user-mode transition not implemented]");
-    crate::kprintln!("SYSTEM DISPATCHER [PENDING: user-mode transition not implemented]");
+    crate::kprintln!("SPIDER-RSD [PENDING: user-mode entry awaiting execution]");
+    crate::kprintln!("SYSTEM DISPATCHER [PENDING: user-mode entry awaiting execution]");
     crate::kprintln!("M1 TERMINAL [PENDING: dispatcher not online]");
     crate::kprintln!(
         "[pid1] process created pid={:?} entry={:#x} bytes={} path={}",
@@ -668,7 +667,7 @@ pub fn maybe_launch_pid1<const NPROC: usize, const MSG_DEPTH: usize>(
         report.image_len,
         report.runtime_path
     );
-    crate::kprintln!("Userspace [PENDING: user-mode transition not implemented]");
+    crate::kprintln!("Userspace [PENDING: user-mode entry awaiting execution]");
     Ok(Pid1LaunchState::Runnable)
 }
 
@@ -738,7 +737,7 @@ pub fn maybe_retry_pid1_handoff_after_mtss_change<const NPROC: usize, const MSG_
 
     match maybe_launch_pid1(ctx) {
         Ok(Pid1LaunchState::Runnable) => {
-            BootContinueResult::DispatcherPending("user-mode transition not implemented")
+            BootContinueResult::DispatcherPending("user-mode entry awaiting execution")
         }
         Ok(Pid1LaunchState::Deferred(reason)) => {
             kso_transition(KsoBootNode::UserspaceLoader, KsoState::Skipped, reason);

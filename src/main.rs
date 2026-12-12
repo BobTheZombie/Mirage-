@@ -4,9 +4,6 @@
 extern crate mirage;
 
 #[cfg(not(feature = "emergency-boot"))]
-use core::mem::MaybeUninit;
-
-#[cfg(not(feature = "emergency-boot"))]
 use mirage::arch::x86_64;
 use mirage::arch::x86_64::boot::BootInfo;
 #[cfg(not(feature = "emergency-boot"))]
@@ -37,19 +34,42 @@ fn bootflow(seq: u8, phase: &'static str, status: &'static str) {
     mirage::kprintln!("[bootflow {}] phase={} {}", seq, phase, status);
 }
 
+// Kernel::new is const. Place the complete initial kernel in the loaded
+// data segment instead of materializing a multi-megabyte temporary on
+// the bootstrap stack. Seed-rs clears BSS, not initialized data.
+// Only the BSP owns this object; APs must not access it directly.
 #[cfg(not(feature = "emergency-boot"))]
-static mut BOOT_KERNEL_STORAGE: MaybeUninit<Kernel<MAX_PROCESSES, MESSAGE_DEPTH>> =
-    MaybeUninit::uninit();
+static mut BOOT_KERNEL_STORAGE: Kernel<MAX_PROCESSES, MESSAGE_DEPTH> =
+    Kernel::<MAX_PROCESSES, MESSAGE_DEPTH>::new();
+
+#[cfg(not(feature = "emergency-boot"))]
+fn boot_stack_checkpoint(label: &str) {
+    extern "C" {
+        static __stack_bottom: u8;
+        static __stack_top: u8;
+    }
+    let rsp: usize;
+    unsafe { core::arch::asm!("mov {}, rsp", out(reg) rsp, options(nomem, nostack, preserves_flags)); }
+    let bottom = core::ptr::addr_of!(__stack_bottom) as usize;
+    let top = core::ptr::addr_of!(__stack_top) as usize;
+    mirage::arch::x86_64::uart16550::early_print(format_args!(
+        "[boot-stack] {} rsp={:#x} range={:#x}..{:#x} remaining={} kernel_bytes={}\n",
+        label, rsp, bottom, top, rsp.saturating_sub(bottom),
+        core::mem::size_of::<Kernel<MAX_PROCESSES, MESSAGE_DEPTH>>()
+    ));
+    if rsp < bottom || rsp > top {
+        mirage::arch::x86_64::panic_halt();
+    }
+}
 
 #[cfg(not(feature = "emergency-boot"))]
 fn boot_kernel_constructed_phase() -> &'static mut Kernel<MAX_PROCESSES, MESSAGE_DEPTH> {
     bootflow(2, "kernel_constructed", "enter");
     mirage::kprintln!("[bootflow 2.1] kernel_constructed: kernel object allocation enter");
     boot_phase_start(BootPhase::KernelConstructed);
-    let kernel = unsafe {
-        let storage = core::ptr::addr_of_mut!(BOOT_KERNEL_STORAGE);
-        (*storage).write(Kernel::<MAX_PROCESSES, MESSAGE_DEPTH>::new())
-    };
+    boot_stack_checkpoint("before-static-kernel");
+    // The boot path calls this exactly once, before scheduler admission.
+    let kernel = unsafe { &mut *core::ptr::addr_of_mut!(BOOT_KERNEL_STORAGE) };
     boot_phase_ready(BootPhase::KernelConstructed);
     mirage::kprintln!("[bootflow 2.1] kernel_constructed: kernel object reference ready");
     mirage::kprintln!("[bootflow 2.2] kernel_constructed: render UI skipped (continuation edge)");
@@ -58,6 +78,7 @@ fn boot_kernel_constructed_phase() -> &'static mut Kernel<MAX_PROCESSES, MESSAGE
     );
     mirage::kprintln!("[bootflow 2.4] kernel_constructed: return/advance ok");
     bootflow(2, "kernel_constructed", "ok");
+    boot_stack_checkpoint("kernel-reference-ready");
     kernel
 }
 
@@ -95,7 +116,9 @@ pub extern "Rust" fn kernel_main(boot_info: BootInfo) -> ! {
         x86_64::init_architecture(&boot_info);
         boot_phase_ok(BootPhase::Architecture);
         bootflow(1, "architecture_init", "ok");
+        boot_stack_checkpoint("before-kernel-construction");
         let kernel = boot_kernel_constructed_phase();
+        boot_stack_checkpoint("after-kernel-construction");
         mirage::kprintln!("kernel constructed");
         bootflow(3, "boot_info_applied", "enter");
         #[cfg(any(feature = "bootdiag-serial", feature = "bootdiag-verbose"))]
@@ -118,10 +141,13 @@ pub extern "Rust" fn kernel_main(boot_info: BootInfo) -> ! {
         boot_phase_ok(BootPhase::BootInfoApplied);
         bootflow(3, "boot_info_applied", "ok");
         mirage::kprintln!("boot info applied");
-
-        if cpu::MAX_CORES > 1 {
-            kernel.bring_up_secondary_cores(cpu::MAX_CORES - 1);
+        if let Err(error) = kernel.reserve_boot_pid1() {
+            mirage::kprintln!("PID1 reservation failed: {:?}", error);
+            loop { core::hint::spin_loop(); }
         }
+
+        // Until AP startup has real per-CPU trap stacks and scheduler return
+        // frames, run the bootstrap processor only.
 
         #[cfg(any(feature = "bootdiag-serial", feature = "bootdiag-verbose"))]
         mirage::kprintln!("[bootdiag] supervisor creation starting");
@@ -192,6 +218,10 @@ pub extern "Rust" fn kernel_main(boot_info: BootInfo) -> ! {
             );
             mirage::kprintln!("[BOOTDIAG] ERROR BOOT RUNTIME: /spider-rt/sbin/spider-rs missing");
             mirage::kprintln!("[spider-rt] RuntimeVfs Failed: Spider-rs-required image missing");
+        }
+
+        if let Some(runtime) = boot_runtime.as_ref() {
+            kernel.install_boot_runtime_image(*runtime);
         }
 
         static SPIDER_BOOTRT_IMAGE: mirage::kernel::sync::SpinLock<[u8; 1024 * 1024]> =
@@ -415,15 +445,31 @@ pub extern "Rust" fn kernel_main(boot_info: BootInfo) -> ! {
         bootflow(21, "scheduler_idleloop", "ok");
         mirage::kprintln!("IDLELOOP [RUNNING]");
         boot_phase_validate_no_unresolved();
+        drop(spider_image);
         let mut observed_timer_ticks = x86_64::timer_ticks();
+        let mut reported_user_timer=false;
+        // A cooperative task must be dispatched again after every syscall or
+        // yield, even when no hardware timer is delivering interrupts.
         loop {
-            if x86_64::poll_debug_shell_hotkey() {
+            kernel.service_terminal_irq();
+            if !reported_user_timer && x86_64::user_timer_traps()!=0 {
+                reported_user_timer=true;
+                mirage::kprintln!("[MTSS] hardware ring-3 timer preemption observed");
+            }
+            if !kernel.terminal_active() && x86_64::poll_debug_shell_hotkey() {
                 debug_shell::enter_early_debug_shell(kernel);
             }
             if x86_64::timer_tick_pending(&mut observed_timer_ticks) {
                 kernel.tick();
+            } else if boot_deps.pid1_runnable && kernel.dispatch_cooperative() {
+                continue;
             }
-            x86_64::idle_halt();
+            if boot_deps.pid1_runnable {
+                // Polling input and cooperative wakeups remain live with no IRQ.
+                x86_64::cpu_relax();
+            } else {
+                x86_64::idle_halt();
+            }
         }
     }
 }

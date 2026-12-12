@@ -147,7 +147,10 @@ fn commit_range(
         return Err(KernelHeapError::InvalidRange);
     }
 
-    let flags = page_flags_from_protection(protection);
+    // Heap pages can be recycled for arbitrary Rust allocations or used as
+    // backing for user mappings. Their supervisor alias must always be RW/NX.
+    // User permissions belong to the independently installed user PTE.
+    let flags = kernel_heap_page_flags(protection);
     let mut next = current_committed;
     let mut frames = 0usize;
     while next < target_committed {
@@ -181,15 +184,28 @@ fn rollback_committed_pages(base: usize, start: usize, end: usize) {
     }
 }
 
-fn page_flags_from_protection(protection: MemoryProtection) -> PageFlags {
-    let mut flags = PageFlags::GLOBAL;
-    if protection.write {
-        flags |= PageFlags::WRITABLE;
+fn kernel_heap_page_flags(_requested: MemoryProtection) -> PageFlags {
+    PageFlags::GLOBAL | PageFlags::WRITABLE | PageFlags::NO_EXECUTE
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn heap_backing_permissions_do_not_inherit_user_segment_flags() {
+        for requested in [
+            MemoryProtection::read_only(),
+            MemoryProtection::read_exec(),
+            MemoryProtection::read_write(),
+        ] {
+            let flags = kernel_heap_page_flags(requested).bits();
+            assert_ne!(flags & PageFlags::WRITABLE.bits(), 0);
+            assert_ne!(flags & PageFlags::NO_EXECUTE.bits(), 0);
+            assert_ne!(flags & PageFlags::GLOBAL.bits(), 0);
+            assert_eq!(flags & (1 << 2), 0, "heap must remain supervisor-only");
+        }
     }
-    if !protection.execute {
-        flags |= PageFlags::NO_EXECUTE;
-    }
-    flags
 }
 
 const fn align_up(value: usize) -> Option<usize> {

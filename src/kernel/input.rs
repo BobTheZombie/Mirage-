@@ -228,10 +228,13 @@ impl InputRegistry {
 
 static INPUT_QUEUE: SpinLock<InputQueue> = SpinLock::new(InputQueue::new());
 static INPUT_QUEUE_BUSY_DROPS: AtomicU64 = AtomicU64::new(0);
+static TERMINAL_INPUT_EPOCH: AtomicU64=AtomicU64::new(0);
+pub fn terminal_input_epoch()->u64{TERMINAL_INPUT_EPOCH.load(Ordering::Acquire)}
 static INPUT_REGISTRY: SpinLock<InputRegistry> = SpinLock::new(InputRegistry::new());
 
 pub fn publish_keyboard_event(event: KeyboardEvent) {
     INPUT_QUEUE.lock().push(event);
+    TERMINAL_INPUT_EPOCH.fetch_add(1,Ordering::Release);
 }
 
 /// IRQ-safe producer path.  It never spins on the queue lock; if a normal
@@ -240,6 +243,7 @@ pub fn publish_keyboard_event(event: KeyboardEvent) {
 pub fn try_publish_keyboard_event(event: KeyboardEvent) -> bool {
     if let Some(mut queue) = INPUT_QUEUE.try_lock() {
         queue.push(event);
+        TERMINAL_INPUT_EPOCH.fetch_add(1,Ordering::Release);
         true
     } else {
         INPUT_QUEUE_BUSY_DROPS.fetch_add(1, Ordering::Relaxed);
@@ -298,6 +302,36 @@ pub fn mark_source_online(source: InputRawSource) {
 
 pub fn any_keyboard_online() -> bool {
     INPUT_REGISTRY.lock().any_online()
+}
+
+/// Nonblocking foreground console input. Only the authorized owner of
+/// the console descriptor may call this via SYS_READ.
+pub fn read_terminal_input(buffer: &mut [u8]) -> usize {
+    if buffer.is_empty() { return 0; }
+    #[cfg(all(feature = "hw-usb-hid", not(test), target_os = "none"))]
+    crate::arch::x86_64::xhci_keyboard::poll_configured_hid_keyboards();
+    #[cfg(all(feature = "hw-ps2-keyboard", not(test), target_os = "none"))]
+    crate::arch::x86_64::ps2_keyboard::PS2_KEYBOARD_DRIVER.poll_hardware();
+    let mut count = 0;
+    while count < buffer.len() {
+        let Some(event) = pop_keyboard_event() else { break; };
+        if event.state != KeyState::Pressed { continue; }
+        let byte = match event.keycode {
+            KeyCode::Enter => Some(b'\n'),
+            KeyCode::Backspace => Some(8),
+            KeyCode::Tab => Some(b'\t'),
+            KeyCode::Char(c) if event.modifiers.ctrl && c.is_ascii_alphabetic() => Some(c.to_ascii_lowercase() - b'a' + 1),
+            KeyCode::Char(_) => event.ascii,
+            _ => None,
+        };
+        if let Some(byte) = byte { buffer[count] = byte; count += 1; }
+    }
+    #[cfg(all(not(test), target_os = "none"))]
+    while count < buffer.len() {
+        let Some(byte) = crate::arch::x86_64::uart16550::try_read_console_byte() else { break; };
+        buffer[count] = byte; count += 1;
+    }
+    count
 }
 
 pub fn poll_debug_escape() -> bool {

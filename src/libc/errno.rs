@@ -3,7 +3,7 @@
 use crate::kernel::fs::errno_from_vfs;
 use crate::kernel::syscall::{
     MIRAGE_EACCES, MIRAGE_EAGAIN, MIRAGE_EFAULT, MIRAGE_EINVAL, MIRAGE_EIO, MIRAGE_ENOBUFS,
-    MIRAGE_ENOMEM, MIRAGE_ENOSYS, MIRAGE_ESRCH, MIRAGE_ETIMEDOUT,
+    MIRAGE_ENOMEM, MIRAGE_ENOSYS, MIRAGE_ESRCH, MIRAGE_ETIMEDOUT, MIRAGE_EPIPE, MIRAGE_EINTR,
 };
 use crate::kernel::KernelError;
 use crate::subkernel::IsolationError;
@@ -67,6 +67,8 @@ pub(super) fn libc_errno(error: KernelError) -> i32 {
         KernelError::InvalidArgument => MIRAGE_EINVAL,
         KernelError::InvalidPointer => MIRAGE_EFAULT,
         KernelError::TimedOut => MIRAGE_ETIMEDOUT,
+        KernelError::BrokenPipe => MIRAGE_EPIPE,
+        KernelError::Interrupted => MIRAGE_EINTR,
         KernelError::Filesystem(error) => libc_vfs_errno(error),
         KernelError::Loader(_) => MIRAGE_EINVAL,
     }
@@ -74,4 +76,14 @@ pub(super) fn libc_errno(error: KernelError) -> i32 {
 
 fn libc_vfs_errno(error: crate::kernel::fs::VfsError) -> i32 {
     errno_from_vfs(error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn signal_related_errno_mapping() {
+        assert_eq!(libc_errno(KernelError::BrokenPipe), MIRAGE_EPIPE);
+        assert_eq!(libc_errno(KernelError::Interrupted), MIRAGE_EINTR);
+    }
 }

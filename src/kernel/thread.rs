@@ -4,6 +4,10 @@ use crate::kernel::process::{ChildWaitSelector, ProcessId, ProcessPriority, Sign
 use crate::kernel::syscall::SYSCALL_MAX_ARGS;
 
 pub const THREADS_PER_PROCESS: usize = 4;
+// Bare-metal capacity; retain compact host fixtures unless explicitly testing scale.
+#[cfg(any(target_os = "none", feature = "mtss-large"))]
+pub const MAX_THREADS: usize = 4096;
+#[cfg(not(any(target_os = "none", feature = "mtss-large")))]
 pub const MAX_THREADS: usize = 256;
 
 pub const USER_RFLAGS: u64 = 0x202;
@@ -223,6 +227,32 @@ impl CpuContext {
     }
 }
 
+#[derive(Clone,Copy,Debug)]
+pub struct IoWait {pub fd:usize,pub write:bool,pub bytes:usize,pub description:usize,pub generation:u64,pub event_increment:u64}
+
+/// Standard-format x87/SSE image; opt-in AVX adds the XSAVE header
+/// and YMM upper halves. CPUID layout is validated before enabling AVX.
+#[cfg(feature="hw-smp-avx")]
+pub const FPU_BYTES:usize=832;
+#[cfg(not(feature="hw-smp-avx"))]
+pub const FPU_BYTES:usize=512;
+#[repr(C)]
+#[cfg_attr(feature="hw-smp-avx",repr(align(64)))]
+#[cfg_attr(not(feature="hw-smp-avx"),repr(align(16)))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FpuState(pub [u8; FPU_BYTES]);
+impl FpuState {
+    pub const fn new() -> Self {
+        let mut image = [0; FPU_BYTES];
+        image[0] = 0x7f; image[1] = 0x03; // x87 control word
+        image[24] = 0x80; image[25] = 0x1f; // MXCSR
+        Self(image)
+    }
+}
+const _: () = assert!(core::mem::size_of::<FpuState>() == FPU_BYTES);
+#[cfg(feature="hw-smp-avx")]
+const _: () = assert!(core::mem::align_of::<FpuState>() == 64);
+
 #[derive(Clone, Copy, Debug)]
 pub struct ThreadControlBlock {
     pub id: ThreadId,
@@ -232,9 +262,16 @@ pub struct ThreadControlBlock {
     pub entry_point: u64,
     pub stack_pointer: u64,
     pub context: CpuContext,
+    pub fpu: FpuState,
     pub cpu_time: u128,
     pub signal_mask: SignalMask,
+    /// Original mask for a suspended thread; consumed by the first caught signal.
+    pub suspend_mask: Option<SignalMask>,
     pub active_signal: Option<u8>,
+    pub signal_frames: [Option<(CpuContext,SignalMask,u8)>;4],
+    pub signal_depth: usize,
+    pub signal_alt_base: u64,
+    pub signal_alt_size: u64,
     pub thread_group: ProcessId,
     pub tls_base: u64,
     pub fs_base: u64,
@@ -242,6 +279,9 @@ pub struct ThreadControlBlock {
     pub shares_address_space: bool,
     pub shares_descriptor_table: bool,
     pub child_wait: Option<ChildWaitSelector>,
+    // Stable description identity, direction and lengths; no user pointers retained.
+    pub io_wait: Option<IoWait>,
+    pub job_resume_ready: bool,
 }
 
 impl ThreadControlBlock {
@@ -262,9 +302,12 @@ impl ThreadControlBlock {
             context: CpuContext::canonical_user_entry_frame(entry_point, stack_pointer).unwrap_or(
                 CpuContext::new(entry_point, stack_pointer, PrivilegeMode::User),
             ),
+            fpu: FpuState::new(),
             cpu_time: 0,
             signal_mask: SignalMask::EMPTY,
+            suspend_mask: None,
             active_signal: None,
+            signal_frames:[None;4],signal_depth:0,signal_alt_base:0,signal_alt_size:0,
             thread_group: process,
             tls_base: 0,
             fs_base: 0,
@@ -272,6 +315,8 @@ impl ThreadControlBlock {
             shares_address_space: false,
             shares_descriptor_table: false,
             child_wait: None,
+            io_wait: None,
+            job_resume_ready:false,
         }
     }
 
@@ -310,6 +355,7 @@ impl ThreadControlBlock {
     pub fn replace_exec_image(&mut self, entry_point: u64, stack_pointer: u64) {
         self.entry_point = entry_point;
         self.stack_pointer = stack_pointer;
+        self.fpu = FpuState::new();
         self.context =
             CpuContext::canonical_user_entry_frame(entry_point, stack_pointer).unwrap_or(
                 CpuContext::new(entry_point, stack_pointer, PrivilegeMode::User),
@@ -319,6 +365,10 @@ impl ThreadControlBlock {
         self.gs_base = 0;
         self.state = ThreadState::Ready;
         self.active_signal = None;
+        self.suspend_mask = None;
+        self.signal_frames=[None;4];self.signal_depth=0;self.signal_alt_base=0;self.signal_alt_size=0;
+        self.io_wait=None;
+        self.job_resume_ready=false;
     }
 
     pub fn configure_clone_semantics(
@@ -362,7 +412,15 @@ impl ThreadControlBlock {
     }
 
     pub fn finish_signal(&mut self) {
-        self.active_signal = None;
+        self.active_signal=self.signal_depth.checked_sub(1).and_then(|i|self.signal_frames[i]).map(|f|f.2);
+    }
+    pub fn on_signal_altstack(&self,sp:u64)->bool {
+        self.signal_alt_size!=0 && sp>=self.signal_alt_base && sp<self.signal_alt_base.saturating_add(self.signal_alt_size)
+    }
+    pub fn pop_signal_frame(&mut self)->Option<(CpuContext,SignalMask,u8)>{
+        let i=self.signal_depth.checked_sub(1)?;
+        let frame=self.signal_frames[i].take()?;
+        self.signal_depth=i;self.finish_signal();Some(frame)
     }
 
     pub fn accumulate_cpu_time(&mut self, ticks: u64) {
@@ -372,4 +430,13 @@ impl ThreadControlBlock {
 
 const fn is_canonical_user_address(address: u64) -> bool {
     address < 0x0000_8000_0000_0000
+}
+
+#[cfg(test)]
+#[test]
+fn fpu_reset_image_has_default_controls() {
+    let f = FpuState::new();
+    assert_eq!(u16::from_le_bytes([f.0[0],f.0[1]]),0x037f);
+    assert_eq!(u32::from_le_bytes(f.0[24..28].try_into().unwrap()),0x1f80);
+    assert_eq!(f.0[4],0); // abridged x87 tag: all registers empty
 }

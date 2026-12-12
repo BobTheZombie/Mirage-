@@ -65,13 +65,26 @@ qemu_accepts_cpu() {
 }
 
 accel_args=''
-if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
-    accel_args='-enable-kvm -cpu host'
-elif qemu_accepts_cpu max; then
-    accel_args='-cpu max'
-else
-    accel_args='-cpu qemu64'
-fi
+case "${MIRAGE_QEMU_ACCEL:-auto}" in
+    auto)
+        if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
+            accel_args='-enable-kvm -cpu host'
+        elif qemu_accepts_cpu max; then
+            accel_args='-accel tcg -cpu max'
+        else
+            accel_args='-accel tcg -cpu qemu64'
+        fi ;;
+    kvm)
+        [ -r /dev/kvm ] && [ -w /dev/kvm ] || error "KVM unavailable"
+        accel_args='-enable-kvm -cpu host' ;;
+    tcg)
+        if qemu_accepts_cpu max; then
+            accel_args='-accel tcg -cpu max'
+        else
+            accel_args='-accel tcg -cpu qemu64'
+        fi ;;
+    *) error "MIRAGE_QEMU_ACCEL must be auto, kvm or tcg" ;;
+esac
 
 find_ovmf_code() {
     if [ -n "${MIRAGE_OVMF_CODE:-}" ]; then

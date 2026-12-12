@@ -1,0 +1,744 @@
+//! Opt-in hardware AP rendezvous and isolated preemptive kernel-worker scheduler.
+//! Opt-in MTSS physical execution batches keep the BSP as the sole kernel state owner.
+use core::sync::atomic::{AtomicBool,AtomicU64,Ordering};
+use crate::kernel::cpu::MAX_CORES;
+#[cfg(feature="hw-smp-mtss")]
+use mirage_mtss::mtss::CpuSet;
+use crate::boot::{self,MpInfo};
+use super::{gdt,idt,msr};
+use crate::kernel::mmio::{map_mmio,PhysAddr,MmioFlags};
+
+const ITERATIONS:u64=10000;
+const SPIN_LIMIT:usize=20_000_000;
+#[no_mangle]
+static __mirage_ap_probe_stacks:[AtomicU64;MAX_CORES]=[const{AtomicU64::new(0)};MAX_CORES];
+static ACK:[AtomicBool;MAX_CORES]=[const{AtomicBool::new(false)};MAX_CORES];
+static DONE:[AtomicBool;MAX_CORES]=[const{AtomicBool::new(false)};MAX_CORES];
+static EXPECTED:[AtomicU64;MAX_CORES]=[const{AtomicU64::new(u64::MAX)};MAX_CORES];
+static START:AtomicBool=AtomicBool::new(false);
+static CPU_NODES:[AtomicU64;MAX_CORES]=[const{AtomicU64::new(0)};MAX_CORES];
+#[cfg(feature="hw-smp-mtss")]
+pub(super) fn executor_node(cpu:usize)->u32{CPU_NODES.get(cpu).map(|v|v.load(Ordering::Acquire) as u32).unwrap_or(0)}
+static COUNTER:AtomicU64=AtomicU64::new(0);
+
+core::arch::global_asm!(r#"
+    .section .text
+    .global __mirage_ap_probe_entry
+    .type __mirage_ap_probe_entry,@function
+__mirage_ap_probe_entry:
+    cli
+    cld
+
+    /* CR0/CR4 are per-CPU. Limine APs may enter with OSFXSR clear.
+       Enable x87/SSE2 before any compiler-generated Rust instructions. */
+    mov rax, cr0
+    and rax, -13
+    or rax, 0x2
+    mov cr0, rax
+    mov rax, cr4
+    or rax, 0x600
+    mov cr4, rax
+
+    mov rax,[rdi+24]
+    lea rcx,[rip+__mirage_ap_probe_stacks]
+    mov rsp,[rcx+rax*8]
+    and rsp,-16
+    xor ebp,ebp
+
+    /* Initialize x87 and MXCSR without disturbing RDI or call alignment. */
+    fninit
+    sub rsp, 16
+    mov dword ptr [rsp], 0x1f80
+    ldmxcsr [rsp]
+    add rsp, 16
+    call __mirage_ap_probe_main
+1:
+    cli
+    hlt
+    jmp 1b
+"#);
+extern "C"{fn __mirage_ap_probe_entry();}
+#[no_mangle]
+extern "C" fn __mirage_ap_probe_main(info:*const MpInfo)->!{
+    // Limine provides valid pointer and x86-64 kernel mappings.
+    let cpu=unsafe{&*info}.extra_argument.load(Ordering::Acquire) as usize;
+    if cpu==0||cpu>=MAX_CORES{park();}
+    gdt::initialize_core(cpu);
+    super::prepare_core_entry_state(cpu,gdt::kernel_stack_top(cpu));
+    #[cfg(feature="hw-smp-next")]
+    if !super::init_ap_xstate(){park();}
+    idt::load_on_ap();
+    let transport=AP_WORKER_LAPIC.load(Ordering::Acquire);
+    if transport==0 || (transport==X2APIC_TRANSPORT)!=local_x2apic(){park();}
+    let lapic=if local_x2apic(){unsafe{msr::read(0x802) as u32}}else{unsafe{core::arch::x86_64::__cpuid(1)}.ebx>>24};
+    if EXPECTED[cpu].load(Ordering::Acquire)!=lapic as u64{park();}
+    ACK[cpu].store(true,Ordering::Release);
+    while !START.load(Ordering::Acquire){core::hint::spin_loop();}
+    for _ in 0..ITERATIONS{COUNTER.fetch_add(1,Ordering::AcqRel);}
+    DONE[cpu].store(true,Ordering::Release);
+    run_ap_workers(cpu)
+}
+fn park()->!{loop{unsafe{core::arch::asm!("cli","hlt",options(nomem,nostack));}}}
+fn wait(flag:&AtomicBool)->bool{
+    for _ in 0..SPIN_LIMIT{if flag.load(Ordering::Acquire){return true;}core::hint::spin_loop();}
+    flag.load(Ordering::Acquire)
+}
+pub(super) fn run(){
+    #[cfg(feature="hw-smp-next")]
+    super::init_bsp_xstate();
+    let Some(mp)=boot::mp_response() else{crate::kprintln!("[SMP-PROBE] Limine MP response unavailable");return;};
+    if mp.cpus.is_null() || mp.cpu_count==0 || mp.cpu_count>4096{
+        crate::kprintln!("[SMP-PROBE] unsupported MP response");return;
+    }
+    // Map the LAPIC once on the BSP, before releasing any AP or changing page tables concurrently.
+    let x2 = mp.flags & 1 != 0;
+    if x2 != local_x2apic() {
+        crate::kprintln!("[SMP-PROBE] Limine and BSP APIC modes disagree");
+        return;
+    }
+    if x2 {
+        AP_WORKER_LAPIC.store(X2APIC_TRANSPORT,Ordering::Release);
+    } else if let Some(phys)=xapic_physical() {
+        if let Ok(region)=map_mmio(PhysAddr(phys),4096,MmioFlags::DEVICE){
+            AP_WORKER_LAPIC.store(region.virt.0,Ordering::Release);
+        }
+    }
+    if AP_WORKER_LAPIC.load(Ordering::Acquire)==0 {
+        crate::kprintln!("[SMP-PROBE] local APIC unavailable");return;
+    }
+    crate::kprintln!("[MTSS-APIC] transport={} bsp_id={}",if x2{"x2APIC"}else{"xAPIC"},mp.bsp_lapic_id);
+    #[cfg(feature="hw-numa")]
+    CPU_NODES[0].store(super::numa::node_for_apic(mp.bsp_lapic_id) as u64,Ordering::Relaxed);
+    let mut requested=0usize;
+    for n in 0..mp.cpu_count as usize {
+        if requested>=MAX_CORES-1{break;}
+        let Some(info)=(unsafe{(*mp.cpus.add(n)).as_ref()}) else{continue;};
+        if info.lapic_id==mp.bsp_lapic_id || (!x2 && info.lapic_id>=255) || info.goto_address.load(Ordering::Acquire)!=0{continue;}
+        let slot=requested+1;
+        EXPECTED[slot].store(info.lapic_id as u64,Ordering::Relaxed);
+        #[cfg(feature="hw-numa")]
+        CPU_NODES[slot].store(super::numa::node_for_apic(info.lapic_id) as u64,Ordering::Relaxed);
+        #[cfg(not(feature="hw-smp-mtss"))]
+        __mirage_ap_probe_stacks[slot].store(gdt::kernel_stack_top(slot),Ordering::Relaxed);
+        #[cfg(feature="hw-smp-mtss")]
+        {
+            // Scheduler stack must not overlap the syscall/TSS RSP0 stack.
+            let top=unsafe{core::ptr::addr_of_mut!(WORKER_STACKS[slot].0).cast::<u8>().add(WORKER_STACK_SIZE)} as u64;
+            __mirage_ap_probe_stacks[slot].store(top,Ordering::Relaxed);
+        }
+        info.extra_argument.store(slot as u64,Ordering::Relaxed);
+        info.goto_address.store(__mirage_ap_probe_entry as usize as u64,Ordering::Release);
+        requested+=1;
+    }
+    let mut acked=0;
+    for slot in 1..=requested{if wait(&ACK[slot]){acked+=1;}}
+    START.store(true,Ordering::Release);
+    for _ in 0..ITERATIONS{COUNTER.fetch_add(1,Ordering::AcqRel);}
+    let mut completed=0;
+    for slot in 1..=requested{if wait(&DONE[slot]){completed+=1;}}
+    let count=COUNTER.load(Ordering::Acquire);
+    let ok=requested>0 && requested==acked && acked==completed && count==(completed as u64+1)*ITERATIONS;
+    crate::kprintln!("[SMP-PROBE] detected={} requested={} acknowledged={} completed={} increments={} result={} (AP rendezvous only; general MTSS AP dispatch disabled)",mp.cpu_count,requested,acked,completed,count,if ok{"PASS"}else{"PENDING/FAIL"});
+    #[cfg(feature="hw-smp-mtss")]
+    {
+        let mut online=1;
+        for cpu in 1..=requested {
+            if wait(&DISPATCH_READY[cpu]) {online+=1;}
+        }
+        crate::kprintln!("[MTSS-SMP] executor CPUs={} requested={} capacity={} mask={:#x} (single-owner parallel execution batches)",
+            online,requested+1,MAX_CORES,executor_mask());
+        if online!=requested+1 {
+            for cpu in 1..=requested {
+                if !DISPATCH_READY[cpu].load(Ordering::Acquire) {
+                    crate::kprintln!("[MTSS-SMP] offline cpu={} apic={} ack={} rendezvous={}",
+                        cpu,EXPECTED[cpu].load(Ordering::Acquire),
+                        ACK[cpu].load(Ordering::Acquire),DONE[cpu].load(Ordering::Acquire));
+                }
+            }
+        }
+        return;
+    }
+    #[cfg(not(feature="hw-smp-mtss"))]
+    {
+    let mut preempted=0;
+    let mut ipis=0;
+    for cpu in 1..=requested {
+        if !DONE[cpu].load(Ordering::Acquire){continue;}
+        let ran=wait_until(|| AP_WORKER_COUNT[cpu*2].load(Ordering::Acquire)>0
+            && AP_WORKER_COUNT[cpu*2+1].load(Ordering::Acquire)>0
+            && AP_WORKER_TICKS[cpu].load(Ordering::Acquire)>=2
+            && AP_WORKER_SWITCHES[cpu].load(Ordering::Acquire)>=2);
+        if ran {preempted+=1;}
+        let ipi=ran && send_worker_ipi(EXPECTED[cpu].load(Ordering::Acquire) as u32)
+            && wait_until(|| AP_WORKER_IPIS[cpu].load(Ordering::Acquire)>0);
+        if ipi {ipis+=1;}
+        crate::kprintln!("[SMP-WORKER] cpu={} apic={} period={} ticks={} switches={} work0={} work1={} ipi={} result={}",
+            cpu,EXPECTED[cpu].load(Ordering::Acquire),AP_WORKER_PERIOD[cpu].load(Ordering::Acquire),
+            AP_WORKER_TICKS[cpu].load(Ordering::Acquire),AP_WORKER_SWITCHES[cpu].load(Ordering::Acquire),
+            AP_WORKER_COUNT[cpu*2].load(Ordering::Acquire),AP_WORKER_COUNT[cpu*2+1].load(Ordering::Acquire),
+            AP_WORKER_IPIS[cpu].load(Ordering::Acquire),if ran&&ipi{"PASS"}else{"FAIL"});
+    }
+    // Both worker contexts continue to be scheduled, but halt between interrupts
+    // instead of consuming host CPU after the bounded CPU-bound test.
+    AP_WORKER_IDLE.store(1,Ordering::Release);
+    crate::kprintln!("[SMP-WORKER] requested={} preempted={} ipi_verified={} result={} (isolated ring-0 workers; general MTSS AP dispatch disabled)",
+        requested,preempted,ipis,if ok&&preempted==requested&&ipis==requested{"PASS"}else{"PENDING/FAIL"});
+    }
+}
+
+
+// These vectors are installed only for the opt-in probe. They never use the
+// legacy PIC EOI path or invoke Rust from the interrupt handler.
+pub(super) const WORKER_TIMER_VECTOR:u8=0xe0;
+pub(super) const WORKER_IPI_VECTOR:u8=0xe1;
+const APIC_BASE_MSR:u32=0x1b;
+// Sentinel distinct from any valid MMIO virtual address.
+const X2APIC_TRANSPORT:u64=u64::MAX;
+fn local_x2apic()->bool { (unsafe{msr::read(APIC_BASE_MSR)} & 0xc00) == 0xc00 }
+const LAPIC_TIMER:usize=0x320;
+const LAPIC_INITIAL:usize=0x380;
+const LAPIC_CURRENT:usize=0x390;
+const LAPIC_DIVIDE:usize=0x3e0;
+const MASKED:u32=1<<16;
+const WORKER_STACK_SIZE:usize=16384;
+
+#[no_mangle]
+static AP_WORKER_LAPIC:AtomicU64=AtomicU64::new(0);
+#[no_mangle]
+static AP_WORKER_RSP:[AtomicU64;MAX_CORES*2]=[const{AtomicU64::new(0)};MAX_CORES*2];
+#[no_mangle]
+static AP_WORKER_SLOT:[AtomicU64;MAX_CORES]=[const{AtomicU64::new(0)};MAX_CORES];
+#[no_mangle]
+static AP_WORKER_COUNT:[AtomicU64;MAX_CORES*2]=[const{AtomicU64::new(0)};MAX_CORES*2];
+#[no_mangle]
+static AP_WORKER_TICKS:[AtomicU64;MAX_CORES]=[const{AtomicU64::new(0)};MAX_CORES];
+#[no_mangle]
+static AP_WORKER_IPIS:[AtomicU64;MAX_CORES]=[const{AtomicU64::new(0)};MAX_CORES];
+#[no_mangle]
+static AP_WORKER_SWITCHES:[AtomicU64;MAX_CORES]=[const{AtomicU64::new(0)};MAX_CORES];
+#[no_mangle]
+static AP_WORKER_IDLE:AtomicU64=AtomicU64::new(0);
+static AP_WORKER_PERIOD:[AtomicU64;MAX_CORES]=[const{AtomicU64::new(0)};MAX_CORES];
+
+#[repr(align(16))]
+struct WorkerStack([u8;WORKER_STACK_SIZE]);
+static mut WORKER_STACKS:[WorkerStack;MAX_CORES]=[const{WorkerStack([0;WORKER_STACK_SIZE])};MAX_CORES];
+
+extern "C"{
+    fn __mirage_ap_worker(slot:usize)->!;
+    pub(super) fn __mirage_ap_worker_timer();
+    pub(super) fn __mirage_ap_worker_ipi();
+}
+
+fn xapic_physical()->Option<u64>{
+    let base=unsafe{msr::read(APIC_BASE_MSR)};
+    // Require already-enabled xAPIC mode. Never change the BSP's APIC mode.
+    if base&(1<<11)==0 || base&(1<<10)!=0 {return None;}
+    let physical=base&0x000f_ffff_ffff_f000;
+    if physical==0 {None}else{Some(physical)}
+}
+fn lapic_read(base:u64,offset:usize)->u32{
+    unsafe{
+        if base==X2APIC_TRANSPORT {msr::read(0x800+(offset as u32>>4)) as u32}
+        else {core::ptr::read_volatile((base as usize+offset) as *const u32)}
+    }
+}
+fn lapic_write(base:u64,offset:usize,value:u32){
+    unsafe{
+        if base==X2APIC_TRANSPORT {msr::write(0x800+(offset as u32>>4),value as u64);}
+        else {core::ptr::write_volatile((base as usize+offset) as *mut u32,value);}
+    }
+}
+fn send_fixed_ipi(base:u64,apic:u32,vector:u8)->bool{
+    if base==0{return false;}
+    if base==X2APIC_TRANSPORT {
+        // x2APIC ICR is one 64-bit MSR; no xAPIC delivery-status polling.
+        core::sync::atomic::fence(Ordering::SeqCst);
+        unsafe{msr::write(0x830,((apic as u64)<<32)|0x4000|vector as u64);}
+        return true;
+    }
+    if apic>=255 || !wait_until(||lapic_read(base,0x300)&(1<<12)==0){return false;}
+    lapic_write(base,0x310,apic<<24);
+    lapic_write(base,0x300,0x4000|vector as u32);
+    wait_until(||lapic_read(base,0x300)&(1<<12)==0)
+}
+fn wait_until(mut f:impl FnMut()->bool)->bool{
+    for _ in 0..SPIN_LIMIT{
+        if f(){return true;}
+        core::hint::spin_loop();
+    }
+    f()
+}
+fn send_worker_ipi(apic:u32)->bool{
+    let base=AP_WORKER_LAPIC.load(Ordering::Acquire);
+    send_fixed_ipi(base,apic,WORKER_IPI_VECTOR)
+}
+
+// Measure the AP-local countdown against one full interval of the existing
+// BSP PIT IRQ epoch. No assumed PIT frequency, TSC frequency or CPU model.
+fn calibrate_period(base:u64)->Option<u32>{
+    lapic_write(base,LAPIC_TIMER,MASKED|WORKER_TIMER_VECTOR as u32);
+    lapic_write(base,LAPIC_DIVIDE,0b0011); // divide by 16
+    let epoch=idt::timer_ticks();
+    if !wait_until(||idt::timer_ticks()!=epoch){return None;}
+    lapic_write(base,LAPIC_INITIAL,u32::MAX);
+    let epoch=idt::timer_ticks();
+    if !wait_until(||idt::timer_ticks()!=epoch){
+        lapic_write(base,LAPIC_INITIAL,0);
+        return None;
+    }
+    let remaining=lapic_read(base,LAPIC_CURRENT);
+    lapic_write(base,LAPIC_INITIAL,0);
+    let elapsed=u32::MAX-remaining;
+    if remaining==0 || elapsed<4000 {return None;}
+    Some(elapsed/4)
+}
+
+#[cfg(not(feature="hw-smp-mtss"))]
+fn run_ap_workers(cpu:usize)->!{
+    let base=AP_WORKER_LAPIC.load(Ordering::Acquire);
+    if base==0 || (base==X2APIC_TRANSPORT)!=local_x2apic(){park();}
+    // This changes only the AP's local registers; leave the BSP PIC/PIT alone.
+    lapic_write(base,0x80,0);
+    lapic_write(base,0x350,MASKED); // LINT0: no legacy PIC delivery on APs
+    lapic_write(base,0x360,MASKED); // LINT1: isolated probe
+    lapic_write(base,0x370,MASKED); // error LVT
+    lapic_write(base,0xf0,0x100|super::apic::SPURIOUS_VECTOR as u32);
+    let Some(period)=calibrate_period(base) else{park();};
+    // The second worker has a private stack and a synthetic interrupt return
+    // frame matching the 15 GPR pushes plus the five x86-64 IRETQ words.
+    // First worker starts normally on the AP bootstrap stack.
+    let top=unsafe{core::ptr::addr_of_mut!(WORKER_STACKS[cpu].0).cast::<u8>().add(WORKER_STACK_SIZE)} as u64;
+    let mut frame=[0u64;20];
+    frame[9]=(cpu*2+1) as u64; // RDI
+    frame[15]=__mirage_ap_worker as usize as u64;
+    frame[16]=gdt::KERNEL_CODE_SELECTOR as u64;
+    frame[17]=0x202;
+    frame[18]=top;
+    frame[19]=gdt::KERNEL_DATA_SELECTOR as u64;
+    let rsp=top-core::mem::size_of_val(&frame) as u64;
+    unsafe{core::ptr::write(rsp as *mut [u64;20],frame);}
+    AP_WORKER_RSP[cpu*2+1].store(rsp,Ordering::Release);
+    AP_WORKER_PERIOD[cpu].store(period as u64,Ordering::Release);
+    lapic_write(base,LAPIC_TIMER,(1<<17)|WORKER_TIMER_VECTOR as u32);
+    lapic_write(base,LAPIC_INITIAL,period);
+    // Interrupts remain disabled until the assembly worker is entered.
+    unsafe{__mirage_ap_worker(cpu*2)}
+}
+
+// Restricted ring-0 workers have independent stacks and complete GPR frames.
+// They use no SIMD, Rust, shared Kernel object, user address spaces, or locks.
+// The ISR swaps saved RSPs and returns directly into the other context.
+core::arch::global_asm!(r#"
+    .section .text
+    .global __mirage_ap_worker
+    .type __mirage_ap_worker,@function
+__mirage_ap_worker:
+    sti
+1:
+    lea rax,[rip+AP_WORKER_IDLE]
+    cmp qword ptr [rax],0
+    jne 2f
+    lea rax,[rip+AP_WORKER_COUNT]
+    lock inc qword ptr [rax+rdi*8]
+    jmp 1b
+2:
+    hlt
+    jmp 2b
+
+    .macro AP_SAVE
+    push rax
+    push rbx
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push rbp
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    push r15
+    .endm
+    .macro AP_RESTORE
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rbp
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rbx
+    pop rax
+    iretq
+    .endm
+
+    .global __mirage_ap_worker_timer
+    .type __mirage_ap_worker_timer,@function
+__mirage_ap_worker_timer:
+    AP_SAVE
+    lea r8,[rip+AP_WORKER_TICKS]
+    jmp 3f
+
+    .global __mirage_ap_worker_ipi
+    .type __mirage_ap_worker_ipi,@function
+__mirage_ap_worker_ipi:
+    AP_SAVE
+    lea r8,[rip+AP_WORKER_IPIS]
+3:
+    mov rcx,gs:[24]
+    lock inc qword ptr [r8+rcx*8]
+    lea rdx,[rip+AP_WORKER_SLOT]
+    mov rax,[rdx+rcx*8]
+    lea rsi,[rcx*2+rax]
+    xor rax,1
+    lea rdi,[rcx*2+rax]
+    lea rbx,[rip+AP_WORKER_RSP]
+    mov [rbx+rsi*8],rsp
+    mov rsi,[rbx+rdi*8]
+    test rsi,rsi
+    jz 4f
+    mov [rdx+rcx*8],rax
+    lea rbx,[rip+AP_WORKER_SWITCHES]
+    lock inc qword ptr [rbx+rcx*8]
+    mov rsp,rsi
+4:
+    mov rax,[rip+AP_WORKER_LAPIC]
+    cmp rax,-1
+    jne 91f
+    mov ecx,0x80b
+    xor eax,eax
+    xor edx,edx
+    wrmsr
+    jmp 92f
+91:
+    mov dword ptr [rax+0xb0],0
+92:
+    AP_RESTORE
+"#);
+
+#[cfg(feature="hw-smp-mtss")]
+use super::{ThreadSliceRunContext,ThreadRunOutcome,paging};
+#[cfg(feature="hw-smp-mtss")]
+use crate::kernel::{thread::{CpuContext,FpuState,ThreadId},process::ProcessId};
+
+#[cfg(feature="hw-smp-mtss")]
+static DISPATCH_READY:[AtomicBool;MAX_CORES]=[const{AtomicBool::new(false)};MAX_CORES];
+#[cfg(feature="hw-smp-mtss")]
+static DISPATCH_CURSOR:AtomicU64=AtomicU64::new(0);
+#[cfg(feature="hw-smp-mtss")]
+static DISPATCH_COUNTS:[AtomicU64;MAX_CORES]=[const{AtomicU64::new(0)};MAX_CORES];
+#[cfg(feature="hw-smp-mtss")]
+static PREEMPT_COUNTS:[AtomicU64;MAX_CORES]=[const{AtomicU64::new(0)};MAX_CORES];
+#[cfg(feature="hw-smp-mtss")]
+static LAST_EXECUTOR:[AtomicU64;crate::kernel::thread::MAX_THREADS]=[const{AtomicU64::new(0)};crate::kernel::thread::MAX_THREADS];
+#[cfg(feature="hw-smp-mtss")]
+static MIGRATIONS:AtomicU64=AtomicU64::new(0);
+
+// Owned per-CPU mailboxes: no borrowed TCB or mutable Kernel crosses CPUs.
+// Stage on BSP, publish, arm, start together, join, then collect.
+#[cfg(feature="hw-smp-mtss")]
+#[derive(Clone,Copy)]
+struct DispatchWork { thread:u64, process:u64, root:u64, context:CpuContext, fpu:FpuState, identity:Option<super::DispatchIdentity>, elapsed_ns:u128 }
+#[cfg(feature="hw-smp-mtss")]
+struct DispatchMailbox {
+    state:AtomicU64,
+    work:core::cell::UnsafeCell<core::mem::MaybeUninit<DispatchWork>>,
+    result:core::cell::UnsafeCell<core::mem::MaybeUninit<ThreadRunOutcome>>,
+}
+#[cfg(feature="hw-smp-mtss")]
+unsafe impl Sync for DispatchMailbox {}
+#[cfg(feature="hw-smp-mtss")]
+impl DispatchMailbox {
+    const fn new()->Self {Self{state:AtomicU64::new(0),work:core::cell::UnsafeCell::new(core::mem::MaybeUninit::uninit()),result:core::cell::UnsafeCell::new(core::mem::MaybeUninit::uninit())}}
+}
+#[cfg(feature="hw-smp-mtss")]
+static DISPATCH:[DispatchMailbox;MAX_CORES]=[const{DispatchMailbox::new()};MAX_CORES];
+
+#[cfg(feature="hw-smp-mtss")]
+pub(super) fn next_dispatch_cpu()->usize {
+    for _ in 0..MAX_CORES {
+        let n=(DISPATCH_CURSOR.fetch_add(1,Ordering::Relaxed) as usize)%MAX_CORES;
+        if n==0 || DISPATCH_READY[n].load(Ordering::Acquire){return n;}
+    }
+    0
+}
+
+
+#[cfg(feature="hw-smp-mtss")]
+static BATCH_GO:AtomicBool=AtomicBool::new(false);
+#[cfg(feature="hw-smp-mtss")]
+static ACTIVE_COUNT:AtomicU64=AtomicU64::new(0);
+#[cfg(feature="hw-smp-mtss")]
+static PEAK_ACTIVE:AtomicU64=AtomicU64::new(0);
+#[cfg(feature="hw-smp-mtss")]
+static REPORTED_PEAK:AtomicU64=AtomicU64::new(0);
+
+#[cfg(feature="hw-smp-mtss")]
+pub(super) fn executor_mask()->CpuSet {
+    let mut mask=CpuSet::BSP;
+    for cpu in 1..MAX_CORES{if DISPATCH_READY[cpu].load(Ordering::Acquire){mask.insert(cpu);}}
+    mask
+}
+
+#[cfg(feature="hw-smp-mtss")]
+pub(super) fn stage_dispatch(cpu:usize,thread:ThreadId,process:ProcessId,root:u64,context:CpuContext,fpu:FpuState,identity:Option<super::DispatchIdentity>){
+    assert!(cpu<MAX_CORES && executor_mask().contains(cpu));
+    let slot=&DISPATCH[cpu];
+    assert_eq!(slot.state.load(Ordering::Acquire),0);
+    unsafe{(*slot.work.get()).write(DispatchWork{thread:thread.raw(),process:process.raw(),root,context,fpu,identity,elapsed_ns:0});}
+}
+
+#[cfg(feature="hw-smp-mtss")]
+fn execute_slot(cpu:usize){
+    let slot=&DISPATCH[cpu];
+    let mut work=unsafe{(*slot.work.get()).assume_init_read()};
+    let active=ACTIVE_COUNT.fetch_add(1,Ordering::AcqRel)+1;
+    PEAK_ACTIVE.fetch_max(active,Ordering::AcqRel);
+    let start=crate::kernel::time::KERNEL_TIME.now().as_nanos();
+    #[allow(unused_mut)]
+    let mut outcome=super::run_local_thread_slice(ThreadSliceRunContext{
+        core_index:cpu,thread:ThreadId::new(work.thread),process:ProcessId::new(work.process),
+        address_space_root:work.root,kernel_stack_top:gdt::kernel_stack_top(cpu),
+        context:&mut work.context,
+    },&mut work.fpu);
+    work.elapsed_ns=crate::kernel::time::KERNEL_TIME.now().as_nanos().saturating_sub(start);
+    // Only immutable identity lookup is safe without the BSP Kernel owner.
+    // PID is taken from the already-authorized dispatch packet, not user args.
+    #[cfg(feature="hw-smp-next")]
+    if let ThreadRunOutcome::Syscall(trap)=outcome{
+        use crate::kernel::syscall::SyscallNumber;
+        let local=match SyscallNumber::from_raw(trap.number){
+            Some(SyscallNumber::GetPid)=>Some(work.process),
+            Some(SyscallNumber::Gettid)=>Some(work.thread),
+            Some(SyscallNumber::SchedGetcpu)=>Some(cpu as u64),
+            Some(number)=>work.identity.and_then(|id|id.query(number,trap.args[0],work.process)),
+            None=>None,
+        };
+        if let Some(value)=local.filter(|_|work.process!=1){
+            work.context.rax=value;
+            work.context.clear_trap();
+            outcome=ThreadRunOutcome::TimeSliceComplete;
+            if LOCAL_SYSCALLS[cpu].fetch_add(1,Ordering::Relaxed)==0{
+                // BSP prints telemetry after joining, never from AP here.
+            }
+        }
+    }
+    ACTIVE_COUNT.fetch_sub(1,Ordering::AcqRel);
+    // Return to the shared kernel root before acknowledging quiescence.
+    assert!(paging::switch_address_space(0).is_some());
+    unsafe{(*slot.work.get()).write(work);(*slot.result.get()).write(outcome);}
+    slot.state.store(3,Ordering::Release);
+}
+
+#[cfg(feature="hw-smp-mtss")]
+pub(super) fn execute_dispatch_batch(mask:CpuSet){
+    assert!(!mask.is_empty() && mask.is_subset(executor_mask()));
+    assert!(paging::switch_address_space(0).is_some());
+    #[cfg(feature="hw-smp-next")]
+    shootdown_before_batch();
+    BATCH_GO.store(false,Ordering::Relaxed);
+    for cpu in 0..MAX_CORES {
+        if mask.contains(cpu){
+            assert_eq!(DISPATCH[cpu].state.load(Ordering::Acquire),0);
+            DISPATCH[cpu].state.store(if cpu==0{2}else{1},Ordering::Release);
+        }
+    }
+    // All participating APs must arm before any slice begins. Once released
+    // we must join every AP; a timeout cannot safely resume VM mutation.
+    for cpu in 1..MAX_CORES{if mask.contains(cpu){
+        while DISPATCH[cpu].state.load(Ordering::Acquire)!=2{core::hint::spin_loop();}
+    }}
+    BATCH_GO.store(true,Ordering::Release);
+    if mask.contains(0){execute_slot(0);}
+    for cpu in 0..MAX_CORES{if mask.contains(cpu){
+        while DISPATCH[cpu].state.load(Ordering::Acquire)!=3{core::hint::spin_loop();}
+    }}
+    assert_eq!(ACTIVE_COUNT.load(Ordering::Acquire),0);
+    #[cfg(feature="hw-smp-next")]
+    for cpu in 0..MAX_CORES{
+        if LOCAL_SYSCALLS[cpu].load(Ordering::Acquire)>0 && !LOCAL_SYSCALL_REPORTED[cpu].swap(true,Ordering::Relaxed){
+            crate::kprintln!("[MTSS-SMP] cpu={} local identity/CPU syscall completed",cpu);
+        }
+    }
+    let peak=PEAK_ACTIVE.load(Ordering::Acquire);
+    if peak>REPORTED_PEAK.load(Ordering::Relaxed){
+        REPORTED_PEAK.store(peak,Ordering::Relaxed);
+        crate::kprintln!("[MTSS-SMP] batch_mask={:#x} selected_cpus={} overlapping_dispatch_windows={} (all executors joined)",mask,mask.count(),peak);
+    }
+}
+
+#[cfg(feature="hw-smp-mtss")]
+pub(super) fn collect_dispatch(cpu:usize)->(CpuContext,FpuState,ThreadRunOutcome,u128){
+    let slot=&DISPATCH[cpu];
+    assert_eq!(slot.state.load(Ordering::Acquire),3);
+    let work=unsafe{(*slot.work.get()).assume_init_read()};
+    let outcome=unsafe{(*slot.result.get()).assume_init_read()};
+    slot.state.store(0,Ordering::Release);
+    if outcome!=ThreadRunOutcome::UserEntryInvalid{
+        if DISPATCH_COUNTS[cpu].fetch_add(1,Ordering::Relaxed)==0{
+            crate::kprintln!("[MTSS-SMP] cpu={} first real ring3 slice thread={} pid={} outcome={:?}",cpu,work.thread,work.process,outcome);
+        }
+        if outcome==ThreadRunOutcome::TimerPreempted && PREEMPT_COUNTS[cpu].fetch_add(1,Ordering::Relaxed)==0{
+            crate::kprintln!("[MTSS-SMP] cpu={} first hardware user timer preemption",cpu);
+        }
+        // Tagged telemetry (collisions replace old samples, never admit work).
+        if work.thread<=u64::MAX>>8{
+            let tag=(work.thread<<8)|(cpu as u64+1);
+            let old=LAST_EXECUTOR[work.thread as usize%LAST_EXECUTOR.len()].swap(tag,Ordering::Relaxed);
+            if old>>8==work.thread && old&255!=0 && old&255!=cpu as u64+1{
+                let n=MIGRATIONS.fetch_add(1,Ordering::Relaxed)+1;
+                // Counters remain live, but do not spam the interactive shell.
+                if n==1{crate::kprintln!("[MTSS-SMP] migrations={} thread={} from={} to={}",n,work.thread,(old&255)-1,cpu);}
+            }
+        }
+    }
+    (work.context,work.fpu,outcome,work.elapsed_ns)
+}
+
+#[cfg(feature="hw-smp-mtss")]
+pub(super) fn dispatch_remote(run:ThreadSliceRunContext<'_>,fpu:&mut FpuState)->ThreadRunOutcome{
+    let cpu=run.core_index;
+    if cpu==0 || cpu>=MAX_CORES || !DISPATCH_READY[cpu].load(Ordering::Acquire){return ThreadRunOutcome::UserEntryInvalid;}
+    stage_dispatch(cpu,run.thread,run.process,run.address_space_root,*run.context,*fpu,None);
+    let mut mask=CpuSet::EMPTY;
+    mask.insert(cpu);
+    execute_dispatch_batch(mask);
+    let (context,fx,outcome,_)=collect_dispatch(cpu);
+    *run.context=context;*fpu=fx;
+    if paging::switch_address_space(run.address_space_root).is_none(){return ThreadRunOutcome::UserEntryInvalid;}
+    outcome
+}
+
+#[cfg(feature="hw-smp-mtss")]
+pub(super) fn ack_dispatch_timer(){
+    let base=AP_WORKER_LAPIC.load(Ordering::Acquire);
+    if base!=0 {lapic_write(base,0xb0,0);}
+}
+
+#[cfg(feature="hw-smp-mtss")]
+fn run_ap_workers(cpu:usize)->! {
+    let base=AP_WORKER_LAPIC.load(Ordering::Acquire);
+    if base==0 || (base==X2APIC_TRANSPORT)!=local_x2apic(){park();}
+    lapic_write(base,0x80,0);
+    lapic_write(base,0x350,MASKED);
+    lapic_write(base,0x360,MASKED);
+    lapic_write(base,0x370,MASKED);
+    lapic_write(base,0xf0,0x100|super::apic::SPURIOUS_VECTOR as u32);
+    let Some(period)=calibrate_period(base) else{park();};
+    // No PCID/global TLB translations in this serialized handoff mode.
+    unsafe {
+        let mut cr4:u64;
+        core::arch::asm!("mov {}, cr4",out(reg) cr4,options(nomem,nostack));
+        cr4 &= !((1<<7)|(1<<17));
+        if super::__mirage_xstate_mask.load(Ordering::Acquire)==0{cr4 &= !(1<<18);}
+        core::arch::asm!("mov cr4, {}",in(reg) cr4,options(nostack));
+    }
+    if paging::switch_address_space(0).is_none(){park();}
+    lapic_write(base,LAPIC_TIMER,(1<<17)|0xe2);
+    lapic_write(base,LAPIC_INITIAL,period);
+    DISPATCH_READY[cpu].store(true,Ordering::Release);
+    let slot=&DISPATCH[cpu];
+    loop {
+        // The periodic timer guarantees another wake even if publication
+        // happens between the mailbox test and HLT.
+        if slot.state.load(Ordering::Acquire)!=1 {
+            unsafe{core::arch::asm!("sti","hlt","cli",options(nostack));}
+            continue;
+        }
+        slot.state.store(2,Ordering::Release);
+        while !BATCH_GO.load(Ordering::Acquire){core::hint::spin_loop();}
+        execute_slot(cpu);
+    }
+}
+
+#[cfg(feature="hw-smp-next")]
+static LOCAL_SYSCALLS:[AtomicU64;MAX_CORES]=[const{AtomicU64::new(0)};MAX_CORES];
+#[cfg(feature="hw-smp-next")]
+static LOCAL_SYSCALL_REPORTED:[AtomicBool;MAX_CORES]=[const{AtomicBool::new(false)};MAX_CORES];
+#[cfg(feature="hw-smp-next")]
+#[no_mangle]
+static MTSS_TLB_REQUEST:AtomicU64=AtomicU64::new(0);
+#[cfg(feature="hw-smp-next")]
+#[no_mangle]
+static MTSS_TLB_ACK:[AtomicU64;MAX_CORES]=[const{AtomicU64::new(0)};MAX_CORES];
+#[cfg(feature="hw-smp-next")]
+static TLB_LAST:AtomicU64=AtomicU64::new(u64::MAX);
+
+#[cfg(feature="hw-smp-next")]
+extern "C" {pub(super) fn __mirage_ap_tlb_ipi();}
+
+// Only called with every executor quiescent on the kernel root. No page-table
+// or frame lifetime edits overlap user slices. This is a synchronous IPI flush
+// at the existing barrier, not asynchronous invalidation of running users.
+#[cfg(feature="hw-smp-next")]
+fn shootdown_before_batch(){
+    let epoch=paging::mapping_epoch();
+    if TLB_LAST.load(Ordering::Acquire)==epoch{return;}
+    let mask=executor_mask();
+    let base=AP_WORKER_LAPIC.load(Ordering::Acquire);
+    let generation=MTSS_TLB_REQUEST.fetch_add(1,Ordering::AcqRel)+1;
+    for cpu in 1..MAX_CORES{
+        if !mask.contains(cpu){continue;}
+        assert!(send_fixed_ipi(base,EXPECTED[cpu].load(Ordering::Acquire) as u32,0xe3));
+    }
+    for cpu in 1..MAX_CORES{
+        if mask.contains(cpu){
+            assert!(wait_until(||MTSS_TLB_ACK[cpu].load(Ordering::Acquire)==generation),"TLB IPI acknowledgement missing");
+        }
+    }
+    // Flush BSP global translations as well, preserving the original CR4.
+    super::interrupts::without_interrupts(||unsafe{
+        let cr4:u64;let cr3:u64;
+        core::arch::asm!("mov {}, cr4",out(reg) cr4,options(nostack));
+        core::arch::asm!("mov {}, cr3",out(reg) cr3,options(nostack));
+        if cr4&(1<<7)!=0{core::arch::asm!("mov cr4, {}",in(reg) cr4&!(1<<7),options(nostack));}
+        core::arch::asm!("mov cr3, {}",in(reg) cr3,options(nostack));
+        if cr4&(1<<7)!=0{core::arch::asm!("mov cr4, {}",in(reg) cr4,options(nostack));}
+    });
+    TLB_LAST.store(epoch,Ordering::Release);
+    if generation==1{crate::kprintln!("[MTSS-TLB] generation={} acknowledged_mask={:#x}",generation,mask);}
+}
+
+// APs have PCID/PGE disabled and are idle on kernel CR3. No Rust, SIMD or
+// shared scheduler locks in this interrupt. ACK follows invalidation + EOI.
+#[cfg(feature="hw-smp-next")]
+core::arch::global_asm!(r#"
+.section .text
+.global __mirage_ap_tlb_ipi
+.type __mirage_ap_tlb_ipi,@function
+__mirage_ap_tlb_ipi:
+    push rax
+    push rcx
+    push rdx
+    mov rax,cr3
+    mov cr3,rax
+    mov rax,[rip+AP_WORKER_LAPIC]
+    cmp rax,-1
+    jne 91f
+    mov ecx,0x80b
+    xor eax,eax
+    xor edx,edx
+    wrmsr
+    jmp 92f
+91:
+    mov dword ptr [rax+0xb0],0
+92:
+    mov rcx,gs:[24]
+    lea rdx,[rip+MTSS_TLB_ACK]
+    mov rax,[rip+MTSS_TLB_REQUEST]
+    mov [rdx+rcx*8],rax
+    pop rdx
+    pop rcx
+    pop rax
+    iretq
+"#);

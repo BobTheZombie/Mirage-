@@ -39,13 +39,14 @@ mod mirage_dispatcher {
     };
 
     const UNIT_DIRS: [&str; 2] = ["/etc/spider/units", "/usr/lib/spider/units"];
-    const REQUIRED_UNITS: [(&str, &str); 3] = [
+    const REQUIRED_UNITS: [(&str, &str); 4] = [
         ("/etc/spider/units/default.target", "default.target"),
         ("/etc/spider/units/basic.target", "basic.target"),
         (
             "/etc/spider/units/m1-terminal.service",
             "m1-terminal.service",
         ),
+        ("/etc/spider/units/terminator-rs.service", "terminator-rs.service"),
     ];
 
     #[cfg(target_os = "none")]
@@ -68,8 +69,68 @@ mod mirage_dispatcher {
         for name in plan.order {
             dispatcher.start_unit(&name);
         }
+        // Start exactly one interactive console after the finite boot target.
+        // Bash is preferred on GNU images; minimal images retain Terminator.
+        if dispatcher.terminal_ready() {
+            let _ = syscall::write(1, b"BASH [STARTING]\n");
+            match launch_bash(syscall::spawn, |pid| {
+                let _ = syscall::write(1, b"BASH [SPAWNED]\n");
+                syscall::wait(pid)
+            }) {
+                BashOutcome::Exited => {
+                    let _ = syscall::write(1, b"BASH [EXITED: 0]\n");
+                }
+                BashOutcome::Fallback => {
+                    let _ = syscall::write(1, b"BASH [FAILED: starting recovery console]\n");
+                    dispatcher.start_unit("terminator-rs.service");
+                }
+                BashOutcome::WaitFailed => {
+                    // We cannot prove Bash is gone. Do not start a second
+                    // reader on the same terminal while it may still be live.
+                    let _ = syscall::write(1, b"BASH [FAILED: wait failed]\n");
+                }
+            }
+        } else {
+            let _ = syscall::write(1, b"CONSOLE [SKIPPED: boot prerequisites incomplete]\n");
+        }
         loop {
             syscall::yield_now();
+        }
+    }
+
+    const BASH_PATH: &str = "/bin/bash";
+    const BASH_ARGV: [&str; 4] = [BASH_PATH, "--noprofile", "--norc", "-i"];
+    const BASH_ENV: [(&str, &str); 9] = [
+        ("PATH", "/usr/bin:/bin"),
+        ("HOME", "/"),
+        ("PWD", "/"),
+        ("LANG", "C"),
+        ("TERM", "dumb"),
+        ("SHELL", BASH_PATH),
+        ("USER", "root"),
+        ("LOGNAME", "root"),
+        ("PS1", "mirage:\\w# "),
+    ];
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum BashOutcome {
+        Exited,
+        Fallback,
+        WaitFailed,
+    }
+
+    fn launch_bash<S, W>(spawn: S, wait: W) -> BashOutcome
+    where
+        S: FnOnce(&str, &[&str], &[(&str, &str)]) -> Result<isize, isize>,
+        W: FnOnce(isize) -> Result<isize, isize>,
+    {
+        match spawn(BASH_PATH, &BASH_ARGV, &BASH_ENV) {
+            Ok(pid) => match wait(pid) {
+                Ok(0) => BashOutcome::Exited,
+                Ok(_) => BashOutcome::Fallback,
+                Err(_) => BashOutcome::WaitFailed,
+            },
+            Err(_) => BashOutcome::Fallback,
         }
     }
 
@@ -117,7 +178,7 @@ mod mirage_dispatcher {
                 while offset + 19 <= read {
                     let reclen =
                         u16::from_ne_bytes([buffer[offset + 16], buffer[offset + 17]]) as usize;
-                    if reclen == 0 || offset + reclen > read {
+                    if reclen < 19 || offset + reclen > read {
                         break;
                     }
                     let name_start = offset + 19;
@@ -154,6 +215,12 @@ mod mirage_dispatcher {
                 }
                 Err(_) => false,
             }
+        }
+
+        fn terminal_ready(&self) -> bool {
+            self.units.get("basic.target").map(|u| u.state) == Some(UnitState::Running)
+                && self.units.get("default.target").map(|u| u.state) == Some(UnitState::Running)
+                && self.units.get("m1-terminal.service").map(|u| u.state) == Some(UnitState::Exited)
         }
 
         fn start_unit(&mut self, name: &str) {
@@ -194,9 +261,11 @@ mod mirage_dispatcher {
                 let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
                 match syscall::spawn(path, &refs, &[]) {
                     Ok(pid) => {
-                        self.set_state(name, UnitState::Running);
+                        // Spawn admits a runnable process, not proof of execution.
                         if name == "m1-terminal.service" {
-                            let _ = syscall::write(1, b"M1 TERMINAL [STARTED]\n");
+                            let _ = syscall::write(1, b"M1 TERMINAL [SPAWNED]\n");
+                        } else if name == "terminator-rs.service" {
+                            let _ = syscall::write(1, b"TERMINATOR-RS [SPAWNED]\n");
                         }
                         match syscall::wait(pid) {
                             Ok(0) => {
@@ -291,7 +360,10 @@ mod mirage_dispatcher {
         let mut out = Vec::new();
         let mut buffer = [0u8; 512];
         loop {
-            let read = io.read(fd as usize, &mut buffer).ok()?;
+            let read = match io.read(fd as usize, &mut buffer) {
+                Ok(n) if n <= buffer.len() => n,
+                _ => { let _ = io.close(fd as usize); return None; }
+            };
             if read == 0 {
                 break;
             }
@@ -350,6 +422,7 @@ mod mirage_dispatcher {
                     .insert("/etc/spider/units/basic.target", BASIC_TARGET);
                 io.files
                     .insert("/etc/spider/units/m1-terminal.service", M1_TERMINAL_SERVICE);
+                io.files.insert("/etc/spider/units/terminator-rs.service", include_bytes!("../units/terminator-rs.service"));
                 io
             }
         }
@@ -404,6 +477,7 @@ mod mirage_dispatcher {
 
             assert!(dispatcher.units.contains_key("default.target"));
             assert!(dispatcher.units.contains_key("basic.target"));
+            assert!(dispatcher.units.contains_key("terminator-rs.service"));
             assert_eq!(
                 dispatcher
                     .units
@@ -425,6 +499,50 @@ mod mirage_dispatcher {
         }
 
         #[test]
+        fn bash_console_uses_native_interactive_argv_and_environment() {
+            let outcome = launch_bash(
+                |path, argv, env| {
+                    assert_eq!(path, "/bin/bash");
+                    assert_eq!(argv, ["/bin/bash", "--noprofile", "--norc", "-i"]);
+                    assert!(env.contains(&("PATH", "/usr/bin:/bin")));
+                    assert!(env.contains(&("SHELL", "/bin/bash")));
+                    assert!(env.contains(&("TERM", "dumb")));
+                    Ok(42)
+                },
+                |pid| { assert_eq!(pid, 42); Ok(0) },
+            );
+            assert_eq!(outcome, BashOutcome::Exited);
+        }
+
+        #[test]
+        fn bash_spawn_failure_selects_recovery_without_waiting() {
+            assert_eq!(launch_bash(|_, _, _| Err(-2), |_| panic!("no child")),
+                       BashOutcome::Fallback);
+        }
+
+        #[test]
+        fn bash_nonzero_exit_selects_recovery_but_wait_error_does_not() {
+            assert_eq!(launch_bash(|_, _, _| Ok(42), |_| Ok(256)),
+                       BashOutcome::Fallback);
+            assert_eq!(launch_bash(|_, _, _| Ok(42), |_| Err(-10)),
+                       BashOutcome::WaitFailed);
+        }
+
+        #[test]
+        fn terminal_requires_completed_boot() {
+            let io = MockIo::with_required_units();
+            let mut dispatcher = Dispatcher { units: BTreeMap::new() };
+            assert!(dispatcher.load_units(&io));
+            assert!(!dispatcher.terminal_ready());
+            dispatcher.set_state("basic.target", UnitState::Running);
+            dispatcher.set_state("default.target", UnitState::Running);
+            dispatcher.set_state("m1-terminal.service", UnitState::Failed);
+            assert!(!dispatcher.terminal_ready());
+            dispatcher.set_state("m1-terminal.service", UnitState::Exited);
+            assert!(dispatcher.terminal_ready());
+        }
+
+        #[test]
         fn missing_required_unit_emits_explicit_sys_write_failure() {
             let mut io = MockIo::with_required_units();
             io.files.remove("/etc/spider/units/basic.target");
@@ -443,8 +561,11 @@ mod mirage_dispatcher {
 }
 
 #[cfg(target_os = "none")]
+core::arch::global_asm!(include_str!("entry.S"));
+
+#[cfg(target_os = "none")]
 #[no_mangle]
-pub extern "C" fn _start() -> ! {
+pub extern "C" fn __mirage_rust_start() -> ! {
     mirage_dispatcher::run()
 }
 

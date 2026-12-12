@@ -3,6 +3,8 @@
 
 //
 
+pub mod dispatch_claim;
+pub mod deferred_work;
 pub mod scheduler_modules;
 pub use scheduler_modules::{MtssCpuProfile, MtssSchedulerModuleDescriptor, MtssSchedulerModuleId};
 //Mirage Multitasking Subsystem (MTSS) primitives.

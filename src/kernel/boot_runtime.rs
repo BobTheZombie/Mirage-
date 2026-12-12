@@ -95,6 +95,11 @@ impl BootRuntimeRamFs {
         find_file_in_manifest(&self.manifest, normalized)
     }
 
+    pub fn file_bytes(&self, path: &str) -> Option<&'static [u8]> {
+        let file = self.lookup(path)?;
+        self.image.get(file.offset..file.offset.checked_add(file.size)?)
+    }
+
     pub fn read(&self, path: &str, offset: usize, out: &mut [u8]) -> Result<usize, BlockError> {
         let file = self.lookup(path).ok_or(BlockError::NotFound)?;
         if offset > file.size {
@@ -163,7 +168,9 @@ pub fn parse_manifest(image: &[u8]) -> Result<BootRuntimeManifest, BlockError> {
     let entries_offset = le_u32(image, 12) as usize;
     let name_len = core::cmp::min(image[16] as usize, 32);
     let version_len = core::cmp::min(image[17] as usize, 16);
+    if 52 + version_len > image.len() { return Err(BlockError::OutOfBounds); }
     let entry_len = core::cmp::min(image[18] as usize, BOOTRT_ENTRY_PATH_CAP);
+    if BOOTRT_HEADER_SIZE + entry_len > image.len() { return Err(BlockError::OutOfBounds); }
     if entries_offset
         .checked_add(file_count * BOOTRT_ENTRY_SIZE)
         .map_or(true, |end| end > image.len())

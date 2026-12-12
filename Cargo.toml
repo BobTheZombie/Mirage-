@@ -65,7 +65,14 @@ hw-ryzen = ["hw-amd64", "mirage-platform/hw-ryzen"]
 hw-amd-chipset = ["hw-ryzen", "hw-pci", "mirage-platform/hw-amd-chipset"]
 hw-amd-iommu = ["hw-ryzen", "hw-pci", "hw-acpi", "mirage-platform/hw-amd-iommu"]
 hw-amd-telemetry = ["hw-ryzen", "mirage-platform/hw-amd-telemetry"]
+hw-intel-wifi = ["hw-pci"]
 hw-nvme = ["hw-pci"]
+nvme-multiqueue = ["hw-nvme"]
+qfs-root-nvme = ["hw-nvme"]
+# Opt-in syscall entry/exit breadcrumbs for QFS/pthread bring-up.
+qfs-smp-trace = []
+# Experimental cooperative deferred overwrites; ordered allocation remains synchronous.
+qfs-writeback = []
 hw-ahci = ["hw-pci"]
 hw-xhci = ["hw-pci"]
 hw-i8042 = []
@@ -76,11 +83,24 @@ hw-laptop-hotkeys = ["hw-acpi-ec", "hw-keyboard"]
 hw-keyboard = []
 hw-framebuffer = ["dep:mirage-fb", "mirage-fb/hw-framebuffer"]
 full-boot = []
+# Experimental hardware AP handshake; no concurrent scheduler dispatch.
+hw-smp-probe = []
+# Real MTSS-selected ring-3 slices on APs, single kernel owner.
+hw-smp-mtss = ["hw-smp-probe"]
+hw-smp-next = ["hw-smp-mtss"]
+mtss-large = []
+# Let Limine select x2APIC; retain xAPIC fallback if unsupported.
+hw-x2apic = ["hw-smp-next"]
+hw-numa = ["hw-smp-next"]
+# Isolate the experimental extended-state path from scheduler/VM changes.
+hw-smp-avx = ["hw-smp-next"]
 emergency-boot = []
 seed-rs-qemu-emergency = ["emergency-boot"]
 hw-amdgpu = ["hw-pci", "hw-framebuffer"]
 hw-apu-renoir = ["hw-amd64", "hw-ryzen", "hw-amd-chipset", "hw-acpi", "hw-pci"]
 hw-ryzen-4500u = ["hw-apu-renoir"]
+# Conservative laptop profile; experimental controller initialization is opt-in.
+hw-dell-inspiron-5505 = ["hw-ryzen-4500u", "hw-amd-iommu", "hw-amd-telemetry", "hw-renoir-kernel-boot", "supervisor-renoir-mtss-policy", "hw-framebuffer", "hw-ps2-keyboard", "hw-intel-wifi", "hw-amdgpu"]
 # Enables host/testing QFS adapters backed by the Rust standard library.
 qfs-std = ["dep:mirage-block", "dep:mirage-storage"]
 bootdiag = []

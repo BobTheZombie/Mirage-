@@ -262,12 +262,22 @@ impl EventFdId {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DeviceHandle {
     id: crate::kernel::device::DeviceId,
+    // Pseudo devices are not PCI devices and never enter the raw device API.
+    null_mode: Option<FileMode>,
+    null_append: bool,
 }
 
 impl DeviceHandle {
     pub const fn new(id: crate::kernel::device::DeviceId) -> Self {
-        Self { id }
+        Self { id, null_mode: None, null_append: false }
     }
+
+    pub const fn null(mode: FileMode) -> Self {
+        Self { id: crate::kernel::device::DeviceId::new(0), null_mode: Some(mode), null_append: false }
+    }
+
+    pub const fn null_mode(self) -> Option<FileMode> { self.null_mode }
+    pub const fn is_null(self) -> bool { self.null_mode.is_some() }
 
     pub const fn id(self) -> crate::kernel::device::DeviceId {
         self.id
@@ -291,8 +301,10 @@ impl SocketHandle {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConsoleDescriptor {
+    Stdin,
     Stdout,
     Stderr,
+    ReadWrite,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -309,6 +321,7 @@ pub enum DescriptorObject {
 pub struct OpenFileDescription {
     object: DescriptorObject,
     ref_count: u16,
+    nonblock: bool,
 }
 
 impl OpenFileDescription {
@@ -320,6 +333,7 @@ impl OpenFileDescription {
         Self {
             object,
             ref_count: 1,
+            nonblock: false,
         }
     }
 
@@ -355,12 +369,14 @@ impl OpenFileDescription {
 /// descriptions, allowing dup/fork-style sharing of cursor and status flags.
 pub struct FileTable<const MAX: usize> {
     descriptions: [Option<OpenFileDescription>; MAX],
+    generations:[u64;MAX],
 }
 
 impl<const MAX: usize> FileTable<MAX> {
     pub const fn new() -> Self {
         Self {
             descriptions: [None; MAX],
+            generations:[0;MAX],
         }
     }
 
@@ -383,6 +399,7 @@ impl<const MAX: usize> FileTable<MAX> {
         let mut idx = 0usize;
         while idx < MAX {
             if self.descriptions[idx].is_none() {
+                self.generations[idx]=self.generations[idx].checked_add(1).ok_or(FileTableError::Full)?;
                 self.descriptions[idx] = Some(OpenFileDescription::new_object(object));
                 return Ok(FileDescriptionId::new(idx));
             }
@@ -399,6 +416,10 @@ impl<const MAX: usize> FileTable<MAX> {
             .ok_or(FileTableError::InvalidDescriptor)
     }
 
+    pub fn generation(&self,id:FileDescriptionId)->Result<u64,FileTableError>{
+        self.descriptions.get(id.raw()).and_then(|x|*x).ok_or(FileTableError::InvalidDescriptor)?;
+        Ok(self.generations[id.raw()])
+    }
     pub fn get_object(&self, id: FileDescriptionId) -> Result<DescriptorObject, FileTableError> {
         self.descriptions
             .get(id.raw())
@@ -416,6 +437,38 @@ impl<const MAX: usize> FileTable<MAX> {
                 _ => None,
             })
             .ok_or(FileTableError::InvalidDescriptor)
+    }
+
+    pub fn status_flags(&self,id:FileDescriptionId)->Result<u32,FileTableError>{
+        let d=self.descriptions.get(id.raw()).and_then(|x|*x).ok_or(FileTableError::InvalidDescriptor)?;
+        let raw=match d.object {
+            DescriptorObject::Regular(file)=>{
+                let mut n=match file.mode(){FileMode::ReadOnly=>0,FileMode::WriteOnly=>1,FileMode::ReadWrite=>2};
+                if file.is_append(){n|=0o2000;} if file.flags().contains(OpenFlags::DIRECTORY){n|=0o200000;} if file.flags().contains(OpenFlags::NOFOLLOW){n|=0o400000;} n
+            },
+            DescriptorObject::Device(h) if h.is_null() => {
+                let mode=match h.null_mode().unwrap(){FileMode::ReadOnly=>0,FileMode::WriteOnly=>1,FileMode::ReadWrite=>2};
+                mode | if h.null_append {0o2000}else{0}
+            },
+            DescriptorObject::Pipe(e)=>if e.direction()==PipeDirection::Read{0}else{1},
+            DescriptorObject::Console(ConsoleDescriptor::Stdin)=>0,
+            DescriptorObject::Console(ConsoleDescriptor::ReadWrite)=>2,
+            DescriptorObject::Console(_)=>1,
+            _=>2,
+        };
+        Ok(raw|if d.nonblock{0o4000}else{0})
+    }
+
+    pub fn set_status_flags(&mut self,id:FileDescriptionId,raw:u32)->Result<(),FileTableError>{
+        let d=self.descriptions.get_mut(id.raw()).and_then(Option::as_mut).ok_or(FileTableError::InvalidDescriptor)?;
+        d.nonblock=raw&0o4000!=0;
+        if let DescriptorObject::Device(h)=&mut d.object {
+            if h.is_null(){h.null_append=raw&0o2000!=0;}
+        }
+        if let DescriptorObject::Regular(file)=&mut d.object {
+            file.flags=OpenFlags::from_bits((file.flags.bits()& !OpenFlags::APPEND.bits())|if raw&0o2000!=0{OpenFlags::APPEND.bits()}else{0});
+        }
+        Ok(())
     }
 
     pub fn ref_count(&self, id: FileDescriptionId) -> Result<u16, FileTableError> {

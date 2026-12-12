@@ -31,5 +31,17 @@ path = "src/bin_m1_terminal.rs"
 test = false
 bench = false
 
+[[bin]]
+name = "terminator-rs"
+path = "src/bin_terminator_rs.rs"
+test = true
+bench = false
+
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("mirage"))'] }
+
+[[bin]]
+name = "smp-test"
+path = "src/bin_smp_test.rs"
+test = false
+bench = false
