@@ -53,6 +53,9 @@ int sethostname(const char *,size_t);
 #define _SC_PAGESIZE 0
 #define _SC_PAGE_SIZE _SC_PAGESIZE
 #define _SC_OPEN_MAX 1
+#define _SC_CLK_TCK 2
+unsigned sleep(unsigned);
+unsigned alarm(unsigned);
 long sysconf(int);
 int fsync(int);
 int fdatasync(int);

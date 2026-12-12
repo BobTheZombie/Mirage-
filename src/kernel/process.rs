@@ -664,6 +664,9 @@ pub struct ProcessControlBlock<const MAX_FD: usize> {
     pub entry_point: u64,
     pub address_space_root: u64,
     pub cpu_time: u128,
+    /// Coarse elapsed user execution time (ns), measured at dispatch boundaries.
+    pub user_time_ns: u128,
+    pub waited_user_time_ns: u128,
     pub security_label: SecurityLabel,
     pub credentials: ProcessCredentials,
     pub thread_count: u16,
@@ -698,6 +701,8 @@ impl<const MAX_FD: usize> ProcessControlBlock<MAX_FD> {
             entry_point,
             address_space_root: 0,
             cpu_time: 0,
+            user_time_ns: 0,
+            waited_user_time_ns: 0,
             security_label: SecurityLabel::public(),
             credentials: ProcessCredentials::new(0, 0, 0, 0),
             thread_count: 0,

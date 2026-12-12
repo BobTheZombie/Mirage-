@@ -13,6 +13,7 @@ __BEGIN_DECLS
 #define WEXITSTATUS(s) (((s)>>8)&255)
 #define WIFSIGNALED(s) (((s)&127)!=0 && ((s)&127)!=127)
 #define WTERMSIG(s) ((s)&127)
+#define WCOREDUMP(s) (((s)&128)!=0)
 pid_t wait(int *);
 pid_t waitpid(pid_t,int *,int);
 __END_DECLS

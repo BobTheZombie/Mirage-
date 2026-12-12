@@ -7,4 +7,5 @@
 #endif
 typedef long time_t;
 typedef int clockid_t;
+typedef long clock_t;
 #endif /* _MIRAGE_TIME_TYPES_H */

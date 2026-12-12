@@ -448,7 +448,7 @@ static MIGRATIONS:AtomicU64=AtomicU64::new(0);
 // Stage on BSP, publish, arm, start together, join, then collect.
 #[cfg(feature="hw-smp-mtss")]
 #[derive(Clone,Copy)]
-struct DispatchWork { thread:u64, process:u64, root:u64, context:CpuContext, fpu:FpuState, identity:Option<super::DispatchIdentity> }
+struct DispatchWork { thread:u64, process:u64, root:u64, context:CpuContext, fpu:FpuState, identity:Option<super::DispatchIdentity>, elapsed_ns:u128 }
 #[cfg(feature="hw-smp-mtss")]
 struct DispatchMailbox {
     state:AtomicU64,
@@ -495,7 +495,7 @@ pub(super) fn stage_dispatch(cpu:usize,thread:ThreadId,process:ProcessId,root:u6
     assert!(cpu<MAX_CORES && executor_mask().contains(cpu));
     let slot=&DISPATCH[cpu];
     assert_eq!(slot.state.load(Ordering::Acquire),0);
-    unsafe{(*slot.work.get()).write(DispatchWork{thread:thread.raw(),process:process.raw(),root,context,fpu,identity});}
+    unsafe{(*slot.work.get()).write(DispatchWork{thread:thread.raw(),process:process.raw(),root,context,fpu,identity,elapsed_ns:0});}
 }
 
 #[cfg(feature="hw-smp-mtss")]
@@ -504,12 +504,14 @@ fn execute_slot(cpu:usize){
     let mut work=unsafe{(*slot.work.get()).assume_init_read()};
     let active=ACTIVE_COUNT.fetch_add(1,Ordering::AcqRel)+1;
     PEAK_ACTIVE.fetch_max(active,Ordering::AcqRel);
+    let start=crate::kernel::time::KERNEL_TIME.now().as_nanos();
     #[allow(unused_mut)]
     let mut outcome=super::run_local_thread_slice(ThreadSliceRunContext{
         core_index:cpu,thread:ThreadId::new(work.thread),process:ProcessId::new(work.process),
         address_space_root:work.root,kernel_stack_top:gdt::kernel_stack_top(cpu),
         context:&mut work.context,
     },&mut work.fpu);
+    work.elapsed_ns=crate::kernel::time::KERNEL_TIME.now().as_nanos().saturating_sub(start);
     // Only immutable identity lookup is safe without the BSP Kernel owner.
     // PID is taken from the already-authorized dispatch packet, not user args.
     #[cfg(feature="hw-smp-next")]
@@ -576,7 +578,7 @@ pub(super) fn execute_dispatch_batch(mask:CpuSet){
 }
 
 #[cfg(feature="hw-smp-mtss")]
-pub(super) fn collect_dispatch(cpu:usize)->(CpuContext,FpuState,ThreadRunOutcome){
+pub(super) fn collect_dispatch(cpu:usize)->(CpuContext,FpuState,ThreadRunOutcome,u128){
     let slot=&DISPATCH[cpu];
     assert_eq!(slot.state.load(Ordering::Acquire),3);
     let work=unsafe{(*slot.work.get()).assume_init_read()};
@@ -600,7 +602,7 @@ pub(super) fn collect_dispatch(cpu:usize)->(CpuContext,FpuState,ThreadRunOutcome
             }
         }
     }
-    (work.context,work.fpu,outcome)
+    (work.context,work.fpu,outcome,work.elapsed_ns)
 }
 
 #[cfg(feature="hw-smp-mtss")]
@@ -611,7 +613,7 @@ pub(super) fn dispatch_remote(run:ThreadSliceRunContext<'_>,fpu:&mut FpuState)->
     let mut mask=CpuSet::EMPTY;
     mask.insert(cpu);
     execute_dispatch_batch(mask);
-    let (context,fx,outcome)=collect_dispatch(cpu);
+    let (context,fx,outcome,_)=collect_dispatch(cpu);
     *run.context=context;*fpu=fx;
     if paging::switch_address_space(run.address_space_root).is_none(){return ThreadRunOutcome::UserEntryInvalid;}
     outcome

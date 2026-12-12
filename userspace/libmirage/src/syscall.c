@@ -7,6 +7,7 @@
 #include <sys/resource.h>
 #include <utime.h>
 #include <sys/time.h>
+#include <sys/times.h>
 #include <sys/select.h>
 #include <poll.h>
 #include <sys/statvfs.h>
@@ -72,6 +73,7 @@ long sysconf(int name){
     switch(name){
         case _SC_PAGESIZE:return (long)MIRAGE_PAGE_SIZE;
         case _SC_OPEN_MAX:return (long)MIRAGE_OPEN_MAX;
+        case _SC_CLK_TCK:return 100;
         default:errno=EINVAL;return -1;
     }
 }
@@ -280,6 +282,20 @@ int nanosleep(const struct timespec *req,struct timespec *rem){
     if(req->tv_sec<0||req->tv_nsec<0||req->tv_nsec>=1000000000L){errno=EINVAL;return -1;}
     if(!req->tv_sec&&!req->tv_nsec)return 0;
     return (int)C2(NANOSLEEP,req,rem);
+}
+clock_t times(struct tms *buf){return (clock_t)C1(TIMES,buf);}
+clock_t clock(void){
+    struct tms buf;
+    if(times(&buf)==(clock_t)-1)return (clock_t)-1;
+    if(buf.tms_utime>LONG_MAX/(CLOCKS_PER_SEC/100)-buf.tms_stime)return (clock_t)-1;
+    return (buf.tms_utime+buf.tms_stime)*(CLOCKS_PER_SEC/100);
+}
+unsigned alarm(unsigned seconds){long result=C1(ALARM,seconds);return result<0?0:(unsigned)result;}
+unsigned sleep(unsigned seconds){
+    struct timespec req={(time_t)seconds,0},rem={0,0};
+    if(nanosleep(&req,&rem)==0)return 0;
+    if(errno==EINTR)return (unsigned)(rem.tv_sec+(rem.tv_nsec!=0));
+    return seconds;
 }
 static int remaining(const struct timespec *start,const struct timespec *duration,struct timespec *left){
     struct timespec now;

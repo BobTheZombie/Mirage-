@@ -127,6 +127,21 @@ impl<const SLEEP_CAP: usize, const TIMER_CAP: usize> TimerManager<SLEEP_CAP, TIM
         Err(TimerError::Full)
     }
 
+    /// ID zero is reserved for the process-wide POSIX alarm, independent
+    /// of timer_create IDs. Cancel returns the previous rounded-up delay.
+    pub fn set_alarm(&mut self, owner: ProcessId, now: u128, seconds: u32) -> Result<u32,TimerError> {
+        let old=self.locate_timer(owner,0).ok();
+        let remaining=old.and_then(|i|self.timers[i]).filter(|t|t.armed)
+            .map(|t|t.wake_deadline_ns.saturating_sub(now).div_ceil(1_000_000_000).min(u32::MAX as u128) as u32).unwrap_or(0);
+        if seconds==0 {
+            if let Some(i)=old{self.timers[i]=None;}
+        } else {
+            let i=old.or_else(||self.timers.iter().position(Option::is_none)).ok_or(TimerError::Full)?;
+            self.timers[i]=Some(ProcessTimer{owner,id:0,armed:true,wake_deadline_ns:now.saturating_add(seconds as u128*1_000_000_000),interval_ns:0});
+        }
+        Ok(remaining)
+    }
+
     pub fn timer(&self, owner: ProcessId, id: u64) -> Result<ProcessTimer, TimerError> {
         let idx = self.locate_timer(owner, id)?;
         self.timers[idx].ok_or(TimerError::InvalidTimer)
@@ -200,6 +215,8 @@ impl<const SLEEP_CAP: usize, const TIMER_CAP: usize> TimerManager<SLEEP_CAP, TIM
                             .wake_deadline_ns
                             .saturating_add(timer.interval_ns.saturating_mul(missed_periods));
                         self.timers[idx] = Some(timer);
+                    } else if timer.id==0 {
+                        self.timers[idx]=None;
                     } else {
                         timer.armed = false;
                         timer.wake_deadline_ns = 0;

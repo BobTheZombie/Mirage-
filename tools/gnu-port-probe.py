@@ -36,6 +36,10 @@ if not pathlib.Path(compiler_include).is_dir() or not pathlib.Path(compiler_runt
 # -ffreestanding and -nostdinc. Do not select Linux-specific code paths
 # or Linux syscall numbers when compiling native Mirage programs.
 target_identity = ["-U__linux__", "-U__linux", "-Ulinux", "-U__gnu_linux__", "-D__MIRAGE__=1"]
+if package == "bash":
+    # Bash's posixwait.h uses this selector to choose int rather than union wait.
+    # Scoped to this port: not a general SDK POSIX conformance claim.
+    target_identity += ["-D_POSIX_VERSION=199009L"]
 flags = target_identity + ["-m64","-msse2","-mno-avx","-mno-red-zone","-ffreestanding","-fno-builtin","-fno-pie","-fno-stack-protector","-fno-asynchronous-unwind-tables","-nostdinc", "-isystem",str(sdk/"include"),"-idirafter",compiler_include]
 # Check the actual target preprocessor identity rather than trusting
 # the host triplet. Host-side build generators retain the host compiler.
@@ -124,6 +128,9 @@ if package == "coreutils":
     args += ["--enable-install-program=arch,hostname,kill,uptime",
              "--enable-no-install-program=stdbuf"]
 if package == "bash":
+    # Native wait status encodes normal exit in bits 8..15. Cross configure
+    # otherwise guesses zero without executing the target ELF.
+    env["bash_cv_wexitstatus_offset"] = "8"
     # Initial native shell: isolate parsing, fork/exec, pipelines and redirection
     # from termcap/Readline and unvalidated interactive job control.
     args += ["--without-bash-malloc","--disable-readline","--disable-job-control",

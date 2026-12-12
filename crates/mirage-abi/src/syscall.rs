@@ -273,6 +273,8 @@ pub enum SyscallNumber {
     SchedSetaffinity = 272,
     SchedGetaffinity = 273,
     SchedGetcpu = 274,
+    Times = 275,
+    Alarm = 276,
 }
 
 impl SyscallNumber {
@@ -391,6 +393,8 @@ impl SyscallNumber {
             272 => Some(Self::SchedSetaffinity),
             273 => Some(Self::SchedGetaffinity),
             274 => Some(Self::SchedGetcpu),
+            275 => Some(Self::Times),
+            276 => Some(Self::Alarm),
             _ => None,
         }
     }
@@ -424,6 +428,8 @@ pub const MIRAGE_SYSCALL_SYNC: u64 = SyscallNumber::Sync.raw();
 pub const MIRAGE_SYSCALL_SCHED_SETAFFINITY: u64 = SyscallNumber::SchedSetaffinity.raw();
 pub const MIRAGE_SYSCALL_SCHED_GETAFFINITY: u64 = SyscallNumber::SchedGetaffinity.raw();
 pub const MIRAGE_SYSCALL_SCHED_GETCPU: u64 = SyscallNumber::SchedGetcpu.raw();
+pub const MIRAGE_SYSCALL_TIMES: u64 = SyscallNumber::Times.raw();
+pub const MIRAGE_SYSCALL_ALARM: u64 = SyscallNumber::Alarm.raw();
 pub const MIRAGE_SYSCALL_MOUNT: u64 = SyscallNumber::Mount.raw();
 pub const MIRAGE_SYSCALL_CHDIR: u64 = SyscallNumber::Chdir.raw();
 pub const MIRAGE_SYSCALL_FCHDIR: u64 = SyscallNumber::Fchdir.raw();

@@ -2264,6 +2264,13 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             SyscallNumber::Umask => self.syscall_umask(context),
             SyscallNumber::Fchown => self.syscall_fchown(context),
             SyscallNumber::Utimensat => self.syscall_utimensat(context),
+            SyscallNumber::Times => self.syscall_times(context),
+            SyscallNumber::Alarm => {
+                self.ensure_process_exists(context.caller)?;
+                let seconds=u32::try_from(context.arg(0)).map_err(|_|KernelError::InvalidArgument)?;
+                self.timers.set_alarm(context.caller,KERNEL_TIME.now().as_nanos(),seconds)
+                    .map(u64::from).map_err(map_timer_error)
+            },
         }
     }
 
@@ -2729,6 +2736,17 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         Ok(0)
     }
 
+    fn syscall_times(&self,context:SyscallContext)->KernelResult<u64>{
+        // Native clock_t is signed LP64. 100 Hz accounting, independent
+        // of the PIT's divisor. Kernel time is not separately metered yet.
+        let pcb=self.process_table[self.locate_process(context.caller)?].as_ref().ok_or(KernelError::UnknownProcess)?;
+        let ticks=|ns:u128| (ns/10_000_000).min(i64::MAX as u128) as i64;
+        if context.arg(0)!=0{
+            write_user_value(context.arg(0),[ticks(pcb.user_time_ns),0,ticks(pcb.waited_user_time_ns),0])?;
+        }
+        Ok(ticks(KERNEL_TIME.now().as_nanos()) as u64)
+    }
+
     fn syscall_clock_gettime(&self, context: SyscallContext) -> KernelResult<u64> {
         let nanos = match context.arg(0) {
             0 => KERNEL_TIME.realtime_nanos().ok_or(KernelError::Filesystem(VfsError::Unsupported))?,
@@ -2793,6 +2811,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         const TIMER_ABSTIME: u64 = 1;
 
         let timer_id = context.arg(0);
+        if timer_id==0{return Err(KernelError::InvalidArgument);}
         let flags = context.arg(1);
         if flags & !TIMER_ABSTIME != 0 {
             return Err(KernelError::InvalidArgument);
@@ -2827,6 +2846,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
     }
 
     fn syscall_timer_gettime(&mut self, context: SyscallContext) -> KernelResult<u64> {
+        if context.arg(0)==0{return Err(KernelError::InvalidArgument);}
         let _ = user_out_ptr::<MirageItimerspec>(context.arg(1))?;
         let timer = self
             .timers
@@ -2840,6 +2860,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
     }
 
     fn syscall_timer_delete(&mut self, context: SyscallContext) -> KernelResult<u64> {
+        if context.arg(0)==0{return Err(KernelError::InvalidArgument);}
         self.timers
             .delete_timer(context.caller, context.arg(0))
             .map_err(map_timer_error)?;
@@ -4864,6 +4885,9 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                             write_user_value::<i32>(status_ptr, status.raw())?;
                         }
                         let pid = pcb.pid;
+                        if let Some(p)=self.process_table[parent_index].as_mut(){
+                            p.waited_user_time_ns=p.waited_user_time_ns.saturating_add(pcb.user_time_ns).saturating_add(pcb.waited_user_time_ns);
+                        }
                         self.clear_child_wait(parent, current_thread);
                         self.reap_process_at(idx);
                         return Ok(pid.raw());
@@ -5850,7 +5874,8 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         }
 
         while let Some(expired) = self.timers.expire_timer(now_ns) {
-            let _ = self.wake_process_for_timeout(expired.owner);
+            if expired.id==0 {let _=self.queue_signal(expired.owner,14);}
+            else {let _ = self.wake_process_for_timeout(expired.owner);}
         }
     }
 
@@ -5928,12 +5953,14 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
 
             let mut terminated = false;
             let mut run_outcome = ThreadRunOutcome::TimeSliceComplete;
+            let mut elapsed_ns=0;
             if let Some(entry) = self.thread_table.get_mut(thread_index) {
                 if let Some(thread) = entry.as_mut() {
                     if thread.state == ThreadState::Terminated {
                         *entry = None;
                         terminated = true;
                     } else {
+                        let start=KERNEL_TIME.now().as_nanos();
                         run_outcome = x86_64::run_thread_slice_with_fpu(ThreadSliceRunContext {
                             core_index,
                             thread: scheduled.thread,
@@ -5942,6 +5969,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                             kernel_stack_top,
                             context: &mut thread.context,
                         }, &mut thread.fpu);
+                        elapsed_ns=KERNEL_TIME.now().as_nanos().saturating_sub(start);
                         if run_outcome != ThreadRunOutcome::UserEntryInvalid {
                             thread.mark_running();
                             thread.accumulate_cpu_time(1);
@@ -5956,6 +5984,9 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                 return;
             }
 
+            if run_outcome!=ThreadRunOutcome::UserEntryInvalid{
+                if let Some(p)=self.process_table[process_index].as_mut(){p.user_time_ns=p.user_time_ns.saturating_add(elapsed_ns);}
+            }
             self.finish_core_slice(core_index, scheduled, thread_index, process_index, run_outcome, false);
         } else {
             self.core_states[core_index].idle_cycle();
@@ -6229,7 +6260,10 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         for core in 0..cpu::MAX_CORES {
             if !mask.contains(core) {continue;}
             let (s,_)=selected[core].unwrap();
-            let (context,fpu,outcome)=x86_64::collect_dispatch(core);
+            let (context,fpu,outcome,elapsed_ns)=x86_64::collect_dispatch(core);
+            if outcome!=ThreadRunOutcome::UserEntryInvalid{
+                if let Ok(i)=self.locate_process(s.process){if let Some(p)=self.process_table[i].as_mut(){p.user_time_ns=p.user_time_ns.saturating_add(elapsed_ns);}}
+            }
             if let Ok(i)=self.locate_thread(s.thread) {
                 if let Some(t)=self.thread_table[i].as_mut(){
                     t.context=context;t.fpu=fpu;
