@@ -150,3 +150,77 @@ only for detailed per-operation debugging. Faults and sticky writeback
 errors remain visible regardless of tracing.
 A configured MSI-X mode without a positive interrupt epoch is not
 evidence of delivered interrupts. No disk-format changes are made.
+
+## QFS performance mode (experimental)
+
+```sh
+make qfs-perf-check
+# Shut down the guest and back up the existing QFS disk first.
+make qemu-smp-qfs-perf
+# Only if debugging individual operations:
+make qemu-smp-qfs-perf QFS_VERBOSE_TRACE=1
+```
+
+The new target preserves the existing image and enables qfs-performance,
+nvme-parallel-io, NVMe multi-queue and MSI-X with MTSS workers. Test the
+feature combinations independently with QFS_PERFORMANCE=1 or
+NVME_PARALLEL_IO=1 on the existing qemu-smp-qfs-workers-irq target.
+
+The per-volume clean page cache has 16 physical-sector-tagged 4 KiB
+pages (64 KiB), sector-level validity, direct-map collision eviction and
+write-through updates. It caches only V3/V4 file extents, not journal
+metadata or legacy inline data. Reads use cached ranges when completely
+present; partial-sector misses populate the cache. Extent growth or
+relocation, journal replay and refresh invalidate cached pages; writes
+invalidate affected sectors before I/O and populate only successful data.
+Exclusive ownership of the mounted disk is required; external raw writes
+are not cache-coherent.
+
+A bounded 64 KiB buffer admits contiguous EOF writes of 8–64 KiB to a
+single linked regular file. Allocation feasibility is checked against
+the committed inode map before admission. The older FIFO is drained
+before staging; other writes, reads, namespace operations, close and
+sync retain ordering. The buffer drains on capacity, 100 ms age or an
+ordering barrier. Sequential chunks share one ordered-data transaction
+instead of committing individually. Data and extent metadata remain
+volatile until a successful barrier; failed writeback is sticky and
+retains the staged data. Small or nonsequential writes use the previous
+path. Journal descriptor/payload pairs use one transfer; checkpoint
+clears commit descriptors and flushes before bulk clearing other
+records. Disk format and crash-replay protocol are unchanged.
+
+NVMe runtime queues are published only after successful initialization.
+Each negotiated queue owns its SQ, CQ, CID and pinned DMA page behind
+an independent lock. Callers claim available lanes without waiting
+while holding other lanes, submit commands before joining, and scan
+all claimed CQs for phase/identity/status-validated completions.
+Completions can retire out of submission order. A namespace flush
+excludes new transfers and waits for admitted transfers to finish.
+Fatal errors reject new work, wait for all lane owners to leave, and
+quiesce the controller without reusing DMA pages. MSI-X remains a
+notification hint with bounded CQ polling fallback.
+
+This is asynchronous submission and independently progressing hardware
+queues, not an asynchronous POSIX block API: the current caller still
+joins its DMA requests before returning. The IRQ handler does not
+retire CQs, and MTSS does not yet schedule unrelated userspace work
+while a storage request is outstanding. QFS allocation and metadata
+commit remain serialized under the volume gate. No performance target
+is guaranteed until guest testing.
+
+Host tests cover cache validity/eviction, repeated reads without block
+I/O, write coherence, single-transaction sequential batching, sticky
+writeback failure, remount persistence and CQ decoding. For guest
+benchmarking, run each command individually to avoid terminal input
+concatenation:
+
+```sh
+dd if=/dev/zero of=/tmp/qfs-perf-test bs=16384 count=64 conv=fsync
+dd if=/tmp/qfs-perf-test of=/dev/null bs=16384
+sha256sum /tmp/qfs-perf-test
+```
+
+A 1 MiB zero-filled file should hash to
+30e14955ebf1352266dc2ff8067e68104607e750abb6b77b41e203f1e9d6e14e.
+Compare elapsed time against the baseline using the same guest and
+block size, including sync. Use a disposable disk for early testing.
