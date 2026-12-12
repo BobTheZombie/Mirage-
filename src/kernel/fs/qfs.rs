@@ -841,6 +841,8 @@ impl QfsFileSystem {
     }
 
     pub fn replay_journal(&self) -> Result<(), VfsError> {
+        #[cfg(feature="qfs-performance")]
+        self.data_cache.lock().clear();
         let Some(device) = self.block_device else {
             return Ok(());
         };
@@ -2872,6 +2874,7 @@ mod tests {
     struct MemBlockDevice {
         sectors: Mutex<Vec<[u8; QFS_SECTOR_SIZE]>>,
         inode_reads: std::sync::atomic::AtomicUsize,
+        read_calls: std::sync::atomic::AtomicUsize,
         multi_writes: std::sync::atomic::AtomicUsize,
         fail_writes: std::sync::atomic::AtomicBool,
     }
@@ -2881,6 +2884,7 @@ mod tests {
             Self {
                 sectors: Mutex::new(vec![[0; QFS_SECTOR_SIZE]; sector_count]),
                 inode_reads: std::sync::atomic::AtomicUsize::new(0),
+                read_calls: std::sync::atomic::AtomicUsize::new(0),
                 multi_writes: std::sync::atomic::AtomicUsize::new(0),
                 fail_writes: std::sync::atomic::AtomicBool::new(false),
             }
@@ -2909,6 +2913,7 @@ mod tests {
                 return Err(DeviceError::BufferTooSmall);
             }
             let sectors = buffer.len() / QFS_SECTOR_SIZE;
+            self.read_calls.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
             // Extended inode table occupies sectors 9 through 136.
             if first_sector < 137 && first_sector.saturating_add(sectors as u64) > 9 {
                 self.inode_reads.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
@@ -3435,6 +3440,67 @@ mod tests {
         assert!(fs.fsync(&f).is_err());
         assert!(fs.sync_volume().is_err());
         assert_eq!(fs.pending.lock().schedule.len(),2);
+    }
+
+    #[cfg(feature="qfs-performance")]
+    #[test]
+    fn sequential_batch_commits_once_and_cache_reads_without_device_io(){
+        use std::sync::atomic::Ordering;
+        let device=Box::leak(Box::new(MemBlockDevice::new(2049)));
+        initialize_image(device,2049).unwrap();
+        let fs=QfsFileSystem::new_on_block_device(false,device);
+        fs.refresh_from_block_device().unwrap();
+        let cred=Credentials::kernel();
+        let f=fs.open(path("/sequential"),OpenFlags::RDWR.union(OpenFlags::CREATE),cred).unwrap();
+        let tx=fs.state.lock().next_transaction_id;
+        let bytes=vec![0x55;16384];
+        for i in 0..4{
+            assert_eq!(fs.pwrite(&f,&bytes,i*16384).unwrap(),16384);
+        }
+        assert_eq!(fs.sequential.lock().len,65536);
+        assert_eq!(fs.state.lock().next_transaction_id,tx);
+        fs.fsync(&f).unwrap();
+        assert_eq!(fs.state.lock().next_transaction_id,tx+1);
+        assert!(fs.sequential.lock().file.is_none());
+        // Populate the cache if any direct-mapped page was evicted.
+        let mut out=[0u8;8192];
+        fs.pread_inner(&f,&mut out,4096).unwrap();
+        assert_eq!(out,[0x55;8192]);
+        let reads=device.read_calls.load(Ordering::Relaxed);
+        fs.pread_inner(&f,&mut out,4096).unwrap();
+        assert_eq!(device.read_calls.load(Ordering::Relaxed),reads);
+        fs.pwrite(&f,b"AB",4096).unwrap();
+        fs.fsync(&f).unwrap();
+        fs.pread_inner(&f,&mut out,4096).unwrap();
+        assert_eq!(&out[..2],b"AB");
+        assert!(out[2..].iter().all(|&b|b==0x55));
+        fs.close(f).unwrap();
+        let mounted=QfsFileSystem::new_on_block_device(false,device);
+        mounted.refresh_from_block_device().unwrap();
+        let f=mounted.open(path("/sequential"),OpenFlags::RDONLY,cred).unwrap();
+        assert_eq!(mounted.lookup_inode(f.inode()).unwrap().size,65536);
+        mounted.pread(&f,&mut out,4096).unwrap();
+        assert_eq!(&out[..2],b"AB");
+        assert!(out[2..].iter().all(|&b|b==0x55));
+    }
+
+    #[cfg(feature="qfs-performance")]
+    #[test]
+    fn sequential_writeback_failure_is_sticky(){
+        use std::sync::atomic::Ordering;
+        let device=Box::leak(Box::new(MemBlockDevice::new(2049)));
+        initialize_image(device,2049).unwrap();
+        let fs=QfsFileSystem::new_on_block_device(false,device);
+        fs.refresh_from_block_device().unwrap();
+        let f=fs.open(path("/failed-batch"),OpenFlags::RDWR.union(OpenFlags::CREATE),Credentials::kernel()).unwrap();
+        assert_eq!(fs.pwrite(&f,&vec![0x11;8192],0).unwrap(),8192);
+        device.fail_writes.store(true,Ordering::Relaxed);
+        assert!(fs.fsync(&f).is_err());
+        device.fail_writes.store(false,Ordering::Relaxed);
+        assert!(fs.sync_volume().is_err());
+        let staged=fs.sequential.lock();
+        assert_eq!(staged.len,8192);
+        assert!(staged.error.is_some());
     }
 
     #[test]
