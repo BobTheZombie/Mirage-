@@ -73,6 +73,8 @@ extern "C" {
     fn __mirage_isr_apic_spurious();
     #[cfg(all(feature="hw-smp-mtss",target_os="none",not(feature="emergency-boot"),not(test)))]
     fn __mirage_isr_ap_dispatch_timer();
+    #[cfg(all(feature="nvme-msix",target_os="none",not(feature="emergency-boot"),not(test)))]
+    fn __mirage_isr_nvme_completion();
     fn __mirage_isr_debug();
     fn __mirage_isr_non_maskable();
     fn __mirage_isr_breakpoint();
@@ -354,6 +356,8 @@ pub fn initialize() {
             user_trap_gate,
         );
 
+        #[cfg(all(feature="nvme-msix",target_os="none",not(feature="emergency-boot"),not(test)))]
+        set_gate(super::nvme::COMPLETION_VECTOR,__mirage_isr_nvme_completion as usize,gdt::INTERRUPT_IST_INDEX,kernel_gate);
         set_gate(super::apic::SPURIOUS_VECTOR, __mirage_isr_apic_spurious as usize, 0, kernel_gate);
         #[cfg(all(feature="hw-smp-probe",target_os="none",not(feature="emergency-boot"),not(test)))]
         {
@@ -413,6 +417,11 @@ fn dispatch_interrupt_with_context(vector: u64, error_code: u64, context: Option
     match vector as u8 {
         #[cfg(all(feature="hw-smp-mtss",target_os="none",not(feature="emergency-boot"),not(test)))]
         0xe2 => super::smp_probe::ack_dispatch_timer(),
+        #[cfg(all(feature="nvme-msix",target_os="none",not(feature="emergency-boot"),not(test)))]
+        super::nvme::COMPLETION_VECTOR => {
+            super::nvme::notify_completion_irq();
+            super::smp_probe::ack_dispatch_timer();
+        }
         vector if vector == pic::TIMER_VECTOR => {
             TIMER_TICKS.fetch_add(1, Ordering::SeqCst);
             irq::end_of_interrupt(vector);
