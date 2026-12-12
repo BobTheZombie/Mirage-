@@ -56,19 +56,55 @@ def declare_nojobs_count(header, implementation):
     return header[:pos] + "#if !defined (JOB_CONTROL)\nextern int count_all_jobs (void);\n#endif\n" + header[pos:]
 
 
+def adapt_input_avail(source):
+    # The select-only path also uses sigset_t and sigprocmask.
+    for old, new in (
+        ("#if defined (HAVE_PSELECT)\n#  include <signal.h>",
+         "#if defined (HAVE_SELECT) || defined (HAVE_PSELECT)\n#  include <signal.h>"),
+        ("#if defined (HAVE_PSELECT)\n  sigset_t set, oset;",
+         "#if defined (HAVE_SELECT) || defined (HAVE_PSELECT)\n  sigset_t set, oset;"),
+        ("sigprocmask (SIG_BLOCK, &oset, (sigset_t *)NULL);",
+         "sigprocmask (SIG_SETMASK, &oset, (sigset_t *)NULL);"),
+    ):
+        if source.count(old) != 1:
+            raise ValueError("Bash 5.2 input availability anchor changed: " + old)
+        source = source.replace(old, new, 1)
+    return source
+
+
+def adapt_netopen(source):
+    # The upstream no-network branch calls these without their headers.
+    old = "#else /* !HAVE_NETWORK */"
+    if source.count(old) != 1:
+        raise ValueError("Bash 5.2 no-network anchor changed")
+    return source.replace(old, old + "\n\n#include <bashansi.h>\n#include <bashintl.h>\n#include <shell.h>", 1)
+
+
+def adapt_tmpfile(source):
+    # Never use the legacy name-only mktemp API. Real temporary files use
+    # native mkstemp, while Bash retains its own name-generation fallback.
+    old = "#include <config.h>"
+    if source.count(old) != 1:
+        raise ValueError("Bash 5.2 tmpfile config anchor changed")
+    return source.replace(old, old + "\n#undef USE_MKTEMP", 1)
+
+
 def prepare_bash(pristine, private):
     pristine, private = pathlib.Path(pristine), pathlib.Path(private)
     patches = {name: declare_parser_nojobs_count(guard_alias_end((pristine / name).read_text()))
                for name in ("parse.y", "y.tab.c")}
     patches["jobs.h"] = declare_nojobs_count(
         (pristine / "jobs.h").read_text(), (pristine / "nojobs.c").read_text())
+    patches["lib/sh/input_avail.c"] = adapt_input_avail((pristine / "lib/sh/input_avail.c").read_text())
+    patches["lib/sh/netopen.c"] = adapt_netopen((pristine / "lib/sh/netopen.c").read_text())
+    patches["lib/sh/tmpfile.c"] = adapt_tmpfile((pristine / "lib/sh/tmpfile.c").read_text())
     if private.is_symlink():
         raise ValueError("refusing symlinked Bash private source")
     if not private.exists():
         shutil.copytree(pristine, private, symlinks=True)
     # Keep y.tab.c newer than parse.y on first preparation to avoid
     # rebuilding the generated parser with an unrelated host yacc.
-    for name in ("parse.y", "jobs.h", "y.tab.c"):
+    for name in ("parse.y", "jobs.h", "lib/sh/input_avail.c", "lib/sh/netopen.c", "lib/sh/tmpfile.c", "y.tab.c"):
         dest = private / name
         if dest.is_symlink():
             raise ValueError("refusing symlinked Bash parser file: " + name)

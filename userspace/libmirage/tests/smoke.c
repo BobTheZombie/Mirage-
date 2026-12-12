@@ -69,6 +69,18 @@ static int test_vsprintf(char *out,const char *fmt,...){
     va_list ap;va_start(ap,fmt);int n=vsprintf(out,fmt,ap);va_end(ap);return n;
 }
 int main(int argc,char **argv) {
+    srand(123);int first_random=rand(),second_random=rand();
+    srand(123);assert(rand()==first_random&&rand()==second_random);
+    assert(first_random>=0&&second_random>=0);
+    char temporary[]="/tmp/mirage-sdk-XXXXXX";
+    int temporary_fd=mkstemp(temporary);
+    assert(temporary_fd>=0&&strcmp(temporary+sizeof temporary-7,"XXXXXX"));
+    assert(write(temporary_fd,"x",1)==1&&close(temporary_fd)==0);
+    assert(unlink(temporary)==0);
+    char directory[]="/tmp/mirage-sdk-dir-XXXXXX";
+    assert(mkdtemp(directory)==directory&&rmdir(directory)==0);
+    char invalid[]="invalid";
+    assert(mkstemp(invalid)==-1&&errno==EINVAL);
     char msg[64];
     struct utsname identity;
     char hostname_buf[HOST_NAME_MAX+1];

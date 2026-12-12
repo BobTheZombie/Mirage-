@@ -74,7 +74,8 @@ if package == "coreutils":
     hash_file(src / "src/uptime.c", "upstream-uptime.c")
 if package == "bash":
     hash_file(root / "tools/mirage_bash.py", "bash-port-adapter")
-    for name in ("parse.y", "y.tab.c", "nojobs.c", "jobs.h"):
+    for name in ("parse.y", "y.tab.c", "nojobs.c", "jobs.h",
+                 "lib/sh/input_avail.c", "lib/sh/netopen.c", "lib/sh/tmpfile.c"):
         hash_file(src / name, "upstream-bash-" + name)
 parallel_gnu = os.environ.get("MIRAGE_GNU_THREADS", "0")
 if parallel_gnu not in ("0", "1"):
@@ -146,7 +147,8 @@ if package == "bash":
     # Initial native shell: isolate parsing, fork/exec, pipelines and redirection
     # from termcap/Readline and unvalidated interactive job control.
     args += ["--without-bash-malloc","--disable-readline","--disable-job-control",
-             "--disable-nls","--disable-progcomp","--disable-multibyte"]
+             "--disable-nls","--disable-progcomp","--disable-multibyte",
+             "--disable-process-substitution","--disable-net-redirections"]
 if package == "python":
     args += ["--disable-shared","--without-ensurepip","--with-build-python="+sys.executable]
 print("EXPERIMENTAL configure probe:", shlex.join(args),flush=True)

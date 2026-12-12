@@ -8,6 +8,9 @@
 #include <sys/mman.h>
 #include <inttypes.h>
 #include <pthread.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <time.h>
 /* Bounded, process-private arena: never expose the kernel's backing pointers.
  * Serialize both arena and mapped-block metadata with a process-private mutex. */
 #define HEAP_BYTES (128UL*1024)
@@ -62,6 +65,48 @@ void *reallocarray(void *p,size_t n,size_t s){if(s&&n>SIZE_MAX/s){errno=ENOMEM;r
 void *memalign(size_t a,size_t n){return allocate(n,a);}
 void *aligned_alloc(size_t a,size_t n){if(!a||n%a){errno=EINVAL;return 0;}return allocate(n,a);}
 int posix_memalign(void **p,size_t a,size_t n){if(!p||a<sizeof(void*)||(a&(a-1)))return EINVAL;int saved=errno;void *q=allocate(n,a);int e=q?0:errno;errno=saved;if(q)*p=q;return e;}
+/* C rand/srand: process-local atomic state, deterministic for a seed.
+ * This is not a cryptographic random source. */
+static unsigned int rand_state=1;
+void srand(unsigned int seed){__atomic_store_n(&rand_state,seed,__ATOMIC_RELAXED);}
+int rand(void){
+    unsigned int old=__atomic_load_n(&rand_state,__ATOMIC_RELAXED),next;
+    do { next=old*1664525U+1013904223U; }
+    while(!__atomic_compare_exchange_n(&rand_state,&old,next,0,__ATOMIC_RELAXED,__ATOMIC_RELAXED));
+    return (int)(next>>1);
+}
+/* Exclusive creation prevents following an attacker-created file or
+ * replacing an existing path. Names are not cryptographically random:
+ * Mirage does not yet export a kernel entropy source. */
+static uint64_t temp_sequence;
+static uint64_t temp_mix(uint64_t n){
+    n=(n^(n>>30))*UINT64_C(0xbf58476d1ce4e5b9);
+    n=(n^(n>>27))*UINT64_C(0x94d049bb133111eb);
+    return n^(n>>31);
+}
+static int create_temp(char *pattern,int directory){
+    static const char alphabet[]="abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    if(!pattern){errno=EINVAL;return -1;}
+    size_t length=strlen(pattern);
+    if(length<6||memcmp(pattern+length-6,"XXXXXX",6)!=0){errno=EINVAL;return -1;}
+    char *suffix=pattern+length-6;
+    struct timespec now={0,0};
+    int saved=errno;
+    (void)clock_gettime(CLOCK_MONOTONIC,&now);
+    uint64_t base=(uint64_t)now.tv_sec ^ ((uint64_t)now.tv_nsec<<32) ^ ((uint64_t)(unsigned)getpid()<<16);
+    for(unsigned attempt=0;attempt<256;attempt++){
+        uint64_t n=temp_mix(base+__atomic_add_fetch(&temp_sequence,UINT64_C(0x9e3779b97f4a7c15),__ATOMIC_RELAXED));
+        for(unsigned i=0;i<6;i++){suffix[i]=alphabet[n%62];n/=62;}
+        int result=directory?mkdir(pattern,0700):open(pattern,O_RDWR|O_CREAT|O_EXCL,0600);
+        if(result>=0){errno=saved;return result;}
+        if(errno!=EEXIST)break;
+    }
+    memcpy(suffix,"XXXXXX",6);
+    return -1;
+}
+int mkstemp(char *pattern){return create_temp(pattern,0);}
+char *mkdtemp(char *pattern){return create_temp(pattern,1)==0?pattern:NULL;}
+
 char **environ;
 /* Borrow argv storage, which persists throughout normal process startup.
  * No /proc lookup or allocation is needed. setprogname likewise borrows

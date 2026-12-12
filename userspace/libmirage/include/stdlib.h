@@ -37,6 +37,12 @@ long double strtold(const char *,char **);
 double atof(const char *);
 int atoi(const char *);
 long atol(const char *);
+/* Deterministic non-cryptographic C PRNG. */
+#define RAND_MAX 2147483647
+int rand(void);
+void srand(unsigned int);
+int mkstemp(char *);
+char *mkdtemp(char *);
 int abs(int);
 long labs(long);
 void exit(int) __MIRAGE_NORETURN;

@@ -2,7 +2,8 @@ import pathlib
 import sys
 import unittest
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
-from mirage_bash import guard_alias_end, declare_nojobs_count, declare_parser_nojobs_count
+from mirage_bash import (guard_alias_end, declare_nojobs_count, declare_parser_nojobs_count,
+                         adapt_input_avail, adapt_netopen, adapt_tmpfile)
 
 class BashPortTests(unittest.TestCase):
     def test_guard_keeps_alias_return_unconditional(self):
@@ -29,6 +30,20 @@ class BashPortTests(unittest.TestCase):
         self.assertIn("extern int cleanup_dead_jobs PARAMS((void));\nextern int count_all_jobs (void);\n#endif", result)
         with self.assertRaises(ValueError):
             declare_parser_nojobs_count("unexpected source")
+
+    def test_select_only_signal_path(self):
+        source = ("#if defined (HAVE_PSELECT)\n#  include <signal.h>\n#endif\n"
+                  "#if defined (HAVE_PSELECT)\n  sigset_t set, oset;\n#endif\n"
+                  "sigprocmask (SIG_BLOCK, &oset, (sigset_t *)NULL);")
+        result = adapt_input_avail(source)
+        self.assertEqual(result.count("defined (HAVE_SELECT) || defined (HAVE_PSELECT)"), 2)
+        self.assertIn("sigprocmask (SIG_SETMASK, &oset", result)
+        with self.assertRaises(ValueError):
+            adapt_input_avail("unexpected source")
+
+    def test_optional_backends(self):
+        self.assertIn("#include <bashintl.h>", adapt_netopen("#else /* !HAVE_NETWORK */"))
+        self.assertIn("#undef USE_MKTEMP", adapt_tmpfile("#include <config.h>"))
 
     def test_nojobs_prototype(self):
         header = "#ifndef JOBS_H\n#define JOBS_H\n#if defined(JOB_CONTROL)\nextern int count_all_jobs PARAMS((void));\n#endif\n#endif\n"
