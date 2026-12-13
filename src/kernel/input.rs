@@ -304,26 +304,59 @@ pub fn any_keyboard_online() -> bool {
     INPUT_REGISTRY.lock().any_online()
 }
 
-/// Nonblocking foreground console input. Only the authorized owner of
-/// the console descriptor may call this via SYS_READ.
-pub fn read_terminal_input(buffer: &mut [u8]) -> usize {
-    if buffer.is_empty() { return 0; }
+// A long-running userspace lease must still admit polled keyboards. Queue
+// events here, leaving signal and tty state changes to the lifecycle owner.
+pub(crate) fn poll_terminal_sources() {
     #[cfg(all(feature = "hw-usb-hid", not(test), target_os = "none"))]
     crate::arch::x86_64::xhci_keyboard::poll_configured_hid_keyboards();
     #[cfg(all(feature = "hw-ps2-keyboard", not(test), target_os = "none"))]
     crate::arch::x86_64::ps2_keyboard::PS2_KEYBOARD_DRIVER.poll_hardware();
+}
+
+fn terminal_byte(event: KeyboardEvent) -> Option<u8> {
+    if event.state != KeyState::Pressed { return None; }
+    // PS/2 and USB store the translated character in ascii, using Char(0)
+    // as a key-class marker. Ctrl applies to the translated character.
+    let byte = match event.keycode {
+        KeyCode::Enter => return Some(b'\r'),
+        KeyCode::Backspace => return Some(127),
+        KeyCode::Escape => return Some(27),
+        KeyCode::Tab => return Some(b'\t'),
+        KeyCode::Char(c) if c != 0 => event.ascii.unwrap_or(c),
+        _ => event.ascii?,
+    };
+    if !event.modifiers.ctrl { return Some(byte); }
+    Some(match byte {
+        b' ' => 0,
+        b'?' => 127,
+        b'@'..=b'_' | b'a'..=b'z' => byte & 31,
+        _ => byte,
+    })
+}
+
+#[test]
+fn terminal_controls_follow_translated_characters() {
+    let mut modifiers = KeyModifiers::empty();
+    modifiers.ctrl = true;
+    for source in [InputRawSource::Ps2, InputRawSource::UsbHid] {
+        for (key, expected) in [(b'c', 3), (b'Z', 26), (b'\\', 28), (b's', 19), (b'q', 17), (b' ', 0)] {
+            let mut event = KeyboardEvent::new(KeyCode::Char(0), KeyState::Pressed, modifiers, Some(key), source, 0);
+            assert_eq!(terminal_byte(event), Some(expected));
+            event.state = KeyState::Released;
+            assert_eq!(terminal_byte(event), None);
+        }
+    }
+}
+
+/// Nonblocking foreground console input. Only the authorized owner of
+/// the console descriptor may call this via SYS_READ.
+pub fn read_terminal_input(buffer: &mut [u8]) -> usize {
+    if buffer.is_empty() { return 0; }
+    poll_terminal_sources();
     let mut count = 0;
     while count < buffer.len() {
         let Some(event) = pop_keyboard_event() else { break; };
-        if event.state != KeyState::Pressed { continue; }
-        let byte = match event.keycode {
-            KeyCode::Enter => Some(b'\n'),
-            KeyCode::Backspace => Some(8),
-            KeyCode::Tab => Some(b'\t'),
-            KeyCode::Char(c) if event.modifiers.ctrl && c.is_ascii_alphabetic() => Some(c.to_ascii_lowercase() - b'a' + 1),
-            KeyCode::Char(_) => event.ascii,
-            _ => None,
-        };
+        let byte = terminal_byte(event);
         if let Some(byte) = byte { buffer[count] = byte; count += 1; }
     }
     #[cfg(all(not(test), target_os = "none"))]

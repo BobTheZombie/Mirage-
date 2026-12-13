@@ -295,37 +295,10 @@ __mirage_syscall_entry:
         mov gs:[8], rsp
         mov rsp, gs:[0]
         cld
-        /* The native ABI reserves syscall number 0 for getpid.
-           No user memory, FP state, live kernel object or Rust call is
-           touched. Only RAX/RCX/R11 (the syscall ABI clobbers) are used. */
-        test rax,rax
-        jne .Lsyscall_slow
-        cmp qword ptr gs:[72],0
-        je .Lsyscall_slow
-        cmp qword ptr gs:[16],0
-        je .Lsyscall_slow
-        cmp qword ptr gs:[64],1
-        jbe .Lsyscall_slow
-        /* Reject unusual flags and non-user-canonical RIP/RSP before SYSRET.
-           AMD and Intel differ on fault privilege for unsafe return RIP. */
-        test r11,0x77100
-        jnz .Lsyscall_slow
-        test r11,0x200
-        jz .Lsyscall_slow
-        mov rax,rcx
-        shr rax,47
-        jnz .Lgetpid_slow
-        mov rax,gs:[8]
-        shr rax,47
-        jnz .Lgetpid_slow
-        dec qword ptr gs:[72]
-        lock inc qword ptr gs:[80]
-        mov rax,gs:[64]
+        TRY_SYSRET gs, 0, .Lsyscall_slow
         mov rsp,gs:[8]
         swapgs
         sysretq
-.Lgetpid_slow:
-        xor eax,eax
 .Lsyscall_slow:
         push 0x23
         push qword ptr gs:[8]

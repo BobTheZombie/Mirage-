@@ -74,6 +74,10 @@ pub enum SyscallErrorCode {
     TimedOut = 28,
     BrokenPipe = 29,
     Interrupted = 30,
+    NotTerminal = 31,
+    OperationNotPermitted = 32,
+    /// Reissue a terminal operation after a default job-control stop.
+    RestartTerminal = 33,
 }
 
 impl SyscallErrorCode {
@@ -109,6 +113,9 @@ impl SyscallErrorCode {
             Self::TimedOut => MIRAGE_ETIMEDOUT,
             Self::BrokenPipe => MIRAGE_EPIPE,
             Self::Interrupted => MIRAGE_EINTR,
+            Self::NotTerminal => MIRAGE_ENOTTY,
+            Self::OperationNotPermitted => MIRAGE_EPERM,
+            Self::RestartTerminal => MIRAGE_EAGAIN,
         }
     }
 }
@@ -132,6 +139,7 @@ pub const MIRAGE_ENODEV: i32 = 19;
 pub const MIRAGE_ENOTDIR: i32 = 20;
 pub const MIRAGE_EISDIR: i32 = 21;
 pub const MIRAGE_EINVAL: i32 = 22;
+pub const MIRAGE_ENOTTY: i32 = 25;
 pub const MIRAGE_ENOSPC: i32 = 28;
 pub const MIRAGE_EROFS: i32 = 30;
 pub const MIRAGE_EMLINK: i32 = 31;

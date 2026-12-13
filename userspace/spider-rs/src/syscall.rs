@@ -216,6 +216,7 @@ pub fn read_retryable(error: isize) -> bool {
     let raw = error as u64;
     raw == (MIRAGE_SYSCALL_ERROR_BIT | SyscallErrorCode::QueueEmpty.raw())
         || raw == (MIRAGE_SYSCALL_ERROR_BIT | SyscallErrorCode::Interrupted.raw())
+        || raw == (MIRAGE_SYSCALL_ERROR_BIT | SyscallErrorCode::RestartTerminal.raw())
         || error == -(MIRAGE_EAGAIN as isize)
         || error == -(MIRAGE_EINTR as isize)
 }

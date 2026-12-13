@@ -120,6 +120,39 @@ impl<Record: Copy, const MAX: usize> RunQueue<Record, MAX> {
         None
     }
 
+    /// Remove the first eligible entry without changing the order of other
+    /// entries. A parked thread must never block a runnable peer behind it.
+    pub fn take_first(&mut self, mut eligible: impl FnMut(&Record) -> bool) -> Option<Record> {
+        let offset = (0..self.len).find(|&i| self.get(i).is_some_and(&mut eligible))?;
+        if offset == 0 {
+            return self.next();
+        }
+        let index = (self.head + offset) % MAX;
+        let value = self.queue[index].take();
+        // Shift the shorter side of the ring into the hole.
+        if offset <= self.len / 2 {
+            for i in (1..=offset).rev() {
+                self.queue[(self.head + i) % MAX] = self.queue[(self.head + i - 1) % MAX].take();
+            }
+            self.head = (self.head + 1) % MAX;
+        } else {
+            for i in offset..self.len-1 {
+                self.queue[(self.head + i) % MAX] = self.queue[(self.head + i + 1) % MAX].take();
+            }
+            self.tail = (self.tail + MAX - 1) % MAX;
+        }
+        self.len -= 1;
+        value
+    }
+
+    /// Inspect a queued completion in dispatch order without consuming it.
+    pub fn get(&self, offset: usize) -> Option<&Record> {
+        if offset >= self.len {
+            return None;
+        }
+        self.queue[(self.head + offset) % MAX].as_ref()
+    }
+
     pub const fn is_empty(&self) -> bool {
         self.len == 0
     }
@@ -185,5 +218,20 @@ fn removal_preserves_wrapped_fifo_capacity() {
     assert_eq!(q.remove_matching(|n|n==2),1);
     q.enqueue(5).unwrap();
     for n in [1,3,4,5] { assert_eq!(q.next(),Some(n)); }
+    assert!(q.is_empty());
+}
+
+#[test]
+fn parked_records_do_not_block_ready_peers_across_wraparound() {
+    let mut q = RunQueue::<u32, 4>::new();
+    for i in 0..4 { q.enqueue(i).unwrap(); }
+    assert_eq!(q.next(), Some(0));
+    q.enqueue(4).unwrap();
+    assert_eq!(q.take_first(|v| *v == 2), Some(2));
+    q.enqueue(5).unwrap();
+    assert_eq!(q.take_first(|v| *v == 5), Some(5));
+    assert_eq!(q.take_first(|v| *v == 7), None);
+    q.enqueue(6).unwrap();
+    assert_eq!([q.next(), q.next(), q.next(), q.next()], [Some(1), Some(3), Some(4), Some(6)]);
     assert!(q.is_empty());
 }

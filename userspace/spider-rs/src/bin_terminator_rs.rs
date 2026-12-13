@@ -62,7 +62,7 @@ fn split_args(input: &str, buf: &mut [u8; 128], spans: &mut [(usize,usize); 15])
     }
     Ok(count)
 }
-// The native shell accepts a bounded foreground pipeline. Tokens retain
+// The native shell accepts a bounded pipeline. Tokens retain
 // quoted/escaped metacharacters as literal argument bytes.
 const MAX_STAGES:usize=4;
 const MAX_ARGS:usize=16;
@@ -79,7 +79,7 @@ struct Stage {
     redirs:[Redirect;MAX_REDIRECTS], nr:usize,
 }
 impl Stage { const EMPTY:Self=Self{args:[(0,0);MAX_ARGS],argc:0,redirs:[EMPTY_REDIRECT;MAX_REDIRECTS],nr:0}; }
-struct Pipeline { stages:[Stage;MAX_STAGES], count:usize, buf:[u8;CAP], special:bool }
+struct Pipeline { stages:[Stage;MAX_STAGES], count:usize, buf:[u8;CAP], special:bool, background:bool }
 fn shell_word(input:&[u8],i:&mut usize,buf:&mut [u8;CAP],pos:&mut usize)->Result<Span,()>{
     let start=*pos;let initial=*i;let mut quote=0u8;
     while *i<input.len(){
@@ -100,11 +100,19 @@ fn shell_word(input:&[u8],i:&mut usize,buf:&mut [u8;CAP],pos:&mut usize)->Result
 }
 fn parse_pipeline(line:&str)->Result<Pipeline,()>{
     let input=line.as_bytes();
-    let mut p=Pipeline{stages:[Stage::EMPTY;MAX_STAGES],count:1,buf:[0;CAP],special:false};
+    let mut p=Pipeline{stages:[Stage::EMPTY;MAX_STAGES],count:1,buf:[0;CAP],special:false,background:false};
     let(mut i,mut pos)=(0,0);
     while i<input.len(){
         if input[i].is_ascii_whitespace(){i+=1;continue;}
         let current=p.count-1;
+        if input[i]==b'&' {
+            if p.stages[current].argc == 0 || !input[i+1..].iter().all(u8::is_ascii_whitespace) {
+                return Err(());
+            }
+            p.background = true;
+            p.special = true;
+            break;
+        }
         if input[i]==b'|'{
             if p.stages[current].argc==0||p.count==MAX_STAGES{return Err(());}
             p.count+=1;p.special=true;i+=1;continue;
@@ -148,6 +156,8 @@ fn parse_pipeline(line:&str)->Result<Pipeline,()>{
 
 #[cfg(target_os = "none")]
 mod terminal {
+    mod jobs;
+    use jobs::Jobs;
     use super::{Edit, Line};
     use spider_rs::syscall::{self, DirEntry};
     use core::fmt::{self, Write};
@@ -219,7 +229,7 @@ mod terminal {
         out("\n");
     }
     fn clear() { out("\x0c"); }
-    fn external(cmd: &str, tail: &str) {
+    fn external(cmd: &str, tail: &str, jobs: &mut Jobs) {
         let mut path_buf = [0u8; 129];
         let path = if cmd.starts_with('/') { cmd } else {
             if cmd.contains('/') || cmd.len() > 32 { error("exec"); return; }
@@ -243,12 +253,13 @@ mod terminal {
         }
         let dir = cwd();
         let env = [("PATH", "/usr/bin"), ("HOME", "/"), ("PWD", cstr(&dir)), ("LANG", "C"), ("TERM", "dumb"), ("SHELL", "/usr/bin/terminator-rs")];
+        if !jobs.prepare(false) { return; }
         match syscall::spawn(path, &args[..n], &env) {
-            Ok(pid) => match syscall::wait(pid) {
-                Ok(status) => { let _ = writeln!(Output, "[exit {}]", if status & 127 == 0 { (status >> 8) & 255 } else { 128 + (status & 127) }); },
-                Err(e) => { let _ = writeln!(Output, "wait: error {:#x}", e as usize); }
-            },
-            Err(e) => { let _ = writeln!(Output, "{}: spawn error {:#x}", cmd, e as usize); }
+            Ok(pid) => jobs.launched(&[pid], false),
+            Err(e) => {
+                jobs.reclaim();
+                let _ = writeln!(Output, "{}: spawn error {:#x}", cmd, e as usize);
+            }
         }
     }
     use mirage_abi::syscall as abi;
@@ -264,7 +275,18 @@ mod terminal {
         Ok([fds[0] as usize,fds[1] as usize])
     }
     fn terminal_group(group:i32)->bool{
-        unsafe{syscall::syscall3(abi::MIRAGE_SYSCALL_IOCTL as usize,0,0x5410,&group as *const i32 as usize)>=0}
+        // A shell reclaiming the console is itself in the background.
+        let sigttou = 1u64 << (22 - 1);
+        let mut old = 0u64;
+        unsafe {
+            let mask = abi::MIRAGE_SYSCALL_RT_SIGPROCMASK as usize;
+            if syscall::syscall3(mask, 0, &sigttou as *const _ as usize, &mut old as *mut _ as usize) < 0 {
+                return false;
+            }
+            let changed = syscall::syscall3(abi::MIRAGE_SYSCALL_IOCTL as usize, 0, 0x5410, &group as *const i32 as usize);
+            let restored = syscall::syscall3(mask, 2, &old as *const _ as usize, 0);
+            changed >= 0 && restored >= 0
+        }
     }
     fn span_text(p:&super::Pipeline,span:super::Span)->&str{
         core::str::from_utf8(&p.buf[span.0..span.1]).unwrap_or("")
@@ -317,7 +339,7 @@ mod terminal {
         unsafe{syscall::syscall3(abi::MIRAGE_SYSCALL_EXECVE as usize,executable.as_ptr() as usize,argv.as_ptr() as usize,env.as_ptr() as usize);}
         child_error("exec: command failed\n")
     }
-    fn pipeline(p:&super::Pipeline){
+    fn pipeline(p:&super::Pipeline, jobs: &mut Jobs){
         let mut pipes=[[0usize;2];super::MAX_STAGES-1];
         let mut made=0;
         for i in 0..p.count-1{
@@ -364,26 +386,25 @@ mod terminal {
         }
         let _=syscall::close(gate[0]);
         for pair in &pipes[..made]{for fd in pair{let _=syscall::close(*fd);}}
-        let own_group=call2(abi::MIRAGE_SYSCALL_GETPGID,0,0);
-        if !failed&&!terminal_group(group as i32){failed=true;}
-        if failed{
-            for pid in &children[..launched]{let _=call2(abi::MIRAGE_SYSCALL_KILL,*pid as usize,9);}
+        if !failed && (!jobs.prepare(p.background) ||
+            (!p.background && !terminal_group(group as i32))) { failed=true; }
+        if failed {
+            for pid in &children[..launched] { let _=call2(abi::MIRAGE_SYSCALL_KILL,*pid as usize,9); }
         }
         let _=syscall::close(gate[1]);
-        let mut last=1;
-        for pid in &children[..launched]{
-            match syscall::wait(*pid){
-                Ok(status)=>last=if status&127==0{(status>>8)&255}else{128+(status&127)},
-                Err(_)=>last=1,
-            }
+        if failed {
+            for pid in &children[..launched] { let _=syscall::wait(*pid); }
+            jobs.reclaim();
+            error("pipeline");
+        } else {
+            jobs.launched(&children[..launched], p.background);
         }
-        if own_group>0{let _=terminal_group(own_group as i32);}
-        if failed{error("pipeline");}else{let _=writeln!(Output,"[exit {}]",last);}
     }
-    fn command(line: &str) -> bool {
+    fn command(line: &str, jobs: &mut Jobs) -> bool {
         let line = line.trim();
+        jobs.refresh();
         match super::parse_pipeline(line){
-            Ok(plan) if plan.special=>{pipeline(&plan);return true;},
+            Ok(plan) if plan.special=>{pipeline(&plan, jobs);return true;},
             Err(())=>{out("shell: invalid or unsupported syntax\n");return true;},
             _=>{}
         }
@@ -392,12 +413,13 @@ mod terminal {
         let arg = tail.trim();
         match cmd {
             "" => {},
-            "help" => out("help  clear  echo  pwd  cd  ls  cat  uname  id  pid  exit\nExternal commands: /usr/bin/NAME or NAME; quoted arguments, < > >> | and fd duplication supported.\nCtrl-C cancels input; Ctrl-L clears the console.\n"),
+            "help" => out("help  clear  echo  pwd  cd  ls  cat  uname  id  pid  exit\nExternal commands: /usr/bin/NAME or NAME; quoted arguments, < > >> | and fd duplication supported.\nCtrl-C cancels input. Ctrl-Z stops a job. Use jobs, fg [group], bg [group], or a trailing &.\n"),
+            "jobs" | "fg" | "bg" => jobs.builtin(cmd, arg),
             "clear" => clear(),
-            "echo" => external(cmd, arg),
+            "echo" => external(cmd, arg, jobs),
             "pwd" => { out(cstr(&cwd())); out("\n"); },
             "cd" => cd(if arg.is_empty() { "/" } else { arg }),
-            "ls" if arg.starts_with('-') || arg.contains(char::is_whitespace) => external(cmd,arg),
+            "ls" if arg.starts_with('-') || arg.contains(char::is_whitespace) => external(cmd,arg,jobs),
             "ls" => ls(if arg.is_empty() { "." } else { arg }),
             "cat" if !arg.is_empty() => cat(arg),
             "cat" => out("usage: cat FILE\n"),
@@ -406,13 +428,14 @@ mod terminal {
             "id" => { let _ = writeln!(Output, "uid={} euid={} gid={}", unsafe { syscall::syscall0(120) }, unsafe { syscall::syscall0(121) }, unsafe { syscall::syscall0(123) }); },
             "pid" => { let _ = writeln!(Output, "{}", syscall::getpid()); },
             "exit" => return false,
-            _ => external(cmd, arg),
+            _ => external(cmd, arg, jobs),
         }
         true
     }
     pub fn run() -> ! {
         out("TERMINATOR-RS [RUNNING]\nGNU/Mirage interactive console\nType 'help' for commands.\n\n");
         let mut line = Line::new();
+        let mut jobs = Jobs::new();
         prompt();
         loop {
             let mut input = [0u8; 1];
@@ -440,7 +463,7 @@ mod terminal {
                 Edit::Clear => { clear(); prompt(); out(line.text()); }
                 Edit::Submit => {
                     out("\n");
-                    if !command(line.text()) { out("logout\n"); syscall::exit(0); }
+                    if !command(line.text(), &mut jobs) { out("logout\n"); syscall::exit(0); }
                     line.reset(); prompt();
                 }
             }
@@ -513,4 +536,16 @@ fn bounded_pipeline_parser_preserves_literal_operators(){
     assert!(parse_pipeline("echo >").is_err());
     assert!(parse_pipeline("echo | | wc").is_err());
     assert!(parse_pipeline("echo >> /tmp/x").is_ok());
+}
+
+#[cfg(test)]
+#[path = "terminal/jobs.rs"]
+mod jobs;
+
+#[test]
+fn background_operator_is_only_allowed_at_end_of_pipeline() {
+    assert!(parse_pipeline("echo ok | echo x &  ").unwrap().background);
+    assert!(!parse_pipeline("echo '&'").unwrap().background);
+    assert!(parse_pipeline("echo x & echo y").is_err());
+    assert!(parse_pipeline("echo &&").is_err());
 }

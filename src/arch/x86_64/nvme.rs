@@ -1,6 +1,6 @@
 //! NVMe read/write transport with optional multiple independent I/O queues.
-//! Submission is separate from completion: one pinned bounce page per lane.
-//! The block API joins all outstanding commands before returning.
+//! Runtime commands own independent pinned DMA spans until CQ retirement.
+//! The synchronous block interface joins the same asynchronous requests.
 //! Requires identity DMA addressing (no translated IOMMU domain).
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{fence, Ordering};
@@ -13,25 +13,38 @@ use super::io::{inl, outl};
 #[cfg(feature="nvme-parallel-io")]
 #[path="nvme_runtime.rs"]
 mod runtime;
+#[cfg(feature="nvme-parallel-io")]
+pub use runtime::PendingIo;
+#[cfg(feature="nvme-parallel-io")]
+use crate::kernel::device::BlockExtent;
 
 const PAGE: usize = 4096;
 const DEPTH: u16 = 16;
-const MAX_IO_QUEUES: usize = 4;
+pub(super) const MAX_IO_QUEUES: usize = 4;
 const POLLS: usize = 10_000_000;
 #[cfg(feature="nvme-msix")]
 pub(crate) const COMPLETION_VECTOR:u8=0xe4;
 #[cfg(feature="nvme-msix")]
 static COMPLETION_EPOCH:core::sync::atomic::AtomicU64=core::sync::atomic::AtomicU64::new(0);
 #[cfg(feature="nvme-msix")]
+pub(super) static HALT_WAITS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+#[cfg(feature="nvme-msix")]
 pub(crate) fn notify_completion_irq(){
     // ISR never takes DEVICE or touches CQ/DMA ownership.
-    COMPLETION_EPOCH.fetch_add(1,Ordering::Release);
+    COMPLETION_EPOCH.fetch_add(1,Ordering::SeqCst);
+    #[cfg(all(target_os="none",not(feature="emergency-boot"),not(test)))]
+    super::smp_probe::wake_nvme_waiters();
 }
 #[cfg(feature="nvme-msix")]
-pub(crate) fn completion_epoch()->u64{COMPLETION_EPOCH.load(Ordering::Acquire)}
+pub(crate) fn completion_epoch()->u64{COMPLETION_EPOCH.load(Ordering::SeqCst)}
 #[cfg(feature="nvme-msix")]
 pub(crate) fn report_completion_irq(){
     static REPORTED:core::sync::atomic::AtomicBool=core::sync::atomic::AtomicBool::new(false);
+    static REPORTED_HALT:core::sync::atomic::AtomicBool=core::sync::atomic::AtomicBool::new(false);
+    let halts = HALT_WAITS.load(Ordering::Relaxed);
+    if halts != 0 && !REPORTED_HALT.swap(true, Ordering::Relaxed) {
+        crate::kprintln!("[NVMe-MTSS] completion waiter halted, waits={}", halts);
+    }
     let n=completion_epoch();
     if n!=0 && !REPORTED.swap(true,Ordering::Relaxed){
         crate::kprintln!("[NVMe-MTSS] MSI-X completion notification observed epoch={}",n);
@@ -318,10 +331,6 @@ impl Controller {
         let mmio=self.mmio;
         let depth=self.depth;
         let db=0x1000+(2*qid as usize+1)*self.stride;
-        #[cfg(feature="nvme-msix")]
-        let irq_wait=qid!=0 && self.completion_irq.is_some();
-        #[cfg(feature="nvme-msix")]
-        let mut epoch=completion_epoch();
         let q=self.queue_mut(qid)?;
         let cid=q.pending.ok_or("NVMe queue not pending")?;
         let cq=(q.cq.virt as *const u32).add(q.head as usize*4);
@@ -342,17 +351,8 @@ impl Controller {
                 return Ok(result);
             }
             if read32(mmio,0x1c)&2!=0{break;}
-            #[cfg(feature="nvme-msix")]
-            if irq_wait {
-                // Notification is only a hint: the ISR does not own the CQ.
-                // Bounded rechecks cover lost/coalesced IRQs and commands
-                // completed before the waiter sampled the epoch.
-                for _ in 0..64 {
-                    let next=completion_epoch();
-                    if next!=epoch{epoch=next;break;}
-                    core::hint::spin_loop();
-                }
-            }
+            // Admin commands and the initial namespace probe precede
+            // runtime publication and use bounded bootstrap polling.
             core::hint::spin_loop();
         }
         self.failed=true;
@@ -572,7 +572,7 @@ pub fn bring_up(platform: &PlatformRegistry<MAX_PLATFORM_DEVICE_EVENTS>, hhdm: O
             c.read_one(0)?;
             #[cfg(feature="nvme-msix")]
             crate::kprintln!("[NVMe] completion_mode={} irq_epoch={}",
-                if c.completion_irq.is_some(){"MSI-X with bounded CQ fallback"}else{"polled fallback"},
+                if c.completion_irq.is_some(){"MSI-X with timer watchdog"}else{"polled fallback"},
                 completion_epoch());
             crate::kprintln!("[NVMe] io_queues={} depth={} outstanding_per_group={}",c.queue_count,depth,c.queue_count);
             Ok(c.namespace)
@@ -607,9 +607,17 @@ impl BlockStorageDevice for NvmeBlockDriver {
     fn smp_view(&self) -> Option<&(dyn BlockStorageDevice + Sync)> { Some(self) }
     fn sector_size(&self) -> usize { namespace().map(|n| n.block_size as usize).unwrap_or(512) }
     fn sector_count(&self) -> u64 { namespace().map(|n| n.block_count).unwrap_or(0) }
+    #[cfg(feature="nvme-parallel-io")]
+    fn read_extents(&self, runs: &[BlockExtent], buffer: &mut [u8]) -> core::result::Result<usize, DeviceError> {
+        runtime::transfer(runs, Some(buffer), None)
+    }
+    #[cfg(feature="nvme-parallel-io")]
+    fn write_extents(&self, runs: &[BlockExtent], data: &[u8]) -> core::result::Result<usize, DeviceError> {
+        runtime::transfer(runs, None, Some(data))
+    }
     fn read_sectors(&self, first: u64, buffer: &mut [u8]) -> core::result::Result<usize, DeviceError> {
         #[cfg(feature="nvme-parallel-io")]
-        {runtime::transfer(first,Some(buffer),None)}
+        {self.read_extents(&[BlockExtent{first_sector:first,bytes:buffer.len()}], buffer)}
         #[cfg(not(feature="nvme-parallel-io"))]
         {
         let mut state = DEVICE.lock();
@@ -636,7 +644,7 @@ impl BlockStorageDevice for NvmeBlockDriver {
         // Do not enable hardware writes for ordinary read-only probe builds.
         if !cfg!(feature="qfs-root-nvme"){return Err(DeviceError::Unsupported);}
         #[cfg(feature="nvme-parallel-io")]
-        {runtime::transfer(first,None,Some(data))}
+        {self.write_extents(&[BlockExtent{first_sector:first,bytes:data.len()}], data)}
         #[cfg(not(feature="nvme-parallel-io"))]
         {
         let mut state=DEVICE.lock();

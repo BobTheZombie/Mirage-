@@ -1,74 +1,52 @@
-# Mirage NVMe Hardware Status
+# Mirage NVMe transport
 
-## Current real support level
+The x86_64 driver in `src/arch/x86_64/nvme.rs` initializes the PCI controller,
+admin queue and namespace. The runtime in `nvme_runtime.rs` uses hardware SQs,
+CQs, PRPs and doorbells. The supervisor's mock service tests exercise a
+separate capability and restart model. Emulated NVMe testing covers the
+driver path. Physical DMA isolation, recovery after a controller hang,
+hardware reset and service revocation during DMA still need hardware testing.
+Use disposable media.
 
-Mirage does not currently provide production-ready NVMe real hardware support.
-The default NVMe path is a mock controller and in-memory namespace block device.
-The `hw-nvme` feature adds a hardware-shaped controller skeleton, but it still
-uses modeled register state and in-memory namespace storage instead of performing
-real NVMe command submission, DMA, or completion processing against a controller.
+## Submission and ownership
 
-Do not claim real NVMe support until Mirage initializes an NVMe controller and
-performs verified block I/O against a real NVMe device or a validated NVMe
-emulator.
+With `nvme-parallel-io`, a block extent contains a starting logical sector
+and byte count. The ordered extents pack into one caller buffer. Validation
+checks alignment, bounds, total size and overlapping writes before submission.
+QFS splits requests around reserved book headers. Deep queues can stripe
+up to four slots per lane across four lanes, subject to queue depth, MDTS
+and the pinned DMA budget.
 
-## What code is actually implemented
+`try_submit_read_extents` and `try_submit_write_extents` return a `PendingIo`
+after posting the first wave. A busy device can reject admission. The handle
+retains lane ownership and the caller buffer. Hardware sees only pinned DMA
+storage. `wait()` joins outstanding commands, reuses retired slots for further
+waves and reports errors. Drop also joins. CQ phase, SQID and CID identify
+each command and its packed buffer offset, including out-of-order completions.
+A command error still drains siblings. A fatal controller error disables
+new transfers and prevents DMA reuse. Join all handles before namespace
+flush, which takes exclusive admission.
 
-* `NvmeHardwareResources` records the supervisor-granted PCI device, MMIO range,
-  DMA region, and IRQ line expected by an NVMe controller.
-* `MockNvmeController` creates mock identify data, mock admin/I/O queues, and
-  mock namespaces.
-* `MockNvmeBlockDevice` implements the common block interface by reading and
-  writing an in-memory namespace after checking the required capabilities.
-* `hw-nvme` adds types for controller registers, status, submission/completion
-  queues, an admin queue, I/O queue descriptors, namespace descriptors, and an
-  `NvmeHardwareController` wrapper.
-* The hardware skeleton validates PCI class/subclass/prog-if information and
-  extracts a PCI BAR-shaped MMIO region from caller-provided PCI metadata.
+## Interrupt and watchdog paths
 
-## What remains mocked
+`nvme-msix` enables parallel I/O. On supported xAPIC systems the ISR publishes
+a completion epoch and wakes registered waiters. The submitting CPU checks
+CQ state, publishes its waiter with interrupts masked and rechecks the epoch
+before STI/HLT. A PIT or local APIC timer covers missed notifications. The
+owner retires the CQ entries. Early boot, unsupported routing and ineligible
+IRQ contexts use bounded polling. Admin commands retain their bounded polls.
 
-* Controller register reads/writes are modeled in Rust state; the driver does
-  not map real controller registers for command execution.
-* Identify data is still generated with mock data.
-* Namespace block data is held in memory, not on an NVMe device.
-* PRP/SGL setup, DMA-safe command/data buffers, doorbell writes, completion
-  queue polling against hardware, and MSI/MSI-X interrupts are not implemented.
-* Queue allocation and lifecycle are placeholders suitable for architecture
-  tests, not a real queue-pair implementation.
-* Controller reset, shutdown notification, error-log handling, namespaces beyond
-  the default placeholder, multipath, write cache policy, and power management
-  remain TODOs.
+To exercise this path on a fresh disposable QFS root, run
 
-## Intended hardware or emulator target
+    MIRAGE_REUSE_IMAGE=0 make qemu-smp-qfs SMP_CPUS=4 SMP_CLOCK=1 SMP_SYSRET=1 SMP_PMU=1 SMP_NUMA=1 NVME_MSIX=1 NVME_DEEP_QUEUES=1 QFS_LARGE_STAGING=1 QFS_ASYNC_WRITEBACK=1
 
-The first target should be a QEMU standard NVMe PCI controller attached to a
-scratch disk image. Validation should begin with polling-only read commands and
-known-pattern integrity checks before writes are enabled. Real NVMe SSD testing
-must wait until DMA, IOMMU/resource isolation, controller reset, and error
-recovery are implemented and documented.
+The target recreates the QFS image. Inspect the serial output for
+`MSI-X completion notification observed` and `completion waiter halted`.
+These independently report interrupt delivery and an actual halt. Run
+`gnu-smoke`, `posix-process` and `smp-scale-smoke 40` in the guest. After
+shutdown, inspect the disk with
 
-## Known safety limitations
+    cargo run --features qfs-std --bin qfsprogs -- fsck build/qfs-root.img
 
-* No real NVMe DMA safety exists yet; incorrect PRP/SGL programming could corrupt
-  memory when real hardware access is added.
-* The write path is safe only for the in-memory mock namespace today.
-* Capability checks verify Mirage authority metadata, but do not yet guarantee
-  hardware isolation or revocation of in-flight DMA.
-* There is no timeout/recovery path proven against a wedged real controller.
-* The skeleton should not be used with user data or non-scratch disks.
-
-## TODO roadmap
-
-1. Add a documented QEMU NVMe validation recipe.
-2. Replace modeled register state with checked MMIO access where permitted by
-   supervisor-granted capabilities.
-3. Implement controller reset/disable/enable sequencing from the NVMe spec.
-4. Allocate admin queue memory from DMA-safe regions and wire doorbell writes.
-5. Submit Identify Controller and Identify Namespace commands against a validated
-   emulator and verify completion status.
-6. Implement one polling I/O queue for read-only block reads.
-7. Add bounded writes only for scratch media after read integrity tests pass.
-8. Add MSI/MSI-X interrupt routing through capability-scoped IRQ ownership.
-9. Add service crash cleanup: quiesce queues, revoke DMA/MMIO/IRQ capabilities,
-   reset the controller, and re-register namespaces through the supervisor.
+See [QFS](fs/qfs.md) for transaction ordering, format compatibility and
+cache visibility.

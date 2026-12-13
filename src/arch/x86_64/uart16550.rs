@@ -63,6 +63,22 @@ pub fn early_print(args: fmt::Arguments<'_>) {
     }
 }
 
+/// Binary terminal output bypasses the diagnostic formatter, whose LF
+/// conversion is unconditional and which accepts UTF-8 only.
+pub fn write_terminal_bytes(data: &[u8], crlf: bool, postprocess: bool) {
+    let _guard = EARLY_COM1_LOCK.try_lock();
+    init_early_serial();
+    let mut port = EarlyCom1;
+    for &byte in data {
+        if byte == 0x0c && postprocess {
+            for &escape in b"\x1b[2J\x1b[H" { port.write_byte(escape); }
+        } else {
+            if byte == b'\n' && crlf { port.write_byte(b'\r'); }
+            port.write_byte(byte);
+        }
+    }
+}
+
 /// Write panic diagnostics to COM1 without risking a spin-lock deadlock.
 ///
 /// The panic path remains serial-first.  If the normal serial lock is already
@@ -196,4 +212,11 @@ pub fn try_read_console_byte() -> Option<u8> {
     if unsafe { inb(COM1 + LINE_STATUS) } & LSR_DATA_READY != 0 {
         Some(unsafe { inb(COM1 + DATA) })
     } else { None }
+}
+
+/// Check the polled console without consuming a byte from the tty.
+#[cfg(all(feature="hw-smp-next",target_os="none",not(feature="emergency-boot"),not(test)))]
+pub(crate) fn console_input_pending() -> bool {
+    EARLY_COM1_INITIALISED.load(Ordering::Acquire)
+        && unsafe { inb(COM1 + LINE_STATUS) } & LSR_DATA_READY != 0
 }

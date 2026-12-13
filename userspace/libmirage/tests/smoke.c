@@ -49,6 +49,7 @@
 #include <sys/types.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/wait.h>
 #include <mirage/syscall.h>
 _Static_assert(sizeof(struct stat)==120,"CStat size");
 _Static_assert(sizeof(struct statvfs)==112,"typed statvfs size");
@@ -78,7 +79,29 @@ int main(int argc,char **argv) {
     struct stat temporary_stat;
     assert(fchmod(temporary_fd,0640)==0);
     assert(fstat(temporary_fd,&temporary_stat)==0&&(temporary_stat.st_mode&0777)==0640);
-    assert(write(temporary_fd,"x",1)==1&&close(temporary_fd)==0);
+    assert(write(temporary_fd,"x",1)==1);
+    char *view=mmap(0,1,PROT_READ,MAP_PRIVATE,temporary_fd,0);
+    char *copy=mmap(0,1,PROT_READ|PROT_WRITE,MAP_PRIVATE,temporary_fd,0);
+    assert(view!=MAP_FAILED && copy!=MAP_FAILED && view[0]=='x' && view[1]==0);
+    copy[0]='y';
+    char actual=0;
+    assert(pread(temporary_fd,&actual,1,0)==1 && actual=='x');
+    assert(lseek(temporary_fd,0,SEEK_CUR)==1);
+    assert(mmap(0,1,PROT_READ,MAP_PRIVATE,temporary_fd,1)==MAP_FAILED && errno==EINVAL);
+    assert(pwrite(temporary_fd,"z",1,0)==1);
+    assert(pread(temporary_fd,&actual,1,0)==1 && actual=='z');
+    assert(close(temporary_fd)==0 && view[0]=='x' && copy[0]=='y');
+    pid_t mapped_child=fork();assert(mapped_child>=0);
+    if(!mapped_child){
+        assert(view[0]=='x' && copy[0]=='y');
+        copy[0]='k';
+        assert(munmap(view,1)==0 && munmap(copy,1)==0);
+        _exit(0);
+    }
+    int mapped_status;
+    assert(waitpid(mapped_child,&mapped_status,0)==mapped_child && mapped_status==0);
+    assert(view[0]=='x' && copy[0]=='y');
+    assert(munmap(view,1)==0 && munmap(copy,1)==0);
     assert(fchmod(-1,0600)==-1&&errno==EBADF);
     assert(unlink(temporary)==0);
     char directory[]="/tmp/mirage-sdk-dir-XXXXXX";
@@ -279,22 +302,26 @@ int main(int argc,char **argv) {
     FILE *mounts=setmntent(MOUNTED,"r");
     if(mounts){
         struct mntent *m=getmntent(mounts);
-        assert(m && !strcmp(m->mnt_dir,"/") && !strcmp(m->mnt_type,"ext4"));
-        assert(hasmntopt(m,"ro") && !hasmntopt(m,"rw"));
+        assert(m && !strcmp(m->mnt_dir,"/"));
+        const int native=!strcmp(m->mnt_type,"qfs");
+        const char *type=native?"qfs":"ext4";
+        const unsigned long magic=native?0x514653:0xef53;
+        assert(!strcmp(m->mnt_type,type));
+        assert(hasmntopt(m,native?"rw":"ro") && !hasmntopt(m,native?"ro":"rw"));
         assert(!getmntent(mounts));endmntent(mounts);
         struct statvfs usage;
         assert(statvfs("/",&usage)==0);
         assert(usage.f_bsize>0 && usage.f_blocks>=usage.f_bfree &&
-               usage.f_bfree>=usage.f_bavail && (usage.f_flag&ST_RDONLY));
-        assert(!strcmp(usage.f_basetype,"ext4") && usage.f_type==0xef53);
+               usage.f_bfree>=usage.f_bavail && (!!(usage.f_flag&ST_RDONLY)==!native));
+        assert(!strcmp(usage.f_basetype,type) && usage.f_type==magic);
         struct statfs fs_usage;
         assert(statfs("/",&fs_usage)==0);
-        assert(fs_usage.f_type==usage.f_type && !strcmp(fs_usage.f_fstypename,"ext4"));
+        assert(fs_usage.f_type==usage.f_type && !strcmp(fs_usage.f_fstypename,type));
         assert(fs_usage.f_blocks==usage.f_blocks && fs_usage.f_frsize==usage.f_frsize);
         assert(fs_usage.f_namelen==usage.f_namemax && fs_usage.f_fsid==usage.f_fsid);
         int fs_fd=open("/",O_RDONLY|O_DIRECTORY);assert(fs_fd>=0);
-        assert(fstatfs(fs_fd,&fs_usage)==0 && fs_usage.f_type==0xef53);
-        assert(fstatvfs(fs_fd,&usage)==0 && !strcmp(usage.f_basetype,"ext4"));
+        assert(fstatfs(fs_fd,&fs_usage)==0 && fs_usage.f_type==magic);
+        assert(fstatvfs(fs_fd,&usage)==0 && !strcmp(usage.f_basetype,type));
         assert(close(fs_fd)==0);
         errno=0;assert(statfs("/no-mirage-such-file",&fs_usage)==-1 && errno==ENOENT);
         errno=0;assert(fstatfs(-1,&fs_usage)==-1 && errno==EBADF);

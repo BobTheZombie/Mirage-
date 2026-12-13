@@ -699,7 +699,7 @@ gnu-port-install: gnu-port-build
 .PHONY: posix-host-check
 posix-host-check: gnu-sysroot-check
 	+$(CARGO) test -p mirage-mtss
-	+$(CARGO) test -p mirage --lib
+	+RUST_MIN_STACK=$${RUST_MIN_STACK:-67108864} $(CARGO) test -p mirage --lib
 	python3 -m unittest discover -s tools/tests -p 'test_gnu_fetch.py'
 
 .PHONY: inspiron5505-smp-probe-iso qemu-smp-probe

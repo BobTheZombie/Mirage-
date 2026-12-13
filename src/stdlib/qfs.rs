@@ -15,7 +15,8 @@ use mirage_block::{BlockDevice, BlockDeviceInfo, BlockError, BlockRange, Lba, Se
 use mirage_storage::{StorageCapability, StorageDeviceHandle, StorageError, StorageService};
 
 pub use crate::kernel::fs::qfs_format::{
-    QfsSuperblock, QFS_BOOK_PAGES, QFS_PAGE_SECTORS, QFS_SECTOR_SIZE,
+    inode_table_sectors, QfsSuperblock, QFS_BOOK_PAGES, QFS_INODES_PER_SECTOR, QFS_PAGE_SECTORS,
+    QFS_SECTOR_SIZE,
 };
 
 /// QFS sector adapter over Mirage's backend-independent [`mirage_block::BlockDevice`] trait.
@@ -718,7 +719,7 @@ pub fn populate_image<P: AsRef<std::path::Path>, Q: AsRef<std::path::Path>>(
         Ok(())
     }
     let fs=open_userspace_qfs(image,false)?;
-    if fs.usage().is_none(){return Err(QfsToolError::InvalidArgument("populate requires QFS v3"));}
+    if fs.usage().is_none(){return Err(QfsToolError::InvalidArgument("populate requires QFS v3 or newer"));}
     if !source.as_ref().is_dir(){return Err(QfsToolError::InvalidArgument("source must be a directory"));}
     import(&fs,source.as_ref(),"/")?;
     image_report(&fs)

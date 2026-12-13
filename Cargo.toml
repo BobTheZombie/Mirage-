@@ -68,8 +68,8 @@ hw-amd-telemetry = ["hw-ryzen", "mirage-platform/hw-amd-telemetry"]
 hw-intel-wifi = ["hw-pci"]
 hw-nvme = ["hw-pci"]
 nvme-multiqueue = ["hw-nvme"]
-# Experimental NVMe MSI-X notification; CQ ownership remains with the driver.
-nvme-msix = ["hw-nvme", "hw-smp-next"]
+# IRQ-backed runtime waits keep CQ and DMA ownership with the submitting lane.
+nvme-msix = ["nvme-parallel-io", "hw-smp-next"]
 qfs-root-nvme = ["hw-nvme"]
 # Optional concise QFS diagnostics; per-operation tracing is separate.
 qfs-smp-trace = []

@@ -2025,9 +2025,19 @@ mod tests {
         let mut report = supervisor.bootstrap_services(&mut kernel);
         let old_nvmed = report.pid(ServiceId::Nvmed).unwrap();
 
-        report.record_device_claim(ServiceId::Nvmed, RegistryServiceId::Nvmed, DeviceId::new(7));
+        let block = kernel.test_device_id(crate::kernel::device::DeviceKind::BlockStorage);
+        // Bind the fixture's scoped PCI grant to the enumerated block driver.
+        // The static hardware bundle assumes slot 7 on its target machine.
+        let index = report.find_index(ServiceId::Nvmed).unwrap();
+        let pci = report.records[index].as_mut().unwrap().assigned_capabilities
+            .iter_mut().flatten()
+            .find(|grant| matches!(grant.object, CapabilityObject::PciDevice(_))).unwrap();
+        kernel.revoke_task_capability(pci.id.take().unwrap()).unwrap();
+        pci.object = CapabilityObject::PciDevice(block.raw() as u64);
+        pci.id = Some(kernel.grant_task_capability(old_nvmed, pci.object, pci.rights).unwrap());
+        report.record_device_claim(ServiceId::Nvmed, RegistryServiceId::Nvmed, block);
         kernel
-            .claim_service_device(old_nvmed, RegistryServiceId::Nvmed, DeviceId::new(7))
+            .claim_service_device(old_nvmed, RegistryServiceId::Nvmed, block)
             .unwrap();
 
         let old_dma = assigned_capability(
@@ -2106,7 +2116,7 @@ mod tests {
 
         let mut buffer = [0u8; 64];
         assert!(matches!(
-            kernel.device_read(new_nvmed, DeviceId::new(7), &mut buffer),
+            kernel.device_read(new_nvmed, block, &mut buffer),
             Ok(_) | Err(KernelError::DeviceFault(_))
         ));
     }

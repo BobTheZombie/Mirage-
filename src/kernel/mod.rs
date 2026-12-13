@@ -31,8 +31,11 @@ pub mod syscall;
 pub mod thread;
 pub mod time;
 pub mod timer;
+mod terminal;
 mod tty_line;
 pub mod userspace;
+#[cfg(all(feature="hw-smp-next",target_os="none",not(feature="emergency-boot"),not(test)))]
+mod user_smp;
 
 use crate::arch::x86_64::{
     self,
@@ -881,6 +884,9 @@ pub enum KernelError {
     TimedOut,
     BrokenPipe,
     Interrupted,
+    NotTerminal,
+    OperationNotPermitted,
+    RestartTerminal,
     Loader(crate::kernel::userspace::LoadError),
 }
 
@@ -1051,9 +1057,8 @@ pub struct Kernel<const MAX_PROC: usize, const MSG_DEPTH: usize> {
     hostname: [u8; UTS_LEN],
     boot_runtime_image: Option<crate::kernel::boot_runtime::BootRuntimeRamFs>,
     terminal_owner: Option<ProcessId>,
-    terminal_foreground: Option<ProcessId>,
+    terminal_spawn_group: Option<ProcessGroupId>,
     terminal_job_group: Option<ProcessGroupId>,
-    terminal_controller: Option<ProcessId>,
     terminal_line: tty_line::TerminalLine,
     terminal_input_epoch:u64,
     io_wait_slots:WaitSlots,
@@ -1231,9 +1236,8 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             hostname: uts_field("mirage"),
             boot_runtime_image: None,
             terminal_owner: None,
-            terminal_foreground: None,
+            terminal_spawn_group: None,
             terminal_job_group: None,
-            terminal_controller: None,
             terminal_line: tty_line::TerminalLine::new(),
             terminal_input_epoch:0,
             io_wait_slots:WaitSlots::new(),
@@ -1457,8 +1461,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         self.eventfds=[None;MAX_KERNEL_EVENTFDS];
         self.thread_table.fill(None);
         self.terminal_owner=None;
-        self.terminal_foreground=None;
-        self.terminal_controller=None;
+        self.terminal_spawn_group=None;
         self.terminal_job_group=None;
         self.terminal_line=tty_line::TerminalLine::new();
         self.terminal_input_epoch=0;
@@ -2137,29 +2140,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
     ) -> Option<ProcessExitReport> {
         let before=self.nonorphan_groups();
         if let Ok(index) = self.locate_process(pid) {
-            if self.terminal_controller == Some(pid) {
-                self.terminal_controller = None;
-                self.terminal_job_group = None;
-                self.terminal_foreground = None;
-            } else if self.terminal_foreground == Some(pid) {
-                self.terminal_foreground = self.terminal_job_group.and_then(|group|
-                    self.process_table.iter().flatten()
-                    .find(|p| p.pid != pid && p.process_group == group && p.state != ProcessState::Zombie)
-                    .map(|p| p.pid));
-                if self.terminal_foreground.is_none() {
-                    self.terminal_job_group = None;
-                    self.terminal_foreground = self.terminal_controller;
-                }
-            }
-            if self.terminal_owner == Some(pid) {
-                self.terminal_foreground = None;
-                self.terminal_owner = None;
-                self.terminal_line = tty_line::TerminalLine::new();
-                self.terminal_job_group = None;
-                self.terminal_controller = None;
-                #[cfg(feature = "hw-framebuffer")]
-                crate::arch::x86_64::framebuffer_console::release_terminal();
-            }
+            self.terminal_exit(pid);
             if let Some(pcb) = self.process_table[index].as_ref() {
                 if pcb.state == ProcessState::Zombie {
                     return None;
@@ -2753,17 +2734,9 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         Ok(pcb.process_group.raw())
     }
 
-    fn terminal_can_read(&self, pid: ProcessId) -> bool {
-        let Some(owner) = self.terminal_owner else { return false; };
-        if let Some(group) = self.terminal_job_group {
-            let Some(pcb) = self.locate_process(pid).ok().and_then(|i| self.process_table[i]) else { return false; };
-            let Some(terminal) = self.locate_process(owner).ok().and_then(|i| self.process_table[i]) else { return false; };
-            pcb.session == terminal.session && pcb.process_group == group
-        } else { self.terminal_foreground.unwrap_or(owner) == pid }
-    }
-
     fn syscall_setpgid(&mut self, context: SyscallContext) -> KernelResult<u64> {
         let before=self.nonorphan_groups();
+        if context.arg(1) > i32::MAX as u64 { return Err(KernelError::InvalidArgument); }
         let target = if context.arg(0) == 0 {
             context.caller
         } else {
@@ -2779,19 +2752,21 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             .as_ref()
             .ok_or(KernelError::UnknownProcess)?
             .session;
-        if pgid.raw() != target.raw() && !self.process_table.iter().flatten().any(|p| p.session == caller_session && p.process_group == pgid && p.state != ProcessState::Zombie) {
-            return Err(KernelError::InvalidArgument);
-        }
         let target_index = self.locate_process(target)?;
-        let target_pcb = self.process_table[target_index]
-            .as_mut()
-            .ok_or(KernelError::UnknownProcess)?;
-        if target != context.caller && target_pcb.parent != Some(context.caller) {
-            return Err(KernelError::InvalidArgument);
+        let target_pcb = self.process_table[target_index].as_ref().ok_or(KernelError::UnknownProcess)?;
+        if target_pcb.state == ProcessState::Zombie ||
+            (target != context.caller && target_pcb.parent != Some(context.caller)) {
+            return Err(KernelError::UnknownProcess);
         }
-        if target_pcb.session != caller_session || target_pcb.session.raw() == target.raw() {
-            return Err(KernelError::InvalidArgument);
+        if target != context.caller && target_pcb.has_execed {
+            return Err(KernelError::Filesystem(VfsError::PermissionDenied));
         }
+        if target_pcb.session != caller_session || target_pcb.session.raw() == target.raw() ||
+            (pgid.raw() != target.raw() && !self.process_table.iter().flatten().any(|p|
+                p.session == caller_session && p.process_group == pgid && p.state != ProcessState::Zombie)) {
+            return Err(KernelError::OperationNotPermitted);
+        }
+        let target_pcb = self.process_table[target_index].as_mut().ok_or(KernelError::UnknownProcess)?;
         target_pcb.set_process_group(pgid);
         self.notify_new_orphans(&before);
         Ok(0)
@@ -2806,7 +2781,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             .as_mut()
             .ok_or(KernelError::UnknownProcess)?;
         if pcb.process_group.raw() == context.caller.raw() {
-            return Err(KernelError::InvalidArgument);
+            return Err(KernelError::OperationNotPermitted);
         }
         pcb.set_session(sid);
         pcb.set_process_group(pgid);
@@ -3291,58 +3266,17 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         let arg = context.arg(2);
         let object = self.fd_object(context.caller, fd)?;
         if matches!(object,DescriptorObject::Device(h) if h.is_pseudo()){
+            if matches!(request,0x5401..=0x5404 | 0x5409 | 0x540b | 0x540f | 0x5410 | 0x5429) {
+                return Err(KernelError::NotTerminal);
+            }
             if request==FIONREAD && matches!(object,DescriptorObject::Device(h) if h.is_null()){write_user_value(arg,0i32)?;return Ok(0);}
             return Err(KernelError::InvalidArgument);
         }
         match request {
             // Console descriptor identity, independent of framebuffer presence.
             0x6d01 => if matches!(object, DescriptorObject::Console(_)) { Ok(0) } else { Err(KernelError::InvalidArgument) },
-            // Native fixed-layout termios, not Linux's kernel struct.
-            0x5401 | 0x5402 | 0x5403 | 0x5404 => {
-                if !matches!(object, DescriptorObject::Console(_)) { return Err(KernelError::InvalidArgument); }
-                let owner=self.terminal_owner.ok_or(KernelError::InvalidArgument)?;
-                let terminal=self.process_table[self.locate_process(owner)?].ok_or(KernelError::UnknownProcess)?;
-                let caller=self.process_table[self.locate_process(context.caller)?].ok_or(KernelError::UnknownProcess)?;
-                if terminal.session != caller.session { return Err(KernelError::InvalidArgument); }
-                if request==0x5401 {write_user_value(arg,self.terminal_line.settings)?;}
-                else {
-                    if context.caller!=owner && !self.terminal_can_read(context.caller) {self.background_terminal_signal(context,22)?;}
-                    let settings=read_user_value::<tty_line::Termios>(arg)?;
-                    if !settings.supported(){return Err(KernelError::InvalidArgument);}
-                    if request==0x5404 {
-                        self.terminal_line.flush();
-                        let mut byte=[0u8;1];
-                        for _ in 0..256 {if input::read_terminal_input(&mut byte)==0{break;}}
-                    }
-                    if !self.terminal_line.configure(settings){return Err(KernelError::InvalidArgument);}
-                }
-                Ok(0)
-            }
-            // TIOCGPGRP/TIOCSPGRP: same-session foreground process group.
-            0x540f | 0x5410 => {
-                if !matches!(object, DescriptorObject::Console(_)) { return Err(KernelError::InvalidArgument); }
-                let owner = self.terminal_owner.ok_or(KernelError::InvalidArgument)?;
-                let active = self.terminal_foreground.unwrap_or(owner);
-                let caller = self.process_table[self.locate_process(context.caller)?].ok_or(KernelError::UnknownProcess)?;
-                let foreground = self.process_table[self.locate_process(active)?].ok_or(KernelError::UnknownProcess)?;
-                let terminal_owner = self.process_table[self.locate_process(owner)?].ok_or(KernelError::UnknownProcess)?;
-                if caller.session != terminal_owner.session { return Err(KernelError::InvalidArgument); }
-                if request == 0x540f {
-                    write_user_value(arg, self.terminal_job_group.unwrap_or(foreground.process_group).raw() as i32)?;
-                } else {
-                    if context.caller != owner && context.caller != active && self.terminal_controller != Some(context.caller) { return Err(KernelError::InvalidArgument); }
-                    let pgid = read_user_value::<i32>(arg)?;
-                    if pgid <= 0 { return Err(KernelError::InvalidArgument); }
-                    let target = self.process_table.iter().flatten().find(|p| p.session == caller.session &&
-                        p.process_group.raw() == pgid as u64 && p.state != ProcessState::Zombie &&
-                        (p.pid == caller.pid || p.parent == Some(caller.pid) || p.pid == owner))
-                        .map(|p| p.pid).ok_or(KernelError::UnknownProcess)?;
-                    self.terminal_controller = if context.caller == owner { None } else { Some(context.caller) };
-                    self.terminal_job_group = Some(ProcessGroupId::new(pgid as u64));
-                    self.terminal_foreground = if target == owner { None } else { Some(target) };
-                }
-                Ok(0)
-            }
+            0x5401..=0x5404 | 0x5409 | 0x540b | 0x540f | 0x5410 | 0x5429 =>
+                self.terminal_ioctl(context, object),
             #[cfg(feature = "hw-framebuffer")]
             0x5413 => {
                 if !matches!(object, DescriptorObject::Console(_)) { return Err(KernelError::InvalidArgument); }
@@ -3369,6 +3303,8 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                         .and_then(|entry| *entry)
                         .map(|eventfd| if eventfd.counter > 0 { 8 } else { 0 })
                         .ok_or(KernelError::InvalidArgument)?,
+                    DescriptorObject::Console(_) if self.terminal_session(context.caller) =>
+                        self.terminal_line.available() as u32,
                     DescriptorObject::Device(_)
                     | DescriptorObject::Socket(_)
                     | DescriptorObject::Console(_) => 0,
@@ -3878,15 +3814,17 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             if self.terminal_owner.is_some() { return Err(KernelError::InvalidArgument); }
         }
         let foreground = self.terminal_owner == Some(context.caller);
-        if foreground && self.terminal_foreground.is_some() { return Err(KernelError::InvalidArgument); }
+        if foreground && !self.terminal_can_read(context.caller) { return Err(KernelError::InvalidArgument); }
         let child = self.spawn_loaded_task(
             context.caller, &resolved, stat, argv, envp, ProcessPriority::Normal,
             self.current_credentials(context.caller)?,
         )?;
         if foreground {
-            self.terminal_job_group = None;
-            self.terminal_controller = None;
-            self.terminal_foreground = Some(child);
+            let group = ProcessGroupId::new(child.raw());
+            let i = self.locate_process(child)?;
+            self.process_table[i].as_mut().ok_or(KernelError::UnknownProcess)?.set_process_group(group);
+            self.terminal_job_group = Some(group);
+            self.terminal_spawn_group = Some(group);
         }
         if self.boot_dispatcher_pid == Some(context.caller)
             && resolved.as_str() == "/usr/bin/m1-terminal" {
@@ -3905,18 +3843,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                 return Err(error);
             }
             self.process_table[index].as_mut().ok_or(KernelError::UnknownProcess)?.files = files;
-            if bash_console {
-                // Bash's current no-Readline build needs the kernel to echo,
-                // edit and deliver complete lines. Preserve the legacy raw
-                // discipline for Terminator's userspace line editor.
-                let mut settings = tty_line::Termios::raw();
-                settings.iflag = tty_line::ICRNL;
-                settings.lflag = tty_line::ICANON | tty_line::ECHO | tty_line::ISIG;
-                self.terminal_line = tty_line::TerminalLine::new();
-                debug_assert!(settings.supported());
-                let _ = self.terminal_line.configure(settings);
-            }
-            self.terminal_owner = Some(child);
+            self.attach_terminal(child, bash_console)?;
         }
         Ok(child.raw())
     }
@@ -4140,8 +4067,48 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             .map_err(KernelError::SecurityViolation)?;
         let root = self.process_table[self.locate_process(context.caller)?]
             .as_ref().ok_or(KernelError::UnknownProcess)?.address_space_root;
-        memory::map_user_anonymous(context.caller, root, context.arg(0) as usize, protection)
-            .ok_or(KernelError::AllocationFailed)
+        let length = context.arg(0) as usize;
+        // Preserve the original two-argument anonymous ABI. File mappings
+        // carry MAP_PRIVATE, a descriptor, and a page-aligned byte offset.
+        if context.arg(2) == 0 {
+            return memory::map_user_anonymous(context.caller, root, length, protection)
+                .ok_or(KernelError::AllocationFailed);
+        }
+        let offset = context.arg(4);
+        if context.arg(2) != 2 || offset > i64::MAX as u64 || offset % memory::PAGE_SIZE as u64 != 0
+            || length == 0 || offset.checked_add(length as u64).is_none() {
+            return Err(KernelError::InvalidArgument);
+        }
+        let description = self.fd_description(context.caller, context.arg(3) as usize)?;
+        if self.open_files.proc_snapshot(description).is_some() {
+            return Err(KernelError::Filesystem(VfsError::Unsupported));
+        }
+        let file = self.open_files.get(description).map_err(map_file_table_error)?;
+        let pages = match &self.root_fs {
+            RootFileSystem::Qfs(fs) => fs.pin_file_pages(&file, offset, length),
+            RootFileSystem::Ext4(fs) => fs.pin_file_pages(&file, offset, length),
+        }.map_err(KernelError::Filesystem)?;
+        if let Some(pages) = pages {
+            return memory::map_user_dynamic(context.caller, root, length, protection, Some(pages))
+                .ok_or(KernelError::AllocationFailed);
+        }
+        // Large mappings span several cached runs. Fill one private backing
+        // allocation so copyin can validate an arbitrary cross-page range.
+        let address = memory::map_user_anonymous(context.caller, root, length, protection)
+            .ok_or(KernelError::AllocationFailed)?;
+        let fill = (|| {
+            let rounded = length.checked_add(memory::PAGE_SIZE - 1)
+                .ok_or(KernelError::InvalidArgument)? & !(memory::PAGE_SIZE - 1);
+            let alias = memory::active_translated_slice(root, address, rounded, false)
+                .ok_or(KernelError::InvalidPointer)?;
+            // The new allocation is exclusively kernel-owned until return.
+            let dst = unsafe { core::slice::from_raw_parts_mut(alias.as_ptr(), rounded) };
+            let count = self.root_fs.pread(&file, dst, offset).map_err(KernelError::Filesystem)?;
+            if count <= rounded - memory::PAGE_SIZE { return Err(KernelError::InvalidArgument); }
+            Ok(address)
+        })();
+        if fill.is_err() { memory::unmap_user_anonymous(context.caller, root, address, length); }
+        fill
     }
 
     fn syscall_user_unmap(&self, context: SyscallContext) -> KernelResult<u64> {
@@ -4363,42 +4330,8 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             DescriptorObject::Device(handle) => self
                 .device_read(context.caller, handle.id(), buffer)
                 .map(|read| read as u64).map_err(|e|match e{KernelError::DeviceFault(DriverError::Busy)=>KernelError::MessageQueueEmpty,other=>other}),
-            DescriptorObject::Console(ConsoleDescriptor::Stdin | ConsoleDescriptor::ReadWrite)
-                if self.terminal_can_read(context.caller) =>
-            {
-                if buffer.is_empty() {return Ok(0);}
-                // Argument 3 selects waitable POSIX input; the original raw
-                // Terminator polling API continues to return zero on no input.
-                let waitable=context.arg(3)==1;
-                if self.terminal_line.canonical() {
-                    while !self.terminal_line.ready() {
-                        let mut byte=[0u8;1];
-                        if input::read_terminal_input(&mut byte)==0 {break;}
-                        match self.terminal_line.push(byte[0]) {
-                            tty_line::InputAction::Echo(c)=>self.echo_terminal(&[c]),
-                            tty_line::InputAction::Erase(n)=>{for _ in 0..n{self.echo_terminal(b"\x08 \x08");}},
-                            tty_line::InputAction::Signal(sig)=>{self.signal_terminal_group(context.caller,sig);return Err(KernelError::Interrupted);},
-                            tty_line::InputAction::None=>{}
-                        }
-                    }
-                    if let Some(n)=self.terminal_line.read(buffer){return Ok(n as u64);}
-                } else {
-                    let now=KERNEL_TIME.now().as_nanos();
-                    let nonblock=self.open_files.status_flags(description).map_err(map_file_table_error)? as u64 & O_NONBLOCK_RAW!=0;
-                    while !self.terminal_line.raw_full(){
-                        let mut byte=[0u8;1];
-                        if input::read_terminal_input(&mut byte)==0{break;}
-                        match self.terminal_line.raw_push(byte[0],now){
-                            tty_line::InputAction::Echo(c)=>self.echo_terminal(&[c]),
-                            tty_line::InputAction::Signal(sig)=>{self.signal_terminal_group(context.caller,sig);return Err(KernelError::Interrupted);},
-                            _=>{}
-                        }
-                    }
-                    if let Some(n)=self.terminal_line.raw_read(buffer,now,nonblock,!waitable){return Ok(n as u64);}
-                }
-                if waitable || self.open_files.status_flags(description).map_err(map_file_table_error)? as u64 & O_NONBLOCK_RAW !=0 {Err(KernelError::MessageQueueEmpty)} else {Ok(0)}
-            }
-            DescriptorObject::Console(ConsoleDescriptor::Stdin | ConsoleDescriptor::ReadWrite)=>self.background_terminal_signal(context,21),
+            DescriptorObject::Console(ConsoleDescriptor::Stdin | ConsoleDescriptor::ReadWrite) =>
+                self.terminal_read(context, description, buffer),
             DescriptorObject::Socket(_) | DescriptorObject::Console(_) => {
                 Err(KernelError::InvalidArgument)
             }
@@ -4476,27 +4409,9 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                 .map(|written| written as u64).map_err(|e|match e{KernelError::DeviceFault(DriverError::Busy)=>KernelError::MessageQueueEmpty,other=>other}),
             DescriptorObject::Console(ConsoleDescriptor::Stdin) => Err(KernelError::InvalidArgument),
             DescriptorObject::Console(console) => {
-                if !data.is_empty() && self.terminal_line.settings.lflag & tty_line::TOSTOP!=0 &&
-                    self.terminal_owner!=Some(context.caller) && !self.terminal_can_read(context.caller) {
-                    self.background_terminal_signal(context,22)?;
-                }
-                if (self.terminal_owner == Some(context.caller) || self.terminal_can_read(context.caller)) && !data.is_empty() {
-                    #[cfg(feature = "hw-framebuffer")]
-                    crate::arch::x86_64::framebuffer_console::write_terminal(data);
-                    // Keep serial as a usable terminal; form-feed clears it with ANSI.
-                    let mut start = 0;
-                    for (i, &byte) in data.iter().enumerate() {
-                        if byte == 0x0c {
-                            if let Ok(text) = core::str::from_utf8(&data[start..i]) {
-                                x86_64::uart16550::early_print(format_args!("{}", text));
-                            }
-                            x86_64::uart16550::early_print(format_args!("\x1b[2J\x1b[H"));
-                            start = i + 1;
-                        }
-                    }
-                    if let Ok(text) = core::str::from_utf8(&data[start..]) {
-                        x86_64::uart16550::early_print(format_args!("{}", text));
-                    }
+                if self.terminal_session(context.caller) && !data.is_empty() {
+                    self.check_terminal_write(context)?;
+                    self.terminal_output(data);
                 } else {
                     self.write_console_descriptor(console, data);
                 }
@@ -5807,68 +5722,6 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
 
     pub fn terminal_active(&self) -> bool { self.terminal_owner.is_some() }
 
-    fn pump_terminal_input(&mut self,now:u128) {
-        let Some(pid)=self.terminal_foreground.or(self.terminal_owner) else{return;};
-        // Never steal input from the original raw Terminator polling mode.
-        if self.terminal_line.settings.lflag & (tty_line::ISIG|tty_line::ICANON)==0 &&
-            !self.thread_table.iter().flatten().any(|t| t.io_wait.is_some() && self.terminal_can_read(t.process) &&
-                t.io_wait.is_some_and(|w|!w.write && matches!(self.fd_object(t.process,w.fd),Ok(DescriptorObject::Console(ConsoleDescriptor::Stdin | ConsoleDescriptor::ReadWrite))))) {return;}
-        for _ in 0..256 {
-            if self.terminal_line.canonical() && self.terminal_line.ready(){break;}
-            if !self.terminal_line.canonical() && self.terminal_line.raw_full(){break;}
-            let mut b=[0;1];if input::read_terminal_input(&mut b)==0{break;}
-            let action=if self.terminal_line.canonical(){self.terminal_line.push(b[0])}else{self.terminal_line.raw_push(b[0],now)};
-            match action {
-                tty_line::InputAction::Echo(c)=>self.echo_terminal(&[c]),
-                tty_line::InputAction::Erase(n)=>{for _ in 0..n{self.echo_terminal(b"\x08 \x08");}},
-                tty_line::InputAction::Signal(s)=>{self.signal_terminal_group(pid,s);break;},
-                _=>{}
-            }
-        }
-    }
-
-    // Signal the caller's group only if it belongs to the terminal session.
-    fn background_terminal_signal(&mut self,ctx:SyscallContext,sig:u8)->KernelResult<u64>{
-        let owner=self.terminal_owner.ok_or(KernelError::InvalidArgument)?;
-        let terminal=self.process_table[self.locate_process(owner)?].ok_or(KernelError::UnknownProcess)?;
-        let caller=self.process_table[self.locate_process(ctx.caller)?].ok_or(KernelError::UnknownProcess)?;
-        if caller.session!=terminal.session{return Err(KernelError::Filesystem(VfsError::Io));}
-        let blocked=ctx.thread.and_then(|id|self.locate_thread(id).ok()).and_then(|i|self.thread_table[i]).is_some_and(|t|t.signal_mask.contains(sig));
-        if blocked || caller.signal_actions[sig as usize].handler==1 {
-            // SIGTTOU may be blocked/ignored by the shell when reclaiming tty.
-            return if sig==22{Ok(0)}else{Err(KernelError::Filesystem(VfsError::Io))};
-        }
-        if self.group_orphaned(caller.session,caller.process_group){return Err(KernelError::Filesystem(VfsError::Io));}
-        for i in 0..MAX_PROC {
-            if let Some(p)=self.process_table[i] {
-                if p.session==caller.session && p.process_group==caller.process_group && p.state!=ProcessState::Zombie {
-                    let _=self.queue_signal(p.pid,sig);
-                }
-            }
-        }
-        Err(KernelError::Interrupted)
-    }
-
-    fn echo_terminal(&self, bytes:&[u8]) {
-        #[cfg(feature="hw-framebuffer")]
-        crate::arch::x86_64::framebuffer_console::write_terminal(bytes);
-        if let Ok(text)=core::str::from_utf8(bytes){x86_64::uart16550::early_print(format_args!("{}",text));}
-    }
-
-    fn signal_terminal_group(&mut self, caller:ProcessId, signal:u8) {
-        // Only reached through authorized foreground input. Kernel-generated
-        // terminal signals target the foreground job, not the reader alone.
-        if let Some(group)=self.terminal_job_group {
-            for i in 0..MAX_PROC {
-                if let Some(p)=self.process_table[i] {
-                    if p.process_group==group && p.state!=ProcessState::Zombie {
-                        let _=self.queue_signal(p.pid,signal);
-                    }
-                }
-            }
-        } else {let _=self.queue_signal(caller,signal);}
-    }
-
     fn ensure_process_console_descriptors(
         &mut self,
         files: &mut crate::kernel::process::ProcessFileTable<MAX_OPEN_FILES>,
@@ -6156,13 +6009,14 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                 }
             }
             DescriptorObject::Console(ConsoleDescriptor::Stdin | ConsoleDescriptor::ReadWrite) => {
-                if matches!(object,DescriptorObject::Console(ConsoleDescriptor::ReadWrite)){revents|=events&POLLOUT;}
-                if self.terminal_line.canonical() && self.terminal_line.ready() ||
-                   !self.terminal_line.canonical() && self.terminal_line.raw_ready(1,KERNEL_TIME.now().as_nanos()) {
-                    revents|=events&(POLLIN|POLLPRI);
+                if matches!(object,DescriptorObject::Console(ConsoleDescriptor::ReadWrite)) && !self.terminal_line.paused() {
+                    revents |= events & POLLOUT;
                 }
+                if self.terminal_line.poll_readable() { revents |= events & POLLIN; }
             }
-            DescriptorObject::Console(_) => {revents|=events&POLLOUT;}
+            DescriptorObject::Console(_) => {
+                if !self.terminal_line.paused() { revents |= events & POLLOUT; }
+            }
             DescriptorObject::Device(h) if h.is_pseudo() => {revents|=events&(POLLIN|POLLOUT);}
             // No device/socket readiness contract yet. Do not report readiness
             // just because an asynchronous service handle exists.
@@ -6305,7 +6159,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         let id=self.fd_description(ctx.caller,ctx.arg(0) as usize)?;
         if self.open_files.status_flags(id).map_err(map_file_table_error)? as u64 & O_NONBLOCK_RAW!=0{return Ok(());}
         let object=self.open_files.get_object(id).map_err(map_file_table_error)?;
-        if !matches!(object,DescriptorObject::Pipe(_)|DescriptorObject::EventFd(_)|DescriptorObject::Device(_)|DescriptorObject::Console(ConsoleDescriptor::Stdin | ConsoleDescriptor::ReadWrite)){return Ok(());}
+        if !matches!(object,DescriptorObject::Pipe(_)|DescriptorObject::EventFd(_)|DescriptorObject::Device(_)|DescriptorObject::Console(_)){return Ok(());}
         let i=self.locate_thread(thread)?;
         let t=self.thread_table[i].ok_or(KernelError::UnknownThread)?;
         let p=self.process_table[self.locate_process(ctx.caller)?].ok_or(KernelError::UnknownProcess)?;
@@ -6316,7 +6170,14 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         let event_increment=if write && matches!(object,DescriptorObject::EventFd(_)){let data=user_slice(ctx.arg(1),8)?;u64::from_ne_bytes(data.try_into().map_err(|_|KernelError::InvalidArgument)?)}else{0};
         let generation=self.open_files.generation(id).map_err(map_file_table_error)?;
         self.block_thread(thread)?;
-        if let Some(t)=self.thread_table[i].as_mut(){t.io_wait=Some(crate::kernel::thread::IoWait{fd:ctx.arg(0) as usize,write,bytes:ctx.arg(2) as usize,description:id.raw(),generation,event_increment});self.io_wait_slots.insert(i);}
+        if let Some(t) = self.thread_table[i].as_mut() {
+            t.io_wait = Some(crate::kernel::thread::IoWait {
+                fd: ctx.arg(0) as usize, write, bytes: ctx.arg(2) as usize,
+                description: id.raw(), generation, event_increment,
+                started_ns: KERNEL_TIME.now().as_nanos(),
+            });
+            self.io_wait_slots.insert(i);
+        }
         Ok(())
     }
 
@@ -6339,13 +6200,22 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                     Ok(DescriptorObject::EventFd(e))=>self.eventfds.get(e.raw()).and_then(|p|*p).map(|p|if write{p.counter.checked_add(wait.event_increment).is_some_and(|v|v!=u64::MAX)}else{p.is_readable()}).unwrap_or(true),
                     // Input is buffered on the tick; no runnable console
                     // waiter until data, EOF, timeout or foreground change.
-                    Ok(DescriptorObject::Console(_))=>!self.terminal_can_read(pid) || (console_tick && if self.terminal_line.canonical(){self.terminal_line.ready()}else{self.terminal_line.raw_ready(n,KERNEL_TIME.now().as_nanos())}),
+                    Ok(DescriptorObject::Console(_)) if write => !self.terminal_line.paused(),
+                    Ok(DescriptorObject::Console(_)) => !self.terminal_can_read(pid) || (console_tick &&
+                        if self.terminal_line.canonical() { self.terminal_line.ready() }
+                        else { self.terminal_line.raw_ready(n,KERNEL_TIME.now().as_nanos(),wait.started_ns) }),
                     Ok(DescriptorObject::Device(_))=>console_tick, // explicit Busy; bounded retry on tick
                     _=>true,
                 }
             };
             if ready {
-                if let Some(tcb)=self.thread_table[i].as_mut(){tcb.io_wait=None;}
+                let timed_read = valid && !write && self.terminal_can_read(pid) &&
+                    matches!(self.fd_object(pid, fd), Ok(DescriptorObject::Console(_))) &&
+                    !self.terminal_line.canonical();
+                if let Some(tcb) = self.thread_table[i].as_mut() {
+                    tcb.io_wait = None;
+                    tcb.tty_retry = timed_read.then_some((wait.description, wait.generation, wait.started_ns));
+                }
                 self.io_wait_slots.remove(i);
                 if !valid{self.write_thread_syscall_result(tid,encode_syscall_error(KernelError::Filesystem(VfsError::InvalidHandle)));}
                 if self.wake_thread(tid).is_err(){if let Some(tcb)=self.thread_table[i].as_mut(){tcb.io_wait=Some(wait);self.io_wait_slots.insert(i);}}
@@ -6365,7 +6235,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
     }
 
     /// Dispatch a real MTSS selection without advancing the hardware clock.
-    /// Only the BSP is supported during early cooperative bring-up.
+    /// Hardware SMP profiles admit work on validated executors.
     pub fn dispatch_cooperative(&mut self) -> bool {
         if self.runtime_restart_requested{return false;}
         if !self.mtss_initialized || !self.core_states[0].online {
@@ -6376,7 +6246,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             fs.service_deferred(KERNEL_TIME.now().as_nanos());
         }
         #[cfg(all(feature="hw-smp-mtss",target_os="none",not(feature="emergency-boot"),not(test)))]
-        { self.run_batch() }
+        { self.dispatch_smp() }
         #[cfg(not(all(feature="hw-smp-mtss",target_os="none",not(feature="emergency-boot"),not(test))))]
         {
             self.service_io_waiters(false);
@@ -6409,10 +6279,10 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         self.wake_expired_futexes(now_ns);
         self.pump_terminal_input(now_ns);
         self.service_io_waiters(true);
-        // The BSP owns selection, completion and all VM edits; APs execute
-        // independent user slices simultaneously between batch barriers.
+        // The BSP owns lifecycle and VM edits. The SMP backend hands
+        // off owned runnable images to the admitted executors.
         #[cfg(all(feature="hw-smp-mtss",target_os="none",not(feature="emergency-boot"),not(test)))]
-        {self.run_batch();}
+        {self.dispatch_smp();}
         #[cfg(not(all(feature="hw-smp-mtss",target_os="none",not(feature="emergency-boot"),not(test))))]
         {
             let mut core_index = 0usize;
@@ -6720,6 +6590,14 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
     }
 
     #[cfg(all(feature="hw-smp-mtss",target_os="none",not(feature="emergency-boot"),not(test)))]
+    fn dispatch_smp(&mut self) -> bool {
+        #[cfg(feature="hw-smp-next")]
+        { self.run_user_queues() }
+        #[cfg(not(feature="hw-smp-next"))]
+        { self.run_batch() }
+    }
+
+    #[cfg(all(feature="hw-smp-mtss",not(feature="hw-smp-next"),target_os="none",not(feature="emergency-boot"),not(test)))]
     fn run_batch(&mut self)->bool {
         use x86_64::paging;
         self.service_terminal_irq();
@@ -7295,6 +7173,14 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         self.devices.enumerate(out)
     }
 
+    // Device IDs depend on the hardware features compiled into a host test.
+    #[cfg(test)]
+    pub(crate) fn test_device_id(&self, kind: DeviceKind) -> DeviceId {
+        let mut devices = [EMPTY_DEVICE_DESCRIPTOR; MAX_DEVICES];
+        let count = self.enumerate_devices(&mut devices);
+        devices[..count].iter().find(|d| d.kind == kind).expect("test device").id
+    }
+
     pub fn device_info(&self, id: DeviceId) -> Option<DeviceDescriptor> {
         self.devices.descriptor(id)
     }
@@ -7553,6 +7439,7 @@ fn user_out_ptr<T>(ptr: u64) -> KernelResult<*mut T> {
 }
 
 fn read_user_value<T: Copy>(ptr: u64) -> KernelResult<T> {
+    validate_user_access(ptr, core::mem::size_of::<T>(), false)?;
     if !(ptr as *const T).is_aligned() {
         return Err(KernelError::InvalidPointer);
     }
@@ -7569,6 +7456,7 @@ fn read_user_value<T: Copy>(ptr: u64) -> KernelResult<T> {
 }
 
 fn write_user_value<T: Copy>(ptr: u64, value: T) -> KernelResult<()> {
+    validate_user_access(ptr, core::mem::size_of::<T>(), true)?;
     if !(ptr as *const T).is_aligned() {
         return Err(KernelError::InvalidPointer);
     }
@@ -7724,6 +7612,9 @@ fn syscall_error_code(error: KernelError) -> SyscallErrorCode {
         KernelError::TimedOut => SyscallErrorCode::TimedOut,
         KernelError::BrokenPipe => SyscallErrorCode::BrokenPipe,
         KernelError::Interrupted => SyscallErrorCode::Interrupted,
+        KernelError::NotTerminal => SyscallErrorCode::NotTerminal,
+        KernelError::OperationNotPermitted => SyscallErrorCode::OperationNotPermitted,
+        KernelError::RestartTerminal => SyscallErrorCode::RestartTerminal,
         KernelError::Loader(_) => SyscallErrorCode::InvalidArgument,
     }
 }
@@ -8949,14 +8840,14 @@ mod tests {
     #[test]
     fn security_errors_preserve_isolation_reason() {
         let mut kernel = boot_kernel();
-        let init = kernel.spawn_initial_process(Credentials::system()).unwrap();
-        let user = kernel
-            .spawn_child_process(init, 0, ProcessPriority::Normal, Credentials::user())
-            .unwrap();
+        // A child of a system task inherits transferable device rights.
+        // Exercise the missing-capability path with an unprivileged root.
+        let user = kernel.spawn_initial_process(Credentials::user()).unwrap();
+        let serial = kernel.test_device_id(DeviceKind::SerialConsole);
         let mut buffer = [0u8; 8];
 
         assert!(matches!(
-            kernel.device_read(user, DeviceId::new(1), &mut buffer),
+            kernel.device_read(user, serial, &mut buffer),
             Err(KernelError::SecurityViolation(
                 IsolationError::CapabilityMissing
             ))
@@ -8975,6 +8866,7 @@ mod tests {
     #[test]
     fn service_registry_routes_ipc_and_gates_raw_device_access() {
         let mut kernel = boot_kernel();
+        let display = kernel.test_device_id(DeviceKind::Framebuffer);
         let l2 = kernel.spawn_initial_process(Credentials::system()).unwrap();
         let displayd = kernel
             .spawn_child_process(
@@ -9008,23 +8900,24 @@ mod tests {
 
         let mut buffer = [0u8; 64];
         assert!(matches!(
-            kernel.device_read(displayd, DeviceId::new(5), &mut buffer),
+            kernel.device_read(displayd, display, &mut buffer),
             Err(KernelError::SecurityViolation(
                 IsolationError::PolicyViolation
             ))
         ));
 
         kernel
-            .claim_service_device(displayd, RegistryServiceId::Displayd, DeviceId::new(5))
+            .claim_service_device(displayd, RegistryServiceId::Displayd, display)
             .unwrap();
         assert!(kernel
-            .device_read(displayd, DeviceId::new(5), &mut buffer)
+            .device_read(displayd, display, &mut buffer)
             .is_ok());
     }
 
     #[test]
     fn kernel_exit_reports_without_registry_policy_cleanup() {
         let mut kernel = boot_kernel();
+        let network = kernel.test_device_id(DeviceKind::NetworkInterface);
         let l2 = kernel.spawn_initial_process(Credentials::system()).unwrap();
         let networkd = kernel
             .spawn_child_process(
@@ -9043,7 +8936,7 @@ mod tests {
             .register_service(l2, RegistryServiceId::Networkd, networkd)
             .unwrap();
         kernel
-            .claim_service_device(networkd, RegistryServiceId::Networkd, DeviceId::new(6))
+            .claim_service_device(networkd, RegistryServiceId::Networkd, network)
             .unwrap();
 
         let exit = kernel
@@ -9057,7 +8950,7 @@ mod tests {
             Some(networkd)
         );
         assert!(matches!(
-            kernel.device_write(networkd, DeviceId::new(6), b"ping"),
+            kernel.device_write(networkd, network, b"ping"),
             Err(KernelError::SecurityViolation(IsolationError::UnknownTask))
         ));
     }
@@ -9125,6 +9018,8 @@ mod tests {
         assert_eq!(process_state(&kernel, pid), ProcessState::Blocked);
         assert!(process_threads_blocked(&kernel, pid));
 
+        // Observe the wakeup before dispatch. This host task has no user image.
+        kernel.core_states[0].online = false;
         kernel.tick();
 
         assert_eq!(process_state(&kernel, pid), ProcessState::Ready);
@@ -9287,6 +9182,8 @@ mod tests {
             )
             .unwrap();
 
+        // Observe the wakeup before dispatch. This host task has no user image.
+        kernel.core_states[0].online = false;
         kernel.tick();
 
         let context = kernel.thread_context(thread).unwrap();
@@ -9509,6 +9406,7 @@ mod tests {
     #[test]
     fn process_file_tables_share_inherited_open_descriptions() {
         let mut kernel = boot_kernel();
+        use_in_memory_qfs(&mut kernel);
         let parent = kernel.spawn_initial_process(Credentials::system()).unwrap();
         let path = b"/fdshare\0";
         let fd = kernel

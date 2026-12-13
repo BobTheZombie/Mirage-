@@ -286,7 +286,12 @@ fn render<const P:usize,const M:usize>(kernel:&Kernel<P,M>,node:Node,out:&mut Sn
                 let (user,idle)=x86_64::diagnostic_cpu_time(id);
                 #[cfg(all(feature="hw-mtss-kthreads",target_os="none",not(feature="emergency-boot"),not(test)))]
                 {let (queued,slices,preemptions,completed)=x86_64::kthreads::diagnostic(id);writeln!(out,"cpu{}_kthreads: queued={} slices={} preemptions={} completed={}",id,queued,slices,preemptions,completed)?;}
-                writeln!(out,"cpu{}_fast_getpid: {}",id,x86_64::diagnostic_fast_getpid(id))?;
+                {
+                    use mirage_abi::syscall::SyscallNumber;
+                    for (name, syscall) in [("getpid", SyscallNumber::GetPid), ("gettid", SyscallNumber::Gettid), ("sched_getcpu", SyscallNumber::SchedGetcpu)] {
+                        writeln!(out, "cpu{}_fast_{}: {}", id, name, x86_64::diagnostic_fast_syscall(id, syscall.raw()))?;
+                    }
+                }
                 #[cfg(all(feature="hw-smp-mtss",target_os="none",not(feature="emergency-boot"),not(test)))]
                 writeln!(out,"cpu{}_numa_node: {}",id,x86_64::executor_node(id))?;
                 #[cfg(all(feature="hw-mtss-pmu",target_os="none",not(feature="emergency-boot"),not(test)))]
@@ -297,6 +302,8 @@ fn render<const P:usize,const M:usize>(kernel:&Kernel<P,M>,node:Node,out:&mut Sn
                 #[cfg(all(feature="hw-smp-mtss",target_os="none",not(feature="emergency-boot"),not(test)))]
                 {
                     let (dispatch,preempt,local)=x86_64::diagnostic_cpu_counts(id);
+                    #[cfg(feature="hw-smp-next")]
+                    write!(out," hw_local_thread_switches={} hw_parked_replies={}",x86_64::user_executor::local_switches(id),x86_64::user_executor::serviced(id))?;
                     if id!=0{write!(out," lapic_reload={}",x86_64::diagnostic_timer_reload(id))?;}
                     #[cfg(all(feature="hw-mtss-clock",target_os="none",not(feature="emergency-boot"),not(test)))]
                     {let (deadline,oneshot)=x86_64::diagnostic_timer_arms(id);write!(out," tsc_deadline_arms={} lapic_oneshot_arms={}",deadline,oneshot)?;}
