@@ -33,7 +33,7 @@ UNSTABLE_OPTIONS_FLAG := -Z unstable-options
 # A linker script must be passed exactly once. Scope the highest-priority
 # encoded flags to cross-target Cargo commands; host tools remain unaffected.
 # Keep .cargo/config.toml for direct Cargo invocations in standalone checkouts.
-MIRAGE_LINK_ENV = CARGO_ENCODED_RUSTFLAGS="$(printf '%s\037%s\037%s' '-Clink-arg=-T$(1)' '-Clink-arg=--gc-sections' '-Clink-arg=--no-eh-frame-hdr')"
+MIRAGE_LINK_ENV = CARGO_ENCODED_RUSTFLAGS="$$(printf '%s\037%s\037%s' '-Clink-arg=-T$(1)' '-Clink-arg=--gc-sections' '-Clink-arg=--no-eh-frame-hdr')"
 KERNEL_ELF := target/x86_64-mirage/release/mirage-kernel
 SPIDER_RS_ELF := target/x86_64-mirage-user/release/spider-rs
 SPIDER_RSD_ELF := target/x86_64-mirage-user/release/spider-rsd
