@@ -254,7 +254,7 @@ mod hpet{
         let Some(physical)=super::super::acpi_madt::hpet_address(boot)else{
             crate::kprintln!("[clock] HPET ACPI table unavailable");return;
         };
-        let Ok(region)=map_mmio(PhysAddr(physical),1024,MmioFlags::DEVICE)else{
+        let Ok(region)=map_mmio(PhysAddr(physical),4096,MmioFlags::DEVICE)else{
             crate::kprintln!("[clock] HPET MMIO mapping failed");return;
         };
         let base=region.virt.0;let cap=read(base,0);
@@ -266,6 +266,12 @@ mod hpet{
         // Disable legacy replacement; this driver owns only the main counter.
         // Do not reset a live counter. No comparator interrupt is enabled.
         let config=read(base,0x10);
+        write(base,0x10,config&!3);
+        let timers=((cap>>8)&31)+1;
+        for timer in 0..timers{
+            let offset=0x100+timer*0x20;
+            write(base,offset,read(base,offset)&!((1<<2)|(1<<14)));
+        }
         write(base,0x10,(config&!3)|1);
         let before=read(base,0xf0);
         let mut advanced=false;

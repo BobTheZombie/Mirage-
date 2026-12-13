@@ -406,6 +406,8 @@ pub struct QfsFileSystem {
     #[cfg(feature="qfs-performance")]
     data_cache: SpinLock<super::qfs_cache::PageCache>,
     #[cfg(feature="qfs-performance")]
+    read_pattern:SpinLock<(u64,u64,u8)>,
+    #[cfg(feature="qfs-performance")]
     sequential:SpinLock<SequentialWrite>,
     #[cfg(feature = "qfs-mtss-workers")]
     inode_gates: [InodeGate;INODE_GATES],
@@ -423,6 +425,8 @@ impl QfsFileSystem {
             operation: SpinLock::new(()),
             #[cfg(feature="qfs-performance")]
             data_cache:SpinLock::new(super::qfs_cache::PageCache::new()),
+            #[cfg(feature="qfs-performance")]
+            read_pattern:SpinLock::new((0,0,0)),
             #[cfg(feature="qfs-performance")]
             sequential:SpinLock::new(SequentialWrite::new()),
             #[cfg(feature = "qfs-mtss-workers")]
@@ -444,6 +448,8 @@ impl QfsFileSystem {
             operation: SpinLock::new(()),
             #[cfg(feature="qfs-performance")]
             data_cache:SpinLock::new(super::qfs_cache::PageCache::new()),
+            #[cfg(feature="qfs-performance")]
+            read_pattern:SpinLock::new((0,0,0)),
             #[cfg(feature="qfs-performance")]
             sequential:SpinLock::new(SequentialWrite::new()),
             #[cfg(feature = "qfs-mtss-workers")]
@@ -892,6 +898,8 @@ impl QfsFileSystem {
     pub fn replay_journal(&self) -> Result<(), VfsError> {
         #[cfg(feature="qfs-performance")]
         self.data_cache.lock().clear();
+        #[cfg(feature="qfs-performance")]
+        {*self.read_pattern.lock()=(0,0,0);}
         let Some(device) = self.block_device else {
             return Ok(());
         };
@@ -1973,6 +1981,13 @@ impl QfsFileSystem {
             return Ok(0);
         }
         let available = min((record.size - offset) as usize, buffer.len());
+        #[cfg(feature="qfs-performance")]
+        let ahead={
+            let mut pattern=self.read_pattern.lock();
+            let streak=if pattern.0==record.inode&&pattern.1==offset{pattern.2.saturating_add(1)}else{0};
+            *pattern=(record.inode,offset+available as u64,streak);
+            if streak>=4{8192}else if streak>=2{4096}else{0}
+        };
         if state.superblock.flags & QFS_FULL_TABLE != 0 {
             let sb = state.superblock;
             drop(state);
@@ -1994,6 +2009,19 @@ impl QfsFileSystem {
                         #[cfg(feature="qfs-performance")]
                         if self.data_cache.lock().copy(target,&mut buffer[read..read+n]){
                             read+=n;continue;
+                        }
+                        #[cfg(feature="qfs-performance")]
+                        if ahead>n{
+                            let speculative=(ahead.min(left).min((record.size-at) as usize)/QFS_SECTOR_SIZE)*QFS_SECTOR_SIZE;
+                            if speculative>n{
+                                let mut scratch=[0u8;8192];
+                                if device.read_sectors(target,&mut scratch[..speculative]).ok()==Some(speculative){
+                                    buffer[read..read+n].copy_from_slice(&scratch[..n]);
+                                    self.data_cache.lock().insert(target,&scratch[..speculative]);
+                                    read+=n;continue;
+                                }
+                                // A speculative failure must not fail a valid smaller read.
+                            }
                         }
                         #[cfg(all(feature="qfs-mtss-workers",target_os="none",not(feature="emergency-boot"),not(test)))]
                         if !cfg!(feature="nvme-parallel-io") && n>=2*AP_IO_BYTES {

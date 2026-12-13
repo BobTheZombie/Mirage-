@@ -6450,7 +6450,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                         *entry = None;
                         terminated = true;
                     } else {
-                        let start=KERNEL_TIME.now().as_nanos();
+                        let start=x86_64::user_execution_ns(core_index);
                         run_outcome = x86_64::run_thread_slice_with_fpu(ThreadSliceRunContext {
                             core_index,
                             thread: scheduled.thread,
@@ -6459,7 +6459,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                             kernel_stack_top,
                             context: &mut thread.context,
                         }, &mut thread.fpu);
-                        elapsed_ns=KERNEL_TIME.now().as_nanos().saturating_sub(start);
+                        elapsed_ns=x86_64::user_execution_ns(core_index).saturating_sub(start) as u128;
                         if run_outcome != ThreadRunOutcome::UserEntryInvalid {
                             thread.mark_running();
                             thread.accumulate_cpu_time(1);
@@ -6475,7 +6475,6 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             }
 
             if run_outcome!=ThreadRunOutcome::UserEntryInvalid{
-                x86_64::account_user(core_index,elapsed_ns);
                 if let Some(p)=self.process_table[process_index].as_mut(){p.user_time_ns=p.user_time_ns.saturating_add(elapsed_ns);}
             }
             self.finish_core_slice(core_index, scheduled, thread_index, process_index, run_outcome, false);
@@ -6543,6 +6542,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                 }else{Ok(false)};
                 #[cfg(not(feature="qfs-mtss-workers"))]
                 let deferred:KernelResult<bool>=Ok(false);
+                let _service_timer=x86_64::SyscallServiceTimer::start();
                 let mut outcome=match deferred {
                     Ok(true)=>{
                         self.core_states[core_index].finish_cycle();

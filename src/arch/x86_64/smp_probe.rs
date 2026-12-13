@@ -533,6 +533,7 @@ fn execute_slot(cpu:usize){
     let active=ACTIVE_COUNT.fetch_add(1,Ordering::AcqRel)+1;
     PEAK_ACTIVE.fetch_max(active,Ordering::AcqRel);
     let start=crate::kernel::time::KERNEL_TIME.now().as_nanos();
+    let user_before=super::user_execution_ns(cpu);
     #[cfg(feature="hw-mtss-clock")]
     let deadline=if cpu!=0{arm_ap_slice(cpu)}else{false};
     // Keep immutable identity queries on the same hardware executor.
@@ -570,8 +571,7 @@ fn execute_slot(cpu:usize){
     };
     #[cfg(feature="hw-mtss-clock")]
     if cpu!=0{stop_ap_slice(deadline);}
-    work.elapsed_ns=crate::kernel::time::KERNEL_TIME.now().as_nanos().saturating_sub(start);
-    if outcome!=ThreadRunOutcome::UserEntryInvalid{super::account_user(cpu,work.elapsed_ns);}
+    work.elapsed_ns=super::user_execution_ns(cpu).saturating_sub(user_before) as u128;
     ACTIVE_COUNT.fetch_sub(1,Ordering::AcqRel);
     // Return to the shared kernel root before acknowledging quiescence.
     assert!(paging::switch_address_space(0).is_some());

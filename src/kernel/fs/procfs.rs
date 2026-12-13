@@ -247,7 +247,7 @@ fn render<const P:usize,const M:usize>(kernel:&Kernel<P,M>,node:Node,out:&mut Sn
             writeln!(out,"timer_target_hz: {}",x86_64::clock::MTSS_TIMER_HZ)?;
             writeln!(out,"pit_divisor: {}",x86_64::clock::PIT_DIVISOR)?;
             let tsc=x86_64::clock::tsc_frequency();
-            writeln!(out,"clock_timestamp_unit: nanoseconds (hardware)\nprivate_mapping_edits: {}",x86_64::paging::private_mapping_edits())?;
+            writeln!(out,"clock_timestamp_unit: nanoseconds (hardware)\nprivate_mapping_edits: {}\nbsp_syscall_service_ns: {}",x86_64::paging::private_mapping_edits(),x86_64::bsp_syscall_ns())?;
             #[cfg(all(feature="hw-smp-next",target_os="none",not(feature="emergency-boot"),not(test)))]
             {let (requested,completed)=x86_64::diagnostic_tlb();writeln!(out,"tlb_requested_generation: {}\ntlb_completed_generation: {}",requested,completed)?;}
             writeln!(out,"clocksource: {}\ntsc_frequency_hz: {}\nap_oneshot_enabled: {}",x86_64::clock::clocksource_name(),tsc,cfg!(feature="hw-mtss-clock"))?;

@@ -462,7 +462,11 @@ fn enter_thread_slice_checked(run_context: &mut ThreadSliceRunContext<'_>, fpu: 
 
     #[cfg(not(test))]
     let entered = if paging::switch_address_space(run_context.address_space_root).is_some() {
+        let start=crate::kernel::time::KERNEL_TIME.now().as_nanos();
         unsafe { __mirage_context_restore(run_context.context as *mut CpuContext); }
+        if run_context.context.privilege_mode==crate::kernel::thread::PrivilegeMode::User{
+            account_user(core,crate::kernel::time::KERNEL_TIME.now().as_nanos().saturating_sub(start));
+        }
         true
     } else {
         false
@@ -641,6 +645,12 @@ pub fn idle_halt() {
 // Excludes BSP busy polling and AP work/barrier spinning.
 static IDLE_NS:[AtomicU64;MAX_CORES]=[const{AtomicU64::new(0)};MAX_CORES];
 static USER_NS:[AtomicU64;MAX_CORES]=[const{AtomicU64::new(0)};MAX_CORES];
+static BSP_SYSCALL_NS:AtomicU64=AtomicU64::new(0);
+pub(crate) fn user_execution_ns(cpu:usize)->u64{USER_NS[cpu].load(Ordering::Relaxed)}
+pub(crate) fn bsp_syscall_ns()->u64{BSP_SYSCALL_NS.load(Ordering::Relaxed)}
+pub(crate) struct SyscallServiceTimer(u128);
+impl SyscallServiceTimer{pub(crate) fn start()->Self{Self(crate::kernel::time::KERNEL_TIME.now().as_nanos())}}
+impl Drop for SyscallServiceTimer{fn drop(&mut self){let n=crate::kernel::time::KERNEL_TIME.now().as_nanos().saturating_sub(self.0);BSP_SYSCALL_NS.fetch_add(n.min(u64::MAX as u128) as u64,Ordering::Relaxed);}}
 pub(crate) fn account_idle(cpu:usize,start:u128){
     let elapsed=crate::kernel::time::KERNEL_TIME.now().as_nanos().saturating_sub(start);
     if let Some(v)=IDLE_NS.get(cpu){v.fetch_add(elapsed.min(u64::MAX as u128) as u64,Ordering::Relaxed);}

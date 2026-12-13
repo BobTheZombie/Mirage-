@@ -143,3 +143,14 @@ reaping are exposed internally through kthreads; admission is still BSP-only.
 TSC startup calibration now takes the median of three bounded 32-reference-tick
 measurements and rejects a spread greater than five percent. This reduces
 single-window jitter sensitivity; it is not a guarantee of clock accuracy.
+
+## Benchmark follow-up
+
+Native waitpid no longer forces WNOHANG/yield; the kernel parks the waiting thread and wakes matching child waiters. wait4 with non-null rusage remains unsupported. Rebuild statically linked GNU binaries and create a NEW QFS image (reuse alone does not install the new libc). The port build fingerprint automatically detects libc changes.
+
+    make qfs-root-image QFS_ROOT_IMAGE=build/qfs-bench.img GNU_FULL_PORTS="coreutils bash"
+    make qemu-smp-qfs-mtss-bench QFS_ROOT_IMAGE=build/qfs-bench.img SMP_CPUS=6 GNU_FULL_PORTS="coreutils bash"
+
+The combined target enables the existing QFS performance path, 4 KiB append coalescing into 64 KiB transactions, bulk zero runs bounded at book headers, larger contiguous device requests and native NVMe multiqueue two-page PRP commands. Durability barriers and sticky errors remain. Read-ahead grows from 4 KiB to 8 KiB on sequential reads. `/proc/qfs` exposes lifetime append staging counters. The new `/usr/bin/mtss-bench` uses identical total work for each thread count, three repetitions, integer nanosecond timing and cross-run checksums; setup time is separate. `getpid` measures end-to-end syscall loop time.
+
+HPET is selected if invariant TSC cannot initialize and a checked 64-bit ACPI HPET counter is available. PIT remains the last fallback. Private user mappings use local INVLPG/current-root CR3 reload and no global generation; shared kernel mappings still require full acknowledgement. This relies on the joined user backend. The narrower ring-3 entry/return accounting includes trap overhead; BSP syscall service is reported separately and is not yet POSIX per-process system time. Full asynchronous filesystem writeback and independently mutable address spaces are not enabled.
