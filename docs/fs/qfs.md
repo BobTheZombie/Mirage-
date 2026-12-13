@@ -12,7 +12,7 @@ On the development host:
 
 ```sh
 cargo test --features qfs-std --lib qfs
-make qemu-smp-qfs GNU_FULL_PORTS="coreutils"
+MIRAGE_QEMU_DEBUG_ARGS="-boot order=d" make qemu-smp-qfs-bash SMP_CPUS=6
 ```
 
 This stages GNU userspace, creates a fresh QFS v5 image, imports the staging
@@ -20,7 +20,8 @@ tree through the QFS driver, checks it, and attaches it as NVMe. The explicit
 `qfs-root-nvme` kernel feature mounts only `nvme0n1` as writable QFS before
 considering ISO modules. A missing or invalid QFS disk is a boot failure,
 not a silent Ext4 fallback. Preserve the disk across subsequent runs with
-`make qemu-smp-qfs-reuse GNU_FULL_PORTS="coreutils"`.
+`make qemu-smp-qfs-reuse GNU_FULL_PORTS="coreutils bash"`.
+Reuse rebuilds the ISO but does not populate the existing QFS root with updated binaries. See [Building from main](../building.md) for experimental profiles and BIOS boot troubleshooting.
 The ordinary `qemu-smp-next` target still uses the Ext4 recovery module.
 **Do not use the QFS root feature with a physical disk containing unrelated data.**
 

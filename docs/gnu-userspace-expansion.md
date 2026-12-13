@@ -7,6 +7,8 @@ HOME, PWD, LANG, TERM and SHELL. The 2x bitmap terminal keeps boot UI small.
 Libc adds environment mutation, atexit, getline/getdelim and cooperative
 wait/waitpid; the fork wrapper is experimental and unverified.
 
+> Incremental development history. For current mainline commands, including Bash on native QFS and explicit guest acceptance checks, see [Building from main](building.md). Earlier paragraphs describe the state of their respective increments, not the full current ABI.
+
 Full package ports are deliberately not enabled by default. The build fetches and SHA256-verifies the bootstrap archives automatically. Use `make gnu-sources-all` to fetch and safely extract all pinned packages; `GNU_OFFLINE=1` requires a verified local cache. Existing unmarked extracted trees must be moved aside. Pinned source trees under sources/: coreutils-8.32, grep-3.11, sed-4.9,
 bash-5.2 and Python-3.12.10. Run
 `make gnu-port-probe GNU_PORT=grep` (or coreutils, sed, bash, python).
