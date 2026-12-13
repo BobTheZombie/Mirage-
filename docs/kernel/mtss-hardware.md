@@ -158,3 +158,7 @@ HPET is selected if invariant TSC cannot initialize and a checked 64-bit ACPI HP
 The non-native-multiqueue QFS AP pair path now submits two owned block requests, with static payloads and generation-checked completion rather than borrowed closures. APs independently service requests; QFS joins at the existing ordered-data fence. The native parallel-NVMe performance path sends large contiguous transfers directly to its own lane scheduler. No AP holds a pointer to a movable filesystem or user buffer. Runtime restart rejects outstanding owned requests. Full detached journal/writeback execution remains outstanding.
 
 Child exit publishes the matching wait wake before SIGCHLD delivery. Owned I/O handles are consuming, non-Copy completion tokens. These changes require native boot and POSIX/QFS regression testing; no runtime validation is claimed here.
+
+### Late HPET ACPI mapping regression
+
+After the bootloader page tables are replaced, the BIOS RSDP can lie outside the HHDM (QEMU observed physical `0xf59e0`). HPET discovery now uses verified supervisor-only read-only NX firmware aliases for the RSDP, root SDT, and each candidate HPET SDT, with bounded lengths and checksum validation. Unreadable mappings or invalid tables return to the clocksource fallback path rather than dereferencing an absent direct-map PTE. The host parser tests cover the BIOS address, cross-page table headers, unavailable spans, and a corrupt checksum. This does not change the early MADT discovery path.

@@ -261,38 +261,152 @@ unsafe fn checksum_ok(p: *const u8, len: usize) -> bool {
 }
 
 
+// Late ACPI discovery runs after Mirage has replaced the bootloader's page
+// tables. Reserved firmware ranges (including the BIOS RSDP) need not be
+// mapped in the HHDM. Use a checked read-only mapping for every table, not
+// an unchecked physical + HHDM pointer.
 #[cfg(all(feature="hw-mtss-clock",target_os="none",not(test),not(feature="emergency-boot")))]
 pub(super) fn hpet_address(boot:&BootInfo)->Option<u64>{
-    unsafe{
-        let phys=boot.rsdp?.0;let hhdm=boot.hhdm_offset?;
-        let rp=phys_ptr::<RsdpV1>(phys,hhdm);
-        let v1=read_unaligned(rp)?;
-        if &v1.signature!=RSDP_SIGNATURE||!checksum_ok(rp.cast(),20){return None;}
-        let mut root=v1.rsdt_address as u64;let mut width=4;
-        if v1.revision>=2{
-            let v2=read_unaligned(phys_ptr::<RsdpV2>(phys,hhdm))?;
-            if (36..=4096).contains(&{v2.length})&&checksum_ok(rp.cast(),v2.length as usize)&&v2.xsdt_address!=0{
-                root=v2.xsdt_address;width=8;
+    use crate::kernel::mmio::{map_mmio,MmioFlags,PhysAddr};
+
+    fn firmware_bytes(physical:u64,len:usize)->Option<&'static [u8]>{
+        if physical==0||len==0||len>65536{return None;}
+        let end=physical.checked_add(len as u64)?;
+        // Avoid truncation by the x86-64 PTE address mask.
+        if end>(1u64<<52){return None;}
+        // The mapping is supervisor-only, read-only and NX. map_mmio
+        // verifies each page before we construct a slice; the boot-only
+        // aliases remain mapped for the lifetime of the kernel.
+        let region=map_mmio(PhysAddr(physical),len,MmioFlags::READ).ok()?;
+        Some(unsafe{core::slice::from_raw_parts(region.virt.0 as *const u8,len)})
+    }
+
+    let physical=boot.rsdp?.0;
+    crate::kprintln!("[clock] HPET ACPI discovery RSDP physical={:#x}",physical);
+    discover_hpet(physical,firmware_bytes)
+}
+
+// Pure bounded table parser, shared with host tests. The callback must
+// establish a readable mapping for the entire requested byte span.
+#[cfg(any(test,all(feature="hw-mtss-clock",target_os="none",not(feature="emergency-boot"))))]
+fn discover_hpet<'a>(
+    physical:u64,mut read:impl FnMut(u64,usize)->Option<&'a [u8]>,
+)->Option<u64>{
+    fn u32_at(bytes:&[u8],offset:usize)->Option<u32>{
+        Some(u32::from_le_bytes(bytes.get(offset..offset+4)?.try_into().ok()?))
+    }
+    fn u64_at(bytes:&[u8],offset:usize)->Option<u64>{
+        Some(u64::from_le_bytes(bytes.get(offset..offset+8)?.try_into().ok()?))
+    }
+    fn checksum(bytes:&[u8])->bool{
+        bytes.iter().fold(0u8,|sum,&byte|sum.wrapping_add(byte))==0
+    }
+    let r1=read(physical,20)?.get(..20)?;
+    if r1.get(..8)?!=b"RSD PTR "||!checksum(r1){return None;}
+    let mut root=u32_at(r1,16)? as u64;
+    let mut width=4;
+    if r1[15]>=2{
+        // ACPI 2+ is optional if the checked ACPI 1 RSDT is usable.
+        if let Some(r2)=read(physical,36).and_then(|b|b.get(..36)){
+            if let Some(len)=u32_at(r2,20).map(|n|n as usize).filter(|n|(36..=4096).contains(n)){
+                if let Some(full)=read(physical,len).and_then(|b|b.get(..len)){
+                    if checksum(full){
+                        if let Some(xsdt)=u64_at(full,24).filter(|n|*n!=0){
+                            root=xsdt;width=8;
+                        }
+                    }
+                }
             }
         }
-        if root==0{return None;}
-        let hp=phys_ptr::<SdtHeader>(root,hhdm);let h=read_unaligned(hp)?;
-        let len=h.length as usize;
-        let expected=if width==8{*b"XSDT"}else{*b"RSDT"};
-        if h.signature!=expected || !(36..=65536).contains(&len)||!checksum_ok(hp.cast(),len){return None;}
-        let entries=hp.cast::<u8>().add(36);
-        for i in 0..(len-36)/width{
-            let p=entries.add(i*width);
-            let address=if width==8{ptr::read_unaligned(p.cast::<u64>())}else{ptr::read_unaligned(p.cast::<u32>()) as u64};
-            if address==0{continue;}
-            let tp=phys_ptr::<SdtHeader>(address,hhdm);let th=read_unaligned(tp)?;
-            if th.signature!=*b"HPET"||!(56..=4096).contains(&{th.length})||!checksum_ok(tp.cast(),th.length as usize){continue;}
-            let raw=tp.cast::<u8>();
-            // HPET generic address structure begins at byte 40.
-            if *raw.add(40)!=0||*raw.add(42)!=0{continue;}
-            let base=ptr::read_unaligned(raw.add(44).cast::<u64>());
-            if base!=0&&base&7==0{return Some(base);}
+    }
+    if root==0{return None;}
+    let header=read(root,36)?.get(..36)?;
+    let len=u32_at(header,4)? as usize;
+    let expected=if width==8{b"XSDT"}else{b"RSDT"};
+    if header.get(..4)?!=expected||!(36..=65536).contains(&len)||
+        (len-36)%width!=0{return None;}
+    let table=read(root,len)?.get(..len)?;
+    if !checksum(table){return None;}
+    // Limit boot-only mappings even for a malformed oversized root list.
+    for entry in table[36..].chunks_exact(width).take(1024){
+        let address=if width==8{u64_at(entry,0)?}else{u32_at(entry,0)? as u64};
+        if address==0{continue;}
+        let Some(header)=read(address,36).and_then(|b|b.get(..36))else{continue;};
+        if header.get(..4)!=Some(b"HPET".as_slice()){continue;}
+        let len=u32_at(header,4)? as usize;
+        if !(56..=4096).contains(&len){continue;}
+        let Some(raw)=read(address,len).and_then(|b|b.get(..len))else{continue;};
+        if !checksum(raw){continue;}
+        // GAS: system memory, zero bit offset, naturally aligned address.
+        if raw[40]!=0||raw[42]!=0{continue;}
+        let base=u64_at(raw,44)?;
+        if base!=0&&base&7==0&&base.checked_add(4096).is_some_and(|end|end<=1u64<<52){
+            return Some(base);
         }
-        None
+    }
+    None
+}
+
+#[cfg(test)]
+mod hpet_discovery_tests{
+    use super::discover_hpet;
+
+    fn seal(bytes:&mut [u8],offset:usize){
+        bytes[offset]=0;
+        bytes[offset]=0u8.wrapping_sub(bytes.iter().fold(0u8,|sum,&b|sum.wrapping_add(b)));
+    }
+
+    #[test]
+    fn late_hpet_discovery_maps_all_spans_and_skips_unreadable_entry(){
+        // BIOS RSDP deliberately outside the normal RAM direct map.
+        let rsdp_addr=0xf59e0u64;
+        // Headers straddle page boundaries.
+        let root_addr=0x1feff0u64;
+        let hpet_addr=0x200ff0u64;
+        let mut rsdp=[0u8;20];
+        rsdp[..8].copy_from_slice(b"RSD PTR ");
+        rsdp[16..20].copy_from_slice(&(root_addr as u32).to_le_bytes());
+        seal(&mut rsdp,8);
+        let mut root=[0u8;44];
+        root[..4].copy_from_slice(b"RSDT");
+        root[4..8].copy_from_slice(&44u32.to_le_bytes());
+        root[36..40].copy_from_slice(&0x1234u32.to_le_bytes());
+        root[40..44].copy_from_slice(&(hpet_addr as u32).to_le_bytes());
+        seal(&mut root,9);
+        let mut hpet=[0u8;56];
+        hpet[..4].copy_from_slice(b"HPET");
+        hpet[4..8].copy_from_slice(&56u32.to_le_bytes());
+        hpet[44..52].copy_from_slice(&0xfed00000u64.to_le_bytes());
+        seal(&mut hpet,9);
+        let read=|address,len|{
+            let bytes:&[u8]=if address==rsdp_addr{&rsdp}
+                else if address==root_addr{&root}
+                else if address==hpet_addr{&hpet}
+                else{return None;};
+            bytes.get(..len)
+        };
+        assert_eq!(discover_hpet(rsdp_addr,read),Some(0xfed00000));
+        // No direct-map fallback or unchecked dereference on failure.
+        assert_eq!(discover_hpet(rsdp_addr,|_,_|None),None);
+        assert_eq!(discover_hpet(rsdp_addr,|address,len|
+            if address==hpet_addr&&len>36{None}else{read(address,len)}),None);
+    }
+
+    #[test]
+    fn late_hpet_discovery_rejects_invalid_root_checksum(){
+        let mut rsdp=[0u8;20];
+        rsdp[..8].copy_from_slice(b"RSD PTR ");
+        rsdp[16..20].copy_from_slice(&0x1000u32.to_le_bytes());
+        seal(&mut rsdp,8);
+        let mut root=[0u8;40];
+        root[..4].copy_from_slice(b"RSDT");
+        root[4..8].copy_from_slice(&40u32.to_le_bytes());
+        root[36..40].copy_from_slice(&0x2000u32.to_le_bytes());
+        seal(&mut root,9);
+        root[10]^=1;
+        assert_eq!(discover_hpet(0xf59e0,|address,len|{
+            let bytes:&[u8]=match address{0xf59e0=>&rsdp,0x1000=>&root,_=>panic!("unverified child table")};
+            bytes.get(..len)
+        }),None);
     }
 }
