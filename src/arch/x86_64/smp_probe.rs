@@ -476,7 +476,7 @@ pub(super) fn diagnostic_totals() -> (u64, u64) {
 // Stage on BSP, publish independently, join before mutable kernel work.
 #[cfg(feature="hw-smp-mtss")]
 #[derive(Clone,Copy)]
-struct DispatchWork { thread:u64, process:u64, root:u64, context:CpuContext, fpu:FpuState, identity:Option<super::DispatchIdentity>, elapsed_ns:u128 }
+struct DispatchWork { thread:u64, process:u64, root:u64, context:CpuContext, fpu:FpuState, identity:Option<super::DispatchIdentity>, elapsed_ns:u128,quanta:u64,preemptions:u64 }
 #[cfg(feature="hw-smp-mtss")]
 struct DispatchMailbox {
     state:AtomicU64,
@@ -507,6 +507,14 @@ static EXECUTOR_PARKED:[AtomicBool;MAX_CORES]=[const{AtomicBool::new(false)};MAX
 #[cfg(feature="hw-smp-mtss")]
 static ACTIVE_COUNT:AtomicU64=AtomicU64::new(0);
 #[cfg(feature="hw-smp-mtss")]
+static WINDOW_QUANTA:AtomicU64=AtomicU64::new(1);
+#[cfg(feature="hw-smp-mtss")]
+static WINDOW_DRAIN:AtomicBool=AtomicBool::new(false);
+#[cfg(feature="hw-smp-mtss")]
+static LOCAL_CONTINUATIONS:AtomicU64=AtomicU64::new(0);
+#[cfg(feature="hw-smp-mtss")]
+pub(crate) fn local_continuations()->u64{LOCAL_CONTINUATIONS.load(Ordering::Relaxed)}
+#[cfg(feature="hw-smp-mtss")]
 static PEAK_ACTIVE:AtomicU64=AtomicU64::new(0);
 #[cfg(feature="hw-smp-mtss")]
 static REPORTED_PEAK:AtomicU64=AtomicU64::new(0);
@@ -523,7 +531,7 @@ pub(super) fn stage_dispatch(cpu:usize,thread:ThreadId,process:ProcessId,root:u6
     assert!(cpu<MAX_CORES && executor_mask().contains(cpu));
     let slot=&DISPATCH[cpu];
     assert_eq!(slot.state.load(Ordering::Acquire),0);
-    unsafe{(*slot.work.get()).write(DispatchWork{thread:thread.raw(),process:process.raw(),root,context,fpu,identity,elapsed_ns:0});}
+    unsafe{(*slot.work.get()).write(DispatchWork{thread:thread.raw(),process:process.raw(),root,context,fpu,identity,elapsed_ns:0,quanta:1,preemptions:0});}
 }
 
 #[cfg(feature="hw-smp-mtss")]
@@ -534,10 +542,11 @@ fn execute_slot(cpu:usize){
     PEAK_ACTIVE.fetch_max(active,Ordering::AcqRel);
     // The LAPIC/PIT still bounds the execution quantum. A cheap IRQ
     // epoch check replaces an HPET MMIO read on every local syscall retry.
-    let start_tick=super::timer_ticks();
+    let mut start_tick=super::timer_ticks();
+    let limit=WINDOW_QUANTA.load(Ordering::Acquire);
     let user_before=super::user_execution_ns(cpu);
     #[cfg(feature="hw-mtss-clock")]
-    let deadline=if cpu!=0{arm_ap_slice(cpu)}else{false};
+    let mut deadline=if cpu!=0{arm_ap_slice(cpu)}else{false};
     // Keep immutable identity queries on the same hardware executor.
     // Bound consecutive fast returns so the BSP can service signals, VM
     // edits and other tasks even if a user loop generates only syscalls.
@@ -549,6 +558,22 @@ fn execute_slot(cpu:usize){
             address_space_root:work.root,kernel_stack_top:gdt::kernel_stack_top(cpu),
             context:&mut work.context,
         },&mut work.fpu);
+        if outcome==ThreadRunOutcome::TimerPreempted{
+            work.preemptions+=1;
+            // With no queued competitors, retain this CPU's admitted
+            // thread for another hardware quantum. No mutable kernel or
+            // foreign user root is touched during the independent window.
+            if work.quanta<limit&&!WINDOW_DRAIN.load(Ordering::Acquire){
+                work.quanta+=1;
+                LOCAL_CONTINUATIONS.fetch_add(1,Ordering::Relaxed);
+                start_tick=super::timer_ticks();
+                #[cfg(feature="hw-smp-next")]
+                {local_returns=0;}
+                #[cfg(feature="hw-mtss-clock")]
+                if cpu!=0{stop_ap_slice(deadline);deadline=arm_ap_slice(cpu);}
+                continue;
+            }
+        }
         #[cfg(feature="hw-smp-next")]
         if let ThreadRunOutcome::Syscall(trap)=outcome {
             use crate::kernel::syscall::SyscallNumber;
@@ -571,6 +596,9 @@ fn execute_slot(cpu:usize){
         }
         break outcome;
     };
+    // An actual syscall/fault or expired window requests that all
+    // other executors stop at their next timer/return boundary.
+    if limit>1{WINDOW_DRAIN.store(true,Ordering::Release);}
     #[cfg(feature="hw-mtss-clock")]
     if cpu!=0{stop_ap_slice(deadline);}
     work.elapsed_ns=super::user_execution_ns(cpu).saturating_sub(user_before) as u128;
@@ -620,11 +648,13 @@ pub(super) fn diagnostic_timer_reload(cpu:usize)->u64{
     AP_WORKER_PERIOD.get(cpu).map(|v|v.load(Ordering::Relaxed)).unwrap_or(0)
 }
 #[cfg(feature="hw-smp-mtss")]
-pub(super) fn execute_dispatch_batch(mask:CpuSet){
+pub(super) fn execute_dispatch_batch(mask:CpuSet,quanta:u64){
     assert!(!mask.is_empty() && mask.is_subset(executor_mask()));
     assert!(paging::switch_address_space(0).is_some());
     #[cfg(feature="hw-smp-next")]
     let tlb_ticket=begin_tlb_shootdown();
+    WINDOW_DRAIN.store(false,Ordering::Relaxed);
+    WINDOW_QUANTA.store(quanta.clamp(1,4),Ordering::Release);
     BATCHES.fetch_add(1,Ordering::Relaxed);
     if mask.count()==1{SINGLETONS.fetch_add(1,Ordering::Relaxed);}
     for cpu in 0..MAX_CORES {
@@ -658,17 +688,17 @@ pub(super) fn execute_dispatch_batch(mask:CpuSet){
 }
 
 #[cfg(feature="hw-smp-mtss")]
-pub(super) fn collect_dispatch(cpu:usize)->(CpuContext,FpuState,ThreadRunOutcome,u128){
+pub(super) fn collect_dispatch(cpu:usize)->(CpuContext,FpuState,ThreadRunOutcome,u128,u64){
     let slot=&DISPATCH[cpu];
     assert_eq!(slot.state.load(Ordering::Acquire),3);
     let work=unsafe{(*slot.work.get()).assume_init_read()};
     let outcome=unsafe{(*slot.result.get()).assume_init_read()};
     slot.state.store(0,Ordering::Release);
     if outcome!=ThreadRunOutcome::UserEntryInvalid{
-        if DISPATCH_COUNTS[cpu].fetch_add(1,Ordering::Relaxed)==0{
+        if DISPATCH_COUNTS[cpu].fetch_add(work.quanta,Ordering::Relaxed)==0{
             crate::kprintln!("[MTSS-SMP] cpu={} first real ring3 slice thread={} pid={} outcome={:?}",cpu,work.thread,work.process,outcome);
         }
-        if outcome==ThreadRunOutcome::TimerPreempted && PREEMPT_COUNTS[cpu].fetch_add(1,Ordering::Relaxed)==0{
+        if work.preemptions!=0 && PREEMPT_COUNTS[cpu].fetch_add(work.preemptions,Ordering::Relaxed)==0{
             crate::kprintln!("[MTSS-SMP] cpu={} first hardware user timer preemption",cpu);
         }
         // Tagged telemetry (collisions replace old samples, never admit work).
@@ -683,7 +713,7 @@ pub(super) fn collect_dispatch(cpu:usize)->(CpuContext,FpuState,ThreadRunOutcome
             }
         }
     }
-    (work.context,work.fpu,outcome,work.elapsed_ns)
+    (work.context,work.fpu,outcome,work.elapsed_ns,work.quanta)
 }
 
 #[cfg(feature="hw-smp-mtss")]
@@ -693,8 +723,8 @@ pub(super) fn dispatch_remote(run:ThreadSliceRunContext<'_>,fpu:&mut FpuState)->
     stage_dispatch(cpu,run.thread,run.process,run.address_space_root,*run.context,*fpu,None);
     let mut mask=CpuSet::EMPTY;
     mask.insert(cpu);
-    execute_dispatch_batch(mask);
-    let (context,fx,outcome,_)=collect_dispatch(cpu);
+    execute_dispatch_batch(mask,1);
+    let (context,fx,outcome,_,_)=collect_dispatch(cpu);
     *run.context=context;*fpu=fx;
     if paging::switch_address_space(run.address_space_root).is_none(){return ThreadRunOutcome::UserEntryInvalid;}
     outcome

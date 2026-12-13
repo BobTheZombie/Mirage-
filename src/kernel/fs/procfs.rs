@@ -274,6 +274,7 @@ fn render<const P:usize,const M:usize>(kernel:&Kernel<P,M>,node:Node,out:&mut Sn
             writeln!(out,"storage_wait_slots: {}",kernel.storage_wait_slots.count())?;
             #[cfg(all(feature="hw-smp-mtss",target_os="none",not(feature="emergency-boot"),not(test)))]
             {
+                writeln!(out,"hardware_local_quantum_continuations: {}",x86_64::local_continuations())?;
                 let (migrations,peak)=x86_64::diagnostic_smp_totals();
                 let (wakes,fallbacks)=x86_64::diagnostic_wakes();
                 writeln!(out,"hardware_wake_ipis: {}\nhardware_wake_fallbacks: {}",wakes,fallbacks)?;
@@ -329,6 +330,10 @@ fn render<const P:usize,const M:usize>(kernel:&Kernel<P,M>,node:Node,out:&mut Sn
                     writeln!(out,"cached_book_headers: {}\ncached_book_index: {}\ncached_chapter_index: {}\ncached_inode_records: {}\ncached_journal_records: {}",a,b,c,d,e)?;
                     #[cfg(all(feature="qfs-async-writeback",target_os="none",not(feature="emergency-boot"),not(test)))]
                     {let (submitted,completed,elapsed)=x86_64::qfs_background_diagnostics();writeln!(out,"background_submitted: {}\nbackground_completed: {}\nbackground_execution_ns: {}",submitted,completed,elapsed)?;}
+                    #[cfg(feature="nvme-parallel-io")]
+                    for lane in 0..4{if let Some((submitted,completed,peak,lists))=x86_64::nvme::runtime_queue_diagnostics(lane){
+                        writeln!(out,"nvme_queue{}: submitted={} completed={} peak_depth={} prp_list_commands={}",lane+1,submitted,completed,peak,lists)?;
+                    }}
                     let (pending,sequential)=qfs.diagnostic_pending();
                     if let Some((slots,bytes,error))=pending {writeln!(out,"writeback_pending_slots: {}\nwriteback_pending_bytes: {}\nwriteback_error: {}",slots,bytes,error)?;}
                     else {writeln!(out,"writeback: disabled")?;}

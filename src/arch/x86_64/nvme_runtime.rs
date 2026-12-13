@@ -2,7 +2,7 @@
 //! I/O after publication. Each lane owns its SQ, CQ, CID and pinned DMA page.
 //! No controller-wide lock is held across submission, polling or data copy.
 use super::*;
-use core::sync::atomic::{AtomicBool,AtomicUsize};
+use core::sync::atomic::{AtomicBool,AtomicUsize,AtomicU64};
 use crate::kernel::sync::SpinLockGuard;
 
 #[derive(Clone,Copy)]
@@ -13,6 +13,14 @@ struct Lane{queue:Queue,buffers:[Option<RuntimeDma>;RUNTIME_SLOTS],pending:[Opti
 static CONFIG:SpinLock<Option<Config>>=SpinLock::new(None);
 static LANES:[SpinLock<Option<Lane>>;MAX_IO_QUEUES]=[const{SpinLock::new(None)};MAX_IO_QUEUES];
 static FAILED:AtomicBool=AtomicBool::new(false);
+static COMMANDS:[AtomicU64;MAX_IO_QUEUES]=[const{AtomicU64::new(0)};MAX_IO_QUEUES];
+static COMPLETIONS:[AtomicU64;MAX_IO_QUEUES]=[const{AtomicU64::new(0)};MAX_IO_QUEUES];
+static PEAK_DEPTH:[AtomicU64;MAX_IO_QUEUES]=[const{AtomicU64::new(0)};MAX_IO_QUEUES];
+static PRP_LISTS:[AtomicU64;MAX_IO_QUEUES]=[const{AtomicU64::new(0)};MAX_IO_QUEUES];
+pub(super) fn diagnostic(lane:usize)->(u64,u64,u64,u64){
+    (COMMANDS[lane].load(Ordering::Relaxed),COMPLETIONS[lane].load(Ordering::Relaxed),
+     PEAK_DEPTH[lane].load(Ordering::Relaxed),PRP_LISTS[lane].load(Ordering::Relaxed))
+}
 static GATE:AtomicUsize=AtomicUsize::new(0);
 static WRITER:SpinLock<()>=SpinLock::new(());
 const EXCLUSIVE:usize=1usize<<(usize::BITS-1);
@@ -87,6 +95,10 @@ impl Lane{
         let sq=(q.sq.virt as *mut u32).add(q.tail as usize*16);
         for (i,word) in cmd.iter().enumerate(){write_volatile(sq.add(i),*word);}
         self.pending[slot]=Some(Pending{cid,offset,bytes});
+        let lane=qid as usize-1;
+        COMMANDS[lane].fetch_add(1,Ordering::Relaxed);
+        PEAK_DEPTH[lane].fetch_max(self.pending.iter().flatten().count() as u64,Ordering::Relaxed);
+        if bytes>2*PAGE{PRP_LISTS[lane].fetch_add(1,Ordering::Relaxed);}
         fence(Ordering::SeqCst);
         q.tail=(q.tail+1)%c.depth;
         write32(c.mmio,0x1000+2*qid as usize*c.stride,q.tail as u32);
@@ -116,6 +128,7 @@ impl Lane{
         if q.head==c.depth{q.head=0;q.phase=!q.phase;}
         write32(c.mmio,0x1000+(2*qid as usize+1)*c.stride,q.head as u32);
         self.pending[slot]=None;
+        COMPLETIONS[qid as usize-1].fetch_add(1,Ordering::Relaxed);
         if ok{Ok(Some(()))}else{Err("NVMe command failed")}
     }
 }
@@ -157,15 +170,21 @@ fn transfer_inner(c:Config,first:u64,mut read:Option<&mut [u8]>,write:Option<&[u
         if FAILED.load(Ordering::Acquire){return Err("NVMe controller offline");}
         let mut claims:[Claim;MAX_IO_QUEUES]=core::array::from_fn(|_|None);
         let mut next=done;
-        // Admit independent lane owners without blocking on another lane.
+        // Claim enough first-wave capacity, then stripe each slot across
+        // all acquired lanes before filling the next slot of any SQ.
+        let mut first_wave=0usize;
         for i in 0..c.count{
-            if next==len{break;}
+            if first_wave>=len-done{break;}
             let Some(guard)=LANES[i].try_lock()else{continue;};
-            if guard.is_none(){return Err(fail());}
+            let lane=guard.as_ref().ok_or_else(fail)?;
+            first_wave=first_wave.saturating_add(lane.buffers[0].ok_or_else(fail)?.capacity());
             claims[i]=Some(guard);
-            let lane=claims[i].as_mut().unwrap().as_mut().unwrap();
-            for slot in 0..RUNTIME_SLOTS{
+        }
+        for slot in 0..RUNTIME_SLOTS{
+            if next==len{break;}
+            for i in 0..c.count{
                 if next==len{break;}
+                let Some(lane)=claims[i].as_mut().and_then(|g|g.as_mut())else{continue;};
                 let Some(buffer)=lane.buffers[slot]else{continue;};
                 let count=(len-next).min(buffer.capacity());
                 let lba=first+(next/block) as u64;

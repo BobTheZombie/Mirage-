@@ -394,9 +394,11 @@ impl DispatchIdentity {
     }
 }
 #[cfg(all(feature="hw-smp-mtss",target_os="none",not(feature="emergency-boot"),not(test)))]
-pub(crate) fn execute_dispatch_batch(mask:mirage_mtss::mtss::CpuSet){smp_probe::execute_dispatch_batch(mask);}
+pub(crate) fn execute_dispatch_batch(mask:mirage_mtss::mtss::CpuSet,quanta:u64){smp_probe::execute_dispatch_batch(mask,quanta);}
 #[cfg(all(feature="hw-smp-mtss",target_os="none",not(feature="emergency-boot"),not(test)))]
-pub(crate) fn collect_dispatch(core:usize)->(CpuContext,FpuState,ThreadRunOutcome,u128){smp_probe::collect_dispatch(core)}
+pub(crate) fn collect_dispatch(core:usize)->(CpuContext,FpuState,ThreadRunOutcome,u128,u64){smp_probe::collect_dispatch(core)}
+#[cfg(all(feature="hw-smp-mtss",target_os="none",not(feature="emergency-boot"),not(test)))]
+pub(crate) fn local_continuations()->u64{smp_probe::local_continuations()}
 
 fn run_local_thread_slice(mut run_context: ThreadSliceRunContext<'_>, fpu: &mut FpuState) -> ThreadRunOutcome {
     #[cfg(not(test))]

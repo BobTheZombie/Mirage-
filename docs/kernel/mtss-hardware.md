@@ -162,3 +162,23 @@ Child exit publishes the matching wait wake before SIGCHLD delivery. Owned I/O h
 ### Late HPET ACPI mapping regression
 
 After the bootloader page tables are replaced, the BIOS RSDP can lie outside the HHDM (QEMU observed physical `0xf59e0`). HPET discovery now uses verified supervisor-only read-only NX firmware aliases for the RSDP, root SDT, and each candidate HPET SDT, with bounded lengths and checksum validation. Unreadable mappings or invalid tables return to the clocksource fallback path rather than dereferencing an absent direct-map PTE. The host parser tests cover the BIOS address, cross-page table headers, unavailable spans, and a corrupt checksum. This does not change the early MADT discovery path.
+
+
+## Next performance profile (experimental)
+
+    make qemu-smp-qfs-mtss-next QFS_ROOT_IMAGE=build/qfs-bench.img SMP_CPUS=6 GNU_FULL_PORTS="coreutils bash"
+
+The measured mtss-bench profile remains available. Individual opt-ins:
+SMP_SYSRET, SMP_PMU, SMP_LOCAL_WINDOW, NVME_DEEP_QUEUES,
+QFS_LARGE_STAGING, QFS_ASYNC_WRITEBACK, SMP_NUMA.
+
+* The existing native SYSCALL entry has a bounded register-only getpid SYSRETQ fast path (64 returns per full context entry), checked lower-half RIP/RSP and flags, and dedicated GDT selector aliases. All other operations use the original full context path. The syscall histogram includes fast calls; common IDT trap counters do not.
+* When no runnable competitors remain after admission, CPUs can independently retain their own admitted thread across up to four timer quanta. A completion requests a drain at the next boundary; charge every quantum. The global mutable process/VM fence is NOT removed.
+* Private-root read/write leases protect page-table edits against executing readers. Hashed collisions conservatively serialize. Frame lifetime, cross-process signals and global kernel mappings still depend on the joined mutation boundary.
+* CPU-local identity retry checks use a PIT epoch rather than HPET MMIO each time. Timekeeping and measured execution time remain high-resolution.
+* NVMe deep queues use pinned per-command payloads, up to 16 data pages per PRP list (MDTS limited), four slots per queue (depth-1 limited), and CID-matched completion. First-wave commands are striped across lanes. Namespace flush still waits for all admitted commands. Allocation failure falls back to fewer/smaller buffers.
+* QFS supports 256 KiB append staging and AP background transaction execution. The background job owns a reference-counted mounted root and dedicated stack, uses only an SMP-admitted device, and finishes before remount/restart. Filesystem visibility, journal commit, full-buffer backpressure and fsync still serialize through the volume gate. This is not a fully lock-free or multi-transaction writeback engine.
+* NUMA admission prefers the previous CPU/domain until queue pressure warrants migration. Existing SRAT discovery and node-local stealing remain; remote steals are exposed separately.
+* PMU telemetry records raw TSC reference ticks. Architectural fixed instructions/core-cycle counters are enabled only on Intel CPUs advertising the requisite CPUID leaf. AMD and unsupported virtual PMUs report reference ticks only; no unverified MSR probing.
+
+Inspect /proc/mtss for fast_getpid, local quantum continuations, root waits, NUMA domains and perf counters; /proc/qfs for per-queue completion/depth/PRP-list counters, staged bytes and background jobs. The new profile is compile/boot/crash-recovery unverified. Start with a disposable copy of the benchmark disk.

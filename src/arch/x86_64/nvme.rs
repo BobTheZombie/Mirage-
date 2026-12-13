@@ -734,3 +734,6 @@ mod tests {
         assert!(geometry(1, 99, 0, 0, 13<<16, 0).is_err());
     }
 }
+
+#[cfg(feature="nvme-parallel-io")]
+pub(crate) fn runtime_queue_diagnostics(lane:usize)->Option<(u64,u64,u64,u64)>{if lane<MAX_IO_QUEUES{Some(runtime::diagnostic(lane))}else{None}}

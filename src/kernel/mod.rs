@@ -6842,21 +6842,24 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         // All running address spaces are quiescent when this call returns.
         // No syscalls, unmap/free, signal writes or process state changes
         // occur between publication and joining all the selected executors.
-        x86_64::execute_dispatch_batch(mask);
+        let quanta=if cfg!(feature="hw-mtss-local-window") && self.mtss_scheduler.runnable_count()==0 && self.pending_mtss_decision.is_none(){4}else{1};
+        x86_64::execute_dispatch_batch(mask,quanta);
         let mut outcomes:[Option<ThreadRunOutcome>;cpu::MAX_CORES]=[None;cpu::MAX_CORES];
+        let mut charged_quanta=[1u64;cpu::MAX_CORES];
         // First save ALL completed hardware images before any syscall may
         // signal, exec, reap or otherwise modify another selected process.
         for core in 0..cpu::MAX_CORES {
             if !mask.contains(core) {continue;}
             let (s,_)=selected[core].unwrap();
-            let (context,fpu,outcome,elapsed_ns)=x86_64::collect_dispatch(core);
+            let (context,fpu,outcome,elapsed_ns,quanta)=x86_64::collect_dispatch(core);
+            charged_quanta[core]=quanta;
             if outcome!=ThreadRunOutcome::UserEntryInvalid{
                 if let Ok(i)=self.locate_process(s.process){if let Some(p)=self.process_table[i].as_mut(){p.user_time_ns=p.user_time_ns.saturating_add(elapsed_ns);}}
             }
             if let Ok(i)=self.locate_thread(s.thread) {
                 if let Some(t)=self.thread_table[i].as_mut(){
                     t.context=context;t.fpu=fpu;
-                    if outcome!=ThreadRunOutcome::UserEntryInvalid{t.mark_running();t.accumulate_cpu_time(1);}
+                    if outcome!=ThreadRunOutcome::UserEntryInvalid{t.mark_running();t.accumulate_cpu_time(quanta);}
                 }
             }
             outcomes[core]=Some(outcome);
@@ -6880,7 +6883,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                 }else{let _=self.mtss_scheduler.block_thread(tid);}
                 self.core_states[core].finish_cycle();continue;
             }
-            if outcome!=ThreadRunOutcome::UserEntryInvalid{let _=self.mtss_scheduler.charge_current_slice();}
+            if outcome!=ThreadRunOutcome::UserEntryInvalid{for _ in 0..charged_quanta[core]{let _=self.mtss_scheduler.charge_current_slice();}}
             let outcome=if paging::switch_address_space(root).is_some(){outcome}else{ThreadRunOutcome::UserEntryInvalid};
             self.finish_core_slice(core,s,ti,pi,outcome,true);
             // Requeue or block/exit must release the single completion slot
