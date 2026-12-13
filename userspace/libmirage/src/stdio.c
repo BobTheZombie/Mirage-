@@ -294,6 +294,10 @@ int ungetc(int c,FILE *f){
     f->started=1;f->direction=STREAM_READ;f->eof=0;return f->pushback;
 }
 int fputc(int c,FILE *f){unsigned char b=(unsigned char)c;return fwrite(&b,1,1,f)==1?b:EOF;}
+#undef getc
+#undef putc
+int getc(FILE *f){return fgetc(f);}
+int putc(int c,FILE *f){return fputc(c,f);}
 int getchar(void){return fgetc(stdin);}
 int putchar(int c){return fputc(c,stdout);}
 char *fgets(char *p,int n,FILE *f){if(n<=0){errno=EINVAL;return 0;}int i=0;while(i<n-1){int c=fgetc(f);if(c==EOF)break;p[i++]=(char)c;if(c=='\n')break;}p[i]=0;return i||n==1?p:0;}
@@ -325,6 +329,22 @@ off_t ftello(FILE *f){
 }
 int fseek(FILE *f,long o,int w){return fseeko(f,o,w);}
 long ftell(FILE *f){return ftello(f);}
+int fgetpos(FILE *f,fpos_t *p){
+    if(!p){errno=EINVAL;return -1;}
+    off_t n=ftello(f);if(n<0)return -1;*p=n;return 0;
+}
+int fsetpos(FILE *f,const fpos_t *p){
+    if(!p){errno=EINVAL;return -1;}
+    return fseeko(f,*p,SEEK_SET);
+}
+FILE *tmpfile(void){
+    char path[]="/tmp/libc-XXXXXX";
+    int fd=mkstemp(path);if(fd<0)return 0;
+    if(unlink(path)<0){int e=errno;close(fd);errno=e;return 0;}
+    FILE *f=fdopen(fd,"w+b");
+    if(!f){int e=errno;close(fd);errno=e;}
+    return f;
+}
 void rewind(FILE *f){(void)fseek(f,0,SEEK_SET);clearerr(f);}
 void perror(const char *s){int e=errno;if(s&&*s){fputs(s,stderr);fputs(": ",stderr);}fputs(strerror(e),stderr);fputc('\n',stderr);errno=e;}
 /* Shared integer, string and floating-point formatter. Wide and positional

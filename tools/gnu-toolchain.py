@@ -214,6 +214,7 @@ def bootstrap(sources, build, runtime=False):
     if runtime:
         cross_flags=[flag for flag in cross_flags if flag!="--disable-libstdcxx"]
         args += ["--with-headers="+str(sdk/"include"),
+                 "--enable-libstdcxx", "--enable-hosted-libstdcxx", "--enable-initfini-array",
                  "--with-native-system-header-dir=/usr/include",
                  "--disable-libstdcxx-pch", "--disable-libstdcxx-verbose",
                  "--disable-libstdcxx-filesystem-ts", "--disable-libstdcxx-backtrace",

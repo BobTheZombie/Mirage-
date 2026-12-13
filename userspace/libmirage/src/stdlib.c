@@ -11,6 +11,8 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <time.h>
+#include <signal.h>
+#include <sys/wait.h>
 /* Bounded, process-private arena: never expose the kernel's backing pointers.
  * Serialize both arena and mapped-block metadata with a process-private mutex. */
 #define HEAP_BYTES (128UL*1024)
@@ -188,6 +190,56 @@ int atoi(const char *s){return (int)strtol(s,0,10);}
 long atol(const char *s){return strtol(s,0,10);}
 int abs(int n){return n<0?-n:n;}
 long labs(long n){return n<0?-n:n;}
+long long llabs(long long n){return n<0?-n:n;}
+long long atoll(const char *s){return strtoll(s,0,10);}
+div_t div(int n,int d){return (div_t){n/d,n%d};}
+ldiv_t ldiv(long n,long d){return (ldiv_t){n/d,n%d};}
+lldiv_t lldiv(long long n,long long d){return (lldiv_t){n/d,n%d};}
+void *bsearch(const void *key,const void *base,size_t n,size_t width,
+              int (*compare)(const void *,const void *)){
+    if(!width||n>SIZE_MAX/width)return 0;
+    const unsigned char *p=base;
+    size_t lo=0,hi=n;
+    while(lo<hi){
+        size_t mid=lo+(hi-lo)/2;
+        const unsigned char *item=p+mid*width;
+        int order=compare(key,item);
+        if(!order)return (void *)item;
+        if(order<0)hi=mid;else lo=mid+1;
+    }
+    return 0;
+}
+void _Exit(int n){_exit(n);}
+
+/* Single-threaded process creation is the existing native fork contract.
+ * Preserve signal state in parent and child; return a real wait status. */
+int system(const char *command){
+    if(!command)return access("/bin/sh",X_OK)==0;
+    struct sigaction ignore={SIG_IGN,0,0},old_int,old_quit;
+    sigset_t mask,old_mask;
+    sigemptyset(&ignore.sa_mask);
+    sigemptyset(&mask);sigaddset(&mask,SIGCHLD);
+    if(sigaction(SIGINT,&ignore,&old_int)<0)return -1;
+    if(sigaction(SIGQUIT,&ignore,&old_quit)<0){
+        int e=errno;sigaction(SIGINT,&old_int,0);errno=e;return -1;
+    }
+    if(sigprocmask(SIG_BLOCK,&mask,&old_mask)<0){
+        int e=errno;sigaction(SIGQUIT,&old_quit,0);sigaction(SIGINT,&old_int,0);errno=e;return -1;
+    }
+    pid_t pid=fork();
+    if(pid==0){
+        sigaction(SIGINT,&old_int,0);sigaction(SIGQUIT,&old_quit,0);
+        sigprocmask(SIG_SETMASK,&old_mask,0);
+        execl("/bin/sh","sh","-c",command,(char *)0);_exit(127);
+    }
+    int status=-1;
+    if(pid>0){pid_t waited;do{waited=waitpid(pid,&status,0);}while(waited<0&&errno==EINTR);
+        if(waited<0)status=-1;}
+    int e=errno;
+    sigaction(SIGQUIT,&old_quit,0);sigaction(SIGINT,&old_int,0);
+    sigprocmask(SIG_SETMASK,&old_mask,0);errno=e;
+    return status;
+}
 /* One LIFO registry for C and Itanium C++ ABI callbacks. Never call a
  * destructor while holding the registry lock; it may register another. */
 #define EXIT_HANDLERS 256
