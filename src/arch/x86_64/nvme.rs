@@ -80,13 +80,62 @@ impl Queue {
         Ok(Self { sq: Dma::new(hhdm)?, cq: Dma::new(hhdm)?, tail: 0, head: 0, phase: true, pending: None })
     }
 }
+// Each outstanding runtime command exclusively owns its pinned DMA pages
+// and PRP-list page. No list or payload is recycled until its CQE retires.
+#[cfg(feature="nvme-parallel-io")]
+const RUNTIME_SLOTS:usize=4;
+#[cfg(feature="nvme-parallel-io")]
+const RUNTIME_PAGES:usize=16;
+#[cfg(feature="nvme-parallel-io")]
+#[derive(Clone,Copy)]
+struct RuntimeDma{pages:[Option<Dma>;RUNTIME_PAGES],count:usize,list:Option<Dma>}
+#[cfg(feature="nvme-parallel-io")]
+impl RuntimeDma{
+    fn new(first:Dma,hhdm:u64,max_pages:usize)->Self{
+        let mut b=Self{pages:[None;RUNTIME_PAGES],count:1,list:None};
+        b.pages[0]=Some(first);
+        // Reserve the PRP list before admitting three or more data pages.
+        if max_pages>2{b.list=Dma::new(hhdm).ok();}
+        let limit=if b.list.is_some(){max_pages}else{max_pages.min(2)};
+        for i in 1..limit{
+            let Ok(page)=Dma::new(hhdm)else{break;};
+            b.pages[i]=Some(page);b.count+=1;
+        }
+        b
+    }
+    fn capacity(&self)->usize{self.count*PAGE}
+    fn prps(&self,bytes:usize)->Result<(u64,u64)>{
+        if bytes==0||bytes>self.capacity(){return Err("invalid runtime DMA span");}
+        let pages=bytes.div_ceil(PAGE);
+        let first=self.pages[0].ok_or("missing PRP1")?.phys;
+        if pages==1{return Ok((first,0));}
+        if pages==2{return Ok((first,self.pages[1].ok_or("missing PRP2")?.phys));}
+        let list=self.list.ok_or("missing PRP list")?;
+        unsafe{
+            for i in 1..pages{
+                write_volatile((list.virt as *mut u64).add(i-1),self.pages[i].ok_or("missing DMA page")?.phys);
+            }
+        }
+        Ok((first,list.phys))
+    }
+    unsafe fn copy_in(&self,src:&[u8]){
+        for (i,chunk) in src.chunks(PAGE).enumerate(){
+            core::ptr::copy_nonoverlapping(chunk.as_ptr(),self.pages[i].unwrap().virt as *mut u8,chunk.len());
+        }
+    }
+    unsafe fn copy_out(&self,dst:&mut [u8]){
+        for (i,chunk) in dst.chunks_mut(PAGE).enumerate(){
+            core::ptr::copy_nonoverlapping(self.pages[i].unwrap().virt as *const u8,chunk.as_mut_ptr(),chunk.len());
+        }
+    }
+}
 struct IoLane { queue: Queue, data: Dma }
 struct Controller {
     mmio: u64, stride: usize, depth: u16, admin: Queue, io: Queue,
     extra: [Option<IoLane>;MAX_IO_QUEUES-1],
     queue_count: usize,
     #[cfg(feature="nvme-parallel-io")]
-    runtime_extra:[Option<Dma>;MAX_IO_QUEUES],
+    runtime_buffers:[[Option<RuntimeDma>;RUNTIME_SLOTS];MAX_IO_QUEUES],
     data: Dma, cid: u16, namespace: Namespace, failed: bool, pci: u32,
     #[cfg(feature="nvme-msix")]
     completion_irq:Option<CompletionIrq>,
@@ -439,7 +488,7 @@ pub fn bring_up(platform: &PlatformRegistry<MAX_PLATFORM_DEVICE_EVENTS>, hhdm: O
             mmio, stride, depth, admin: Queue::new(hhdm)?, io: Queue::new(hhdm)?,
             extra: [const {None};MAX_IO_QUEUES-1], queue_count:1,
             #[cfg(feature="nvme-parallel-io")]
-            runtime_extra:[None;MAX_IO_QUEUES],
+            runtime_buffers:[[None;RUNTIME_SLOTS];MAX_IO_QUEUES],
             data: Dma::new(hhdm)?, cid: 0, failed: false, pci,
             #[cfg(feature="nvme-msix")]
             completion_irq:None,
@@ -501,12 +550,24 @@ pub fn bring_up(platform: &PlatformRegistry<MAX_PLATFORM_DEVICE_EVENTS>, hhdm: O
             c.queue_count=negotiated;
             #[cfg(feature="nvme-parallel-io")]
             {
-                // CAP.MPSMIN=0 is already required above. MDTS=0 means
-                // unlimited; all other legal values permit at least 8 KiB.
-                if mdts==0 || mdts>=1{
-                    for i in 0..negotiated{c.runtime_extra[i]=Dma::new(hhdm).ok();}
+                // MDTS is in units of the controller minimum page size.
+                // CAP.MPSMIN=0 has already been validated.
+                let deep=cfg!(feature="nvme-deep-queues");
+                let max_pages=if deep{
+                    if mdts==0{RUNTIME_PAGES}else{1usize.checked_shl(mdts as u32).unwrap_or(usize::MAX).min(RUNTIME_PAGES)}
+                }else{2};
+                let slots=if deep{RUNTIME_SLOTS.min(depth as usize-1)}else{1};
+                for i in 0..negotiated{
+                    let first=if i==0{c.data}else{c.extra[i-1].as_ref().unwrap().data};
+                    c.runtime_buffers[i][0]=Some(RuntimeDma::new(first,hhdm,max_pages));
+                    for j in 1..slots{
+                        let Ok(first)=Dma::new(hhdm)else{break;};
+                        c.runtime_buffers[i][j]=Some(RuntimeDma::new(first,hhdm,max_pages));
+                    }
                 }
-                crate::kprintln!("[NVMe] runtime PRP2 lanes={} mdts={}",c.runtime_extra.iter().flatten().count(),mdts);
+                let count=c.runtime_buffers.iter().flatten().flatten().count();
+                let bytes:usize=c.runtime_buffers.iter().flatten().flatten().map(|b|b.capacity()).sum();
+                crate::kprintln!("[NVMe] runtime commands={} pinned_payload_bytes={} max_pages={} mdts={}",count,bytes,max_pages,mdts);
             }
             c.read_one(0)?;
             #[cfg(feature="nvme-msix")]

@@ -82,6 +82,8 @@ qfs-mtss-workers = ["qfs-writeback", "hw-smp-next"]
 qfs-performance = ["qfs-writeback"]
 # Independent runtime I/O lanes; async submission and CQ retirement.
 nvme-parallel-io = ["nvme-multiqueue"]
+nvme-deep-queues = ["nvme-parallel-io"]
+qfs-large-staging = ["qfs-performance"]
 hw-ahci = ["hw-pci"]
 hw-xhci = ["hw-pci"]
 hw-i8042 = []

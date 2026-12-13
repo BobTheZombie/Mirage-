@@ -322,7 +322,7 @@ impl PendingWrites {
 // Bounded sequential append staging. Only one inode is admitted at a time,
 // so uncommitted extent allocation never becomes visible to another writer.
 #[cfg(feature="qfs-performance")]
-const SEQUENTIAL_BYTES:usize=64*1024;
+const SEQUENTIAL_BYTES:usize=if cfg!(feature="qfs-large-staging"){256*1024}else{64*1024};
 #[cfg(feature="qfs-performance")]
 static STAGED_WRITES:core::sync::atomic::AtomicU64=core::sync::atomic::AtomicU64::new(0);
 #[cfg(feature="qfs-performance")]
@@ -1335,7 +1335,7 @@ impl QfsFileSystem {
         let physical_page=Self::extent_start(record)?.checked_add(page)?;
         let book_left=per-physical_page%per;
         let left=book_left.min(pages-page)*page_bytes-offset%page_bytes;
-        Some(left.min(if cfg!(feature="qfs-performance"){65536}else{16384}) as usize)
+        Some(left.min(if cfg!(feature="qfs-large-staging"){262144}else if cfg!(feature="qfs-performance"){65536}else{16384}) as usize)
     }
 
     /// Allocate a new run or extend the current run. Copy and zero data
