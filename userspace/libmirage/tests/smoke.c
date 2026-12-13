@@ -69,6 +69,15 @@ static int test_vsprintf(char *out,const char *fmt,...){
     va_list ap;va_start(ap,fmt);int n=vsprintf(out,fmt,ap);va_end(ap);return n;
 }
 int main(int argc,char **argv) {
+    /* Exercise the retained anonymous mapping path before other allocations.
+     * This size exceeds the arena threshold but fits the cache. */
+    unsigned char *cache_first=malloc(80*1024);
+    assert(cache_first);memset(cache_first,0xa5,80*1024);
+    uintptr_t cached_address=(uintptr_t)cache_first;free(cache_first);
+    unsigned char *cache_second=calloc(1,80*1024);
+    assert(cache_second && (uintptr_t)cache_second==cached_address);
+    for(size_t i=0;i<80*1024;i++)assert(cache_second[i]==0);
+    free(cache_second);
     srand(123);int first_random=rand(),second_random=rand();
     srand(123);assert(rand()==first_random&&rand()==second_random);
     assert(first_random>=0&&second_random>=0);

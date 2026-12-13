@@ -21,8 +21,43 @@ static struct allocation { size_t offset, size; int used; } blocks[BLOCKS];
  * are private anonymous mappings, linked by metadata in userspace. */
 struct mapped_block { struct mapped_block *next; void *user; size_t length, size; };
 static struct mapped_block *mapped;
+/* Keep only a bounded number of small, already private mappings. The
+ * ordinary arena and all active-block metadata retain their original paths.
+ * A cached mapping is never simultaneously on the active list. */
+#define MAP_CACHE_SLOTS 8
+#define MAP_CACHE_MAX_BYTES (512UL*1024)
+#define MAP_CACHE_MAX_BLOCK (128UL*1024)
+static struct mapped_block *mapped_cache;
+static size_t mapped_cache_count,mapped_cache_bytes;
+
+static struct mapped_block *reuse_mapping(size_t n,size_t align){
+    struct mapped_block **best=0;
+    size_t best_capacity=SIZE_MAX;
+    for(struct mapped_block **link=&mapped_cache;*link;link=&(*link)->next){
+        struct mapped_block *b=*link;
+        size_t capacity=b->length-((uintptr_t)b->user-(uintptr_t)b);
+        if(((uintptr_t)b->user&(align-1))==0 && capacity>=n && capacity<best_capacity
+            && capacity-n<=n){
+            best=link;best_capacity=capacity;
+        }
+    }
+    if(!best)return 0;
+    struct mapped_block *b=*best;
+    *best=b->next;--mapped_cache_count;mapped_cache_bytes-=b->length;
+    b->size=n;b->next=mapped;mapped=b;
+    return b;
+}
+static int retain_mapping(struct mapped_block *b){
+    if(b->length>MAP_CACHE_MAX_BLOCK || mapped_cache_count>=MAP_CACHE_SLOTS ||
+        b->length>MAP_CACHE_MAX_BYTES-mapped_cache_bytes)return 0;
+    b->next=mapped_cache;mapped_cache=b;
+    ++mapped_cache_count;mapped_cache_bytes+=b->length;
+    return 1;
+}
 static void *allocate_mapped(size_t n,size_t align){
     if(n>SIZE_MAX-sizeof(struct mapped_block)-align){errno=ENOMEM;return 0;}
+    struct mapped_block *cached=reuse_mapping(n,align);
+    if(cached)return cached->user;
     size_t len=n+sizeof(struct mapped_block)+align;
     struct mapped_block *b=mmap(0,len,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
     if(b==MAP_FAILED)return 0;
@@ -55,7 +90,9 @@ void *malloc(size_t n){return allocate(n,16);}
 static void free_unlocked(void *p){if(!p)return;for(int i=0;i<BLOCKS;i++)if(blocks[i].used&&p==arena+blocks[i].offset){blocks[i].used=0;return;}
     struct mapped_block **link=&mapped;
     while(*link){struct mapped_block *b=*link;if(b->user==p){struct mapped_block *next=b->next;size_t len=b->length;
-        *link=next;if(munmap(b,len)!=0){b->next=next;*link=b;}return;}link=&b->next;}
+        *link=next;
+        if(retain_mapping(b))return;
+        if(munmap(b,len)!=0){b->next=next;*link=b;}return;}link=&b->next;}
 }
 void free(void *p){lock_heap();free_unlocked(p);unlock_heap();}
 void *calloc(size_t n,size_t s){if(s&&n>SIZE_MAX/s){errno=ENOMEM;return 0;}void *p=malloc(n*s);if(p)memset(p,0,n*s);return p;}
