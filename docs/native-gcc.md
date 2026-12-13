@@ -44,3 +44,7 @@ The smoke script requires genuine preprocessing, compilation, assembly,
 linking, and execution using Mirage libc. ELF checks on host are necessary
 but not sufficient. Native GCC and the target C++ runtime are not yet
 guest-verified. Keep the previously tested Bash/SMP branch unchanged.
+
+## C++ ABI foundation
+
+The separate C++ startup object initializes TLS and invokes ordered static constructor arrays. It registers reverse-order finalizers, and the libc exit registry implements C atexit plus bounded Itanium ABI __cxa_atexit/__cxa_finalize registration. The separate C++ link script preserves unwind metadata and rejects legacy constructor sections rather than silently skipping them. Ordinary C and Rust use their original link script and entry object. The C++ runtime probe must link actual libstdc++ with these objects before GCC can be attempted. This is not yet an exception/unwind, full libstdc++, or native compiler acceptance claim.

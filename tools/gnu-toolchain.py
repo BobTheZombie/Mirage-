@@ -169,7 +169,11 @@ def stage_files(build, files, data=()):
     print("Staged native toolchain:", ", ".join(files), flush=True)
 
 def host_triplet(src):
-    return subprocess.check_output(["sh", str(src/"config.guess")], text=True).strip()
+    for rel in ("config.guess","build-aux/config.guess","config/config.guess"):
+        guess=src/rel
+        if guess.is_file():
+            return subprocess.check_output(["sh",str(guess)],text=True).strip()
+    raise SystemExit("No config.guess in "+str(src))
 
 def binutils(sources, build, stage):
     src = source(sources, BINUTILS)
@@ -341,6 +345,12 @@ def native_gcc(sources, build, stage):
     src = source(sources, GCC)
     env = clean_env()
     inputs = native_cc(build, env)
+    inputs += [ROOT/"linker/x86_64-cxx.ld",build/"sysroot/usr/lib/crt0-cxx.o"]
+    if not os.environ.get("MIRAGE_GCC_CXX"):
+        runtime_cxx=build/"toolchain/cross-runtime/bin"/(TRIPLE+"-g++")
+        for name in ("libstdc++.a","libgcc.a","crtbegin.o","crtend.o"):
+            inputs.append(Path(subprocess.check_output([str(runtime_cxx),"-print-file-name="+name],text=True).strip()))
+        inputs.append(Path(cxx))
     env.update(CXX=cxx, CXXFLAGS="-O2 -fno-exceptions -fno-rtti")
     prefix = build/"toolchain"/("cross-runtime" if not os.environ.get("MIRAGE_GCC_CXX") else "cross")
     cross = prefix/"bin"/(TRIPLE+"-gcc")

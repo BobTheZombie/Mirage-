@@ -188,10 +188,52 @@ int atoi(const char *s){return (int)strtol(s,0,10);}
 long atol(const char *s){return strtol(s,0,10);}
 int abs(int n){return n<0?-n:n;}
 long labs(long n){return n<0?-n:n;}
-static void (*exit_handlers[32])(void);
+/* One LIFO registry for C and Itanium C++ ABI callbacks. Never call a
+ * destructor while holding the registry lock; it may register another. */
+#define EXIT_HANDLERS 256
+struct exit_handler {
+    void (*c)(void);
+    void (*cxx)(void *);
+    void *arg,*dso;
+};
+static struct exit_handler exit_handlers[EXIT_HANDLERS];
 static size_t exit_count;
-int atexit(void (*fn)(void)){if(!fn||exit_count==32){errno=ENOMEM;return -1;}exit_handlers[exit_count++]=fn;return 0;}
-void exit(int n){while(exit_count)exit_handlers[--exit_count]();(void)fflush(0);_exit(n);}
+static pthread_mutex_t exit_lock=PTHREAD_MUTEX_INITIALIZER;
+static void exit_lock_acquire(void){if(pthread_mutex_lock(&exit_lock))abort();}
+static void exit_lock_release(void){if(pthread_mutex_unlock(&exit_lock))abort();}
+static int register_exit(struct exit_handler h){
+    exit_lock_acquire();
+    while(exit_count&&!exit_handlers[exit_count-1].c&&!exit_handlers[exit_count-1].cxx)--exit_count;
+    if(exit_count==EXIT_HANDLERS){exit_lock_release();errno=ENOMEM;return -1;}
+    exit_handlers[exit_count++]=h;
+    exit_lock_release();return 0;
+}
+int atexit(void (*fn)(void)){
+    if(!fn){errno=EINVAL;return -1;}
+    return register_exit((struct exit_handler){fn,0,0,0});
+}
+int __cxa_atexit(void (*fn)(void *),void *arg,void *dso){
+    if(!fn){errno=EINVAL;return -1;}
+    return register_exit((struct exit_handler){0,fn,arg,dso});
+}
+static void finalize_exit(void *dso,int all){
+    for(;;){
+        struct exit_handler h={0,0,0,0};
+        exit_lock_acquire();
+        for(size_t i=exit_count;i!=0;){
+            --i;struct exit_handler *entry=&exit_handlers[i];
+            if((all&&(entry->c||entry->cxx))||
+               (!all&&entry->cxx&&(!dso||entry->dso==dso))){
+                h=*entry;*entry=(struct exit_handler){0,0,0,0};break;
+            }
+        }
+        while(exit_count&&!exit_handlers[exit_count-1].c&&!exit_handlers[exit_count-1].cxx)--exit_count;
+        exit_lock_release();
+        if(h.c)h.c();else if(h.cxx)h.cxx(h.arg);else return;
+    }
+}
+void __cxa_finalize(void *dso){finalize_exit(dso,0);}
+void exit(int n){finalize_exit(0,1);(void)fflush(0);_exit(n);}
 void abort(void){_exit(134);}
 void __mirage_assert_fail(const char *e,const char *f,int line){fprintf(stderr,"%s:%d: assertion failed: %s\n",f,line,e);abort();}
 
