@@ -323,6 +323,8 @@ fn render<const P:usize,const M:usize>(kernel:&Kernel<P,M>,node:Node,out:&mut Sn
                     } else {writeln!(out,"allocation_accounting: unavailable")?;}
                     let (a,b,c,d,e)=qfs.cached_table_counts();
                     writeln!(out,"cached_book_headers: {}\ncached_book_index: {}\ncached_chapter_index: {}\ncached_inode_records: {}\ncached_journal_records: {}",a,b,c,d,e)?;
+                    #[cfg(all(feature="qfs-async-writeback",target_os="none",not(feature="emergency-boot"),not(test)))]
+                    {let (submitted,completed,elapsed)=x86_64::qfs_background_diagnostics();writeln!(out,"background_submitted: {}\nbackground_completed: {}\nbackground_execution_ns: {}",submitted,completed,elapsed)?;}
                     let (pending,sequential)=qfs.diagnostic_pending();
                     if let Some((slots,bytes,error))=pending {writeln!(out,"writeback_pending_slots: {}\nwriteback_pending_bytes: {}\nwriteback_error: {}",slots,bytes,error)?;}
                     else {writeln!(out,"writeback: disabled")?;}

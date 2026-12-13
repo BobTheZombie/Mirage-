@@ -287,17 +287,60 @@ pub enum RootMountSource {
     DiscoveredBlockExt4,
 }
 
+// Shared roots are allocated and reference-counted only after heap/device
+// initialization. The early const root remains inline. The shared wrapper
+// is constructed exclusively with the driver's explicit SMP-safe view.
+#[cfg(all(feature="qfs-async-writeback",target_os="none",not(feature="emergency-boot"),not(test)))]
+pub(crate) struct SharedQfs(QfsFileSystem);
+#[cfg(all(feature="qfs-async-writeback",target_os="none",not(feature="emergency-boot"),not(test)))]
+unsafe impl Send for SharedQfs{}
+#[cfg(all(feature="qfs-async-writeback",target_os="none",not(feature="emergency-boot"),not(test)))]
+unsafe impl Sync for SharedQfs{}
+#[cfg(all(feature="qfs-async-writeback",target_os="none",not(feature="emergency-boot"),not(test)))]
+impl SharedQfs{
+    pub(crate) fn service_writeback(&self,now:u128){self.0.service_writeback(now);}
+}
+
+enum QfsRoot{
+    Inline(QfsFileSystem),
+    #[cfg(all(feature="qfs-async-writeback",target_os="none",not(feature="emergency-boot"),not(test)))]
+    Shared(alloc::sync::Arc<SharedQfs>),
+}
+impl core::ops::Deref for QfsRoot{
+    type Target=QfsFileSystem;
+    fn deref(&self)->&QfsFileSystem{
+        match self{
+            Self::Inline(fs)=>fs,
+            #[cfg(all(feature="qfs-async-writeback",target_os="none",not(feature="emergency-boot"),not(test)))]
+            Self::Shared(fs)=>&fs.0,
+        }
+    }
+}
+impl QfsRoot{
+    #[cfg(feature="qfs-writeback")]
+    fn service_deferred(&self,now:u128){
+        #[cfg(all(feature="qfs-async-writeback",target_os="none",not(feature="emergency-boot"),not(test)))]
+        if let Self::Shared(fs)=self{
+            // A pending job owns its own Arc. Never hold a borrow into
+            // the movable Kernel across independent AP execution.
+            if x86_64::qfs_background_inflight(){return;}
+            if !fs.0.writeback_due(now){return;}
+            if x86_64::submit_qfs_background(fs.clone(),now){return;}
+        }
+        self.service_writeback(now);
+    }
+}
 enum RootFileSystem {
-    Qfs(QfsFileSystem),
+    Qfs(QfsRoot),
     Ext4(Ext4Backend<'static>),
 }
 
 impl RootFileSystem {
     pub const fn new() -> Self {
-        Self::Qfs(QfsFileSystem::new_on_block_device(
+        Self::Qfs(QfsRoot::Inline(QfsFileSystem::new_on_block_device(
             false,
             crate::kernel::device::built_in_block_storage(),
-        ))
+        )))
     }
 
     fn mount_qfs(
@@ -306,10 +349,25 @@ impl RootFileSystem {
         device: &'static dyn crate::kernel::device::BlockStorageDevice,
         device_id: u16,
     ) -> Result<(), VfsError> {
+        #[cfg(all(feature="qfs-async-writeback",target_os="none",not(feature="emergency-boot"),not(test)))]
+        {
+            x86_64::finish_qfs_background();
+            if !read_only{
+                if let Some(view)=device.smp_view(){
+                    // All accesses use this Sync view, not the original
+                    // potentially BSP-only device object.
+                    let mut next=QfsFileSystem::new_on_block_device(read_only,view);
+                    next.set_device_id(device_id);
+                    next.refresh_from_block_device()?;
+                    *self=Self::Qfs(QfsRoot::Shared(alloc::sync::Arc::new(SharedQfs(next))));
+                    return Ok(());
+                }
+            }
+        }
         let mut next = QfsFileSystem::new_on_block_device(read_only, device);
         next.set_device_id(device_id);
         next.refresh_from_block_device()?;
-        *self = Self::Qfs(next);
+        *self = Self::Qfs(QfsRoot::Inline(next));
         Ok(())
     }
 
@@ -317,6 +375,8 @@ impl RootFileSystem {
         &mut self,
         device: &'static dyn crate::kernel::device::BlockStorageDevice,
     ) -> Result<(), VfsError> {
+        #[cfg(all(feature="qfs-async-writeback",target_os="none",not(feature="emergency-boot"),not(test)))]
+        x86_64::finish_qfs_background();
         boot_phase_start(BootPhase::Ext4);
         let mut superblock = [0u8; 1024];
         if let Err(error) = read_ext4_superblock(device, &mut superblock) {
@@ -1330,6 +1390,8 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
     }
 
     fn sync_runtime_restart_root(&self)->KernelResult<()>{
+        #[cfg(all(feature="qfs-async-writeback",target_os="none",not(feature="emergency-boot"),not(test)))]
+        x86_64::finish_qfs_background();
         match &self.root_fs{
             RootFileSystem::Qfs(fs)=>fs.sync_for_runtime_restart().map_err(KernelError::Filesystem),
             RootFileSystem::Ext4(_)=>Err(KernelError::Filesystem(VfsError::Unsupported)),
@@ -6311,7 +6373,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         }
         #[cfg(feature = "qfs-writeback")]
         if let RootFileSystem::Qfs(fs) = &self.root_fs {
-            fs.service_writeback(KERNEL_TIME.now().as_nanos());
+            fs.service_deferred(KERNEL_TIME.now().as_nanos());
         }
         #[cfg(all(feature="hw-smp-mtss",target_os="none",not(feature="emergency-boot"),not(test)))]
         { self.run_batch() }
@@ -6342,7 +6404,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         let timestamp = KERNEL_TIME.advance_ticks(elapsed);
         let now_ns = timestamp.as_nanos();
         #[cfg(feature = "qfs-writeback")]
-        if let RootFileSystem::Qfs(fs) = &self.root_fs { fs.service_writeback(now_ns); }
+        if let RootFileSystem::Qfs(fs) = &self.root_fs { fs.service_deferred(now_ns); }
         self.wake_expired_timeouts(now_ns);
         self.wake_expired_futexes(now_ns);
         self.pump_terminal_input(now_ns);
@@ -6682,6 +6744,10 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             if self.pending_mtss_decision.is_none() && self.mtss_scheduler.runnable_count()==0{break;}
             let core=(first+offset)%cpu::MAX_CORES;
             if !available.contains(core) || selected[core].is_some() {continue;}
+            // Keep the CPU online for affinity/topology, but do not join an
+            // AP that is independently executing a filesystem transaction.
+            #[cfg(all(feature="qfs-async-writeback",target_os="none",not(feature="emergency-boot"),not(test)))]
+            if x86_64::qfs_background_busy(core){continue;}
             #[cfg(feature="hw-smp-next")]
             let next=self.pending_mtss_decision.take().or_else(||{
                 let result=if pass==0{self.mtss_scheduler.pick_local_on(core)}else{self.mtss_scheduler.pick_next_on(core)};
@@ -7793,7 +7859,7 @@ mod tests {
     }
 
     fn use_in_memory_qfs(kernel: &mut Kernel<16, 4>) {
-        kernel.root_fs = RootFileSystem::Qfs(QfsFileSystem::new(false));
+        kernel.root_fs = RootFileSystem::Qfs(QfsRoot::Inline(QfsFileSystem::new(false)));
     }
 
     const fn mtss_report(

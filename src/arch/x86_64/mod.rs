@@ -1996,3 +1996,6 @@ mod tests {
 
 #[cfg(all(feature="qfs-mtss-workers",target_os="none",not(feature="emergency-boot"),not(test)))]
 pub(crate) use smp_probe::{submit_owned_pair,collect_owned_pair,owned_storage_active};
+
+#[cfg(all(feature="qfs-async-writeback",target_os="none",not(feature="emergency-boot"),not(test)))]
+pub(crate) use smp_probe::{qfs_background_inflight,qfs_background_busy,submit_qfs_background,finish_qfs_background,qfs_background_diagnostics};

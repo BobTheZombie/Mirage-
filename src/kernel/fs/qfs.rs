@@ -653,9 +653,24 @@ impl QfsFileSystem {
         self.pwrite_inner(file, data, offset)
     }
 
+    #[cfg(all(feature="qfs-async-writeback",target_os="none",not(feature="emergency-boot"),not(test)))]
+    pub(crate) fn writeback_due(&self,now_ns:u128)->bool{
+        let Some(_operation)=self.operation.try_lock()else{return false;};
+        #[cfg(feature="qfs-performance")]
+        {
+            let staged=self.sequential.lock();
+            if staged.error.is_none()&&staged.file.is_some()&&
+                (staged.len==SEQUENTIAL_BYTES||now_ns.saturating_sub(staged.admitted_at)>=WRITEBACK_AGE_NS){return true;}
+        }
+        let pending=self.pending.lock();
+        pending.error.is_none()&&(pending.schedule.due(now_ns,WRITEBACK_AGE_NS)||
+            pending.schedule.front().is_some_and(|i|pending.slots[i].len==WRITEBACK_BYTES))
+    }
+
     /// MTSS maintenance budget: at most one deferred overwrite per safe
-    /// scheduling boundary. Never run from IRQ context or concurrently with
-    /// an active user executor batch. Device I/O remains polled on the BSP.
+    /// scheduling boundary. The asynchronous profile may execute this on
+    /// an AP using a pinned, reference-counted root and an SMP-safe device.
+    /// All transaction and visibility barriers still use the volume gate.
     #[cfg(feature = "qfs-writeback")]
     pub fn service_writeback(&self, now_ns: u128) {
         let Some(_operation) = self.operation.try_lock() else { return; };

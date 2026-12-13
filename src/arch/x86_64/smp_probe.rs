@@ -762,6 +762,8 @@ pub(super) fn run_storage_workers<F:Fn(usize)+Sync>(count:usize,work:&F)->bool {
     let first=(STORAGE_CURSOR.load(Ordering::Relaxed) as usize)%(MAX_CORES-1);
     for offset in 0..MAX_CORES-1 {
         let cpu=1+(first+offset)%(MAX_CORES-1);
+        #[cfg(feature="qfs-async-writeback")]
+        if background_qfs::busy(cpu){continue;}
         if DISPATCH_READY[cpu].load(Ordering::Acquire) &&
             DISPATCH[cpu].state.load(Ordering::Acquire)==0 &&
             STORAGE_WORK[cpu].state.load(Ordering::Acquire)==0 && OWNED_IO[cpu].state.load(Ordering::Acquire)==0 {
@@ -857,6 +859,8 @@ pub(crate) fn submit_owned_pair(
     let cursor=(STORAGE_CURSOR.load(Ordering::Relaxed) as usize)%(MAX_CORES-1);
     for offset in 0..MAX_CORES-1{
         let cpu=1+(cursor+offset)%(MAX_CORES-1);
+        #[cfg(feature="qfs-async-writeback")]
+        if background_qfs::busy(cpu){continue;}
         if !DISPATCH_READY[cpu].load(Ordering::Acquire)||
             DISPATCH[cpu].state.load(Ordering::Acquire)!=0||
             STORAGE_WORK[cpu].state.load(Ordering::Acquire)!=0{continue;}
@@ -928,6 +932,114 @@ fn service_owned_io(cpu:usize)->bool{
     slot.state.store(2,Ordering::Release);
     true
 }
+
+// The background QFS transaction owns an Arc, never a pointer into
+// Kernel. The AP runs on a separate stack, returns the Arc for BSP reaping,
+// and can accept TLB/MSI-X interrupts while the filesystem gate is held.
+#[cfg(feature="qfs-async-writeback")]
+mod background_qfs{
+    use super::*;
+    use alloc::sync::Arc;
+    use crate::kernel::{SharedQfs,sync::SpinLock};
+    struct Job{root:Arc<SharedQfs>,now:u128}
+    static JOB:SpinLock<Option<Job>>=SpinLock::new(None);
+    static STATE:AtomicU64=AtomicU64::new(0);
+    static CPU:AtomicU64=AtomicU64::new(0);
+    static SUBMITTED:AtomicU64=AtomicU64::new(0);
+    static COMPLETED:AtomicU64=AtomicU64::new(0);
+    static ELAPSED:AtomicU64=AtomicU64::new(0);
+    const STACK_BYTES:usize=128*1024;
+    #[repr(align(64))]
+    struct Stack([u8;STACK_BYTES]);
+    static mut STACK:Stack=Stack([0;STACK_BYTES]);
+
+    core::arch::global_asm!(r#"
+        .section .text
+        .global __mirage_qfs_background_stack
+        .type __mirage_qfs_background_stack,@function
+    __mirage_qfs_background_stack:
+        push r12
+        mov r12,rsp
+        mov rsp,rdi
+        and rsp,-16
+        sti
+        call __mirage_qfs_background_main
+        cli
+        mov rsp,r12
+        pop r12
+        ret
+    "#);
+    extern "C"{fn __mirage_qfs_background_stack(top:u64);}
+    #[no_mangle]
+    extern "C" fn __mirage_qfs_background_main(){
+        let job=JOB.lock().take().expect("published background QFS job");
+        job.root.service_writeback(job.now);
+        // Never run the allocator destructor on an AP.
+        *JOB.lock()=Some(job);
+    }
+    pub(super) fn reap(){
+        if STATE.load(Ordering::Acquire)==2{
+            let job=JOB.lock().take();
+            STATE.store(0,Ordering::Release);
+            drop(job);
+        }
+    }
+    pub(super) fn inflight()->bool{
+        reap();
+        STATE.load(Ordering::Acquire)==1
+    }
+    pub(super) fn busy(cpu:usize)->bool{
+        STATE.load(Ordering::SeqCst)==1&&CPU.load(Ordering::Acquire)==cpu as u64
+    }
+    pub(super) fn submit(root:Arc<SharedQfs>,now:u128)->bool{
+        assert_eq!(super::super::diagnostic_current_cpu(),Some(0));
+        if inflight(){return true;}
+        let cursor=(STORAGE_CURSOR.load(Ordering::Relaxed) as usize)%(MAX_CORES-1);
+        let Some(cpu)=(0..MAX_CORES-1).map(|offset|1+(cursor+offset)%(MAX_CORES-1)).find(|&cpu|{
+            DISPATCH_READY[cpu].load(Ordering::Acquire)&&
+            DISPATCH[cpu].state.load(Ordering::Acquire)==0&&
+            STORAGE_WORK[cpu].state.load(Ordering::Acquire)==0&&
+            OWNED_IO[cpu].state.load(Ordering::Acquire)==0
+        })else{return false;};
+        CPU.store(cpu as u64,Ordering::Relaxed);
+        *JOB.lock()=Some(Job{root,now});
+        SUBMITTED.fetch_add(1,Ordering::Relaxed);
+        STATE.store(1,Ordering::SeqCst);
+        wake_executor(cpu);
+        true
+    }
+    pub(super) fn service(cpu:usize)->bool{
+        if !busy(cpu){return false;}
+        #[cfg(feature="hw-smp-next")]
+        flush_pending_tlb(cpu);
+        let start=crate::kernel::time::KERNEL_TIME.now().as_nanos();
+        let top=unsafe{core::ptr::addr_of_mut!(STACK.0).cast::<u8>().add(STACK_BYTES)} as u64;
+        unsafe{__mirage_qfs_background_stack(top);}
+        let ns=crate::kernel::time::KERNEL_TIME.now().as_nanos().saturating_sub(start);
+        ELAPSED.fetch_add(ns.min(u64::MAX as u128) as u64,Ordering::Relaxed);
+        COMPLETED.fetch_add(1,Ordering::Relaxed);
+        // AP no longer accesses JOB or the dedicated stack after release.
+        STATE.store(2,Ordering::Release);
+        true
+    }
+    pub(super) fn finish(){
+        while STATE.load(Ordering::Acquire)==1{core::hint::spin_loop();}
+        reap();
+    }
+    pub(super) fn diagnostics()->(u64,u64,u64){
+        (SUBMITTED.load(Ordering::Relaxed),COMPLETED.load(Ordering::Relaxed),ELAPSED.load(Ordering::Relaxed))
+    }
+}
+#[cfg(feature="qfs-async-writeback")]
+pub(crate) fn qfs_background_inflight()->bool{background_qfs::inflight()}
+#[cfg(feature="qfs-async-writeback")]
+pub(crate) fn qfs_background_busy(cpu:usize)->bool{background_qfs::busy(cpu)}
+#[cfg(feature="qfs-async-writeback")]
+pub(crate) fn submit_qfs_background(root:alloc::sync::Arc<crate::kernel::SharedQfs>,now:u128)->bool{background_qfs::submit(root,now)}
+#[cfg(feature="qfs-async-writeback")]
+pub(crate) fn finish_qfs_background(){background_qfs::finish();}
+#[cfg(feature="qfs-async-writeback")]
+pub(crate) fn qfs_background_diagnostics()->(u64,u64,u64){background_qfs::diagnostics()}
 
 // Boot-only request/ack handshake; sample each admitted CPU without
 // reading a foreign CPU's MSRs or assuming identical TSC offsets.
@@ -1018,6 +1130,8 @@ pub(super) fn diagnostic_timer_arms(cpu:usize)->(u64,u64){
 #[cfg(feature="hw-smp-mtss")]
 fn executor_has_work(cpu:usize)->bool{
     if DISPATCH[cpu].state.load(Ordering::SeqCst)==1{return true;}
+    #[cfg(feature="qfs-async-writeback")]
+    if background_qfs::busy(cpu){return true;}
     #[cfg(feature="hw-mtss-kthreads")]
     if super::kthreads::has_work(cpu){return true;}
     #[cfg(feature="hw-mtss-clock")]
@@ -1058,6 +1172,8 @@ fn run_ap_workers(cpu:usize)->! {
         if service_storage_slot(cpu){warm=true;continue;}
         #[cfg(feature="qfs-mtss-workers")]
         if service_owned_io(cpu){warm=true;continue;}
+        #[cfg(feature="qfs-async-writeback")]
+        if background_qfs::service(cpu){warm=true;continue;}
         if slot.state.load(Ordering::Acquire)==1 {
             #[cfg(feature="hw-smp-next")]
             flush_pending_tlb(cpu);
