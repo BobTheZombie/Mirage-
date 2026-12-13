@@ -2660,6 +2660,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
     }
 
     fn syscall_wait4(&mut self, context: SyscallContext) -> KernelResult<u64> {
+        if context.arg(3)!=0{return Err(KernelError::Filesystem(VfsError::Unsupported));}
         self.wait_for_child(
             context.caller,
             context.thread,
@@ -5244,7 +5245,10 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         if saw_child && (options & WNOHANG) != 0 {
             Ok(0)
         } else if saw_child {
-            self.record_child_wait(parent, parent_index, current_thread, wait_selector);
+            // Validate the destination before parking. Revalidate when a
+            // retry actually collects the child report.
+            if status_ptr!=0{let _=user_out_ptr::<i32>(status_ptr)?;}
+            self.record_child_wait(parent, parent_index, current_thread, wait_selector)?;
             Err(KernelError::MessageQueueEmpty)
         } else {
             Err(KernelError::UnknownProcess)
@@ -5257,24 +5261,19 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         parent_index: usize,
         current_thread: Option<ThreadId>,
         selector: ChildWaitSelector,
-    ) {
-        if let Some(pcb) = self.process_table[parent_index].as_mut() {
-            pcb.wait_for_child(selector);
-        }
+    ) -> KernelResult<()> {
         if let Some(thread) = current_thread {
-            if let Ok(thread_index) = self.locate_thread(thread) {
-                if let Some(tcb) = self.thread_table[thread_index].as_mut() {
-                    tcb.wait_for_child(selector);
-                    tcb.block();
-                    let _ = self
-                        .mtss_scheduler
-                        .block_thread(Self::mtss_thread_id(thread));
-                }
+            let thread_index=self.locate_thread(thread)?;
+            if self.thread_table[thread_index].is_none_or(|t|t.process!=parent){
+                return Err(KernelError::UnknownThread);
             }
+            self.block_thread(thread)?;
+            if let Some(tcb)=self.thread_table[thread_index].as_mut(){tcb.wait_for_child(selector);}
         } else {
-            self.block_threads_for_process(parent);
+            self.block_process_at_index(parent,parent_index);
         }
-        self.block_process_at_index(parent, parent_index);
+        if let Some(pcb)=self.process_table[parent_index].as_mut(){pcb.wait_for_child(selector);}
+        Ok(())
     }
 
     fn clear_child_wait(&mut self, parent: ProcessId, current_thread: Option<ThreadId>) {
@@ -5315,6 +5314,29 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             return Ok(());
         };
         let parent_index = self.locate_process(parent)?;
+        // Thread-specific waits must not wake siblings blocked on I/O,
+        // timers or unrelated child selectors.
+        let mut has_thread_wait=false;
+        for i in 0..Self::THREAD_CAPACITY{
+            let Some(t)=self.thread_table[i].as_ref() else{continue;};
+            if t.process!=parent{continue;}
+            let Some(selector)=t.child_wait else{continue;};
+            has_thread_wait=true;
+            if !selector.matches(child,child_pcb.process_group){continue;}
+            let tid=t.id;
+            self.thread_table[i].as_mut().unwrap().clear_child_wait();
+            self.write_thread_syscall_result(tid,encode_syscall_error(KernelError::MessageQueueEmpty));
+            self.wake_thread(tid)?;
+        }
+        if has_thread_wait{
+            let remaining=self.thread_table.iter().flatten().find_map(|t|if t.process==parent{t.child_wait}else{None});
+            if let Some(p)=self.process_table[parent_index].as_mut(){
+                p.clear_child_wait();
+                if let Some(selector)=remaining{p.wait_for_child(selector);}
+            }
+            return Ok(());
+        }
+        // Legacy process-only wait callers retain their old wake contract.
         let should_wake = self.process_table[parent_index]
             .as_ref()
             .and_then(|pcb| pcb.child_wait)
@@ -5480,6 +5502,12 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                     if t.process==pid && t.storage_wait.is_some() && !t.signal_mask.contains(signal) {
                         if let Some(tcb)=self.thread_table[i].as_mut(){tcb.storage_wait=None;}
                         self.storage_wait_slots.remove(i);
+                        self.write_thread_syscall_result(t.id,encode_syscall_error(KernelError::Interrupted));
+                        self.wake_thread(t.id)?;
+                    }
+                    if t.process==pid && t.child_wait.is_some() && !t.signal_mask.contains(signal){
+                        if let Some(tcb)=self.thread_table[i].as_mut(){tcb.clear_child_wait();}
+                        if let Some(p)=self.process_table[index].as_mut(){p.clear_child_wait();}
                         self.write_thread_syscall_result(t.id,encode_syscall_error(KernelError::Interrupted));
                         self.wake_thread(t.id)?;
                     }

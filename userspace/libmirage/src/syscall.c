@@ -428,15 +428,24 @@ void _exit(int status){(void)C1(EXIT,status);for(;;)(void)C0(YIELD);}
 
 
 pid_t fork(void){int e=__mirage_pthread_fork_prepare();if(e){errno=e;return -1;}return (pid_t)C0(FORK);}
-pid_t waitpid(pid_t pid,int *status,int options){
+pid_t wait4(pid_t pid,int *status,int options,struct rusage *usage){
     if(options & ~(WNOHANG|WUNTRACED|WCONTINUED)){errno=EINVAL;return -1;}
+    /* Resource-usage reporting is not implemented by the native ABI.
+       Reject rather than silently returning fabricated resource counters. */
+    if(usage){errno=ENOSYS;return -1;}
     for(;;){
-        long r=C3(WAIT4,pid,status,options|WNOHANG);
-        if(r<0){if(errno==ESRCH)errno=ECHILD;return -1;}
-        if(r || (options&WNOHANG))return (pid_t)r;
-        (void)C0(YIELD);
+        long r=C3(WAIT4,pid,status,options);
+        if(r<0){
+            /* QueueEmpty is returned ONLY after a blocking child wait has
+               been registered. The kernel wakes us to collect the report. */
+            if(errno==EAGAIN && !(options&WNOHANG))continue;
+            if(errno==ESRCH)errno=ECHILD;
+            return -1;
+        }
+        return (pid_t)r;
     }
 }
+pid_t waitpid(pid_t pid,int *status,int options){return wait4(pid,status,options,0);}
 pid_t wait(int *status){return waitpid(-1,status,0);}
 
 void *mmap(void *address,size_t length,int prot,int flags,int fd,off_t offset){

@@ -189,6 +189,12 @@ int main(int argc,char **argv){
     assert(write(pp[1],"x",1)==-1 && errno==EPIPE);
     assert(close(pp[1])==0);
     assert(waitpid(child,&status,WNOHANG)==-1 && errno==ECHILD);
+    /* A native blocking wait must survive a child sleeping in the kernel.
+       Do not rely on a userspace WNOHANG/yield loop. */
+    child=fork();assert(child>=0);
+    if(!child){struct timespec delay={0,100000000};assert(nanosleep(&delay,0)==0);_exit(37);}
+    assert(waitpid(child,&status,WNOHANG)==0);
+    assert(wait4(child,&status,0,0)==child && WIFEXITED(status)&&WEXITSTATUS(status)==37);
     /* A child with no syscalls after the handshake can only yield execution
        through hardware preemption; enforce an external VM watchdog. */
     int ready[2];assert(pipe(ready)==0);child=fork();assert(child>=0);
