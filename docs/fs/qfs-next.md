@@ -109,3 +109,15 @@ The hosted tool exposes `truncate` and `remove`. A sparse mock test explicitly
 checks a data page at a physical byte address above 4 GiB, truncation and
 regrowth, and reclamation after advancing both checkpoint generations.
 No open descriptors or hard-link semantics are exposed by this API yet.
+
+## Experimental VFS adapter
+
+`ReadOnlyVfs` implements the existing kernel FileSystem trait for mounted v5
+checkpoints. It supports lookup, inode metadata, open, positional reads,
+directory iteration and read-only superblock reporting. It can be registered
+in the existing MountTable in tests. Writes and create/truncate opens are
+rejected. The live root selection is unchanged. Legacy VFS names/paths and
+C dirent ABI still constrain it to 32/128 bytes; enumeration rejects larger
+names instead of silently truncating. Metadata mode is synthetic read-only
+and no executable mode is fabricated. Persisted POSIX metadata, writable
+handles, root selection and a versioned long-name ABI remain required.

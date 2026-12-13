@@ -308,7 +308,12 @@ impl<'a> Volume<'a>{
     }
     pub fn read(&self,path:&[u8],offset:u64,out:&mut [u8])->Result<usize>{
         if self.uncertain{return Err(Error::Uncertain);}
-        let id=self.current.lookup(path)?;let i=self.current.inodes.get(&id).ok_or(Error::Corrupt)?;
+        let id=self.current.lookup(path)?;
+        self.read_inode(id,offset,out)
+    }
+    fn read_inode(&self,id:u64,offset:u64,out:&mut [u8])->Result<usize>{
+        if self.uncertain{return Err(Error::Uncertain);}
+        let i=self.current.inodes.get(&id).ok_or(Error::NotFound)?;
         if i.directory{return Err(Error::IsDirectory);}
         if offset>=i.size{return Ok(0);}
         let n=out.len().min((i.size-offset).min(usize::MAX as u64) as usize);
@@ -357,6 +362,88 @@ impl<'a> Volume<'a>{
         self.slot=slot;self.generation=generation;Ok(result)
     }
 }
+/// Read-only experimental VFS adapter. Owns the mounted checkpoint and
+/// exposes only immutable files. No fabricated executable or writable modes.
+/// Until persistent POSIX metadata and expanded dirent ABI exist, mount only
+/// disposable test media; do not select it as the system root.
+pub struct ReadOnlyVfs<'a>{volume:Volume<'a>}
+impl<'a> ReadOnlyVfs<'a>{
+    pub fn mount(device:&'a dyn BlockStorageDevice)->Result<Self>{
+        Ok(Self{volume:Volume::mount(device)?})
+    }
+    fn metadata(&self,id:u64)->core::result::Result<super::InodeMetadata,super::VfsError>{
+        let i=self.volume.current.inodes.get(&id).ok_or(super::VfsError::NotFound)?;
+        let kind=if i.directory{super::InodeKind::Directory}else{super::InodeKind::RegularFile};
+        let mode=if i.directory{0o555}else{0o444};
+        Ok(super::InodeMetadata::new(super::InodeId::new(id),kind,i.size,
+            super::Permissions::new(mode,0,0)))
+    }
+}
+fn vfs_error(e:Error)->super::VfsError{
+    use super::VfsError as V;
+    match e{
+        Error::Io|Error::Uncertain=>V::Io,Error::Invalid=>V::InvalidArgument,
+        Error::Corrupt=>V::CorruptFilesystem,Error::NoSpace=>V::NoSpace,
+        Error::Exists=>V::AlreadyExists,Error::NotFound=>V::NotFound,
+        Error::NotDirectory=>V::NotDirectory,Error::IsDirectory=>V::IsDirectory,
+        Error::NotEmpty=>V::Busy,
+    }
+}
+impl super::FileSystem for ReadOnlyVfs<'_>{
+    fn root_inode(&self)->super::InodeId{super::InodeId::new(ROOT)}
+    fn super_block(&self)->super::SuperBlock{
+        let total=total_pages(self.volume.device).unwrap_or(0);
+        let free=FreeRuns::new(total,&self.volume.current,self.volume.previous.as_ref());
+        super::SuperBlock{device:0,block_size:PAGE as u32,total_blocks:total,
+            free_blocks:free.0.iter().map(|(&s,&e)|e-s).sum(),
+            root:self.root_inode(),read_only:true}
+    }
+    fn lookup(&self,path:super::Path<'_>)->core::result::Result<super::InodeMetadata,super::VfsError>{
+        let id=self.volume.current.lookup(path.as_str().as_bytes()).map_err(vfs_error)?;
+        self.metadata(id)
+    }
+    fn lookup_inode(&self,id:super::InodeId)->core::result::Result<super::InodeMetadata,super::VfsError>{
+        self.metadata(id.raw())
+    }
+    fn open(&self,path:super::Path<'_>,flags:super::OpenFlags,credentials:super::FsCredentials)
+        ->core::result::Result<super::File,super::VfsError>{
+        use super::{OpenFlags as F,VfsError as V};
+        if flags.access_mode().can_write()||flags.contains(F::CREATE)||flags.contains(F::TRUNCATE)
+            ||flags.contains(F::APPEND){return Err(V::ReadOnly);}
+        let m=self.lookup(path)?;
+        if flags.contains(F::DIRECTORY)&&m.kind!=super::InodeKind::Directory{return Err(V::NotDirectory);}
+        if !m.permissions.allows(credentials,super::AccessMode::Read){return Err(V::PermissionDenied);}
+        Ok(super::File::with_flags(m.id,flags).with_path(path))
+    }
+    fn pread(&self,file:&super::File,out:&mut [u8],offset:u64)->core::result::Result<usize,super::VfsError>{
+        if !file.mode().can_read(){return Err(super::VfsError::PermissionDenied);}
+        self.volume.read_inode(file.inode().raw(),offset,out).map_err(vfs_error)
+    }
+    fn pwrite(&self,_:&super::File,_:&[u8],_:u64)->core::result::Result<usize,super::VfsError>{
+        Err(super::VfsError::ReadOnly)
+    }
+    fn readdir(&self,path:super::Path<'_>,offset:usize,entries:&mut [super::DirEntry])
+        ->core::result::Result<usize,super::VfsError>{
+        let m=self.lookup(path)?;self.readdir_inode(m.id,offset,entries)
+    }
+    fn readdir_inode(&self,id:super::InodeId,offset:usize,entries:&mut [super::DirEntry])
+        ->core::result::Result<usize,super::VfsError>{
+        if self.metadata(id)?.kind!=super::InodeKind::Directory{return Err(super::VfsError::NotDirectory);}
+        let mut n=0;
+        for ((parent,name),child) in self.volume.current.names.range((id.raw(),Vec::new())..)
+            .take_while(|((p,_),_)|*p==id.raw()).skip(offset).take(entries.len()){
+            debug_assert_eq!(*parent,id.raw());
+            // Legacy VFS/dirent is still limited to UTF-8 and 32 bytes.
+            // Fail visibly rather than truncate names or invent aliases.
+            let name=core::str::from_utf8(name).map_err(|_|super::VfsError::InvalidInput)?;
+            let child=super::InodeId::new(*child);
+            entries[n]=super::DirEntry::new(child,self.metadata(child.raw())?.kind,name)?;
+            n+=1;
+        }
+        Ok(n)
+    }
+}
+
 pub struct Transaction<'a>{device:&'a dyn BlockStorageDevice,catalog:Catalog,free:FreeRuns,total:u64,failed:bool}
 impl Transaction<'_>{
     pub fn mkdir(&mut self,path:&[u8])->Result<u64>{self.catalog.create(path,true)}
@@ -537,6 +624,24 @@ mod tests {
         assert!(free.0.range(..=physical).next_back().map_or(false,|(_,e)|*e>physical));
         drop(v);let v=Volume::mount(&d).unwrap();
         assert_eq!(v.stat(b"/f79"),Err(Error::NotFound));
+    }
+    #[test]
+    fn read_only_vfs_mount_registry_and_inode_reads(){
+        use crate::kernel::fs::{FileSystem,Path,OpenFlags,FsCredentials,DirEntry,VfsError,mount::MountTable};
+        let d=Disk::new();let mut v=Volume::format(&d).unwrap();
+        v.transaction(|t|{t.mkdir(b"/dir")?;t.create(b"/dir/file")?;t.write(b"/dir/file",5u64<<30,b"qfs")?;Ok(())}).unwrap();
+        drop(v);
+        let v=ReadOnlyVfs::mount(&d).unwrap();let mut mounts=MountTable::<2>::new();
+        mounts.mount(Path::new("/").unwrap(),&v).unwrap();
+        let fs=mounts.resolve(Path::new("/dir/file").unwrap()).unwrap().filesystem;
+        let path=Path::new("/dir/file").unwrap();
+        let f=fs.open(path,OpenFlags::RDONLY,FsCredentials::kernel()).unwrap();
+        assert!(fs.super_block().read_only);
+        assert_eq!(fs.lookup_inode(f.inode()).unwrap().size,(5u64<<30)+3);
+        let mut b=[0;3];assert_eq!(fs.pread(&f,&mut b,5u64<<30).unwrap(),3);assert_eq!(&b,b"qfs");
+        assert_eq!(fs.pwrite(&f,b"x",0),Err(VfsError::ReadOnly));
+        let mut entries=[DirEntry::empty();2];assert_eq!(fs.readdir(Path::new("/dir").unwrap(),0,&mut entries).unwrap(),1);
+        assert_eq!(entries[0].name(),"file");
     }
     #[test]
     fn deep_paths_and_dynamic_catalog(){
