@@ -1232,6 +1232,23 @@ mod physical_reservation_tests {
     }
 
     #[test]
+    fn remote_numa_steal_is_counted_only_when_crossing_domains(){
+        let mut s=Mtss::<2,8,8,16>::new(MtssConfig::new(CpuId::new(0)));
+        let mut cpus=CpuSet::BSP;cpus.insert(1);
+        s.set_executor_set(cpus);s.set_cpu_node(1,7);
+        let task=TaskId::new(1);let tid=ThreadId::new(1);
+        s.create_task(task,None,AddressSpaceId::new(1),Priority::NORMAL).unwrap();
+        s.create_thread(task,tid,Priority::NORMAL).unwrap();
+        let mut pin=CpuSet::EMPTY;pin.insert(1);
+        s.set_thread_affinity(tid,pin).unwrap();
+        s.enqueue_thread(tid).unwrap();
+        s.set_thread_affinity(tid,cpus).unwrap();
+        assert_eq!(s.pick_next_on(0).unwrap().unwrap().next,tid);
+        assert_eq!(s.work_steals(),1);
+        assert_eq!(s.remote_work_steals(),1);
+    }
+
+    #[test]
     fn all_256_executors_reserve_distinct_threads_and_reclaim() {
         let mut scheduler=Mtss::<2,256,256,256>::new(MtssConfig::new(CpuId::new(0)));
         let mut mask=CpuSet::EMPTY;

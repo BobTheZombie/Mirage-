@@ -9,6 +9,7 @@ use crate::kernel::sync::SpinLockGuard;
 struct Config{mmio:u64,stride:usize,depth:u16,ns:Namespace,count:usize}
 #[derive(Clone,Copy)]
 struct Pending{cid:u16,offset:usize,bytes:usize}
+fn find_pending(slots:&[Option<Pending>;RUNTIME_SLOTS],cid:u16)->Option<usize>{slots.iter().position(|p|p.is_some_and(|p|p.cid==cid))}
 struct Lane{queue:Queue,buffers:[Option<RuntimeDma>;RUNTIME_SLOTS],pending:[Option<Pending>;RUNTIME_SLOTS],cid:u16}
 static CONFIG:SpinLock<Option<Config>>=SpinLock::new(None);
 static LANES:[SpinLock<Option<Lane>>;MAX_IO_QUEUES]=[const{SpinLock::new(None)};MAX_IO_QUEUES];
@@ -115,7 +116,7 @@ impl Lane{
         fence(Ordering::SeqCst);
         let sq=read_volatile(cq.add(2));
         let cid=last as u16;
-        let slot=self.pending.iter().position(|p|p.is_some_and(|p|p.cid==cid)).ok_or_else(fail)?;
+        let slot=find_pending(&self.pending,cid).ok_or_else(fail)?;
         let pending=self.pending[slot].ok_or_else(fail)?;
         let ok=decode_completion(last,sq,q.phase,cid,qid).map_err(|_|fail())?.ok_or_else(fail)?;
         if ok&&pending.bytes!=0{
@@ -242,4 +243,21 @@ mod tests{
         assert!(decode_completion((1<<16)|8,2<<16,true,7,2).is_err());
         assert!(decode_completion((1<<16)|7,3<<16,true,7,2).is_err());
     }
+}
+
+
+#[cfg(test)]
+#[test]
+fn runtime_out_of_order_cid_retirement_does_not_release_another_slot(){
+    let mut slots=[None;RUNTIME_SLOTS];
+    slots[0]=Some(Pending{cid:65535,offset:0,bytes:4096});
+    slots[1]=Some(Pending{cid:0,offset:4096,bytes:8192});
+    slots[2]=Some(Pending{cid:1,offset:12288,bytes:4096});
+    let finished=find_pending(&slots,0).unwrap();
+    assert_eq!(finished,1);
+    slots[finished]=None;
+    assert_eq!(find_pending(&slots,65535),Some(0));
+    assert_eq!(find_pending(&slots,1),Some(2));
+    assert_eq!(find_pending(&slots,0),None);
+    assert_eq!(find_pending(&slots,7),None);
 }

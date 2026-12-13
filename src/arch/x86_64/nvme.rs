@@ -737,3 +737,20 @@ mod tests {
 
 #[cfg(feature="nvme-parallel-io")]
 pub(crate) fn runtime_queue_diagnostics(lane:usize)->Option<(u64,u64,u64,u64)>{if lane<MAX_IO_QUEUES{Some(runtime::diagnostic(lane))}else{None}}
+
+
+#[cfg(all(test,feature="nvme-parallel-io"))]
+#[test]
+fn runtime_prp_list_preserves_noncontiguous_page_order(){
+    #[repr(align(4096))]
+    struct List([u64;512]);
+    let mut list=List([0;512]);
+    let mut pages=[None;RUNTIME_PAGES];
+    for i in 0..4{pages[i]=Some(Dma{phys:0x100000+(i as u64)*0x3000,virt:0});}
+    let buffer=RuntimeDma{pages,count:4,list:Some(Dma{phys:0x900000,virt:list.0.as_mut_ptr() as u64})};
+    assert_eq!(buffer.prps(PAGE),Ok((0x100000,0)));
+    assert_eq!(buffer.prps(2*PAGE),Ok((0x100000,0x103000)));
+    assert_eq!(buffer.prps(3*PAGE+512),Ok((0x100000,0x900000)));
+    assert_eq!(&list.0[..3],&[0x103000,0x106000,0x109000]);
+    assert!(buffer.prps(4*PAGE+1).is_err());
+}

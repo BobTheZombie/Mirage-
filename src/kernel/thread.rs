@@ -457,3 +457,17 @@ fn fpu_reset_image_has_default_controls() {
     assert_eq!(u32::from_le_bytes(f.0[24..28].try_into().unwrap()),0x1f80);
     assert_eq!(f.0[4],0); // abridged x87 tag: all registers empty
 }
+
+
+#[cfg(test)]
+#[test]
+fn sysret_selector_aliases_normalize_but_mixed_pairs_are_rejected(){
+    let mut context=CpuContext::new(0x400000,0x7ffff000,PrivilegeMode::User);
+    context.cs=0x43;context.ss=0x3b;
+    assert!(context.sanitize_user_return_frame().is_some());
+    assert_eq!((context.cs,context.ss),(USER_CODE_SELECTOR,USER_DATA_SELECTOR));
+    context.cs=0x43;
+    assert!(context.sanitize_user_return_frame().is_none());
+    context.ss=0x3b;context.rip=0xffff800000000000;
+    assert!(context.sanitize_user_return_frame().is_none());
+}

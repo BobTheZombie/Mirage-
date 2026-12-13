@@ -3529,6 +3529,33 @@ mod tests {
         assert!(out[2..].iter().all(|&b|b==0x55));
     }
 
+    #[cfg(feature="qfs-large-staging")]
+    #[test]
+    fn large_append_batch_commits_across_book_boundary(){
+        let device=Box::leak(Box::new(MemBlockDevice::new(8193)));
+        initialize_image(device,8193).unwrap();
+        let fs=QfsFileSystem::new_on_block_device(false,device);
+        fs.refresh_from_block_device().unwrap();
+        let cred=Credentials::kernel();
+        let f=fs.open(path("/large-stage"),OpenFlags::RDWR.union(OpenFlags::CREATE),cred).unwrap();
+        let tx=fs.state.lock().next_transaction_id;
+        let bytes:Vec<u8>=(0..256*1024).map(|i|(i/4096) as u8).collect();
+        for (i,chunk) in bytes.chunks(4096).enumerate(){
+            assert_eq!(fs.pwrite(&f,chunk,(i*4096) as u64).unwrap(),4096);
+        }
+        assert_eq!(fs.sequential.lock().len,256*1024);
+        assert_eq!(fs.state.lock().next_transaction_id,tx);
+        fs.fsync(&f).unwrap();
+        assert_eq!(fs.state.lock().next_transaction_id,tx+1);
+        fs.close(f).unwrap();
+        let mounted=QfsFileSystem::new_on_block_device(false,device);
+        mounted.refresh_from_block_device().unwrap();
+        let f=mounted.open(path("/large-stage"),OpenFlags::RDONLY,cred).unwrap();
+        let mut out=vec![0;bytes.len()];
+        assert_eq!(mounted.pread(&f,&mut out,0).unwrap(),bytes.len());
+        assert_eq!(out,bytes);
+    }
+
     #[cfg(feature="qfs-performance")]
     #[test]
     fn sequential_writeback_failure_is_sticky(){
