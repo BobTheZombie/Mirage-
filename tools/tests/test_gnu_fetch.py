@@ -24,3 +24,13 @@ class FetchTest(unittest.TestCase):
                 fetch.fetch(p,"test",True,True)
                 fetch.fetch(p,"test",True,True)
                 self.assertEqual((p/name/"configure").read_text(),"ok")
+
+    def test_sha512_pinned_archive(self):
+        with tempfile.TemporaryDirectory() as d:
+            p=pathlib.Path(d);name="test-512";archive=p/(name+".tar.gz")
+            content=p/"input";content.write_text("ok")
+            with tarfile.open(archive,"w:gz") as t:t.add(content,arcname=name+"/configure")
+            checksum=fetch.digest(archive,"sha512")
+            with patch.dict(fetch.PACKAGES,{"test":(name,".tar.gz","https://example.invalid/",checksum)}):
+                fetch.fetch(p,"test",True,True)
+                self.assertEqual((p/name/".mirage-source-sha256").read_text().strip(),checksum)

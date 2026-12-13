@@ -743,12 +743,20 @@ qemu-gnu-full:
 gnu-binutils-source:
 	python3 tools/gnu-fetch.py --directory "$(abspath $(GNU_SOURCE_DIR))" --offline $(GNU_OFFLINE) --extract binutils
 gnu-toolchain-sources:
-	python3 tools/gnu-fetch.py --directory "$(abspath $(GNU_SOURCE_DIR))" --offline $(GNU_OFFLINE) --extract binutils gcc
+	python3 tools/gnu-fetch.py --directory "$(abspath $(GNU_SOURCE_DIR))" --offline $(GNU_OFFLINE) --extract binutils gcc gmp mpfr mpc
 gnu-cross-toolchain: gnu-sysroot gnu-toolchain-sources
 	python3 tools/gnu-toolchain.py bootstrap "$(abspath $(GNU_SOURCE_DIR))" "$(abspath $(BUILD_DIR))"
 gnu-binutils: gnu-sysroot gnu-binutils-source
 	python3 tools/gnu-toolchain.py binutils "$(abspath $(GNU_SOURCE_DIR))" "$(abspath $(BUILD_DIR))" --stage
-gnu-gcc: gnu-binutils gnu-toolchain-sources
+# Keep each native compiler prerequisite independently buildable.
+.PHONY: gnu-gcc-math gnu-cxx-runtime
+gnu-gcc-math: gnu-sysroot gnu-toolchain-sources
+	python3 tools/gnu-toolchain.py math "$(abspath $(GNU_SOURCE_DIR))" "$(abspath $(BUILD_DIR))"
+gnu-cxx-runtime: gnu-sysroot gnu-toolchain-sources
+	python3 tools/gnu-toolchain.py runtime "$(abspath $(GNU_SOURCE_DIR))" "$(abspath $(BUILD_DIR))"
+# Explicit environment overrides remain available for independently ported
+# runtimes. Otherwise build the pinned prerequisites before native GCC.
+gnu-gcc: gnu-binutils gnu-toolchain-sources $(if $(MIRAGE_GCC_DEPS),,gnu-gcc-math) $(if $(MIRAGE_GCC_CXX),gnu-cross-toolchain,gnu-cxx-runtime)
 	python3 tools/gnu-toolchain.py gcc "$(abspath $(GNU_SOURCE_DIR))" "$(abspath $(BUILD_DIR))" --stage
 qemu-smp-qfs-binutils:
 	+$(MAKE) qemu-smp-qfs GNU_FULL_PORTS="coreutils bash" GNU_TOOLCHAIN=binutils

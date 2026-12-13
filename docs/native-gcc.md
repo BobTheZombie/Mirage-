@@ -1,0 +1,46 @@
+# Native GCC 14.2 bring-up
+
+Experimental branch based on the boot-tested optimization revision. The goal is
+a GCC executable running in Mirage, not merely Linux-host cross compilation.
+
+## Build stages
+
+1. `make gnu-cross-toolchain`: Linux-hosted cross Binutils and GCC, never staged.
+2. `make gnu-binutils`: native static GNU assembler, linker and inspection tools.
+3. `make gnu-gcc-math`: native static GMP 6.2.1, MPFR 4.1.0, MPC 1.2.1; verified
+   GCC upstream prerequisite archives and native ELF link probe.
+4. `make gnu-cxx-runtime`: separate cross compiler/target libstdc++ build and
+   native C++ static link probe. The generic ELF configuration is an initial
+   porting profile. Missing libc/ABI interfaces fail the build rather than
+   using Linux libraries or returning dummy results.
+5. `make gnu-gcc`: builds/stages the native C compiler and target C SDK after
+   the prerequisites pass. The GCC compiler itself is C++, even with just the
+   C frontend. C++ application compilation is a later acceptance milestone.
+
+The runtime build requires host GCC/G++, GNU make, binutils, flex, bison,
+texinfo and host development GMP/MPFR/MPC libraries. It does not execute
+Mirage ELF on Linux. Explicit MIRAGE_GCC_CXX and MIRAGE_GCC_DEPS overrides
+remain supported. Set MIRAGE_TOOLCHAIN_JOBS to limit host build concurrency.
+The existing generic-ELF target triple is retained; no new upstream OS
+target is asserted. All source inputs are pinned.
+
+## Guest acceptance
+
+`make qemu-smp-qfs-gcc` stages the SDK and native tools; it creates a new
+QFS image, so preserve any existing disk. QFS v4 has a bounded inode table
+and short names: only selected compiler-owned C headers are staged initially.
+The default 128 MiB ISO root and QFS disk may need adjustment after measuring
+the actual stripped compiler size. Increasing sectors does not increase
+inode capacity. Do not enlarge the kernel/QFS format speculatively.
+
+In the guest:
+
+```sh
+gcc --version
+bash /usr/share/mirage/gcc-smoke.sh
+```
+
+The smoke script requires genuine preprocessing, compilation, assembly,
+linking, and execution using Mirage libc. ELF checks on host are necessary
+but not sufficient. Native GCC and the target C++ runtime are not yet
+guest-verified. Keep the previously tested Bash/SMP branch unchanged.
