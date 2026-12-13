@@ -2131,8 +2131,10 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             let adopt=if pid!=init && self.locate_process(init).ok().and_then(|i|self.process_table[i]).is_some_and(|p|p.state!=ProcessState::Zombie){Some(init)}else{None};
             for child in self.process_table.iter_mut().flatten(){if child.parent==Some(pid){child.parent=adopt;}}
             self.notify_new_orphans(&before);
-            let _ = self.queue_signal_to_parent(pid, SIGCHLD);
+            // Publish the child report wake before SIGCHLD can interrupt
+            // a blocking wait for the same child.
             let _ = self.wake_parent_child_waiters(pid);
+            let _ = self.queue_signal_to_parent(pid, SIGCHLD);
             return Some(ProcessExitReport { pid, status });
         }
         None
@@ -5291,6 +5293,11 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                 if let Some(tcb) = self.thread_table[thread_index].as_mut() {
                     tcb.clear_child_wait();
                 }
+            }
+            // Another sibling may still own a different wait selector.
+            let remaining=self.thread_table.iter().flatten().find_map(|t|if t.process==parent{t.child_wait}else{None});
+            if let (Some(selector),Ok(i))=(remaining,self.locate_process(parent)){
+                if let Some(p)=self.process_table[i].as_mut(){p.wait_for_child(selector);}
             }
         } else {
             self.clear_child_wait_threads(parent);

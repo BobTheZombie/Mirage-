@@ -278,7 +278,8 @@ pub(super) fn hpet_address(boot:&BootInfo)->Option<u64>{
         if root==0{return None;}
         let hp=phys_ptr::<SdtHeader>(root,hhdm);let h=read_unaligned(hp)?;
         let len=h.length as usize;
-        if h.signature!=if width==8{*b"XSDT"}else{*b"RSDT"} || !(36..=65536).contains(&len)||!checksum_ok(hp.cast(),len){return None;}
+        let expected=if width==8{*b"XSDT"}else{*b"RSDT"};
+        if h.signature!=expected || !(36..=65536).contains(&len)||!checksum_ok(hp.cast(),len){return None;}
         let entries=hp.cast::<u8>().add(36);
         for i in 0..(len-36)/width{
             let p=entries.add(i*width);

@@ -837,7 +837,6 @@ static OWNED_IO:[OwnedMailbox;MAX_CORES]=[const{OwnedMailbox{
     payload:core::cell::UnsafeCell::new(core::mem::MaybeUninit::uninit())
 }};MAX_CORES];
 #[cfg(feature="qfs-mtss-workers")]
-#[derive(Clone,Copy)]
 pub(crate) struct OwnedIoPair{cpus:[usize;2],generations:[u64;2]}
 #[cfg(feature="qfs-mtss-workers")]
 pub(crate) fn owned_storage_active()->usize{
@@ -882,7 +881,7 @@ pub(crate) fn submit_owned_pair(
     Some(pair)
 }
 #[cfg(feature="qfs-mtss-workers")]
-pub(crate) fn owned_pair_ready(pair:&OwnedIoPair)->bool{
+fn owned_pair_ready(pair:&OwnedIoPair)->bool{
     (0..2).all(|i|{
         let slot=&OWNED_IO[pair.cpus[i]];
         slot.generation.load(Ordering::Acquire)==pair.generations[i]&&slot.state.load(Ordering::Acquire)==2
