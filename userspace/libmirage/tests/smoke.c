@@ -263,6 +263,16 @@ int main(int argc,char **argv) {
         assert(!strcmp(pw.pw_name,"root")&&pw.pw_gid==0);
         assert(getpwnam("root")&&getpwnam("root")->pw_uid==0);
         assert(getpwuid_r(0,&pw,abuf,1,&pr)==ERANGE&&!pr);
+        /* Bootstrap login name comes from the real UID, not LOGNAME. */
+        char login[256],tiny='X';
+        assert(getpwuid_r(getuid(),&pw,abuf,sizeof abuf,&pr)==0&&pr);
+        errno=EBUSY;
+        assert(getlogin_r(login,sizeof login)==0&&errno==EBUSY);
+        assert(!strcmp(login,pw.pw_name));
+        assert(getlogin()&&!strcmp(getlogin(),login));
+        errno=EBUSY;
+        assert(getlogin_r(&tiny,1)==ERANGE&&tiny=='X'&&errno==EBUSY);
+        assert(getlogin_r(login,0)==ERANGE);
         setpwent();assert(getpwent());endpwent();
     }
     account_file=fopen("/etc/group","r");

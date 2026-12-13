@@ -7,6 +7,7 @@
 #include <errno.h>
 #include <stdint.h>
 #include <limits.h>
+#include <unistd.h>
 
 static int split(char *s,char **fields,size_t count){
     if(!*s||*s=='#')return 0;
@@ -164,4 +165,30 @@ int getgrouplist(const char *user,gid_t primary,gid_t *groups,int *ngroups){
     if(rc<0){errno=-rc;return -1;}
     *ngroups=count;
     return count>capacity?-1:count;
+}
+
+/* Native bootstrap login compatibility: there is no authenticated
+ * login/utmp database yet. Resolve the real UID in the guest passwd
+ * database, not the effective UID or caller-controlled environment.
+ * Once a login session identity exists, use it instead.
+ * The reentrant form returns an error number and preserves errno. */
+int getlogin_r(char *name,size_t len){
+    if(!name)return EINVAL;
+    if(!len)return ERANGE;
+    struct passwd entry,*result=NULL;
+    char scratch[4096];
+    int error=getpwuid_r(getuid(),&entry,scratch,sizeof scratch,&result);
+    if(error)return error;
+    if(!result)return ENOENT;
+    size_t count=strlen(entry.pw_name)+1;
+    if(count>len)return ERANGE;
+    memcpy(name,entry.pw_name,count);
+    return 0;
+}
+char *getlogin(void){
+    /* Traditional non-reentrant API, same lifetime as getpwuid(). */
+    static char name[4096];
+    int error=getlogin_r(name,sizeof name);
+    if(error){errno=error;return NULL;}
+    return name;
 }

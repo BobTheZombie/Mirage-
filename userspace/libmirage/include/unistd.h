@@ -98,6 +98,8 @@ int ttyname_r(int,char *,size_t);
 pid_t tcgetpgrp(int);
 int tcsetpgrp(int,pid_t);
 pid_t getppid(void);
+char *getlogin(void);
+int getlogin_r(char *,size_t);
 uid_t getuid(void);
 uid_t geteuid(void);
 gid_t getgid(void);

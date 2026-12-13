@@ -69,3 +69,16 @@ output-sync is absent from .FEATURES. Serial builds remain the acceptance
 target; parallel jobserver operation is not yet validated. Implement real
 process-owned record locks and interruptible waiters before enabling
 output synchronization; do not provide success-returning lock stubs.
+
+## GNU Make account lookup
+
+GNU Make and its Gnulib glob implementation link against getlogin().
+Libmirage now supplies getlogin and getlogin_r using getpwuid_r(getuid())
+on the guest /etc/passwd database. This is a documented bootstrap
+compatibility fallback, not full POSIX login-session identity: Mirage
+has no authenticated login/utmp record yet. The real UID is used rather
+than the effective UID or environment. getlogin_r returns an error
+number, preserves errno, and rejects too-small buffers without copying;
+getlogin returns static storage or NULL with errno. The guest GNU smoke
+covers successful lookup and insufficient buffer handling. Rebuild the
+SDK and native Make; no kernel, GCC or Binutils changes are necessary.
