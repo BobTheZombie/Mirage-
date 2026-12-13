@@ -178,6 +178,8 @@ fn render<const P:usize,const M:usize>(kernel:&Kernel<P,M>,node:Node,out:&mut Sn
             writeln!(out,"HeapReserved:   {:>12} kB",h.reserved_bytes/1024)?;
             writeln!(out,"HeapAllocated:  {:>12} kB",a.allocated_bytes/1024)?;
             writeln!(out,"HeapPeak:       {:>12} kB",a.peak_allocated_bytes/1024)?;
+            let (enabled,hits,misses,retained,bypass)=memory::cpu_alloc_cache_stats();
+            writeln!(out,"CpuAllocCacheEnabled: {}\nCpuAllocCacheHits: {}\nCpuAllocCacheMisses: {}\nCpuAllocCacheRetainedBytes: {}\nCpuAllocCacheBypass: {}",enabled,hits,misses,retained,bypass)?;
             writeln!(out,"FramesFree:     {}",p.free_frame_count)?;
             writeln!(out,"FramesUsed:     {}",p.used_frame_count)
         }

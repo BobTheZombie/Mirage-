@@ -752,6 +752,82 @@ static MEMORY_MANAGER: SpinLock<KernelMemory> = SpinLock::new(MemoryManager::new
 static PHYSICAL_ALLOCATOR: SpinLock<PhysicalFrameAllocator<MAX_PHYSICAL_REGIONS>> =
     SpinLock::new(PhysicalFrameAllocator::new());
 
+// Small, exact-size magazines for Rust GlobalAlloc only. Retained blocks
+// keep their normal kernel-owned allocation records; raw malloc/free and
+// user mappings never enter these magazines.
+#[cfg(all(not(test), not(feature="qfs-std"), target_os="none", feature="hw-mtss-local-window"))]
+mod cpu_alloc_cache {
+    use super::*;
+    use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use crate::kernel::{cpu::MAX_CORES, sync::IrqTicketLock};
+
+    const CLASSES:[usize;5]=[16,32,64,128,256];
+    const SLOTS:usize=4;
+    #[repr(align(64))]
+    struct Magazine {
+        entries: IrqTicketLock<[[usize; SLOTS]; 5]>,
+    }
+    impl Magazine {
+        const fn new()->Self { Self { entries:IrqTicketLock::new([[0;SLOTS];5]) } }
+    }
+    static MAGAZINES:[Magazine;MAX_CORES]=[const { Magazine::new() };MAX_CORES];
+    static ENABLED:AtomicBool=AtomicBool::new(false);
+    static HITS:AtomicU64=AtomicU64::new(0);
+    static MISSES:AtomicU64=AtomicU64::new(0);
+    static RETAINED:AtomicU64=AtomicU64::new(0);
+    static BYPASS:AtomicU64=AtomicU64::new(0);
+
+    pub(super) fn enable(){ ENABLED.store(true,Ordering::Release); }
+    fn class(layout:Layout)->Option<usize>{
+        if layout.align()>16 {return None;}
+        CLASSES.iter().position(|&size|size==layout.size())
+    }
+    fn local(layout:Layout)->Option<(&'static Magazine,usize)>{
+        if !ENABLED.load(Ordering::Acquire){return None;}
+        let class=class(layout)?;
+        let cpu=crate::arch::x86_64::diagnostic_current_cpu()?;
+        Some((MAGAZINES.get(cpu)?,class))
+    }
+    pub(super) fn allocate(layout:Layout)->Option<*mut u8>{
+        let (mag,class)=local(layout)?;
+        if let Some(mut slots)=mag.entries.try_lock(){
+            if let Some(entry)=slots[class].iter_mut().find(|entry|**entry!=0){
+                let address=core::mem::replace(entry,0);
+                RETAINED.fetch_sub(CLASSES[class] as u64,Ordering::Relaxed);
+                HITS.fetch_add(1,Ordering::Relaxed);
+                return Some(address as *mut u8);
+            }
+        }
+        MISSES.fetch_add(1,Ordering::Relaxed);
+        // No magazine lock may be held while entering the global heap.
+        Some(malloc_aligned(layout.size(),16).map(NonNull::as_ptr).unwrap_or(ptr::null_mut()))
+    }
+    pub(super) fn retain(p:NonNull<u8>,layout:Layout)->bool{
+        if (p.as_ptr() as usize)&15!=0 {return false;}
+        let Some((mag,class))=local(layout) else{return false;};
+        if let Some(mut slots)=mag.entries.try_lock(){
+            if let Some(entry)=slots[class].iter_mut().find(|entry|**entry==0){
+                *entry=p.as_ptr() as usize;
+                RETAINED.fetch_add(CLASSES[class] as u64,Ordering::Relaxed);
+                return true;
+            }
+        }
+        BYPASS.fetch_add(1,Ordering::Relaxed);
+        false
+    }
+    pub(super) fn stats()->(bool,u64,u64,u64,u64){
+        (ENABLED.load(Ordering::Acquire),HITS.load(Ordering::Relaxed),MISSES.load(Ordering::Relaxed),
+         RETAINED.load(Ordering::Relaxed),BYPASS.load(Ordering::Relaxed))
+    }
+}
+
+pub(crate) fn cpu_alloc_cache_stats()->(bool,u64,u64,u64,u64){
+    #[cfg(all(not(test), not(feature="qfs-std"), target_os="none", feature="hw-mtss-local-window"))]
+    {cpu_alloc_cache::stats()}
+    #[cfg(not(all(not(test), not(feature="qfs-std"), target_os="none", feature="hw-mtss-local-window")))]
+    { (false,0,0,0,0) }
+}
+
 /// Kernel-global allocator for Rust `alloc` types used by the boot skeleton.
 ///
 /// This intentionally delegates to the existing Mirage heap path. Before boot
@@ -769,21 +845,27 @@ unsafe impl GlobalAlloc for KernelGlobalAllocator {
             return NonNull::<u8>::dangling().as_ptr();
         }
 
+        #[cfg(feature="hw-mtss-local-window")]
+        if let Some(p)=cpu_alloc_cache::allocate(layout){return p;}
         malloc_aligned(layout.size(), layout.align())
             .map(NonNull::as_ptr)
             .unwrap_or(ptr::null_mut())
     }
 
-    unsafe fn dealloc(&self, ptr: *mut u8, _layout: Layout) {
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         if let Some(ptr) = NonNull::new(ptr) {
+            #[cfg(feature="hw-mtss-local-window")]
+            if cpu_alloc_cache::retain(ptr,layout){return;}
+            let _=layout;
             let _ = free(ptr);
         }
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         if layout.size() == 0 { return self.alloc(layout); }
-        memalloc_zeroed(layout.size(), layout.align())
-            .map(NonNull::as_ptr).unwrap_or(ptr::null_mut())
+        let p=self.alloc(layout);
+        if !p.is_null(){ptr::write_bytes(p,0,layout.size());}
+        p
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
@@ -888,12 +970,13 @@ pub fn initialize_from_boot_info(boot_info: &BootInfo) {
     }
 
     match heap::initialize() {
-        Ok(layout) => MEMORY_MANAGER.lock().promote_to_virtual_heap(
-            layout.base,
-            layout.reserved_bytes,
-            layout.committed_bytes,
-            layout.frame_count,
-        ),
+        Ok(layout) => {
+            let mut manager=MEMORY_MANAGER.lock();
+            manager.promote_to_virtual_heap(layout.base,layout.reserved_bytes,
+                layout.committed_bytes,layout.frame_count);
+            #[cfg(all(not(test), not(feature="qfs-std"), target_os="none", feature="hw-mtss-local-window"))]
+            if matches!(manager.backing,BackingStore::Virtual{..}) {cpu_alloc_cache::enable();}
+        },
         Err(error) => {
             crate::kprintln!("kernel heap initialization failed: {:?}", error);
             MEMORY_MANAGER.lock().disable_static_heap();
