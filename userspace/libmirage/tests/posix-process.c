@@ -36,7 +36,7 @@ static void nested_handler(int sig){
 int main(int argc,char **argv){
     if(argc==3 && !strcmp(argv[1],"--exec-long-child")){
         assert(strlen(argv[2])==5000);
-        for(size_t i=0;i<5000;i++)assert(argv[2][i]=='a'+i%26);
+        for(size_t i=0;i<5000;i++)assert(argv[2][i]==(char)('a'+i%26));
         const char *value=getenv("MIRAGE_LONG");
         assert(value && strlen(value)==5000 && !strcmp(value,argv[2]));
         return 25;
@@ -155,7 +155,7 @@ int main(int argc,char **argv){
                          MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
     assert(long_data!=MAP_FAILED);
     char *long_arg=long_data+3000;
-    for(size_t i=0;i<5000;i++)long_arg[i]='a'+i%26;
+    for(size_t i=0;i<5000;i++)long_arg[i]=(char)('a'+i%26);
     long_arg[5000]=0;
     char *long_env=malloc(5013);assert(long_env);
     strcpy(long_env,"MIRAGE_LONG=");strcat(long_env,long_arg);
