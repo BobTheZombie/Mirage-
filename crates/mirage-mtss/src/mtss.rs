@@ -34,7 +34,23 @@ impl CpuSet {
         for i in 0..CPU_WORDS {out.0[i]=self.0[i]&other.0[i];}
         out
     }
-    pub fn first(self)->Option<usize>{(0..MAX_EXECUTORS).find(|&cpu|self.contains(cpu))}
+    /// Visit only populated bits, rather than scanning all 256 CPU slots.
+    pub fn iter(self) -> impl Iterator<Item=usize> {
+        self.0.into_iter().enumerate().flat_map(|(word, mut bits)| {
+            core::iter::from_fn(move || {
+                if bits == 0 { return None; }
+                let bit=bits.trailing_zeros() as usize;
+                bits &= bits-1;
+                Some(word*64+bit)
+            })
+        })
+    }
+    pub fn iter_from(self, start: usize) -> impl Iterator<Item=usize> {
+        let start=start%MAX_EXECUTORS;
+        self.iter().filter(move |&cpu|cpu>=start)
+            .chain(self.iter().filter(move |&cpu|cpu<start))
+    }
+    pub fn first(self)->Option<usize>{self.iter().next()}
     pub fn insert(&mut self, cpu: usize) -> bool {
         if cpu >= MAX_EXECUTORS { return false; }
         self.0[cpu / 64] |= 1u64 << (cpu % 64);
@@ -515,10 +531,9 @@ impl<
     fn preferred_admission(&mut self,thread:ThreadId,allowed:CpuSet)->usize {
         let eligible=allowed.intersection(self.cpu_mask);
         if let Some(last)=self.find_thread_index(thread).and_then(|i|self.last_executor[i]) {
-            let best=(0..MAX_EXECUTORS).filter(|&c|eligible.contains(c))
-                .min_by_key(|&c|self.run_queues.counts[c]);
+            let best=eligible.iter().min_by_key(|&c|self.run_queues.counts[c]);
             if let Some(best)=best{
-                let local=(0..MAX_EXECUTORS).filter(|&c|eligible.contains(c)&&self.nodes[c]==self.nodes[last])
+                let local=eligible.iter().filter(|&c|self.nodes[c]==self.nodes[last])
                     .min_by_key(|&c|self.run_queues.counts[c]);
                 if let Some(local)=local{
                     // Keep same-node cache/memory locality unless remote
@@ -534,10 +549,9 @@ impl<
         self.admission_cpu(allowed)
     }
     fn admission_cpu(&mut self,allowed:CpuSet)->usize {
-        for _ in 0..MAX_EXECUTORS {
-            let cpu=self.admission_cursor%MAX_EXECUTORS;
-            self.admission_cursor=self.admission_cursor.wrapping_add(1);
-            if self.cpu_mask.contains(cpu) && allowed.contains(cpu) {return cpu;}
+        if let Some(cpu)=self.cpu_mask.intersection(allowed).iter_from(self.admission_cursor).next() {
+            self.admission_cursor=(cpu+1)%MAX_EXECUTORS;
+            return cpu;
         }
         // Offline-only affinity remains queued, never violates the mask.
         allowed.first().expect("nonempty affinity")
@@ -1165,6 +1179,15 @@ mod physical_reservation_tests {
             s.exit_thread(t).unwrap();
         }
         assert!(s.pick_next_on(0).unwrap().is_none());
+    }
+
+    #[test]
+    fn sparse_executor_iteration_wraps_without_visiting_offline_slots(){
+        let mut mask=CpuSet::EMPTY;
+        for cpu in [0,3,65,255] { mask.insert(cpu); }
+        assert!(mask.iter().eq([0,3,65,255]));
+        assert!(mask.iter_from(64).eq([65,255,0,3]));
+        assert!(CpuSet::EMPTY.iter().next().is_none());
     }
 
     #[test]

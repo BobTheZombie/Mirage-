@@ -249,6 +249,9 @@ fn render<const P:usize,const M:usize>(kernel:&Kernel<P,M>,node:Node,out:&mut Sn
                 hardware.preemption_ready(), hardware.user_preemptions,
                 hardware.preempted_cpus, hardware.all_executors_observed())?;
             writeln!(out,"scheduler_ticks: {}",kernel.mtss_ticks)?;
+            writeln!(out,"batch_window_quanta: {}\nbatch_compute_streak: {}\nbatch_admission_ns: {}\nbatch_execution_ns: {}\nbatch_completion_ns: {}",
+                kernel.mtss_batch_window_limit,kernel.mtss_batch_compute_streak,
+                kernel.mtss_batch_admission_ns,kernel.mtss_batch_execution_ns,kernel.mtss_batch_completion_ns)?;
             writeln!(out,"timer_target_hz: {}",x86_64::clock::MTSS_TIMER_HZ)?;
             writeln!(out,"pit_divisor: {}",x86_64::clock::PIT_DIVISOR)?;
             let tsc=x86_64::clock::tsc_frequency();

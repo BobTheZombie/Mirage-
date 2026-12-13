@@ -1075,6 +1075,11 @@ pub struct Kernel<const MAX_PROC: usize, const MSG_DEPTH: usize> {
     mtss_initialized: bool,
     mtss_ticks: u64,
     mtss_reference_baseline: u64,
+    mtss_batch_compute_streak: u8,
+    mtss_batch_window_limit: u64,
+    mtss_batch_admission_ns: u64,
+    mtss_batch_execution_ns: u64,
+    mtss_batch_completion_ns: u64,
     mtss_preempt_baseline: [u64; cpu::MAX_CORES],
     pending_mtss_decision: Option<KernelThreadScheduleRecord>,
     security: SecurityKernel<MAX_PROC>,
@@ -1257,6 +1262,11 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             mtss_initialized: false,
             mtss_ticks: 0,
             mtss_reference_baseline: 0,
+            mtss_batch_compute_streak: 0,
+            mtss_batch_window_limit: 1,
+            mtss_batch_admission_ns: 0,
+            mtss_batch_execution_ns: 0,
+            mtss_batch_completion_ns: 0,
             mtss_preempt_baseline: [0; cpu::MAX_CORES],
             pending_mtss_decision: None,
             security: SecurityKernel::new(),
@@ -1719,6 +1729,11 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                 self.mtss_scheduler.set_cpu_node(cpu,x86_64::executor_node(cpu));
             }
         }
+        self.mtss_batch_compute_streak=0;
+        self.mtss_batch_window_limit=1;
+        self.mtss_batch_admission_ns=0;
+        self.mtss_batch_execution_ns=0;
+        self.mtss_batch_completion_ns=0;
         self.mtss_reference_baseline = x86_64::timer_ticks();
         for id in 0..cpu::MAX_CORES {
             self.mtss_preempt_baseline[id] = x86_64::user_timer_traps_on(id);
@@ -6799,6 +6814,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         #[cfg(feature="hw-smp-next")]
         self.mtss_scheduler.set_executor_set(available);
         if self.pending_mtss_decision.is_none() && self.mtss_scheduler.runnable_count()==0{return false;}
+        let admission_start=KERNEL_TIME.now().as_nanos();
         let first=x86_64::next_dispatch_cpu();
         let mut selected:[Option<(KernelThreadScheduleRecord,u64)>;cpu::MAX_CORES]=[None;cpu::MAX_CORES];
         // Stage only metadata. No AP is permitted to execute yet; signal
@@ -6807,10 +6823,9 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         // runnable work into otherwise empty executor slots.
         let passes=if cfg!(feature="hw-smp-next"){2}else{1};
         for pass in 0..passes {
-        for offset in 0..cpu::MAX_CORES {
+        for core in available.iter_from(first) {
             if self.pending_mtss_decision.is_none() && self.mtss_scheduler.runnable_count()==0{break;}
-            let core=(first+offset)%cpu::MAX_CORES;
-            if !available.contains(core) || selected[core].is_some() {continue;}
+            if selected[core].is_some() {continue;}
             // Keep the CPU online for affinity/topology, but do not join an
             // AP that is independently executing a filesystem transaction.
             #[cfg(all(feature="qfs-async-writeback",target_os="none",not(feature="emergency-boot"),not(test)))]
@@ -6863,7 +6878,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         // Revalidate after all signal delivery and copy complete register
         // images into owned architecture mailboxes. No TCB borrow crosses CPUs.
         let mut mask=mirage_mtss::mtss::CpuSet::EMPTY;
-        for core in 0..cpu::MAX_CORES {
+        for core in available.iter() {
             let Some((s,root))=selected[core] else{continue;};
             let tid=Self::mtss_thread_id(s.thread);
             let pi=self.locate_process(s.process).ok();
@@ -6896,8 +6911,8 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             use core::sync::atomic::{AtomicBool,Ordering};
             static SHARED_REPORTED:AtomicBool=AtomicBool::new(false);
             static STEAL_REPORTED:AtomicBool=AtomicBool::new(false);
-            let shared=(0..cpu::MAX_CORES).any(|a|selected[a].is_some_and(|(_,root)|
-                (a+1..cpu::MAX_CORES).any(|b|selected[b].is_some_and(|(_,other)|root==other))));
+            let shared=!SHARED_REPORTED.load(Ordering::Relaxed) && mask.iter().any(|a|selected[a].is_some_and(|(_,root)|
+                mask.iter().any(|b|b>a && selected[b].is_some_and(|(_,other)|root==other))));
             if shared && !SHARED_REPORTED.swap(true,Ordering::Relaxed){
                 crate::kprintln!("[MTSS-SMP] shared-root batch admitted mask={:#x}",mask);
             }
@@ -6909,14 +6924,30 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         // All running address spaces are quiescent when this call returns.
         // No syscalls, unmap/free, signal writes or process state changes
         // occur between publication and joining all the selected executors.
-        let quanta=if cfg!(feature="hw-mtss-local-window") && self.mtss_scheduler.runnable_count()==0 && self.pending_mtss_decision.is_none(){4}else{1};
+        // Adaptive continuation budget, not a change to the hardware IRQ frequency.
+        // Never retain the executor when a runnable competitor is waiting.
+        let no_competitors=self.mtss_scheduler.runnable_count()==0 && self.pending_mtss_decision.is_none();
+        let (sleep_count,timer_count,_)=self.timers.diagnostic_deadlines();
+        let (futex_count,_)=self.futexes.diagnostic_deadlines();
+        let quanta=if cfg!(feature="hw-mtss-local-window") && no_competitors {
+            if sleep_count!=0 || timer_count!=0 || futex_count!=0 {1}
+            else if self.mtss_batch_compute_streak>=3 && mask.count()>1 {8}
+            else if self.mtss_batch_compute_streak!=0 {4}
+            else {2}
+        }else{1};
+        self.mtss_batch_window_limit=quanta;
+        let execution_start=KERNEL_TIME.now().as_nanos();
+        self.mtss_batch_admission_ns=self.mtss_batch_admission_ns.saturating_add(
+            execution_start.saturating_sub(admission_start).min(u64::MAX as u128) as u64);
         x86_64::execute_dispatch_batch(mask,quanta);
+        let completion_start=KERNEL_TIME.now().as_nanos();
+        self.mtss_batch_execution_ns=self.mtss_batch_execution_ns.saturating_add(
+            completion_start.saturating_sub(execution_start).min(u64::MAX as u128) as u64);
         let mut outcomes:[Option<ThreadRunOutcome>;cpu::MAX_CORES]=[None;cpu::MAX_CORES];
         let mut charged_quanta=[1u64;cpu::MAX_CORES];
         // First save ALL completed hardware images before any syscall may
         // signal, exec, reap or otherwise modify another selected process.
-        for core in 0..cpu::MAX_CORES {
-            if !mask.contains(core) {continue;}
+        for core in mask.iter() {
             let (s,_)=selected[core].unwrap();
             let (context,fpu,outcome,elapsed_ns,quanta)=x86_64::collect_dispatch(core);
             charged_quanta[core]=quanta;
@@ -6933,7 +6964,11 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         }
         // Only the BSP services syscalls. Restore the matching user CR3
         // before a handler that dereferences that process's virtual pointers.
-        for core in 0..cpu::MAX_CORES {
+        let compute_only=mask.iter().all(|core|outcomes[core]==Some(ThreadRunOutcome::TimerPreempted));
+        self.mtss_batch_compute_streak=if compute_only && no_competitors {
+            self.mtss_batch_compute_streak.saturating_add(1)
+        }else{0};
+        for core in mask.iter() {
             let Some(outcome)=outcomes[core] else{continue;};
             let (s,root)=selected[core].unwrap();
             let tid=Self::mtss_thread_id(s.thread);
@@ -6969,6 +7004,8 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         self.service_storage_waiters();
         #[cfg(feature="nvme-msix")]
         x86_64::nvme::report_completion_irq();
+        self.mtss_batch_completion_ns=self.mtss_batch_completion_ns.saturating_add(
+            KERNEL_TIME.now().as_nanos().saturating_sub(completion_start).min(u64::MAX as u128) as u64);
         true
     }
 

@@ -528,7 +528,7 @@ pub(super) fn executor_mask()->CpuSet {
 
 #[cfg(feature="hw-smp-mtss")]
 pub(super) fn stage_dispatch(cpu:usize,thread:ThreadId,process:ProcessId,root:u64,context:CpuContext,fpu:FpuState,identity:Option<super::DispatchIdentity>){
-    assert!(cpu<MAX_CORES && executor_mask().contains(cpu));
+    assert!(cpu<MAX_CORES && (cpu==0 || DISPATCH_READY[cpu].load(Ordering::Acquire)));
     let slot=&DISPATCH[cpu];
     assert_eq!(slot.state.load(Ordering::Acquire),0);
     unsafe{(*slot.work.get()).write(DispatchWork{thread:thread.raw(),process:process.raw(),root,context,fpu,identity,elapsed_ns:0,quanta:1,preemptions:0});}
@@ -654,28 +654,26 @@ pub(super) fn execute_dispatch_batch(mask:CpuSet,quanta:u64){
     #[cfg(feature="hw-smp-next")]
     let tlb_ticket=begin_tlb_shootdown();
     WINDOW_DRAIN.store(false,Ordering::Relaxed);
-    WINDOW_QUANTA.store(quanta.clamp(1,4),Ordering::Release);
+    WINDOW_QUANTA.store(quanta.clamp(1,8),Ordering::Release);
     BATCHES.fetch_add(1,Ordering::Relaxed);
     if mask.count()==1{SINGLETONS.fetch_add(1,Ordering::Relaxed);}
-    for cpu in 0..MAX_CORES {
-        if mask.contains(cpu){
-            assert_eq!(DISPATCH[cpu].state.load(Ordering::Acquire),0);
-            DISPATCH[cpu].state.store(if cpu==0{2}else{1},Ordering::SeqCst);
-        }
+    for cpu in mask.iter() {
+        assert_eq!(DISPATCH[cpu].state.load(Ordering::Acquire),0);
+        DISPATCH[cpu].state.store(if cpu==0{2}else{1},Ordering::SeqCst);
     }
     // Publish all mailboxes before sending the wake IPIs.
-    for cpu in 1..MAX_CORES {if mask.contains(cpu){wake_executor(cpu);}}
+    for cpu in mask.iter().filter(|&cpu|cpu!=0){wake_executor(cpu);}
     // No all-AP start rendezvous. A published executor can begin immediately.
     // The completion join is mandatory until VM and syscall ownership changes.
     if mask.contains(0){execute_slot(0);}
-    for cpu in 0..MAX_CORES{if mask.contains(cpu){
+    for cpu in mask.iter(){
         while DISPATCH[cpu].state.load(Ordering::Acquire)!=3{core::hint::spin_loop();}
-    }}
+    }
     assert_eq!(ACTIVE_COUNT.load(Ordering::Acquire),0);
     #[cfg(feature="hw-smp-next")]
     finish_tlb_shootdown(tlb_ticket);
     #[cfg(feature="hw-smp-next")]
-    for cpu in 0..MAX_CORES{
+    for cpu in mask.iter(){
         if LOCAL_SYSCALLS[cpu].load(Ordering::Acquire)>0 && !LOCAL_SYSCALL_REPORTED[cpu].swap(true,Ordering::Relaxed){
             crate::kprintln!("[MTSS-SMP] cpu={} local identity/CPU syscall completed",cpu);
         }
