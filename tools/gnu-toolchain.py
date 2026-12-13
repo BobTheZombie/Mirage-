@@ -62,7 +62,7 @@ def configure(src, out, args, env, inputs=()):
     h = hashlib.sha256(repr((str(src), args, sorted((k, env.get(k)) for k in
         ("CC", "CXX", "CFLAGS", "CXXFLAGS", "CPPFLAGS", "LDFLAGS", "LIBS",
          "CFLAGS_FOR_TARGET", "CXXFLAGS_FOR_TARGET", "LDFLAGS_FOR_TARGET",
-         "CC_FOR_BUILD", "CXX_FOR_BUILD", "PATH",
+         "CC_FOR_BUILD", "CXX_FOR_BUILD", "PATH", "ac_cv_c_bigendian",
          *NATIVE_BUILD_TOOLS, *(v+"_FOR_BUILD" for v in NATIVE_BUILD_TOOLS))))).encode())
     for p in (Path(__file__), src/"configure", src/".mirage-source-sha256", *inputs):
         h.update(str(p).encode())
@@ -381,6 +381,27 @@ def native_math(sources, build):
     check_native(elf)
     print("Native arithmetic prerequisite link probe passed (not guest execution)")
 
+def verify_native_byte_order(build, env):
+    # Autoconf's cross-endian probe cannot execute Mirage binaries.
+    # Independently establish the ABI with compiler macros and object
+    # metadata, for both native GCC host compilers, before seeding cache.
+    for lang, compiler in (("c",env["CC"]), ("cc",env["CXX"])):
+        src=build/"toolchain"/("native-endian-probe."+lang)
+        obj=src.with_suffix("."+lang+".o")
+        src.write_text("#if !defined(__x86_64__) || !defined(__BYTE_ORDER__) || "
+                       "!defined(__ORDER_LITTLE_ENDIAN__) || "
+                       "__BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__\n"
+                       "#error Mirage requires little-endian x86-64\n"
+                       "#endif\nint mirage_endian_probe = 1;\n")
+        run([*shlex.split(compiler),"-c",src,"-o",obj],env=env)
+        with obj.open("rb") as f:
+            header=f.read(20)
+        if (len(header)!=20 or header[:6]!=b"\x7fELF\x02\x01"
+                or int.from_bytes(header[18:20],"little")!=62):
+            raise SystemExit("Unexpected native x86-64 little-endian object: "+str(obj))
+    env["ac_cv_c_bigendian"]="no"
+    print("Native GCC host byte order verified: x86-64 little-endian",flush=True)
+
 def native_gcc(sources, build, stage):
     # Modern GCC itself requires a real Mirage C++ runtime, even for C only.
     # Do not silently substitute the Linux host compiler/runtime.
@@ -416,6 +437,7 @@ def native_gcc(sources, build, stage):
     probe.write_text('#include <string>\nint main(int argc,char **argv){std::string s(argv[0]); return s.size()==(unsigned)argc;}\n')
     run([*shlex.split(cxx), "-O2", probe, "-o", elf], env=env)
     check_native(elf)
+    verify_native_byte_order(build,env)
     out = build/"toolchain/native-gcc"
     configure(src, out, ["--build="+host_triplet(src), "--host="+TRIPLE,
                          "--prefix=/usr", "--libexecdir=/usr/libexec",
