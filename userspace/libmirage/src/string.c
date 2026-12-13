@@ -5,41 +5,11 @@
 #include <ctype.h>
 #include <errno.h>
 #include <stdint.h>
-/* Integer-only baseline x86-64 routines; no SIMD or set DF across a trap. */
-static inline void copy_forward(unsigned char *d,const unsigned char *s,size_t n){
-    __asm__ volatile("cld; rep movsb" : "+D"(d),"+S"(s),"+c"(n) : : "memory","cc");
-}
-static inline uint64_t load_word(const unsigned char *p){
-    uint64_t v;__asm__ volatile("movq (%1),%0" : "=r"(v) : "r"(p) : "memory");return v;
-}
-static inline void store_word(unsigned char *p,uint64_t v){
-    __asm__ volatile("movq %1,(%0)" : : "r"(p),"r"(v) : "memory");
-}
-void *memcpy(void *d,const void *s,size_t n){copy_forward(d,s,n);return d;}
-void *memmove(void *d,const void *s,size_t n){
-    unsigned char *a=d;const unsigned char *b=s;
-    if(!n||a==b)return d;
-    if((uintptr_t)a<(uintptr_t)b||(uintptr_t)a-(uintptr_t)b>=n){copy_forward(a,b,n);return d;}
-    /* Copy backwards without setting DF: safe across timer preemption. */
-    while(n>=8){n-=8;store_word(a+n,load_word(b+n));}
-    while(n){--n;a[n]=b[n];}return d;
-}
-void *memset(void *d,int c,size_t n){
-    unsigned char *a=d;__asm__ volatile("cld; rep stosb" : "+D"(a),"+c"(n) : "a"((unsigned char)c) : "memory","cc");return d;
-}
-int memcmp(const void *a,const void *b,size_t n){
-    const unsigned char *x=a,*y=b;
-    while(n>=8){uint64_t l=load_word(x),r=load_word(y),diff=l^r;
-        if(diff){unsigned shift=(unsigned)__builtin_ctzll(diff)&~7U;return (int)(unsigned char)(l>>shift)-(int)(unsigned char)(r>>shift);}
-        x+=8;y+=8;n-=8;
-    }
-    while(n--){if(*x!=*y)return (int)*x-(int)*y;++x;++y;}return 0;
-}
-void *memchr(const void *p,int c,size_t n){
-    const unsigned char *a=p;unsigned char found;if(!n)return 0;
-    __asm__ volatile("cld; repne scasb; sete %0" : "=q"(found),"+D"(a),"+c"(n) : "a"((unsigned char)c) : "memory","cc");
-    return found?(void *)(a-1):0;
-}
+void *memcpy(void *d,const void *s,size_t n){unsigned char *a=d;const unsigned char *b=s;for(size_t i=0;i<n;i++)a[i]=b[i];return d;}
+void *memmove(void *d,const void *s,size_t n){unsigned char *a=d;const unsigned char *b=s;if((uintptr_t)a<(uintptr_t)b)for(size_t i=0;i<n;i++)a[i]=b[i];else while(n){--n;a[n]=b[n];}return d;}
+void *memset(void *d,int c,size_t n){unsigned char *a=d;for(size_t i=0;i<n;i++)a[i]=(unsigned char)c;return d;}
+int memcmp(const void *a,const void *b,size_t n){const unsigned char *x=a,*y=b;for(size_t i=0;i<n;i++)if(x[i]!=y[i])return x[i]-y[i];return 0;}
+void *memchr(const void *p,int c,size_t n){const unsigned char *a=p;for(size_t i=0;i<n;i++)if(a[i]==(unsigned char)c)return (void *)(a+i);return 0;}
 size_t strlen(const char *s){size_t n=0;while(s[n])n++;return n;}
 size_t strnlen(const char *s,size_t m){size_t n=0;while(n<m&&s[n])n++;return n;}
 int strncmp(const char *a,const char *b,size_t n){while(n--){unsigned char x=*a++,y=*b++;if(x!=y||!x)return x-y;}return 0;}

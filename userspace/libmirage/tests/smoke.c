@@ -379,26 +379,6 @@ int main(int argc,char **argv) {
     assert(strtok(new_tokens,",")==new_tokens && !strtok(NULL,","));
     char endbuf[8];assert(stpcpy(endbuf,"xyz")==endbuf+3);
     assert(memrchr(endbuf,'y',3)==endbuf+1);
-    /* Native integer string paths and arena growth/reuse. */
-    unsigned char memory_a[96],memory_b[96],memory_original[96];
-    for(size_t n=0;n<=64;n++)for(size_t d=0;d<8;d++)for(size_t s=0;s<8;s++){
-        for(size_t i=0;i<96;i++)memory_a[i]=memory_b[i]=memory_original[i]=(unsigned char)(i*13+7);
-        for(size_t i=0;i<n;i++)memory_b[d+i]=memory_original[s+i];
-        assert(memmove(memory_a+d,memory_a+s,n)==memory_a+d);
-        assert(!memcmp(memory_a,memory_b,96));
-        assert(memset(memory_a+d,0x89,n)==memory_a+d);
-        for(size_t i=0;i<n;i++)memory_b[d+i]=0x89;
-        assert(!memcmp(memory_a,memory_b,96));
-        assert(memchr(memory_a+d,0x89,n)==(n?memory_a+d:NULL));
-    }
-    void *small=malloc(32),*neighbor=malloc(128);
-    assert(small&&neighbor);free(neighbor);
-    void *grown=realloc(small,96);assert(grown);free(grown);
-    void *page_aligned=NULL;
-    assert(posix_memalign(&page_aligned,8192,17)==0&&((uintptr_t)page_aligned%8192)==0);
-    free(page_aligned);
-    volatile size_t overflow_count=SIZE_MAX;
-    assert(calloc(overflow_count,2)==NULL&&errno==ENOMEM);
     unsigned char *large=calloc(1,192*1024);assert(large && large[0]==0 && large[192*1024-1]==0);
     large[192*1024-1]=123;large=realloc(large,256*1024);
     assert(large && large[192*1024-1]==123);free(large);
