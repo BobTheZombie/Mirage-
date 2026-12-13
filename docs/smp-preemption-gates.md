@@ -1,5 +1,3 @@
-> This document records the initial bring-up gates. See the [current per-CPU scheduler](kernel/mtss-hardware.md) for the implemented execution protocol.
-
 # Hardware MTSS execution gate
 The assembly trap return RSP and user trap identity are per-CPU GS slots;
 Rust saves a user trap frame only to the matching core/thread context pointer.

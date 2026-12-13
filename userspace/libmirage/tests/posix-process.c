@@ -81,54 +81,7 @@ int main(int argc,char **argv){
     cfmakeraw(&mode);mode.c_lflag=ICANON|ECHO;mode.c_iflag=ICRNL;
     assert(tcsetattr(0,TCSANOW,&mode)==0);
     assert(tcgetattr(0,&actual)==0 && actual.c_lflag==mode.c_lflag);
-    /* With VMIN=0, a zero VTIME returns immediately. A nonzero VTIME
-       parks the reader, then returns zero on timeout without a key event. */
-    char empty;
-    cfmakeraw(&mode);
-    mode.c_cc[VMIN]=0;
-    assert(tcsetattr(0,TCSAFLUSH,&mode)==0);
-    assert(read(0,&empty,1)==0);
-    mode.c_cc[VTIME]=1;
-    assert(tcsetattr(0,TCSANOW,&mode)==0);
-    struct timespec t0,t1;
-    assert(clock_gettime(CLOCK_MONOTONIC,&t0)==0);
-    assert(read(0,&empty,1)==0);
-    assert(clock_gettime(CLOCK_MONOTONIC,&t1)==0);
-    assert((t1.tv_sec-t0.tv_sec)*1000000000LL+t1.tv_nsec-t0.tv_nsec>=100000000LL);
     assert(tcsetattr(0,TCSANOW,&saved)==0);
-    assert(tcgetsid(0)>0 && tcdrain(1)==0);
-    /* A background process must stop before reading or changing the tty.
-       No keyboard input is required to observe either group signal. */
-    for(int change=0;change<2;change++){
-        pid_t job=fork();assert(job>=0);
-        if(!job){
-            assert(setpgid(0,0)==0);
-            char byte;
-            if(change){
-                assert(tcsetattr(0,TCSANOW,&saved)==0);
-                _exit(0);
-            }
-            read(0,&byte,1);
-            _exit(98);
-        }
-        int stopped=0;
-        assert(waitpid(job,&stopped,WUNTRACED)==job);
-        assert(WIFSTOPPED(stopped) && WSTOPSIG(stopped)==(change?SIGTTOU:SIGTTIN));
-        if(change){
-            pid_t owner=getpgrp();
-            assert(tcsetpgrp(0,job)==0 && tcgetpgrp(0)==job);
-            assert(kill(-job,SIGCONT)==0);
-            assert(waitpid(job,&stopped,0)==job && WIFEXITED(stopped) && WEXITSTATUS(stopped)==0);
-            sigset_t block,old;
-            sigemptyset(&block);sigaddset(&block,SIGTTOU);
-            assert(sigprocmask(SIG_BLOCK,&block,&old)==0);
-            assert(tcsetpgrp(0,owner)==0 && tcgetpgrp(0)==owner);
-            assert(sigprocmask(SIG_SETMASK,&old,NULL)==0);
-        }else{
-            assert(kill(-job,SIGKILL)==0);
-            assert(waitpid(job,&stopped,0)==job && WIFSIGNALED(stopped) && WTERMSIG(stopped)==SIGKILL);
-        }
-    }
     struct winsize w;
     if(ioctl(1,TIOCGWINSZ,&w)==0)assert(w.ws_row>0 && w.ws_col>0);
     assert(signal(SIGINT,jump_handler)!=SIG_ERR);

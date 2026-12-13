@@ -1268,7 +1268,6 @@ pub enum MountRecovery {
 }
 
 pub struct Ext4Backend<'a> {
-    file_pages: crate::kernel::memory::page_cache::FilePageCache,
     device: &'a dyn BlockStorageDevice,
     pub superblock: Ext4Superblock,
     pub options: SsdUsbOptions,
@@ -1301,7 +1300,6 @@ impl<'a> Ext4Backend<'a> {
             return Err(Ext4Error::InvalidBlockSize);
         }
         let backend = Self {
-            file_pages: crate::kernel::memory::page_cache::FilePageCache::new(),
             device,
             superblock,
             options,
@@ -1313,24 +1311,6 @@ impl<'a> Ext4Backend<'a> {
             return Err(Ext4Error::InvalidInode);
         }
         Ok(backend)
-    }
-
-    pub(crate) fn pin_file_pages(
-        &self,
-        file: &File,
-        offset: u64,
-        length: usize,
-    ) -> Result<Option<crate::kernel::memory::page_cache::FilePages>, VfsError> {
-        if !file.mode().can_read() {
-            return Err(VfsError::PermissionDenied);
-        }
-        let inode = self.read_inode_record(file.inode())?;
-        if inode.mode.kind() != InodeKind::RegularFile {
-            return Err(VfsError::InvalidArgument);
-        }
-        self.file_pages.pin(file.inode(), inode.size, offset, length, |at, dst| {
-            self.read_inode_data(&inode, at, dst).map_err(Into::into)
-        })
     }
 
     pub const fn is_read_only(&self) -> bool {
@@ -1771,16 +1751,12 @@ impl<'a> FileSystem for Ext4Backend<'a> {
     }
 
     fn pread(&self, file: &File, buffer: &mut [u8], offset: u64) -> Result<usize, VfsError> {
-        if !file.mode().can_read() {
-            return Err(VfsError::InvalidHandle);
-        }
         let inode = self.read_inode_record(file.inode())?;
         if inode.mode.kind() == InodeKind::Directory {
             return Err(VfsError::IsDirectory);
         }
-        self.file_pages.read(file.inode(), inode.size, offset, buffer, |at, dst| {
-            self.read_inode_data(&inode, at, dst).map_err(Into::into)
-        })
+        self.read_inode_data(&inode, offset, buffer)
+            .map_err(Into::into)
     }
 
     fn readdir(

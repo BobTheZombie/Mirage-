@@ -1,6 +1,6 @@
 # Native GNU port increment
 
-> Historical native-port increment. Later implementations are described in [GNU userspace expansion](gnu-userspace-expansion.md), [console job control](posix-job-control.md) and [Building from main](building.md). The limitation list below is specific to this earlier increment.
+> Historical native-port increment; see [Building from main](building.md) for the recovered mainline build.
 
 Build: `make gnu-sysroot-check`. To attempt the full upstream source
 build and installation, unpack verified releases as described in

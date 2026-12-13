@@ -2,7 +2,7 @@
 
 GNU/Mirage is a freestanding, Rust-based 64-bit operating system project with native GNU userspace, a mechanism/policy-separated kernel, MTSS scheduling and the QFS filesystem. The project targets x86-64 and boots through Limine on BIOS/UEFI systems.
 
-**Build from `main`.** The development-priorities history is integrated into the mainline; the separate development branch is retained. This is an actively developed system, not a production-ready distribution.
+**Build from `main`.** Main uses the boot-confirmed `bringup/native-storage-pid1` source baseline at `3ef17a585ce0535643faa5f10dd457ec00a6a6ad`. Subsequent experimental development remains separate. This is an actively developed system, not a production-ready distribution.
 
 ## Architecture
 
@@ -29,8 +29,8 @@ QFS on NVMe is selected explicitly by the native-root QEMU profile. The recovery
 ## Current development scope
 
 - Native x86-64 ELF boot and ring-3 process execution, static Rust and C userspace targets.
-- MTSS hardware timer preemption, CPU-local execution queues, affinity and selected local syscall returns. Shared kernel mutations still have ownership/recall boundaries.
-- Native QFS v5, journaled metadata, growing record tables, page caching and experimental asynchronous writeback, NVMe multiqueue/MSI-X and deep queues.
+- MTSS hardware timer preemption, CPU-local execution queues, affinity and selected local syscall returns. The BSP owns shared kernel mutations and joins execution batches before unsafe shared operations.
+- Native QFS with bounded metadata tables, journaled metadata, caching and experimental asynchronous writeback; NVMe multiqueue/MSI-X and deep queues. This baseline supports QFS formats v2–v4, not the later v5.
 - POSIX-oriented process, signal, terminal, descriptor and pthread functionality, with ongoing runtime conformance testing.
 - Verified-source GNU package fetching, a native C SDK, full upstream Coreutils and Bash build targets, and experimental additional ports/toolchain staging.
 - Experimental same-image runtime restart: preserves initialized hardware and mounted QFS, but restarts userspace. It does not load a replacement kernel.
@@ -40,8 +40,9 @@ Feature availability does not imply complete POSIX compliance, full device suppo
 ## Quick start on Linux
 
 ```sh
-git clone --branch main https://github.com/BobTheZombie/Mirage-.git Mirage
-cd Mirage
+cd "$HOME"
+git clone --branch main https://github.com/BobTheZombie/Mirage-.git Mirage-main
+cd Mirage-main
 rustup component add rust-src
 ```
 
@@ -57,17 +58,16 @@ For an existing checkout, commit or stash local work, then `git fetch origin`, `
 **Full GNU/Mirage with Bash on native QFS** (creates a fresh root disk):
 
 ```sh
-MIRAGE_QEMU_DEBUG_ARGS="-boot order=d" make qemu-smp-qfs-bash SMP_CPUS=6
+make qemu-smp-qfs-bash SMP_CPUS=6
 ```
 
 To preserve an existing root disk while rebuilding the kernel/ISO:
 
 ```sh
-MIRAGE_QEMU_DEBUG_ARGS="-boot order=d" \
 make qemu-smp-qfs-reuse SMP_CPUS=6 GNU_FULL_PORTS="coreutils bash"
 ```
 
-The reuse target does not install updated binaries onto the existing QFS disk. Back up guest data before recreating a root image. The explicit ISO boot order is a precaution for BIOS/QFS boot-device selection.
+The reuse target does not install updated binaries onto the existing QFS disk. Back up guest data before recreating a root image. Use a clean checkout outside any parent Mirage repository to avoid inherited Cargo flags.
 
 For the experimental SMP, NUMA, SYSRET, PMU, QFS writeback and NVMe queue profiles, see the [main-branch build guide](docs/building.md).
 
@@ -102,4 +102,4 @@ Use the Make recipes rather than mixing host Cargo flags with cross-target build
 
 ## Validation status
 
-The repository includes the current development implementation, not a claim that all features are verified. Earlier guest runs demonstrated Bash and MTSS benchmarks; recent reports include a `posix-process` terminal assertion and a BIOS boot stall. The current integrated revision still requires a clean build and QEMU boot acceptance. See the build guide for reproduction and isolation steps. Historical milestone/audit documents describe earlier increments, not the complete current feature set.
+On December 13, 2026, the maintainer reported successful boot after a fresh clone and rebuild of PID1 commit `3ef17a5`. Main restores that exact non-documentation tree. This establishes a boot-confirmed source baseline, not independent validation of every subsystem or full POSIX conformance. Retest the main checkout and preserve the working ISO/QFS artifacts before changing build or kernel code. Historical milestone/audit documents describe earlier increments.

@@ -2,9 +2,8 @@
 
 use crate::kernel::fs::errno_from_vfs;
 use crate::kernel::syscall::{
-    MIRAGE_EACCES, MIRAGE_EAGAIN, MIRAGE_EFAULT, MIRAGE_EINTR, MIRAGE_EINVAL, MIRAGE_EIO,
-    MIRAGE_ENOBUFS, MIRAGE_ENOMEM, MIRAGE_ENOSYS, MIRAGE_ENOTTY, MIRAGE_EPERM, MIRAGE_EPIPE,
-    MIRAGE_ESRCH, MIRAGE_ETIMEDOUT,
+    MIRAGE_EACCES, MIRAGE_EAGAIN, MIRAGE_EFAULT, MIRAGE_EINVAL, MIRAGE_EIO, MIRAGE_ENOBUFS,
+    MIRAGE_ENOMEM, MIRAGE_ENOSYS, MIRAGE_ESRCH, MIRAGE_ETIMEDOUT, MIRAGE_EPIPE, MIRAGE_EINTR,
 };
 use crate::kernel::KernelError;
 use crate::subkernel::IsolationError;
@@ -51,9 +50,7 @@ pub(super) fn libc_errno(error: KernelError) -> i32 {
         | KernelError::FileTableFull => MIRAGE_ENOMEM,
         KernelError::UnknownProcess | KernelError::UnknownThread => MIRAGE_ESRCH,
         KernelError::MessageQueueFull => MIRAGE_ENOBUFS,
-        KernelError::MessageQueueEmpty | KernelError::RestartTerminal => MIRAGE_EAGAIN,
-        KernelError::NotTerminal => MIRAGE_ENOTTY,
-        KernelError::OperationNotPermitted => MIRAGE_EPERM,
+        KernelError::MessageQueueEmpty => MIRAGE_EAGAIN,
         KernelError::SecurityViolation(IsolationError::UnknownTask)
         | KernelError::IsolationFault(IsolationError::UnknownTask) => MIRAGE_ESRCH,
         KernelError::SecurityViolation(
@@ -86,9 +83,6 @@ mod tests {
     use super::*;
     #[test]
     fn signal_related_errno_mapping() {
-        assert_eq!(libc_errno(KernelError::NotTerminal), MIRAGE_ENOTTY);
-        assert_eq!(libc_errno(KernelError::OperationNotPermitted), MIRAGE_EPERM);
-        assert_eq!(libc_errno(KernelError::RestartTerminal), MIRAGE_EAGAIN);
         assert_eq!(libc_errno(KernelError::BrokenPipe), MIRAGE_EPIPE);
         assert_eq!(libc_errno(KernelError::Interrupted), MIRAGE_EINTR);
     }

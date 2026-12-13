@@ -34,9 +34,7 @@ Both paths produce the default ISO at:
 build/mirage.iso
 ```
 
-The script defaults to full build mode and uses the generated `mirage.conf` feature configuration unless overridden. Use `MIRAGE_FEATURES` or the legacy `QEMU_FEATURES` override; `MIRAGE_BUILD_MODE=minimal` explicitly selects the minimal mode. There is no automatic minimal retry after a failed full build.
-
-For GNU Bash on writable native QFS, use `make qemu-smp-qfs-bash SMP_CPUS=6` instead of the generic ISO target. See [Building from main](building.md) for the complete experimental profile, disk preservation and boot-order diagnostics.
+The script defaults to full build mode with generated `mirage.conf` features unless `MIRAGE_FEATURES` or legacy `QEMU_FEATURES` overrides them. `MIRAGE_BUILD_MODE=minimal` explicitly selects minimal mode; no automatic fallback build is performed. See [Building from main](building.md) for the boot-confirmed PID1 profile.
 
 ## Graphical framebuffer run
 
@@ -52,7 +50,7 @@ Or use the Makefile target:
 make qemu
 ```
 
-The graphical runner builds the ISO unless `MIRAGE_REUSE_IMAGE=1` is set (the older `MIRAGE_SKIP_BUILD=1` is deprecated), then launches `qemu-system-x86_64` with the ISO as `-cdrom`, serial output on stdio, and Q35 machine defaults. When `/dev/kvm` is accessible, it uses KVM and `-cpu host`; otherwise it falls back to emulated CPU settings.
+The graphical runner builds the ISO unless `MIRAGE_REUSE_IMAGE=1` is set (the old `MIRAGE_SKIP_BUILD=1` is deprecated), then launches `qemu-system-x86_64` with the ISO as `-cdrom`, serial output on stdio, and Q35 machine defaults. When `/dev/kvm` is accessible, it uses KVM and `-cpu host`; otherwise it falls back to emulated CPU settings.
 
 ## Headless serial run
 
@@ -129,9 +127,7 @@ If the kernel prints `framebuffer unavailable; serial console only`, the boot ma
 
 ## Troubleshooting
 
-### SeaBIOS stops at Booting from Hard Disk
-
-When a QFS NVMe data disk is attached, explicitly prioritize the ISO with `MIRAGE_QEMU_DEBUG_ARGS="-boot order=d"` on the Make invocation. For an existing image, use the no-rebuild diagnostic in [Building from main](building.md#verification-and-troubleshooting). Verify El Torito entries with `xorriso -indev build/mirage.iso -report_el_torito plain`. A successful ISO content check does not prove bootability; the actual cause of a BIOS stall requires an emulator test.
+Start with a fresh clone outside any other Mirage directory. Check effective Cargo linker flags with `cargo config get` as documented in [Building from main](building.md). A valid ISO catalog does not prove a successful boot; use serial diagnostics and the no-rebuild isolation commands there.
 
 ### Missing OVMF
 

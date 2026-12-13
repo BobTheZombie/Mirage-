@@ -24,14 +24,14 @@ use mirage_amd64::{AmdCpuId, AmdFeatureSet, AmdTopology, AmdVendor};
 use mirage_cap::{CapabilityObject, CapabilityRights, CapabilitySet};
 use mirage_ipc::EndpointId;
 use mirage_ryzen::{
-    RyzenDetectionInput, RyzenFeatureProfile, RyzenGeneration, RyzenPlatform,
+    RyzenCpuId, RyzenDetectionInput, RyzenFeatureProfile, RyzenGeneration, RyzenPlatform,
     RyzenQuirk, RyzenSocKind, RyzenSupportStatus,
 };
 
 pub use mirage_ryzen::{
     detect_pstate_support, read_power_state_mock, read_temperature_mock, AmdPowerState,
     AmdPstateInfo, AmdTelemetry, AmdTelemetryError, AmdThermalSensor, RyzenPlatformFacts,
-    RyzenCpuId, RyzenProbeStatus,
+    RyzenProbeStatus,
 };
 
 /// Supervisor-visible CPU facts supplied by lower platform discovery.

@@ -6,4 +6,3 @@
 //! and host-side tests can all consume one append-only ABI table.
 
 pub mod syscall;
-pub mod termios;

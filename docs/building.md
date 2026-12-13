@@ -1,6 +1,6 @@
 # Building GNU/Mirage from main
 
-The default branch, `main`, is the integration baseline for the development-priorities work. This is a development OS, not a production release. A source sync is not proof of a successful hardware or QEMU boot.
+The default branch, `main`, restores the boot-confirmed source tree from `bringup/native-storage-pid1` at `3ef17a585ce0535643faa5f10dd457ec00a6a6ad`. The maintainer reported a successful fresh-clone boot on December 13, 2026. The integration changes documentation only relative to that source baseline. This remains a development OS.
 
 ## Host setup
 
@@ -17,8 +17,9 @@ Install Rust through rustup first if it is not already available. Keep Cargo and
 For a fresh checkout:
 
 ```sh
-git clone --branch main https://github.com/BobTheZombie/Mirage-.git Mirage
-cd Mirage
+cd "$HOME"
+git clone --branch main https://github.com/BobTheZombie/Mirage-.git Mirage-main
+cd Mirage-main
 ```
 
 For an existing checkout (commit or stash local work first):
@@ -42,27 +43,45 @@ git status --short --branch
 
 Both Rust target specs use LLVM `x86_64-unknown-none`, static relocation and no red zone. The kernel uses the kernel code model and `linker/x86_64.ld`; userspace uses the small code model and `linker/x86_64-user.ld`. Do not substitute Linux executables or use the kernel linker script for userspace. `make target-json` generates compiler-compatible specs under `build/targets/`.
 
-Use Make for cross-target builds. The userspace recipes set `CARGO_ENCODED_RUSTFLAGS` to prevent duplicate linker arguments inherited from parent Cargo configuration. Kernel recipes retain their original Cargo target configuration; host tools are unaffected.
+Use the original Make recipes. Both kernel and userspace linker flags are defined in the repository's `.cargo/config.toml`. Cargo concatenates matching rustflags arrays from ancestor directories. Never nest a Mirage checkout inside another Mirage checkout.
+
+Before building, check both effective flag arrays:
+
+```sh
+unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS
+RUSTC_BOOTSTRAP=1 cargo -Z unstable-options config get target.x86_64-mirage-user.rustflags --show-origin
+RUSTC_BOOTSTRAP=1 cargo -Z unstable-options config get target.x86_64-mirage.rustflags --show-origin
+```
+
+Each linker script must appear exactly once. If two ancestor configuration files supply it, use a clean checkout outside the parent repository rather than modifying the kernel or linker script. A fresh clone also avoids old Limine, GNU port and Rust build artifacts.
+
+```sh
+make rust-src
+make target-json
+make limine
+make userspace-spider-rs
+make gnu-sysroot-check
+```
+
+Full GNU port targets fetch their pinned sources as needed.
 
 ## First boot: native QFS and GNU Bash
 
 Stop any running VM first. **This target replaces the existing QFS root disk.** Copy important guest data or back up the image before running it.
 
 ```sh
-MIRAGE_QEMU_DEBUG_ARGS="-boot order=d" \
 make qemu-smp-qfs-bash SMP_CPUS=6
 ```
 
 This selects the upstream Coreutils and Bash ports, creates and checks a new writable QFS image, builds the full-boot SMP kernel with native NVMe root selection and starts QEMU. The boot ISO contains an Ext4 recovery module and immutable Spider runtime; the explicit QFS kernel feature mounts the NVMe QFS disk as the normal root instead of silently falling back to Ext4.
 
-The explicit boot order prioritizes the ISO over the NVMe data disk. It is a diagnostic precaution for BIOS boots, not evidence that the current boot issue has been resolved. Upstream port build failures are fatal; no host binaries should be substituted.
+Upstream port build failures are fatal; no host binaries should be substituted. Do not reuse a QFS disk created by the later v5 implementation; use a new disk or an offline backup from this baseline. The boot configuration below does not introduce any launcher or bootloader changes.
 
 ## Experimental MTSS / QFS profile
 
-Use the baseline above first. To reproduce the six-vCPU experimental profile on a fresh QFS disk:
+To reproduce the six-vCPU profile used for the recovered fresh-checkout build (on a new QFS disk):
 
 ```sh
-MIRAGE_QEMU_DEBUG_ARGS="-boot order=d" \
 make qemu-smp-qfs-bash \
   SMP_CPUS=6 \
   SMP_CLOCK=1 \
@@ -79,7 +98,6 @@ make qemu-smp-qfs-bash \
 These are opt-in experimental features, not a validated production profile. For the broader next-generation KVM profile, after creating a QFS image with Bash and Coreutils:
 
 ```sh
-MIRAGE_QEMU_DEBUG_ARGS="-boot order=d" \
 make qemu-smp-qfs-mtss-next SMP_CPUS=6 GNU_FULL_PORTS="coreutils bash"
 ```
 
@@ -88,7 +106,6 @@ The latter inherits the hardware KVM, AVX/XSAVE capability gate, kernel-worker, 
 ## Rebuild without replacing guest data
 
 ```sh
-MIRAGE_QEMU_DEBUG_ARGS="-boot order=d" \
 make qemu-smp-qfs-reuse SMP_CPUS=6 GNU_FULL_PORTS="coreutils bash"
 ```
 
@@ -124,6 +141,6 @@ tools/run-qemu.sh -boot order=d
 
 This tests boot-device selection without modifying the disk image from the host. If still stuck, test the ISO alone (`MIRAGE_REUSE_IMAGE=1 tools/run-qemu.sh -boot order=d`); a QFS-enabled kernel is expected to reject a missing QFS disk after entering the kernel. Capture the serial log and distinguish firmware, Limine, kernel entry, native root mount and PID 1 failures. See [QEMU guide](qemu.md).
 
-At the guest Bash prompt, run `uname -a`, `cat /etc/mtab`, `cat /proc/mtss`, `/usr/bin/posix-process`, and `/usr/bin/mtss-bench`. Check return codes and actual preemption/storage diagnostics. The reported terminal `tcsetattr` assertion and the latest BIOS boot stall remain open runtime validation items; do not treat a successful ISO content check as end-to-end acceptance.
+At the guest Bash prompt, run `uname -a`, `cat /etc/mtab`, `cat /proc/mtss`, `/usr/bin/posix-process`, and `/usr/bin/mtss-bench`. Check return codes and actual preemption/storage diagnostics. The maintainer reported boot restored after a fresh checkout of PID1. Full POSIX/terminal acceptance and all experimental hardware features still require separate tests; do not treat a successful ISO content check as end-to-end acceptance.
 
 See also [GNU userspace](gnu-userspace-expansion.md), [QFS](fs/qfs.md), [job control](posix-job-control.md) and [runtime restart](boot/runtime-restart.md).

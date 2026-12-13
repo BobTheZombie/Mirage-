@@ -3,7 +3,7 @@ use std::process::ExitCode;
 
 use mirage::stdlib::qfs::{
     dump_superblock, fsck_image, mkfs_image, populate_image, stat_image, QfsImageReport, QfsSuperblock,
-    inode_table_sectors, QFS_BOOK_PAGES, QFS_INODES_PER_SECTOR, QFS_PAGE_SECTORS,
+    QFS_BOOK_PAGES, QFS_PAGE_SECTORS,
 };
 
 const DEFAULT_SECTORS: u64 = 1 + 256 * QFS_BOOK_PAGES as u64 * QFS_PAGE_SECTORS as u64;
@@ -132,8 +132,6 @@ fn print_superblock(superblock: &QfsSuperblock) {
     println!("book_pages: {}", superblock.book_pages);
     println!("total_books: {}", superblock.total_books);
     println!("root_inode: {}", superblock.root_inode);
-    println!("additional_inode_groups: {}", superblock.inode_groups);
-    println!("inode_capacity: {}", inode_table_sectors(superblock) * QFS_INODES_PER_SECTOR);
     println!(
         "inode_table: book={} page={}",
         superblock.inode_table.book_id, superblock.inode_table.page

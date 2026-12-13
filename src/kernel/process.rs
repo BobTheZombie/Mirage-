@@ -671,7 +671,6 @@ pub struct ProcessControlBlock<const MAX_FD: usize> {
     pub credentials: ProcessCredentials,
     pub thread_count: u16,
     pub exit_status: Option<ExitStatus>,
-    pub has_execed: bool,
     pub job_stopped: bool,
     pub stop_report: Option<u8>,
     pub continue_report: bool,
@@ -708,7 +707,6 @@ impl<const MAX_FD: usize> ProcessControlBlock<MAX_FD> {
             credentials: ProcessCredentials::new(0, 0, 0, 0),
             thread_count: 0,
             exit_status: None,
-            has_execed: false,
             job_stopped: false,
             stop_report: None,
             continue_report: false,
@@ -744,7 +742,6 @@ impl<const MAX_FD: usize> ProcessControlBlock<MAX_FD> {
     pub fn set_exec_image(&mut self, entry_point: u64, address_space_root: u64) {
         self.entry_point = entry_point;
         self.address_space_root = address_space_root;
-        self.has_execed = true;
         // Exec resets caught dispositions, retains explicit ignore and pending signals.
         for (i, action) in self.signal_actions.iter_mut().enumerate() {
             if action.handler != 1 { *action = SignalAction::DEFAULT; }

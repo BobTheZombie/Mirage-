@@ -6,8 +6,6 @@
 //! only validates lifecycle transitions, maintains scheduler-visible state, and
 //! emits minimal scheduling decisions.
 
-mod lease;
-
 use crate::{
     lifecycle::{LifecycleReason, MtssEvent, MtssEventKind, MtssEventSink},
     run_queue::MtssThreadScheduleRecord,
@@ -67,8 +65,7 @@ struct QueuedThread { cpu: usize, record: ScheduleRecord, allowed: CpuSet }
 
 /// Persistent CPU-local linked FIFO queues sharing one bounded node pool.
 /// Local admission and removal are O(1), with no shifting or allocation.
-/// Only the admission owner edits this pool. Each executor schedules its
-/// leased records independently in a private RunQueue.
+/// The BSP still owns mutations; this is not yet a concurrent queue.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SharedRunQueues<const N: usize> {
     entries:[Option<QueuedThread>;N],
@@ -256,8 +253,6 @@ pub struct Mtss<
     current: Option<ThreadId>,
     // BSP-owned reservations for physical execution; no concurrent mutation.
     reserved: [Option<ThreadId>; MAX_EXECUTORS],
-    leases: [Option<u8>; MAX_THREADS],
-    lease_count: usize,
     tasks: [Option<Task>; MAX_TASKS],
     threads: [Option<Thread>; MAX_THREADS],
     affinity: [CpuSet; MAX_THREADS],
@@ -291,8 +286,6 @@ impl<
             now: config.initial_time,
             current: None,
             reserved: [None; MAX_EXECUTORS],
-            leases: [None; MAX_THREADS],
-            lease_count: 0,
             tasks: [None; MAX_TASKS],
             threads: [None; MAX_THREADS],
             affinity: [CpuSet::ALL;MAX_THREADS],
@@ -457,7 +450,7 @@ impl<
     /// Validate a thread transition into `Ready` and append it to the run queue.
     pub fn enqueue_thread(&mut self, thread: ThreadId) -> Result<(), MtssError> {
         self.ensure_run_queue_capacity()?;
-        if self.current==Some(thread) || self.reserved.contains(&Some(thread)) || self.lease_owner(thread).is_some() {return Err(MtssError::AlreadyCurrent);}
+        if self.current==Some(thread) || self.reserved.contains(&Some(thread)) {return Err(MtssError::AlreadyCurrent);}
         // An already queued Ready thread needs no duplicate admission.
         if self.run_queues.contains_thread(thread){return Ok(());}
         let (record, task) = {
@@ -562,22 +555,17 @@ impl<
     pub fn pick_local_on(&mut self,cpu:usize)->Result<Option<ScheduleDecision>,MtssError>{
         self.pick_next_with_policy(cpu,false)
     }
-    fn dequeue_on(&mut self, cpu: usize, allow_steal: bool) -> Option<ScheduleRecord> {
-        if let Some(record) = self.run_queues.next(cpu) {
-            return Some(record);
-        }
-        if !allow_steal { return None; }
-        let (record, donor) = self.run_queues.steal(cpu, &self.nodes)?;
-        self.steals = self.steals.saturating_add(1);
-        if self.nodes[cpu] != self.nodes[donor] {
-            self.remote_steals = self.remote_steals.saturating_add(1);
-        }
-        Some(record)
-    }
     fn pick_next_with_policy(&mut self,cpu:usize,allow_steal:bool)->Result<Option<ScheduleDecision>,MtssError>{
         if !self.cpu_mask.contains(cpu) {return Ok(None);}
         if self.cpu_mask!=CpuSet::BSP && self.current.is_some(){return Err(MtssError::AlreadyCurrent);}
-        let Some(record)=self.dequeue_on(cpu,allow_steal) else{return Ok(None);};
+        let record=if let Some(record)=self.run_queues.next(cpu){record}
+        else {
+            if !allow_steal{return Ok(None);}
+            let Some((record,donor))=self.run_queues.steal(cpu,&self.nodes) else{return Ok(None);};
+            self.steals=self.steals.saturating_add(1);
+            if self.nodes[cpu]!=self.nodes[donor]{self.remote_steals=self.remote_steals.saturating_add(1);}
+            record
+        };
         self.current_cpu=cpu;
         let decision=self.dispatch(record.thread,LifecycleReason::Scheduled)?;
         if let Some(i)=self.find_thread_index(record.thread){self.last_executor[i]=Some(cpu);}
@@ -925,7 +913,7 @@ impl<
             MtssEventKind::ThreadRunning,
             task,
             thread,
-            Some(if self.cpu_mask == CpuSet::BSP { self.config.cpu } else { CpuId::new(self.current_cpu as u32) }),
+            Some(self.config.cpu),
             self.now,
         ));
         Ok(ScheduleDecision::new(
@@ -1013,7 +1001,7 @@ impl<
     }
 
     fn ensure_run_queue_capacity(&self) -> Result<(), MtssError> {
-        if self.run_queues.len + self.lease_count >= RUN_QUEUE_DEPTH {
+        if self.run_queues.len >= RUN_QUEUE_DEPTH {
             Err(MtssError::RunQueueFull)
         } else {
             Ok(())
@@ -1039,7 +1027,6 @@ impl<
     }
 
     fn unschedule_thread(&mut self, thread: ThreadId) {
-        self.revoke_lease(thread);
         self.run_queues.remove_thread(thread);
         if self.current == Some(thread) {
             self.current = None;

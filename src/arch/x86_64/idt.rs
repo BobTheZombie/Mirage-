@@ -129,51 +129,8 @@ extern "C" {
     fn __mirage_syscall_entry();
 }
 
-// Derive the fast-path layout and syscall numbers directly from the ABI.
-// The host tests assemble the same macro with an unprivileged harness.
-#[cfg(any(test, not(feature = "qfs-std")))]
-macro_rules! assemble_entry {
-    ($entry:expr) => {
-        core::arch::global_asm!(
-            include_str!("sysret.S"), $entry,
-            getpid = const mirage_abi::syscall::MIRAGE_SYSCALL_GETPID,
-            gettid = const mirage_abi::syscall::MIRAGE_SYSCALL_GETTID,
-            getcpu = const mirage_abi::syscall::MIRAGE_SYSCALL_SCHED_GETCPU,
-            max_cpus = const crate::kernel::cpu::MAX_CORES,
-            user_rsp = const core::mem::offset_of!(super::PerCpuState, user_rsp),
-            scheduler_rsp = const core::mem::offset_of!(super::PerCpuState, scheduler_rsp),
-            cpu = const core::mem::offset_of!(super::PerCpuState, core_index),
-            tid = const core::mem::offset_of!(super::PerCpuState, thread_raw),
-            pid = const core::mem::offset_of!(super::PerCpuState, fast_pid),
-            budget = const core::mem::offset_of!(super::PerCpuState, fast_budget),
-            pid_count = const core::mem::offset_of!(super::PerCpuState, fast_getpid),
-            tid_count = const core::mem::offset_of!(super::PerCpuState, fast_gettid),
-            cpu_count = const core::mem::offset_of!(super::PerCpuState, fast_sched_getcpu),
-        );
-    };
-}
-
 #[cfg(not(any(test, feature = "qfs-std")))]
-assemble_entry!(include_str!("entry.S"));
-
-#[cfg(test)]
-assemble_entry!(r#"
-    .text
-    .global __mirage_test_fast_return
-__mirage_test_fast_return:
-    mov rax, rsi
-    mov r11, rdx
-    TRY_SYSRET ds, rdi, .Ltest_slow
-    mov edx, 1
-    ret
-.Ltest_slow:
-    xor edx, edx
-    ret
-"#);
-
-#[cfg(test)]
-#[path = "sysret_tests.rs"]
-mod sysret_tests;
+core::arch::global_asm!(include_str!("entry.S"));
 
 #[cfg(any(test, feature = "qfs-std"))]
 extern "C" fn __mirage_isr_divide_error() {}

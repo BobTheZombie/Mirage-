@@ -420,43 +420,6 @@ pub trait DeviceDriver {
     }
 }
 
-/// One physical run in a packed I/O buffer. Runs are in buffer order,
-/// independent of the order in which a device completes them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct BlockExtent {
-    pub first_sector: u64,
-    pub bytes: usize,
-}
-
-impl BlockExtent {
-    /// Check the entire batch before issuing any I/O. Concurrent writes to
-    /// overlapping sectors would make the resulting contents ambiguous.
-    pub(crate) fn validate(
-        runs: &[Self], len: usize, sector: usize, capacity: u64, write: bool,
-    ) -> Result<(), DeviceError> {
-        if sector == 0 || runs.is_empty() || runs.len() > 16 {
-            return Err(DeviceError::Unsupported);
-        }
-        let mut total = 0usize;
-        for (i, run) in runs.iter().enumerate() {
-            if run.bytes == 0 || run.bytes % sector != 0 {
-                return Err(DeviceError::BufferTooSmall);
-            }
-            let end = run.first_sector.checked_add((run.bytes / sector) as u64)
-                .filter(|end| *end <= capacity).ok_or(DeviceError::Unsupported)?;
-            if write && runs[..i].iter().any(|prev| {
-                prev.first_sector < end &&
-                    run.first_sector < prev.first_sector + (prev.bytes / sector) as u64
-            }) {
-                return Err(DeviceError::Unsupported);
-            }
-            total = total.checked_add(run.bytes).ok_or(DeviceError::BufferTooSmall)?;
-        }
-        if total != len { return Err(DeviceError::BufferTooSmall); }
-        Ok(())
-    }
-}
-
 /// Sector-addressed interface implemented by block storage devices.
 ///
 /// Block filesystems should use these operations instead of treating storage as
@@ -470,31 +433,6 @@ pub trait BlockStorageDevice {
     fn sector_count(&self) -> u64;
     fn read_sectors(&self, first_sector: u64, buffer: &mut [u8]) -> Result<usize, DeviceError>;
     fn write_sectors(&self, first_sector: u64, data: &[u8]) -> Result<usize, DeviceError>;
-    /// Join a batch before returning. Simple devices service runs serially.
-    fn read_extents(&self, runs: &[BlockExtent], buffer: &mut [u8]) -> Result<usize, DeviceError> {
-        BlockExtent::validate(runs, buffer.len(), self.sector_size(), self.sector_count(), false)?;
-        let mut offset = 0;
-        for run in runs {
-            let end = offset + run.bytes;
-            if self.read_sectors(run.first_sector, &mut buffer[offset..end])? != run.bytes {
-                return Err(DeviceError::BufferTooSmall);
-            }
-            offset = end;
-        }
-        Ok(offset)
-    }
-    fn write_extents(&self, runs: &[BlockExtent], data: &[u8]) -> Result<usize, DeviceError> {
-        BlockExtent::validate(runs, data.len(), self.sector_size(), self.sector_count(), true)?;
-        let mut offset = 0;
-        for run in runs {
-            let end = offset + run.bytes;
-            if self.write_sectors(run.first_sector, &data[offset..end])? != run.bytes {
-                return Err(DeviceError::BufferTooSmall);
-            }
-            offset = end;
-        }
-        Ok(offset)
-    }
     fn flush(&self) -> Result<(), DeviceError>;
     fn discard(&self, first_sector: u64, sector_count: u64) -> Result<(), DeviceError>;
     fn write_zeroes(&self, first_sector: u64, sector_count: u64) -> Result<(), DeviceError> {

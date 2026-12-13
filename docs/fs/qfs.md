@@ -1,10 +1,9 @@
 # Native QFS bring-up
 
-QFS is the writable native filesystem. Ext4 remains the read-only ISO
-recovery filesystem. New images use version 5. The driver still recognizes
-versions 2 through 4 with their original fixed table sizes. To enable
-growth on an older image, export its contents and repopulate a fresh
-volume. Changing the version field alone would corrupt the layout.
+QFS is the writable native filesystem; the PID1 baseline recognizes formats v2, v3 and v4 (POSIX timestamps). Ext4 remains the read-only ISO
+recovery filesystem. QFS consumes Mirage block devices rather than Linux
+filesystem APIs. Legacy v2 images have a two-record persistent table and
+must be exported/reformatted, not relabelled as v3.
 
 ## Build and boot
 
@@ -12,64 +11,34 @@ On the development host:
 
 ```sh
 cargo test --features qfs-std --lib qfs
-MIRAGE_QEMU_DEBUG_ARGS="-boot order=d" make qemu-smp-qfs-bash SMP_CPUS=6
+make qemu-smp-qfs-bash SMP_CPUS=6
 ```
 
-This stages GNU userspace, creates a fresh QFS v5 image, imports the staging
+This stages GNU userspace, creates a fresh QFS image, imports the staging
 tree through the QFS driver, checks it, and attaches it as NVMe. The explicit
 `qfs-root-nvme` kernel feature mounts only `nvme0n1` as writable QFS before
 considering ISO modules. A missing or invalid QFS disk is a boot failure,
 not a silent Ext4 fallback. Preserve the disk across subsequent runs with
-`make qemu-smp-qfs-reuse GNU_FULL_PORTS="coreutils bash"`.
-Reuse rebuilds the ISO but does not populate the existing QFS root with updated binaries. See [Building from main](../building.md) for experimental profiles and BIOS boot troubleshooting.
+`make qemu-smp-qfs-reuse GNU_FULL_PORTS="coreutils bash"`. Reuse does not repopulate the disk. Later QFS v5 disks are not supported by this baseline; preserve them separately.
 The ordinary `qemu-smp-next` target still uses the Ext4 recovery module.
 **Do not use the QFS root feature with a physical disk containing unrelated data.**
 
 ## Disk format
 
-A v5 image starts with 256 inode and directory records, 160 journal slots,
-512-byte sectors, 4 KiB pages and 64 pages per book. Book zero holds the
-base metadata and journal. Page zero of every later book is reserved.
-Logical data runs can cross books and skip their headers. Free space is
-derived from live extents, counting hard-link aliases once.
-
-When there are no reusable slots, QFS reserves five pages from the logical
-tail for 64 more records and their timestamps. A live extent occupying
-that tail prevents growth and returns ENOSPC. QFS checks the group count,
-its complement and the volume bounds before allocating in-memory tables.
-The metadata allocation is bounded and fallible. Growth journals all 40
-new sectors and the new group count in a single transaction. Recovery
-applies committed geometry before loading the expanded tables. The on-disk
-record size and base record addresses remain stable.
-
-## File pages and transaction ordering
-
-Buffered reads, executable loads and private file mappings share a VM
-cache on each mounted QFS or ext4 filesystem. It indexes clean pages by
-inode and logical offset. Each index holds up to 32 runs totalling 1 MiB.
-File writes, truncation, inode reuse, replay and mount refresh invalidate
-affected entries. A fill racing invalidation cannot reinsert stale bytes.
-A read-only private mapping pins immutable frames. The pin survives
-descriptor close, eviction and fork. Writable private mappings and runs
-larger than 256 KiB use private copies. The final partial page is
-zero-filled. The current ABI supports page-aligned file offsets and
-whole-region unmap. Shared writable mappings and demand faults remain
-outside this implementation.
-
-On an SMP-safe block device, up to eight independent writes may reserve
-disjoint runs. Preparation copies or zeroes data and flushes it outside
-the volume lock. Each commit rechecks the inode and merges against the
-current metadata before journal publication. A failed preparation drops
-its reservation. Same-inode writes, namespace operations, reads and sync
-wait for conflicting preparation to drain. Journal publication and
-checkpoint stay serialized. A pending barrier stops new reservations.
+The POSIX-format initializer writes QFS version 4. The extended metadata layout uses 256 inode/dentry records, 160 journal slots,
+512-byte sectors, 4 KiB pages and 64 pages per book. Book zero is reserved
+for metadata/journal; page zero of every later book is reserved for its
+header/index. One contiguous run in the logical data-page space can cross
+book boundaries, skipping reserved pages. Free space is derived from live
+extents (hard-link aliases count once); the superblock free count is updated
+with metadata. Existing v3 small-table images are recognized separately.
 
 Regular files support native create/exclusive/append/truncate, sparse gaps
 materialized as zeros, growing/relocated extents, inode-based hard-link
 updates, and orphan lifetime until the final open description closes.
 Metadata commits are journaled and checkpointed; data writes precede
 metadata publication. In-place data overwrites are not atomic.
-Read-only mounts refuse an outstanding committed journal that requires recovery.
+Read-only mounts refuse a pending committed v3 journal rather than writing.
 
 ## Limits and validation
 
@@ -114,9 +83,12 @@ work in order. Failed writes stay queued with a sticky error; a durability
 barrier never reports success after that failure. A write accepted into
 the volatile queue is not necessarily durable until a successful sync.
 
-The optional AP worker can prepare staged data concurrently with a
-foreground write to another inode. The BSP retains syscall completion and
-the journal has one publisher at a time.
+This is the first MTSS/QFS integration phase, not parallel filesystem
+execution: the BSP still owns syscall completion and journal transactions,
+and the block transport is polled. The volume operation lock protects
+ordering and inode lifetime. AP workers, interrupt-driven completions,
+scheduler-blocked I/O waiters, and finer-grained inode/allocator locking
+remain separate future milestones. There is no QFS disk-format change.
 
 ## MTSS AP storage workers and MSI-X (experimental)
 
@@ -159,10 +131,15 @@ cursor reads and write syscalls remain synchronously ordered. These
 waiters do not yet overlap arbitrary user execution with an outstanding
 DMA request.
 
-The optional `nvme-msix` feature routes vector 0xe4 to an admitted xAPIC
-destination. An interrupt epoch and waiter recheck allow a CPU to halt
-safely during completion. Timer wakeups cover lost notifications. See the
-[NVMe transport](../NVME_HW.md) for fallback paths and hardware limits.
+The optional nvme-msix feature validates the PCI MSI-X capability and
+table BAR extent, routes vector 0xe4 to an online xAPIC AP, enables CQ
+interrupts, and uses a lock-free interrupt epoch. The controller owner
+still validates CQ phase, SQID, CID and status, and retains pinned DMA
+ownership through completion. Bounded CQ polling remains the fallback
+for unsupported hardware, lost notifications and timeouts. x2APIC and
+interrupt remapping are not enabled by this path. The controller's
+existing global lock still serializes independent driver calls; the
+multi-queue transport can issue multiple commands within a group.
 
 Guest checks: run stdio-buffer-smoke and look for its positional-read
 success line. Look for the one-shot QFS-MTSS storage wait completion,
@@ -189,9 +166,10 @@ nvme-parallel-io, NVMe multi-queue and MSI-X with MTSS workers. Test the
 feature combinations independently with QFS_PERFORMANCE=1 or
 NVME_PARALLEL_IO=1 on the existing qemu-smp-qfs-workers-irq target.
 
-The optional lower-level device cache has 16 physical-sector-tagged 4 KiB
+The per-volume clean page cache has 16 physical-sector-tagged 4 KiB
 pages (64 KiB), sector-level validity, direct-map collision eviction and
-write-through updates. It caches file extent sectors. Journal metadata and legacy inline data bypass it. Reads use cached ranges when completely
+write-through updates. It caches only V3/V4 file extents, not journal
+metadata or legacy inline data. Reads use cached ranges when completely
 present; partial-sector misses populate the cache. Extent growth or
 relocation, journal replay and refresh invalidate cached pages; writes
 invalidate affected sectors before I/O and populate only successful data.
@@ -219,10 +197,16 @@ all claimed CQs for phase/identity/status-validated completions.
 Completions can retire out of submission order. A namespace flush
 excludes new transfers and waits for admitted transfers to finish.
 Fatal errors reject new work, wait for all lane owners to leave, and
-quiesce the controller without reusing DMA pages. The block driver exposes asynchronous
-submission handles for multiple discontiguous extents. POSIX reads and
-writes retain their synchronous return contract. A CPU can schedule other
-admitted threads during eligible parked requests.
+quiesce the controller without reusing DMA pages. MSI-X remains a
+notification hint with bounded CQ polling fallback.
+
+This is asynchronous submission and independently progressing hardware
+queues, not an asynchronous POSIX block API: the current caller still
+joins its DMA requests before returning. The IRQ handler does not
+retire CQs, and MTSS does not yet schedule unrelated userspace work
+while a storage request is outstanding. QFS allocation and metadata
+commit remain serialized under the volume gate. No performance target
+is guaranteed until guest testing.
 
 Host tests cover cache validity/eviction, repeated reads without block
 I/O, write coherence, single-transaction sequential batching, sticky

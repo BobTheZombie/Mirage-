@@ -11,6 +11,6 @@
 - **Spider-rs** is userspace PID 1. It is a systemd-like service manager for targets, units, userspace service supervision, mount orchestration hooks, logs, shutdown/reboot ordering, and emergency mode.
 - **Normal rootfs** (QFS/ext4/etc.) is separate from `/spider-rt` and may be mutable or read-only according to mount policy.
 
-## Current execution boundaries
+## Mainline execution baseline
 
-The `hw-smp-next` profile leases runnable records to CPU-owned queues. Timer preemption and selected local operations run independently, while shared address-space and lifecycle changes retain BSP ownership/recall boundaries. See [MTSS hardware](kernel/mtss-hardware.md). QFS is writable on the explicit NVMe root profile; Ext4 remains the ISO recovery module. See [QFS](fs/qfs.md). The experimental [runtime restart](boot/runtime-restart.md) resets runtime state rather than replacing the kernel image.
+The PID1 source baseline uses BSP-owned shared kernel state and joined SMP execution batches, with hardware timer preemption, scoped AP work and optional next-generation MTSS features. See [MTSS hardware](kernel/mtss-hardware.md). Native QFS is selected on NVMe by the QFS profile; the ISO recovery module remains separate. [Runtime restart](boot/runtime-restart.md) resets runtime state without replacing the kernel image.

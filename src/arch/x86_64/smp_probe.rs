@@ -1,7 +1,5 @@
 //! Opt-in hardware AP rendezvous and isolated preemptive kernel-worker scheduler.
-//! MTSS runs CPU-private userspace queues. The BSP owns shared kernel state.
-#[cfg(feature="hw-smp-next")]
-pub(crate) mod user;
+//! Opt-in MTSS physical execution batches keep the BSP as the sole kernel state owner.
 use core::sync::atomic::{AtomicBool,AtomicU64,Ordering};
 use crate::kernel::cpu::MAX_CORES;
 #[cfg(feature="hw-smp-mtss")]
@@ -147,9 +145,8 @@ pub(super) fn run(){
         for cpu in 1..=requested {
             if wait(&DISPATCH_READY[cpu]) {online+=1;}
         }
-        crate::kprintln!("[MTSS-SMP] executor CPUs={} requested={} capacity={} mask={:#x} ({})",
-            online,requested+1,MAX_CORES,executor_mask(),
-            if cfg!(feature="hw-smp-next"){"CPU-local user queues"}else{"parallel execution batches"});
+        crate::kprintln!("[MTSS-SMP] executor CPUs={} requested={} capacity={} mask={:#x} (single-owner parallel execution batches)",
+            online,requested+1,MAX_CORES,executor_mask());
         crate::kprintln!("[MTSS-TIMER] BSP PIT target_hz={} AP LAPIC target_hz={} (calibrated per CPU)",super::clock::MTSS_TIMER_HZ,super::clock::MTSS_TIMER_HZ);
         for cpu in 1..=requested {
             if DISPATCH_READY[cpu].load(Ordering::Acquire) {
@@ -534,26 +531,19 @@ pub(super) fn stage_dispatch(cpu:usize,thread:ThreadId,process:ProcessId,root:u6
     assert!(cpu<MAX_CORES && executor_mask().contains(cpu));
     let slot=&DISPATCH[cpu];
     assert_eq!(slot.state.load(Ordering::Acquire),0);
-    unsafe{(*slot.work.get()).write(DispatchWork{thread:thread.raw(),process:process.raw(),root,context,fpu,identity,elapsed_ns:0,quanta:0,preemptions:0});}
+    unsafe{(*slot.work.get()).write(DispatchWork{thread:thread.raw(),process:process.raw(),root,context,fpu,identity,elapsed_ns:0,quanta:1,preemptions:0});}
 }
 
 #[cfg(feature="hw-smp-mtss")]
 fn execute_slot(cpu:usize){
     let slot=&DISPATCH[cpu];
     let mut work=unsafe{(*slot.work.get()).assume_init_read()};
-    let outcome=execute_work(cpu,&mut work,WINDOW_QUANTA.load(Ordering::Acquire));
-    unsafe{(*slot.work.get()).write(work);(*slot.result.get()).write(outcome);}
-    slot.state.store(3,Ordering::Release);
-}
-
-#[cfg(feature="hw-smp-mtss")]
-fn execute_work(cpu:usize,work:&mut DispatchWork,limit:u64)->ThreadRunOutcome {
-    work.quanta+=1;
     let active=ACTIVE_COUNT.fetch_add(1,Ordering::AcqRel)+1;
     PEAK_ACTIVE.fetch_max(active,Ordering::AcqRel);
     // The LAPIC/PIT still bounds the execution quantum. A cheap IRQ
     // epoch check replaces an HPET MMIO read on every local syscall retry.
     let mut start_tick=super::timer_ticks();
+    let limit=WINDOW_QUANTA.load(Ordering::Acquire);
     let user_before=super::user_execution_ns(cpu);
     #[cfg(feature="hw-mtss-clock")]
     let mut deadline=if cpu!=0{arm_ap_slice(cpu)}else{false};
@@ -611,11 +601,12 @@ fn execute_work(cpu:usize,work:&mut DispatchWork,limit:u64)->ThreadRunOutcome {
     if limit>1{WINDOW_DRAIN.store(true,Ordering::Release);}
     #[cfg(feature="hw-mtss-clock")]
     if cpu!=0{stop_ap_slice(deadline);}
-    work.elapsed_ns=work.elapsed_ns.saturating_add(super::user_execution_ns(cpu).saturating_sub(user_before) as u128);
+    work.elapsed_ns=super::user_execution_ns(cpu).saturating_sub(user_before) as u128;
     ACTIVE_COUNT.fetch_sub(1,Ordering::AcqRel);
     // Return to the shared kernel root before acknowledging quiescence.
     assert!(paging::switch_address_space(0).is_some());
-    outcome
+    unsafe{(*slot.work.get()).write(work);(*slot.result.get()).write(outcome);}
+    slot.state.store(3,Ordering::Release);
 }
 
 #[cfg(feature="hw-smp-mtss")]
@@ -703,12 +694,6 @@ pub(super) fn collect_dispatch(cpu:usize)->(CpuContext,FpuState,ThreadRunOutcome
     let work=unsafe{(*slot.work.get()).assume_init_read()};
     let outcome=unsafe{(*slot.result.get()).assume_init_read()};
     slot.state.store(0,Ordering::Release);
-    account_dispatch(cpu,&work,outcome);
-    (work.context,work.fpu,outcome,work.elapsed_ns,work.quanta)
-}
-
-#[cfg(feature="hw-smp-mtss")]
-fn account_dispatch(cpu:usize,work:&DispatchWork,outcome:ThreadRunOutcome){
     if outcome!=ThreadRunOutcome::UserEntryInvalid{
         if DISPATCH_COUNTS[cpu].fetch_add(work.quanta,Ordering::Relaxed)==0{
             crate::kprintln!("[MTSS-SMP] cpu={} first real ring3 slice thread={} pid={} outcome={:?}",cpu,work.thread,work.process,outcome);
@@ -728,6 +713,7 @@ fn account_dispatch(cpu:usize,work:&DispatchWork,outcome:ThreadRunOutcome){
             }
         }
     }
+    (work.context,work.fpu,outcome,work.elapsed_ns,work.quanta)
 }
 
 #[cfg(feature="hw-smp-mtss")]
@@ -753,65 +739,6 @@ pub(super) fn nvme_irq_target()->Option<u32>{
         let apic=EXPECTED[cpu].load(Ordering::Acquire);
         (apic<255).then_some(apic as u32)
     })
-}
-
-// The MSI-X vector is shared. The owner of each outstanding batch publishes
-// one waiter, indexed by its first exclusively claimed I/O queue. An ISR
-// never takes a lane lock, dereferences a request, or waits for the ICR.
-#[cfg(feature="nvme-msix")]
-static NVME_WAITERS: [AtomicU64; super::nvme::MAX_IO_QUEUES] =
-    [const { AtomicU64::new(u64::MAX) }; super::nvme::MAX_IO_QUEUES];
-
-#[cfg(feature="nvme-msix")]
-pub(super) fn wake_nvme_waiters() {
-    let base = AP_WORKER_LAPIC.load(Ordering::Acquire);
-    if base == 0 || base == X2APIC_TRANSPORT { return; }
-    let local = lapic_read(base, 0x20) >> 24;
-    for waiter in &NVME_WAITERS {
-        let target = waiter.load(Ordering::SeqCst);
-        if target >= 255 || target as u32 == local { continue; }
-        // If another IPI is still in flight the local watchdog wakes this
-        // owner. Never stall the completion ISR on a busy APIC.
-        if lapic_read(base, 0x300) & (1 << 12) == 0 {
-            lapic_write(base, 0x310, (target as u32) << 24);
-            lapic_write(base, 0x300, 0x4000 | 0xe5);
-        }
-    }
-}
-
-#[cfg(feature="nvme-msix")]
-pub(super) fn sleep_nvme(lane: usize, observed: u64) -> bool {
-    let Some(cpu) = super::diagnostic_current_cpu() else { return false; };
-    let base = AP_WORKER_LAPIC.load(Ordering::Acquire);
-    if base == 0 || base == X2APIC_TRANSPORT { return false; }
-    if cpu == 0 {
-        // Do not open an IRQ-disabled critical section on the BSP. The
-        // periodic PIT is the BSP's lost-interrupt watchdog.
-        if !super::interrupts::are_enabled() || idt::timer_ticks() == 0 { return false; }
-    } else if !DISPATCH_READY[cpu].load(Ordering::Acquire) {
-        return false;
-    }
-    #[cfg(feature="hw-mtss-kthreads")]
-    if super::KTHREAD_CONTEXT[cpu].load(Ordering::Acquire) != 0 { return false; }
-    super::interrupts::without_interrupts(|| {
-        let waiter = &NVME_WAITERS[lane];
-        waiter.store((lapic_read(base, 0x20) >> 24) as u64, Ordering::SeqCst);
-        // The ISR increments the epoch before scanning waiters. Either it
-        // saw our publication, or we see the increment and skip the halt.
-        if super::nvme::completion_epoch() == observed {
-            super::nvme::HALT_WAITS.fetch_add(1, Ordering::Relaxed);
-            #[cfg(feature="hw-mtss-clock")]
-            if cpu != 0 {
-                // AP storage work runs outside a user/kernel thread slice.
-                // Its idle one-shot may have expired before the request.
-                lapic_write(base, LAPIC_TIMER, 0xe2);
-                lapic_write(base, LAPIC_INITIAL, AP_WORKER_PERIOD[cpu].load(Ordering::Acquire) as u32);
-            }
-            unsafe { core::arch::asm!("sti", "hlt", "cli", options(nostack)); }
-        }
-        waiter.store(u64::MAX, Ordering::SeqCst);
-    });
-    true
 }
 
 #[cfg(feature="hw-smp-mtss")]
@@ -1234,8 +1161,6 @@ pub(super) fn diagnostic_timer_arms(cpu:usize)->(u64,u64){
 }
 #[cfg(feature="hw-smp-mtss")]
 fn executor_has_work(cpu:usize)->bool{
-    #[cfg(feature="hw-smp-next")]
-    if user::published(cpu){return true;}
     if DISPATCH[cpu].state.load(Ordering::SeqCst)==1{return true;}
     #[cfg(feature="qfs-async-writeback")]
     if background_qfs::busy(cpu){return true;}
@@ -1281,8 +1206,6 @@ fn run_ap_workers(cpu:usize)->! {
         if service_owned_io(cpu){warm=true;continue;}
         #[cfg(feature="qfs-async-writeback")]
         if background_qfs::service(cpu){warm=true;continue;}
-        #[cfg(feature="hw-smp-next")]
-        if user::published(cpu){user::run(cpu);warm=true;continue;}
         if slot.state.load(Ordering::Acquire)==1 {
             #[cfg(feature="hw-smp-next")]
             flush_pending_tlb(cpu);

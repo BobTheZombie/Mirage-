@@ -56,7 +56,7 @@ pub mod irq;
 pub mod limine_block;
 pub mod msr;
 pub mod paging;
-#[cfg(any(test, all(feature = "hw-mtss-pmu", target_os = "none", not(feature = "emergency-boot"))))]
+#[cfg(all(feature="hw-mtss-pmu",target_os="none",not(feature="emergency-boot"),not(test)))]
 pub(crate) mod perf;
 pub mod platform;
 
@@ -67,8 +67,6 @@ pub mod ps2_keyboard;
 pub mod seed_rs;
 #[cfg(all(feature="hw-smp-probe",target_os="none",not(feature="emergency-boot"),not(test)))]
 mod smp_probe;
-#[cfg(all(feature="hw-smp-next",target_os="none",not(feature="emergency-boot"),not(test)))]
-pub(crate) use smp_probe::user as user_executor;
 #[cfg(all(feature="hw-mtss-kthreads",target_os="none",not(feature="emergency-boot"),not(test)))]
 pub(crate) mod kthreads;
 pub mod uart16550;
@@ -122,8 +120,6 @@ pub struct PerCpuState {
     pub fast_pid:u64,
     pub fast_budget:u64,
     pub fast_getpid:u64,
-    pub fast_gettid:u64,
-    pub fast_sched_getcpu:u64,
 }
 
 impl PerCpuState {
@@ -132,7 +128,6 @@ impl PerCpuState {
             kernel_stack_top: 0,
             user_rsp: 0,
             scheduler_rsp:0,core_index:u64::MAX,thread_raw:0,user_fx:0,kernel_fx:0,kernel_worker:0,fast_pid:0,fast_budget:0,fast_getpid:0,
-            fast_gettid:0,fast_sched_getcpu:0,
         }
     }
 }
@@ -361,31 +356,14 @@ fn record_syscall(cpu:usize,pid:u64,number:u64,arg2:u64){
         LAST_POLL_PID[cpu].store(pid,Ordering::Relaxed);
     }
 }
-pub(crate) fn diagnostic_fast_syscall(cpu: usize, number: u64) -> u64 {
-    use mirage_abi::syscall::{MIRAGE_SYSCALL_GETPID, MIRAGE_SYSCALL_GETTID, MIRAGE_SYSCALL_SCHED_GETCPU};
-    if cpu >= MAX_CORES { return 0; }
-    // The aligned counters are written only by LOCK INC in TRY_SYSRET.
-    unsafe {
-        let counter = match number {
-            MIRAGE_SYSCALL_GETPID => core::ptr::addr_of_mut!(PER_CPU[cpu].fast_getpid),
-            MIRAGE_SYSCALL_GETTID => core::ptr::addr_of_mut!(PER_CPU[cpu].fast_gettid),
-            MIRAGE_SYSCALL_SCHED_GETCPU => core::ptr::addr_of_mut!(PER_CPU[cpu].fast_sched_getcpu),
-            _ => return 0,
-        };
-        AtomicU64::from_ptr(counter).load(Ordering::Relaxed)
-    }
+pub(crate) fn diagnostic_fast_getpid(cpu:usize)->u64{
+    if cpu>=MAX_CORES{return 0;}
+    // Assembly uses LOCK INC; all concurrent observations are atomic.
+    unsafe{AtomicU64::from_ptr(core::ptr::addr_of_mut!(PER_CPU[cpu].fast_getpid)).load(Ordering::Relaxed)}
 }
-
-pub(crate) fn diagnostic_syscall_count(n: usize) -> u64 {
-    use mirage_abi::syscall::{MIRAGE_SYSCALL_GETPID, MIRAGE_SYSCALL_GETTID, MIRAGE_SYSCALL_SCHED_GETCPU};
-    let ordinary = SYSCALL_COUNTS[n].load(Ordering::Relaxed);
-    match n as u64 {
-        number @ (MIRAGE_SYSCALL_GETPID | MIRAGE_SYSCALL_GETTID | MIRAGE_SYSCALL_SCHED_GETCPU) =>
-            (0..MAX_CORES).fold(ordinary, |total, cpu| {
-                total.saturating_add(diagnostic_fast_syscall(cpu, number))
-            }),
-        _ => ordinary,
-    }
+pub(crate) fn diagnostic_syscall_count(n:usize)->u64{
+    let ordinary=SYSCALL_COUNTS[n].load(Ordering::Relaxed);
+    if n==0{ordinary.saturating_add((0..MAX_CORES).map(diagnostic_fast_getpid).sum::<u64>())}else{ordinary}
 }
 pub(crate) fn diagnostic_polling(cpu:usize)->(u64,u64,u64){
     (POLL_WAITS[cpu].load(Ordering::Relaxed),POLL_YIELDS[cpu].load(Ordering::Relaxed),LAST_POLL_PID[cpu].load(Ordering::Relaxed))

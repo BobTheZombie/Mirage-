@@ -230,15 +230,7 @@ impl CpuContext {
 }
 
 #[derive(Clone,Copy,Debug)]
-pub struct IoWait {
-    pub fd: usize,
-    pub write: bool,
-    pub bytes: usize,
-    pub description: usize,
-    pub generation: u64,
-    pub event_increment: u64,
-    pub started_ns: u128,
-}
+pub struct IoWait {pub fd:usize,pub write:bool,pub bytes:usize,pub description:usize,pub generation:u64,pub event_increment:u64}
 
 /// A scheduler-owned positional storage read, not a borrowed user slice.
 /// All identity and address checks are repeated before completion.
@@ -300,8 +292,6 @@ pub struct ThreadControlBlock {
     pub child_wait: Option<ChildWaitSelector>,
     // Stable description identity, direction and lengths; no user pointers retained.
     pub io_wait: Option<IoWait>,
-    /// Preserve a timed read's origin across libc's post-wakeup retry.
-    pub tty_retry: Option<(usize, u64, u128)>,
     #[cfg(feature="qfs-mtss-workers")]
     pub storage_wait: Option<StorageWait>,
     pub job_resume_ready: bool,
@@ -339,7 +329,6 @@ impl ThreadControlBlock {
             shares_descriptor_table: false,
             child_wait: None,
             io_wait: None,
-            tty_retry: None,
             #[cfg(feature="qfs-mtss-workers")]
             storage_wait: None,
             job_resume_ready:false,
@@ -394,7 +383,6 @@ impl ThreadControlBlock {
         self.suspend_mask = None;
         self.signal_frames=[None;4];self.signal_depth=0;self.signal_alt_base=0;self.signal_alt_size=0;
         self.io_wait=None;
-        self.tty_retry=None;
         #[cfg(feature="qfs-mtss-workers")]
         {self.storage_wait=None;}
         self.job_resume_ready=false;

@@ -1,6 +1,6 @@
 # Mirage Boot Status
 
-> Historical minimal-boot milestone. For current mainline QFS/GNU/MTSS build targets and outstanding runtime checks see [Building from main](building.md). The idle-loop baseline below is not evidence of a complete current GNU/Mirage boot.
+> Historical minimal-boot milestone. The current boot-confirmed PID1 source baseline and GNU/QFS build commands are in [Building from main](building.md).
 
 This page describes the current Mirage boot milestone: a minimal Limine-loaded
 x86_64 kernel image that reaches the kernel idle loop under QEMU, records serial

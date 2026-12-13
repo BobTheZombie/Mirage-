@@ -40,11 +40,7 @@ int mirage_error_to_errno(unsigned long n) {
 }
 #define U(x) ((unsigned long)(x))
 static long call(unsigned long n,unsigned long a,unsigned long b,unsigned long c,unsigned long d,unsigned long e,unsigned long f) {
-    /* Job-control stops suspend execution in MTSS. After SIGCONT,
-       revalidate descriptors, pointers and foreground access in the kernel. */
-    unsigned long result;
-    do { result=mirage_syscall6(n,a,b,c,d,e,f); }
-    while (result==(MIRAGE_SYSCALL_ERROR_BIT|MIRAGE_ERR_RestartTerminal));
+    unsigned long result=mirage_syscall6(n,a,b,c,d,e,f);
     int err=mirage_error_to_errno(result);
     if(err) { errno=err; return -1; }
     return (long)result;
@@ -453,16 +449,9 @@ pid_t waitpid(pid_t pid,int *status,int options){return wait4(pid,status,options
 pid_t wait(int *status){return waitpid(-1,status,0);}
 
 void *mmap(void *address,size_t length,int prot,int flags,int fd,off_t offset){
-    if(address || !length || (prot!=PROT_READ && prot!=(PROT_READ|PROT_WRITE))){
-        errno=EINVAL;return MAP_FAILED;
-    }
-    long r;
-    if(flags==(MAP_PRIVATE|MAP_ANONYMOUS) && fd==-1 && offset==0) {
-        r=C2(USER_MAP,length,prot);
-    } else if(flags==MAP_PRIVATE && offset>=0 && offset%MIRAGE_PAGE_SIZE==0) {
-        if(fd<0){errno=EBADF;return MAP_FAILED;}
-        r=C5(USER_MAP,length,prot,flags,fd,offset);
-    } else {errno=EINVAL;return MAP_FAILED;}
+    if(address || !length || flags!=(MAP_PRIVATE|MAP_ANONYMOUS) || fd!=-1 || offset!=0 ||
+       (prot!=PROT_READ && prot!=(PROT_READ|PROT_WRITE))){errno=EINVAL;return MAP_FAILED;}
+    long r=C2(USER_MAP,length,prot);
     return r<0?MAP_FAILED:(void*)r;
 }
 int munmap(void *address,size_t length){return (int)C2(USER_UNMAP,address,length);}
@@ -581,19 +570,13 @@ int tcsetpgrp(int fd,pid_t p){return (int)C3(IOCTL,fd,0x5410,&p);}
 pid_t getpgid(pid_t pid){return (pid_t)C1(GETPGID,pid);}
 pid_t getpgrp(void){return getpgid(0);}
 int ioctl(int fd,unsigned long request,...){
-    if(request==TCFLSH || request==TCSBRK){
-        va_list a;va_start(a,request);int value=va_arg(a,int);va_end(a);
-        return (int)C3(IOCTL,fd,request,value);
-    }
+    /* Only pointer-argument ioctl requests are supported by this C ABI. */
     va_list a;va_start(a,request);void *p=va_arg(a,void *);va_end(a);
     return (int)C3(IOCTL,fd,request,p);
 }
 
 _Static_assert(sizeof(struct termios)==56,"Mirage termios ABI");
 int tcgetattr(int fd,struct termios *t){return ioctl(fd,TCGETS,t);}
-int tcflush(int fd,int queue){return (int)C3(IOCTL,fd,TCFLSH,queue);}
-int tcdrain(int fd){return (int)C3(IOCTL,fd,TCSBRK,1);}
-pid_t tcgetsid(int fd){pid_t sid=0;return C3(IOCTL,fd,TIOCGSID,&sid)<0?-1:sid;}
 int tcsetattr(int fd,int action,const struct termios *t){
     if(action!=TCSANOW && action!=TCSADRAIN && action!=TCSAFLUSH){errno=EINVAL;return -1;}
     return (int)C3(IOCTL,fd,TCSETS+action,t);

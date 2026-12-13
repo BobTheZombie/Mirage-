@@ -1,7 +1,6 @@
 #ifndef _MIRAGE_TERMIOS_H
 #define _MIRAGE_TERMIOS_H
 #include <stdint.h>
-#include <sys/types.h>
 #include <features.h>
 __BEGIN_DECLS
 typedef uint32_t tcflag_t;
@@ -17,13 +16,10 @@ struct termios {tcflag_t c_iflag,c_oflag,c_cflag,c_lflag;cc_t c_cc[NCCS];speed_t
 #define VTIME 5
 #define VMIN 6
 #define VSUSP 10
+/* Source constants only: TCSETS rejects unsupported physical modes. */
 #define VSTART 8
 #define VSTOP 9
 #define VEOL 11
-#define VWERASE 14
-#define VLNEXT 15
-#define VEOL2 16
-/* TCSETS rejects unsupported physical modes. */
 #define IGNBRK 0x001
 #define BRKINT 0x002
 #define IGNPAR 0x004
@@ -37,8 +33,6 @@ struct termios {tcflag_t c_iflag,c_oflag,c_cflag,c_lflag;cc_t c_cc[NCCS];speed_t
 #define IXANY 0x800
 #define IXOFF 0x1000
 #define OPOST 1
-#define ONLCR 4
-#define ECHOCTL 0x200
 #define ECHOE 0x10
 #define ECHOK 0x20
 #define ECHONL 0x40
@@ -78,12 +72,6 @@ struct termios {tcflag_t c_iflag,c_oflag,c_cflag,c_lflag;cc_t c_cc[NCCS];speed_t
 #define TCSANOW 0
 #define TCSADRAIN 1
 #define TCSAFLUSH 2
-#define TCIFLUSH 0
-#define TCOFLUSH 1
-#define TCIOFLUSH 2
-int tcflush(int,int);
-int tcdrain(int);
-pid_t tcgetsid(int);
 int tcgetattr(int,struct termios *);
 int tcsetattr(int,int,const struct termios *);
 void cfmakeraw(struct termios *);
