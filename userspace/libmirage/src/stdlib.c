@@ -323,6 +323,22 @@ __attribute__((weak)) int unsetenv(const char *key){
     }return 0;
 }
 
+/* POSIX putenv installs the caller's actual string. Unlike setenv it
+ * must neither copy the string nor free it on replacement/removal.
+ * A name without '=' uses the traditional GNU removal extension. */
+__attribute__((weak)) int putenv(char *entry){
+    if(!entry||!*entry||*entry=='='){errno=EINVAL;return -1;}
+    char *equal=strchr(entry,'=');
+    if(!equal)return unsetenv(entry);
+    if(env_prepare())return -1;
+    size_t k=(size_t)(equal-entry),i=0;
+    while(env_vector[i]&&(strncmp(env_vector[i],entry,k)||env_vector[i][k]!='='))++i;
+    if(i==64){errno=ENOMEM;return -1;}
+    if(env_owned[i]&&env_vector[i]!=entry)free(env_vector[i]);
+    env_vector[i]=entry;env_owned[i]=0;
+    return 0;
+}
+
 /* In-place heapsort: no auxiliary memory or recursion. */
 static void sort_swap(unsigned char *a,unsigned char *b,size_t n){while(n--){unsigned char t=*a;*a++=*b;*b++=t;}}
 static void sort_sift(unsigned char *p,size_t root,size_t count,size_t width,int (*cmp)(const void *,const void *)){

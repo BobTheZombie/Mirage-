@@ -432,9 +432,15 @@ def native_gcc(sources, build, stage):
     if not cross.is_file():
         raise SystemExit("Run make gnu-cross-toolchain first")
     env["PATH"] = str(prefix/"bin")+os.pathsep+env["PATH"]
+    if not os.environ.get("MIRAGE_GCC_CXX"):
+        sdk_include=build/"sysroot/usr/include"
+        sync_runtime_headers(sdk_include,prefix)
     probe = build/"toolchain/cxx-probe.cc"
     elf = build/"toolchain/cxx-probe"
-    probe.write_text('#include <string>\nint main(int argc,char **argv){std::string s(argv[0]); return s.size()==(unsigned)argc;}\n')
+    probe.write_text('#include <string>\n#include <stdlib.h>\n'
+                     'int main(int argc,char **argv){std::string s(argv[0]);'
+                     'static char entry[]="MIRAGE_GCC_PROBE=1";'
+                     'if(putenv(entry))return 2;return s.size()==(unsigned)argc;}\n')
     run([*shlex.split(cxx), "-O2", probe, "-o", elf], env=env)
     check_native(elf)
     verify_native_byte_order(build,env)
