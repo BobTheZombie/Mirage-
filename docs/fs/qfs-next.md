@@ -45,7 +45,7 @@ automatically upgraded.
 This is a full-catalog checkpoint implementation, not a persistent
 page-granular B+ tree. Catalog size is bounded by the metadata slot and
 heap availability. It eliminates the fixed 256-inode table, not every
-metadata limit. It does not yet implement deletion, shrinking, links,
+metadata limit. It does not yet implement open-handle lifetime, links,
 permissions, POSIX timestamps, directory enumeration, snapshots, clones,
 metadata journaling separate from COW, persistent free-space tree, true
 on-disk indexed lookup, read-ahead, asynchronous MTSS I/O or root boot.
@@ -97,3 +97,15 @@ The check command validates mountable catalog/checkpoint metadata, not
 file data checksums or a full offline repair. Run one tool process at a
 time; no interprocess image locking yet. Host file errors during write
 abort publication. Existing native GCC QFS v4 volume is unaffected.
+
+## Space reclamation
+
+The experimental transaction API also supports removing files/empty directories,
+shrinking and extending files. Partial-page truncation clears the hidden tail
+using COW, and the free-run allocator does not reclaim data until neither of
+the two checkpoint catalogs references it. The parent index makes ancestor
+checks on directory rename proportional to depth instead of catalog size.
+The hosted tool exposes `truncate` and `remove`. A sparse mock test explicitly
+checks a data page at a physical byte address above 4 GiB, truncation and
+regrowth, and reclamation after advancing both checkpoint generations.
+No open descriptors or hard-link semantics are exposed by this API yet.

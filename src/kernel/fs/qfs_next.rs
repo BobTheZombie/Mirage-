@@ -17,7 +17,7 @@ const MAX_META: usize = (SLOT_PAGES as usize - 1)*PAGE;
 const ROOT: u64 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Error { Io, Invalid, Corrupt, NoSpace, Exists, NotFound, NotDirectory, IsDirectory, Uncertain }
+pub enum Error { Io, Invalid, Corrupt, NoSpace, Exists, NotFound, NotDirectory, IsDirectory, NotEmpty, Uncertain }
 type Result<T> = core::result::Result<T,Error>;
 
 const fn crc_table()->[u32;256]{
@@ -100,11 +100,12 @@ struct Catalog {
     next:u64,
     inodes:BTreeMap<u64,Inode>,
     names:BTreeMap<(u64,Vec<u8>),u64>,
+    parents:BTreeMap<u64,u64>,
 }
 impl Catalog {
     fn new()->Self{
         let mut inodes=BTreeMap::new();inodes.insert(ROOT,Inode::new(true));
-        Self{next:ROOT+1,inodes,names:BTreeMap::new()}
+        Self{next:ROOT+1,inodes,names:BTreeMap::new(),parents:BTreeMap::new()}
     }
     fn lookup(&self,path:&[u8])->Result<u64>{
         if path.first()!=Some(&b'/')||path.len()>PATH_MAX||path.contains(&0){return Err(Error::Invalid);}
@@ -129,7 +130,7 @@ impl Catalog {
         let key=self.parent(path)?;
         if self.names.contains_key(&key){return Err(Error::Exists);}
         let id=self.next;self.next=id.checked_add(1).ok_or(Error::NoSpace)?;
-        self.inodes.insert(id,Inode::new(directory));self.names.insert(key,id);Ok(id)
+        self.inodes.insert(id,Inode::new(directory));self.parents.insert(id,key.0);self.names.insert(key,id);Ok(id)
     }
     fn encode(&self)->Result<Vec<u8>>{
         let mut b=Vec::new();
@@ -184,7 +185,7 @@ impl Catalog {
             rooted.extend(chain);
         }
         if d.p!=b.len(){return Err(Error::Corrupt);}
-        Ok(Self{next,inodes,names})
+        Ok(Self{next,inodes,names,parents})
     }
     fn occupied(&self,out:&mut Vec<(u64,u64)>){
         for i in self.inodes.values(){for e in i.extents.values(){out.push((e.physical,e.physical+e.pages));}}
@@ -200,7 +201,7 @@ impl FreeRuns{
         if at<total{free.insert(at,total);}Self(free)
     }
     // HPFS-inspired locality: prefer the file's last physical run, otherwise
-    // its parent-derived band. Fall back to the next free run, then wrap.
+    // its inode-derived band. Fall back to the next free run, then wrap.
     fn allocate(&mut self,hint:u64,want:u64)->Result<(u64,u64)>{
         let containing=self.0.range(..=hint).next_back().and_then(|(&s,&e)|if hint<e{Some((s,e,hint))}else{None});
         let (s,e,p)=containing.or_else(||self.0.range(hint..).next().map(|(&s,&e)|(s,e,s)))
@@ -370,9 +371,50 @@ impl Transaction<'_>{
         let mut at=new.0;
         while at!=ROOT{
             if at==id{return Err(Error::Invalid);}
-            at=self.catalog.names.iter().find_map(|((p,_),&v)|if v==at{Some(*p)}else{None}).ok_or(Error::Corrupt)?;
+            at=*self.catalog.parents.get(&at).ok_or(Error::Corrupt)?;
         }
-        self.catalog.names.remove(&old);self.catalog.names.insert(new,id);Ok(())
+        self.catalog.names.remove(&old);self.catalog.parents.insert(id,new.0);self.catalog.names.insert(new,id);Ok(())
+    }
+    /// Remove a file or an empty directory. Older checkpoint pages remain
+    /// protected until their generation is retired. No open handles yet.
+    pub fn remove(&mut self,path:&[u8])->Result<()>{
+        let key=self.catalog.parent(path)?;
+        let id=*self.catalog.names.get(&key).ok_or(Error::NotFound)?;
+        if self.catalog.inodes.get(&id).ok_or(Error::Corrupt)?.directory &&
+            self.catalog.names.range((id,Vec::new())..).next().map_or(false,|((p,_),_)|*p==id){
+            return Err(Error::NotEmpty);
+        }
+        self.catalog.names.remove(&key);self.catalog.parents.remove(&id);
+        self.catalog.inodes.remove(&id);Ok(())
+    }
+    /// Shrink or sparsely extend. COW the last partial page when shrinking,
+    /// so subsequent extension never exposes bytes beyond the truncated EOF.
+    pub fn truncate(&mut self,path:&[u8],size:u64)->Result<()>{
+        let result=self.truncate_inner(path,size);
+        if result.is_err(){self.failed=true;}result
+    }
+    fn truncate_inner(&mut self,path:&[u8],size:u64)->Result<()>{
+        let id=self.catalog.lookup(path)?;
+        let i=self.catalog.inodes.get_mut(&id).ok_or(Error::Corrupt)?;
+        if i.directory{return Err(Error::IsDirectory);}
+        if size<i.size{
+            let limit=pages_for(size);
+            i.extents.retain(|&l,e|{
+                if l>=limit{return false;}
+                e.pages=e.pages.min(limit-l);true
+            });
+            let tail=(size%PAGE as u64) as usize;
+            if tail!=0{
+                let logical=size/PAGE as u64;
+                if let Some(old)=i.page(logical){
+                    let mut page=[0;PAGE];read_page(self.device,old,&mut page)?;
+                    page[tail..].fill(0);
+                    let (p,_)=self.free.allocate(old,1)?;
+                    write_page(self.device,p,&page)?;i.replace(logical,p);
+                }
+            }
+        }
+        i.size=size;Ok(())
     }
     /// Extend a file logically, without allocating holes.
     pub fn extend(&mut self,path:&[u8],size:u64)->Result<()>{
@@ -472,6 +514,29 @@ mod tests {
         assert_eq!(v.transaction(|t|t.create(b"/another")),Err(Error::Uncertain));
         d.fail_flush.set(false);let v=Volume::mount(&d).unwrap();
         assert_eq!(v.stat(b"/lost"),Err(Error::NotFound));
+    }
+    #[test]
+    fn physical_address_above_four_gib_and_reclamation(){
+        let d=Disk::new();let mut v=Volume::format(&d).unwrap();
+        v.transaction(|t|{
+            for n in 0..80{let p=alloc::format!("/f{n}");t.create(p.as_bytes())?;}
+            t.write(b"/f79",0,&[7;PAGE*2])?;Ok(())
+        }).unwrap();
+        let id=v.current.lookup(b"/f79").unwrap();
+        let physical=v.current.inodes[&id].page(0).unwrap();
+        assert!(physical*PAGE as u64>4u64*1024*1024*1024);
+        v.transaction(|t|t.truncate(b"/f79",3)).unwrap();
+        v.transaction(|t|t.extend(b"/f79",8192)).unwrap();
+        let mut b=[9;8192];assert_eq!(v.read(b"/f79",0,&mut b).unwrap(),8192);
+        assert_eq!(&b[..3],&[7;3]);assert!(b[3..].iter().all(|&x|x==0));
+        v.transaction(|t|t.remove(b"/f79")).unwrap();
+        // Advance once more: the removed extent is now absent from both
+        // checkpoint catalogs and must be available for future allocation.
+        v.transaction(|t|t.mkdir(b"/empty").map(|_|())).unwrap();
+        let free=FreeRuns::new(total_pages(&d).unwrap(),&v.current,v.previous.as_ref());
+        assert!(free.0.range(..=physical).next_back().map_or(false,|(_,e)|*e>physical));
+        drop(v);let v=Volume::mount(&d).unwrap();
+        assert_eq!(v.stat(b"/f79"),Err(Error::NotFound));
     }
     #[test]
     fn deep_paths_and_dynamic_catalog(){

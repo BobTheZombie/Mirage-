@@ -8,7 +8,7 @@ fn main()->ExitCode{
 fn number(s:&str)->Result<u64,String>{s.parse().map_err(|_|format!("invalid integer: {s}"))}
 fn q<T>(r:Result<T,Error>)->Result<T,String>{r.map_err(|e|format!("{e:?}"))}
 fn usage()->String{
-    "qfs-next mkfs IMAGE BYTES | stat IMAGE PATH | mkdir IMAGE PATH | touch IMAGE PATH | rename IMAGE OLD NEW | extend IMAGE PATH BYTES | write IMAGE PATH OFFSET HOSTFILE | read IMAGE PATH OFFSET LENGTH | check IMAGE".into()
+    "qfs-next mkfs IMAGE BYTES | stat IMAGE PATH | mkdir IMAGE PATH | touch IMAGE PATH | rename IMAGE OLD NEW | extend IMAGE PATH BYTES | truncate IMAGE PATH BYTES | remove IMAGE PATH | write IMAGE PATH OFFSET HOSTFILE | read IMAGE PATH OFFSET LENGTH | check IMAGE".into()
 }
 fn run()->Result<(),String>{
     let a:Vec<String>=env::args().skip(1).collect();
@@ -21,9 +21,9 @@ fn run()->Result<(),String>{
         let d=StdQfsBlockDevice::create_sized(file,512,bytes/512).map_err(|e|format!("{e:?}"))?;
         let v=q(Volume::format(&d))?;println!("QFS v5 generation {}",v.generation());return Ok(());
     }
-    let expected=match cmd{"check"=>2,"stat"|"mkdir"|"touch"=>3,"rename"|"extend"=>4,"read"|"write"=>5,_=>return Err(usage())};
+    let expected=match cmd{"check"=>2,"stat"|"mkdir"|"touch"|"remove"=>3,"rename"|"extend"|"truncate"=>4,"read"|"write"=>5,_=>return Err(usage())};
     if a.len()!=expected{return Err(usage());}
-    let mutate=matches!(cmd,"mkdir"|"touch"|"rename"|"extend"|"write");
+    let mutate=matches!(cmd,"mkdir"|"touch"|"rename"|"extend"|"truncate"|"remove"|"write");
     let file=OpenOptions::new().read(true).write(mutate).open(image).map_err(|e|e.to_string())?;
     let d=StdQfsBlockDevice::new(file).map_err(|e|format!("{e:?}"))?;
     let mut v=q(Volume::mount(&d))?;
@@ -35,6 +35,8 @@ fn run()->Result<(),String>{
         "touch"=>{q(v.transaction(|t|t.create(path)))?;}
         "rename"=>q(v.transaction(|t|t.rename(path,a[3].as_bytes())))?,
         "extend"=>{let size=number(&a[3])?;q(v.transaction(|t|t.extend(path,size)))?;}
+        "truncate"=>{let size=number(&a[3])?;q(v.transaction(|t|t.truncate(path,size)))?;}
+        "remove"=>q(v.transaction(|t|t.remove(path)))?,
         "write"=>{
             let mut offset=number(&a[3])?;
             let mut source=File::open(&a[4]).map_err(|e|e.to_string())?;
