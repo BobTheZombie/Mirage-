@@ -6,6 +6,10 @@
 #include <features.h>
 __BEGIN_DECLS
 typedef struct __mirage_FILE FILE;
+/* Legacy GNU libraries detect a declared FILE through this macro. */
+#ifndef _STDIO_H
+#define _STDIO_H 1
+#endif
 /* Only the single-byte C locale is supported. */
 typedef off_t fpos_t;
 extern FILE *stdin, *stdout, *stderr;
