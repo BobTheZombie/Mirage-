@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Restore libiberty's pre-2023 fallback on GCC 14.2.0.
+"""Restore libiberty's pre-2023 fallback on GCC 14.2.0 and Binutils 2.41.
 
 Without realpath, canonicalize_file_name or Windows support, the upstream
 lrealpath function otherwise falls off its end with no return value.
@@ -22,7 +22,7 @@ def patch_lrealpath(source):
         raise SystemExit("Unexpected lrealpath signature: " + str(path))
     match = TAIL.search(text)
     if not match:
-        raise SystemExit("Unexpected GCC 14.2.0 lrealpath tail: " + str(path))
+        raise SystemExit("Unexpected affected libiberty lrealpath tail: " + str(path))
     original = match.group()
     replacement = original.replace("}", "  " + MARKER + "\n  return strdup (filename);\n}", 1)
     path.write_text(text[:match.start()] + replacement + text[match.end():])
