@@ -112,7 +112,12 @@ int main(int argc,char **argv){
         environ=env;assert(setenv("PATH","/nonexistent:/usr/bin",1)==0);
         execvp("posix-process",args);perror("execvp");_exit(99);
     }
-    int status=-1;assert(waitpid(child,&status,0)==child);
+    int status=-1;
+    struct rusage usage;
+    memset(&usage,0xff,sizeof usage);
+    assert(wait4(child,&status,0,&usage)==child);
+    assert(usage.ru_utime.tv_sec>=0 && usage.ru_utime.tv_usec>=0 &&
+           usage.ru_utime.tv_usec<1000000);
     assert(WIFEXITED(status)&&WEXITSTATUS(status)==23 && p[0]==17);
     assert(umask(parent_mask)==027);
     free(p);

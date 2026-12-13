@@ -430,11 +430,8 @@ void _exit(int status){(void)C1(EXIT,status);for(;;)(void)C0(YIELD);}
 pid_t fork(void){int e=__mirage_pthread_fork_prepare();if(e){errno=e;return -1;}return (pid_t)C0(FORK);}
 pid_t wait4(pid_t pid,int *status,int options,struct rusage *usage){
     if(options & ~(WNOHANG|WUNTRACED|WCONTINUED)){errno=EINVAL;return -1;}
-    /* Resource-usage reporting is not implemented by the native ABI.
-       Reject rather than silently returning fabricated resource counters. */
-    if(usage){errno=ENOSYS;return -1;}
     for(;;){
-        long r=C3(WAIT4,pid,status,options);
+        long r=C4(WAIT4,pid,status,options,usage);
         if(r<0){
             /* QueueEmpty is returned ONLY after a blocking child wait has
                been registered. The kernel wakes us to collect the report. */
@@ -445,6 +442,8 @@ pid_t wait4(pid_t pid,int *status,int options,struct rusage *usage){
         return (pid_t)r;
     }
 }
+_Static_assert(sizeof(struct rusage)==144,"native LP64 rusage ABI");
+pid_t wait3(int *status,int options,struct rusage *usage){return wait4(-1,status,options,usage);}
 pid_t waitpid(pid_t pid,int *status,int options){return wait4(pid,status,options,0);}
 pid_t wait(int *status){return waitpid(-1,status,0);}
 

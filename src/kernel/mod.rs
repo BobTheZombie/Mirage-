@@ -2810,13 +2810,13 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
     }
 
     fn syscall_wait4(&mut self, context: SyscallContext) -> KernelResult<u64> {
-        if context.arg(3)!=0{return Err(KernelError::Filesystem(VfsError::Unsupported));}
-        self.wait_for_child(
+        self.wait_for_child_usage(
             context.caller,
             context.thread,
             context.arg(0) as i64,
             context.arg(1),
             context.arg(2),
+            context.arg(3),
         )
     }
 
@@ -5364,6 +5364,28 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         status_ptr: u64,
         options: u64,
     ) -> KernelResult<u64> {
+        self.wait_for_child_usage(parent,current_thread,selector,status_ptr,options,0)
+    }
+
+    // LP64 struct rusage contains two timeval pairs and fourteen longs.
+    // Only user CPU time is currently measured (including reaped descendants),
+    // consistently with times(). Unmetered fields use the POSIX zero fallback.
+    fn child_rusage(user_ns:u128)->[i64;18] {
+        let mut usage=[0i64;18];
+        usage[0]=(user_ns/1_000_000_000).min(i64::MAX as u128) as i64;
+        usage[1]=((user_ns%1_000_000_000)/1000) as i64;
+        usage
+    }
+
+    fn wait_for_child_usage(
+        &mut self,
+        parent: ProcessId,
+        current_thread: Option<ThreadId>,
+        selector: i64,
+        status_ptr: u64,
+        options: u64,
+        usage_ptr: u64,
+    ) -> KernelResult<u64> {
         const WNOHANG: u64 = 1;
         const WUNTRACED: u64 = 2;
         const WCONTINUED: u64 = 8;
@@ -5374,6 +5396,10 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             .ok_or(KernelError::UnknownProcess)?
             .process_group;
         let wait_selector = decode_child_wait_selector(selector, parent_pgid);
+        if usage_ptr != 0 {
+            if usage_ptr & 7 != 0 {return Err(KernelError::InvalidPointer);}
+            validate_user_access(usage_ptr,core::mem::size_of::<[i64;18]>(),true)?;
+        }
         let mut saw_child = false;
         let mut idx = 0usize;
         while idx < MAX_PROC {
@@ -5384,6 +5410,10 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                         let status = pcb.exit_status.unwrap_or(ExitStatus::exited(0));
                         if status_ptr != 0 {
                             write_user_value::<i32>(status_ptr, status.raw())?;
+                        }
+                        if usage_ptr != 0 {
+                            write_user_value(usage_ptr,Self::child_rusage(
+                                pcb.user_time_ns.saturating_add(pcb.waited_user_time_ns)))?;
                         }
                         let pid = pcb.pid;
                         if let Some(p)=self.process_table[parent_index].as_mut(){
@@ -5399,6 +5429,10 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                     else {None};
                     if let Some(status)=report {
                         if status_ptr!=0 {write_user_value(status_ptr,status)?;}
+                        if usage_ptr!=0 {
+                            write_user_value(usage_ptr,Self::child_rusage(
+                                pcb.user_time_ns.saturating_add(pcb.waited_user_time_ns)))?;
+                        }
                         if let Some(child)=self.process_table[idx].as_mut() {
                             if status==0xffff {child.continue_report=false;} else {child.stop_report=None;}
                         }
@@ -8659,6 +8693,30 @@ mod tests {
 
         assert_eq!(waited, child.raw());
         assert_eq!(status, ExitStatus::exited(42).raw());
+    }
+
+    #[test]
+    fn wait4_reports_accounted_child_usage_and_does_not_reap_on_bad_pointer() {
+        let mut kernel=boot_kernel();
+        let parent=kernel.spawn_initial_process(Credentials::system()).unwrap();
+        let child=kernel.spawn_child_process(parent,0,ProcessPriority::Normal,Credentials::system()).unwrap();
+        let ci=kernel.locate_process(child).unwrap();
+        kernel.process_table[ci].as_mut().unwrap().user_time_ns=1_234_567_890;
+        kernel.process_table[ci].as_mut().unwrap().waited_user_time_ns=10_000_000;
+        kernel.exit_process(child,ExitStatus::exited(42)).unwrap();
+        let bad=SyscallContext::new(parent,None,[child.raw(),0,0,1,0,0]);
+        assert!(matches!(kernel.handle_syscall(SyscallNumber::Wait4.raw(),bad),
+            Err(KernelError::InvalidPointer)));
+        assert_eq!(process_state(&kernel,child),ProcessState::Zombie);
+        let mut usage=[-1i64;18];
+        let mut status=-1i32;
+        let call=SyscallContext::new(parent,None,[child.raw(),&mut status as *mut i32 as u64,
+            0,usage.as_mut_ptr() as u64,0,0]);
+        assert_eq!(kernel.handle_syscall(SyscallNumber::Wait4.raw(),call).unwrap(),child.raw());
+        assert_eq!(status,ExitStatus::exited(42).raw());
+        assert_eq!(usage[0],1);
+        assert_eq!(usage[1],244_567);
+        assert!(usage[2..].iter().all(|&v|v==0));
     }
 
     #[test]

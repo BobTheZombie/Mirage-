@@ -1,6 +1,7 @@
 #ifndef _MIRAGE_SYS_WAIT_H
 #define _MIRAGE_SYS_WAIT_H
 #include <sys/types.h>
+#include <sys/resource.h>
 #include <features.h>
 __BEGIN_DECLS
 #define WNOHANG 1
@@ -16,7 +17,7 @@ __BEGIN_DECLS
 #define WCOREDUMP(s) (((s)&128)!=0)
 pid_t wait(int *);
 pid_t waitpid(pid_t,int *,int);
-struct rusage;
 pid_t wait4(pid_t,int *,int,struct rusage *);
+pid_t wait3(int *,int,struct rusage *);
 __END_DECLS
 #endif

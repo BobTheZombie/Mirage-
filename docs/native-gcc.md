@@ -65,3 +65,7 @@ make gnu-gcc
 ```
 
 Stop at the first failing stage and retain its configure/build diagnostics. Host compiler availability or successful native ELF linking alone does not establish execution. The native C compiler specs request the existing Mirage static executable layout and default target identity, and the guest test explicitly links non-PIE and inspects the resulting ELF before executing it. The full port remains pending until all stages and guest acceptance complete.
+
+## Binutils process accounting prerequisite
+
+The native LP64 SDK defines struct rusage (144 bytes) in sys/resource.h and exposes wait4/wait3. Wait4 now returns the already measured user CPU time, including reaped descendants, in seconds/microseconds; the unmetered system-time and other resource counters are zero, not independently measured statistics. The kernel preserves the zombie if copyout fails, and WNOHANG does not modify the usage record when there is no child report. Existing waitpid/wait callers pass NULL for usage. A host regression test checks the nanosecond conversion and a native POSIX smoke test requests the real record. This resolves the missing rusage definition encountered in Binutils libiberty pex-unix.c; the complete Binutils and native GCC builds still require acceptance.
