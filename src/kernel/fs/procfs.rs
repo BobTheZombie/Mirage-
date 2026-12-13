@@ -247,10 +247,11 @@ fn render<const P:usize,const M:usize>(kernel:&Kernel<P,M>,node:Node,out:&mut Sn
             writeln!(out,"timer_target_hz: {}",x86_64::clock::MTSS_TIMER_HZ)?;
             writeln!(out,"pit_divisor: {}",x86_64::clock::PIT_DIVISOR)?;
             let tsc=x86_64::clock::tsc_frequency();
-            writeln!(out,"clock_timestamp_unit: nanoseconds (hardware)")?;
+            writeln!(out,"clock_timestamp_unit: nanoseconds (hardware)\nprivate_mapping_edits: {}",x86_64::paging::private_mapping_edits())?;
             #[cfg(all(feature="hw-smp-next",target_os="none",not(feature="emergency-boot"),not(test)))]
             {let (requested,completed)=x86_64::diagnostic_tlb();writeln!(out,"tlb_requested_generation: {}\ntlb_completed_generation: {}",requested,completed)?;}
-            writeln!(out,"clocksource: {}\ntsc_frequency_hz: {}\nap_oneshot_enabled: {}",if tsc!=0{"invariant-tsc"}else{"pit"},tsc,cfg!(feature="hw-mtss-clock"))?;
+            writeln!(out,"clocksource: {}\ntsc_frequency_hz: {}\nap_oneshot_enabled: {}",x86_64::clock::clocksource_name(),tsc,cfg!(feature="hw-mtss-clock"))?;
+            writeln!(out,"tsc_status: {}\nhpet_period_fs: {}",x86_64::clock::tsc_status(),x86_64::clock::hpet_period_fs())?;
             writeln!(out,"xstate_mask: {:#x}",x86_64::diagnostic_xstate_mask())?;
             let (sleeps,timers,next)=kernel.timers.diagnostic_deadlines();
             let (futexes,futex_next)=kernel.futexes.diagnostic_deadlines();

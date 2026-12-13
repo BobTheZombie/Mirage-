@@ -14,6 +14,7 @@
 #include <setjmp.h>
 #include <sys/wait.h>
 #include <sys/times.h>
+#include <time.h>
 #include <unistd.h>
 static volatile sig_atomic_t seen;
 static volatile sig_atomic_t child_notices;

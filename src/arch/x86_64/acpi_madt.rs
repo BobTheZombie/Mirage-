@@ -259,3 +259,39 @@ unsafe fn checksum_ok(p: *const u8, len: usize) -> bool {
     }
     sum == 0
 }
+
+
+#[cfg(all(feature="hw-mtss-clock",target_os="none",not(test),not(feature="emergency-boot")))]
+pub(super) fn hpet_address(boot:&BootInfo)->Option<u64>{
+    unsafe{
+        let phys=boot.rsdp?.0;let hhdm=boot.hhdm_offset?;
+        let rp=phys_ptr::<RsdpV1>(phys,hhdm);
+        let v1=read_unaligned(rp)?;
+        if &v1.signature!=RSDP_SIGNATURE||!checksum_ok(rp.cast(),20){return None;}
+        let mut root=v1.rsdt_address as u64;let mut width=4;
+        if v1.revision>=2{
+            let v2=read_unaligned(phys_ptr::<RsdpV2>(phys,hhdm))?;
+            if (36..=4096).contains(&{v2.length})&&checksum_ok(rp.cast(),v2.length as usize)&&v2.xsdt_address!=0{
+                root=v2.xsdt_address;width=8;
+            }
+        }
+        if root==0{return None;}
+        let hp=phys_ptr::<SdtHeader>(root,hhdm);let h=read_unaligned(hp)?;
+        let len=h.length as usize;
+        if h.signature!=if width==8{*b"XSDT"}else{*b"RSDT"} || !(36..=65536).contains(&len)||!checksum_ok(hp.cast(),len){return None;}
+        let entries=hp.cast::<u8>().add(36);
+        for i in 0..(len-36)/width{
+            let p=entries.add(i*width);
+            let address=if width==8{ptr::read_unaligned(p.cast::<u64>())}else{ptr::read_unaligned(p.cast::<u32>()) as u64};
+            if address==0{continue;}
+            let tp=phys_ptr::<SdtHeader>(address,hhdm);let th=read_unaligned(tp)?;
+            if th.signature!=*b"HPET"||!(56..=4096).contains(&{th.length})||!checksum_ok(tp.cast(),th.length as usize){continue;}
+            let raw=tp.cast::<u8>();
+            // HPET generic address structure begins at byte 40.
+            if *raw.add(40)!=0||*raw.add(42)!=0{continue;}
+            let base=ptr::read_unaligned(raw.add(44).cast::<u64>());
+            if base!=0&&base&7==0{return Some(base);}
+        }
+        None
+    }
+}

@@ -1242,6 +1242,8 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         self.next_thread = 1;
         self.message_sequence = 0;
         self.next_socket_handle = 1;
+        #[cfg(all(feature="hw-mtss-clock",target_os="none",not(feature="emergency-boot"),not(test)))]
+        if let Some(info)=boot_info{x86_64::clock::prepare_hpet(info);}
         KERNEL_TIME.init(clock::DEFAULT_FREQUENCY_HZ);
         #[cfg(all(feature="hw-mtss-kthreads",target_os="none",not(feature="emergency-boot"),not(test)))]
         x86_64::kthreads::boot_probe();

@@ -5,6 +5,19 @@ use core::sync::atomic::{AtomicBool, Ordering};
 static MAPPING_EPOCH:core::sync::atomic::AtomicU64=core::sync::atomic::AtomicU64::new(0);
 #[cfg(feature="hw-smp-next")]
 pub(super) fn mapping_epoch()->u64{MAPPING_EPOCH.load(Ordering::Acquire)}
+#[cfg(feature="hw-smp-next")]
+static PRIVATE_MAPPING_EDITS:core::sync::atomic::AtomicU64=core::sync::atomic::AtomicU64::new(0);
+pub(crate) fn private_mapping_edits()->u64{
+    #[cfg(feature="hw-smp-next")]
+    {PRIVATE_MAPPING_EDITS.load(Ordering::Relaxed)}
+    #[cfg(not(feature="hw-smp-next"))]
+    {0}
+}
+#[inline]
+fn note_private_mapping_change(){
+    #[cfg(feature="hw-smp-next")]
+    PRIVATE_MAPPING_EDITS.fetch_add(1,Ordering::Relaxed);
+}
 #[inline]
 fn note_mapping_change(){
     #[cfg(feature="hw-smp-next")]
@@ -849,7 +862,7 @@ pub fn create_user_address_space() -> Option<u64> {
 }
 
 pub fn destroy_user_address_space(root: u64) {
-    note_mapping_change();
+    note_private_mapping_change();
     if root == 0 || root == unsafe { KERNEL_PML4_PHYSICAL } {
         return;
     }
@@ -909,7 +922,7 @@ pub fn map_user_page(
     physical: u64,
     protection: MemoryProtection,
 ) -> Option<()> {
-    note_mapping_change();
+    note_private_mapping_change();
     if root == 0
         || virtual_address >= 0x0000_8000_0000_0000
         || virtual_address & (PAGE_SIZE - 1) != 0
@@ -923,12 +936,13 @@ pub fn map_user_page(
         let pt = user_next_table(pd, index(virtual_address, 21))?;
         let flags = user_flags_from_protection(protection);
         (*pt).entries[index(virtual_address, 12)] = (physical & ADDRESS_MASK) | flags.0;
+        if current_address_space_root()==root{invalidate_page(virtual_address);}
         Some(())
     }
 }
 
 pub fn unmap_user_page(root: u64, virtual_address: u64) -> Option<u64> {
-    note_mapping_change();
+    note_private_mapping_change();
     let pt = user_leaf_table(root, virtual_address)?;
     unsafe {
         let slot = index(virtual_address, 12);

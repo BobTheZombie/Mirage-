@@ -101,6 +101,7 @@ mod tsc {
     use core::sync::atomic::AtomicI64;
     const N:usize=crate::kernel::cpu::MAX_CORES;
     static RATE:AtomicU64=AtomicU64::new(0);
+    static REJECT:AtomicU64=AtomicU64::new(0);
     static ANCHOR:AtomicU64=AtomicU64::new(0);
     static BASE:AtomicU64=AtomicU64::new(0);
     static LAST:AtomicU64=AtomicU64::new(0);
@@ -145,17 +146,19 @@ mod tsc {
     }
     pub(super) fn init(irq_base:u64){
         RATE.store(0,Ordering::Release);
-        if !invariant()||!super::super::interrupts::are_enabled(){return;}
-        let (Some(a),Some(b),Some(c))=(measure_rate(),measure_rate(),measure_rate())else{return;};
+        REJECT.store(0,Ordering::Release);
+        if !invariant(){reject(1);return;}
+        if !super::super::interrupts::are_enabled(){reject(2);return;}
+        let (Some(a),Some(b),Some(c))=(measure_rate(),measure_rate(),measure_rate())else{reject(3);return;};
         let mut samples=[a,b,c];samples.sort_unstable();
         let hz=samples[1];
         // Do not select an unstable source on a heavily delayed virtual CPU.
         if samples[2]-samples[0]>hz/20{
-            crate::kprintln!("[clock] TSC calibration jitter; PIT fallback");return;
+            reject(4);return;
         }
         // Reject the entire source if any admitted AP cannot be synchronized.
         let Some(offsets)=super::super::smp_probe::synchronize_tsc(hz) else{
-            crate::kprintln!("[clock] invariant TSC synchronization rejected; PIT fallback");return;
+            reject(5);return;
         };
         for (i,offset) in offsets.iter().enumerate(){OFFSETS[i].store(*offset,Ordering::Relaxed);}
         let base=pit_to_ns(super::super::timer_ticks().saturating_sub(irq_base).saturating_mul(PIT_DIVISOR));
@@ -164,6 +167,21 @@ mod tsc {
         LAST.store(base,Ordering::Relaxed);
         RATE.store(hz,Ordering::Release);
         crate::kprintln!("[clock] invariant TSC synchronized frequency_hz={}",hz);
+    }
+    fn reject(reason:u64){
+        REJECT.store(reason,Ordering::Release);
+        crate::kprintln!("[clock] invariant TSC rejected: {}",status());
+    }
+    pub(super) fn status()->&'static str{
+        if rate()!=0{return "active";}
+        match REJECT.load(Ordering::Acquire){
+            1=>"CPUID invariant TSC unavailable",
+            2=>"reference IRQs disabled at initialization",
+            3=>"PIT calibration timeout or invalid rate",
+            4=>"calibration samples disagree",
+            5=>"AP synchronization rejected",
+            _=>"not initialized",
+        }
     }
     pub(super) fn rate()->u64{RATE.load(Ordering::Acquire)}
     pub(super) fn nanos(pit:u64)->Option<u64>{
@@ -190,7 +208,10 @@ pub(crate) fn tsc_frequency()->u64{
 }
 pub(crate) fn init_tsc(irq_base:u64){
     #[cfg(all(feature="hw-mtss-clock",target_os="none",not(feature="emergency-boot"),not(test)))]
-    tsc::init(irq_base);
+    {
+        tsc::init(irq_base);
+        if tsc::rate()==0{hpet::anchor(irq_base);}
+    }
     #[cfg(not(all(feature="hw-mtss-clock",target_os="none",not(feature="emergency-boot"),not(test))))]
     let _=irq_base;
 }
@@ -201,7 +222,7 @@ pub(crate) const fn pit_to_ns(cycles:u64)->u64{
 pub(crate) fn monotonic_nanos(pit_cycles:u64)->u64{
     let pit=pit_to_ns(pit_cycles);
     #[cfg(all(feature="hw-mtss-clock",target_os="none",not(feature="emergency-boot"),not(test)))]
-    {tsc::nanos(pit).unwrap_or(pit)}
+    {tsc::nanos(pit).or_else(hpet::nanos).unwrap_or(pit)}
     #[cfg(not(all(feature="hw-mtss-clock",target_os="none",not(feature="emergency-boot"),not(test))))]
     {pit}
 }
@@ -214,4 +235,80 @@ mod conversion_tests{
         assert_eq!(pit_to_ns(PIT_DIVISOR),999_847);
         assert_eq!(pit_to_ns(u64::MAX),u64::MAX);
     }
+}
+
+#[cfg(all(feature="hw-mtss-clock",target_os="none",not(feature="emergency-boot"),not(test)))]
+mod hpet{
+    use super::*;
+    static REG:AtomicU64=AtomicU64::new(0);
+    static PERIOD_FS:AtomicU64=AtomicU64::new(0);
+    static START:AtomicU64=AtomicU64::new(0);
+    static BASE:AtomicU64=AtomicU64::new(0);
+    static ACTIVE:AtomicBool=AtomicBool::new(false);
+    static LAST:AtomicU64=AtomicU64::new(0);
+    fn read(base:u64,offset:u64)->u64{unsafe{core::ptr::read_volatile((base+offset) as *const u64)}}
+    fn write(base:u64,offset:u64,value:u64){unsafe{core::ptr::write_volatile((base+offset) as *mut u64,value);}}
+    pub(super) fn prepare(boot:&super::super::boot::BootInfo){
+        use crate::kernel::mmio::{map_mmio,MmioFlags,PhysAddr};
+        if REG.load(Ordering::Acquire)!=0{return;}
+        let Some(physical)=super::super::acpi_madt::hpet_address(boot)else{
+            crate::kprintln!("[clock] HPET ACPI table unavailable");return;
+        };
+        let Ok(region)=map_mmio(PhysAddr(physical),1024,MmioFlags::DEVICE)else{
+            crate::kprintln!("[clock] HPET MMIO mapping failed");return;
+        };
+        let base=region.virt.0;let cap=read(base,0);
+        let period=cap>>32;
+        // 64-bit counter only: no 32-bit wrap ambiguity during long idle.
+        if cap&(1<<13)==0||period==0||period>100_000_000{
+            crate::kprintln!("[clock] unsupported HPET counter width/period");return;
+        }
+        // Disable legacy replacement; this driver owns only the main counter.
+        // Do not reset a live counter. No comparator interrupt is enabled.
+        let config=read(base,0x10);
+        write(base,0x10,(config&!3)|1);
+        let before=read(base,0xf0);
+        let mut advanced=false;
+        for _ in 0..100_000{if read(base,0xf0)!=before{advanced=true;break;}core::hint::spin_loop();}
+        if !advanced{crate::kprintln!("[clock] HPET counter not advancing");return;}
+        PERIOD_FS.store(period,Ordering::Relaxed);
+        REG.store(base,Ordering::Release);
+        crate::kprintln!("[clock] HPET counter available period_fs={}",period);
+    }
+    pub(super) fn anchor(irq_base:u64){
+        let reg=REG.load(Ordering::Acquire);if reg==0{return;}
+        let base=pit_to_ns(super::super::timer_ticks().saturating_sub(irq_base).saturating_mul(PIT_DIVISOR));
+        START.store(read(reg,0xf0),Ordering::Relaxed);
+        BASE.store(base,Ordering::Relaxed);LAST.store(base,Ordering::Relaxed);
+        ACTIVE.store(true,Ordering::Release);
+        crate::kprintln!("[clock] HPET selected as monotonic clocksource");
+    }
+    pub(super) fn period()->u64{if ACTIVE.load(Ordering::Acquire){PERIOD_FS.load(Ordering::Relaxed)}else{0}}
+    pub(super) fn nanos()->Option<u64>{
+        let period=period();if period==0{return None;}
+        let reg=REG.load(Ordering::Acquire);
+        let cycles=read(reg,0xf0).saturating_sub(START.load(Ordering::Relaxed));
+        let ns=(cycles as u128*period as u128/1_000_000).min(u64::MAX as u128) as u64;
+        let now=BASE.load(Ordering::Relaxed).saturating_add(ns);
+        Some(now.max(LAST.fetch_max(now,Ordering::AcqRel)))
+    }
+}
+#[cfg(all(feature="hw-mtss-clock",target_os="none",not(feature="emergency-boot"),not(test)))]
+pub(crate) fn prepare_hpet(boot:&super::boot::BootInfo){hpet::prepare(boot);}
+pub(crate) fn clocksource_name()->&'static str{
+    if tsc_frequency()!=0{return "invariant-tsc";}
+    if hpet_period_fs()!=0{return "hpet";}
+    "pit"
+}
+pub(crate) fn hpet_period_fs()->u64{
+    #[cfg(all(feature="hw-mtss-clock",target_os="none",not(feature="emergency-boot"),not(test)))]
+    {hpet::period()}
+    #[cfg(not(all(feature="hw-mtss-clock",target_os="none",not(feature="emergency-boot"),not(test))))]
+    {0}
+}
+pub(crate) fn tsc_status()->&'static str{
+    #[cfg(all(feature="hw-mtss-clock",target_os="none",not(feature="emergency-boot"),not(test)))]
+    {tsc::status()}
+    #[cfg(not(all(feature="hw-mtss-clock",target_os="none",not(feature="emergency-boot"),not(test))))]
+    {"disabled"}
 }
