@@ -111,6 +111,7 @@ hw-mtss-clock = ["hw-smp-next"]
 # Restricted stackful ring-0 jobs on independently scheduled AP queues.
 hw-mtss-kthreads = ["hw-mtss-clock"]
 hw-mtss-sysret = ["hw-smp-next"]
+hw-mtss-pmu = ["hw-smp-next"]
 emergency-boot = []
 seed-rs-qemu-emergency = ["emergency-boot"]
 hw-amdgpu = ["hw-pci", "hw-framebuffer"]

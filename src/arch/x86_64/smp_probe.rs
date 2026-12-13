@@ -532,7 +532,9 @@ fn execute_slot(cpu:usize){
     let mut work=unsafe{(*slot.work.get()).assume_init_read()};
     let active=ACTIVE_COUNT.fetch_add(1,Ordering::AcqRel)+1;
     PEAK_ACTIVE.fetch_max(active,Ordering::AcqRel);
-    let start=crate::kernel::time::KERNEL_TIME.now().as_nanos();
+    // The LAPIC/PIT still bounds the execution quantum. A cheap IRQ
+    // epoch check replaces an HPET MMIO read on every local syscall retry.
+    let start_tick=super::timer_ticks();
     let user_before=super::user_execution_ns(cpu);
     #[cfg(feature="hw-mtss-clock")]
     let deadline=if cpu!=0{arm_ap_slice(cpu)}else{false};
@@ -561,7 +563,7 @@ fn execute_slot(cpu:usize){
                 work.context.write_syscall_result(value);
                 LOCAL_SYSCALLS[cpu].fetch_add(1,Ordering::Relaxed);
                 local_returns+=1;
-                if local_returns<32 && crate::kernel::time::KERNEL_TIME.now().as_nanos().saturating_sub(start)<1_000_000{
+                if local_returns<32 && super::timer_ticks()==start_tick{
                     continue;
                 }
                 break ThreadRunOutcome::TimeSliceComplete;

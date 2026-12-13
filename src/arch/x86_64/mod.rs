@@ -56,6 +56,8 @@ pub mod irq;
 pub mod limine_block;
 pub mod msr;
 pub mod paging;
+#[cfg(all(feature="hw-mtss-pmu",target_os="none",not(feature="emergency-boot"),not(test)))]
+pub(crate) mod perf;
 pub mod platform;
 
 pub mod pic;
@@ -475,16 +477,22 @@ fn enter_thread_slice_checked(run_context: &mut ThreadSliceRunContext<'_>, fpu: 
     let _ = (fpu, &mut kernel_fpu);
 
     #[cfg(not(test))]
-    let entered = if paging::switch_address_space(run_context.address_space_root).is_some() {
+    let entered = {
+    let _root_lease=if run_context.address_space_root!=0{Some(paging::read_user_root(run_context.address_space_root))}else{None};
+    if paging::switch_address_space(run_context.address_space_root).is_some() {
         let start=crate::kernel::time::KERNEL_TIME.now().as_nanos();
+        #[cfg(all(feature="hw-mtss-pmu",target_os="none",not(feature="emergency-boot")))]
+        let perf=perf::begin(core);
         unsafe { __mirage_context_restore(run_context.context as *mut CpuContext); }
+        #[cfg(all(feature="hw-mtss-pmu",target_os="none",not(feature="emergency-boot")))]
+        perf::finish(core,perf);
         if run_context.context.privilege_mode==crate::kernel::thread::PrivilegeMode::User{
             account_user(core,crate::kernel::time::KERNEL_TIME.now().as_nanos().saturating_sub(start));
         }
         true
     } else {
         false
-    };
+    }};
 
     #[cfg(test)]
     let entered = {

@@ -1,6 +1,49 @@
 //! Early x86_64 page table construction from bootloader memory information.
 
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool,AtomicUsize,Ordering};
+
+// A private-root lease excludes page-table edits while ring 3 is executing.
+// Hashed buckets are conservative: colliding roots serialize, never alias.
+// The global kernel mutation fence still protects frame reclamation and
+// cross-process operations; this is not a replacement for lifetime tracking.
+const ROOT_GATES:usize=256;
+const ROOT_WRITER:usize=1usize<<(usize::BITS-1);
+static USER_ROOT_GATES:[AtomicUsize;ROOT_GATES]=[const{AtomicUsize::new(0)};ROOT_GATES];
+static ROOT_WRITE_WAITS:core::sync::atomic::AtomicU64=core::sync::atomic::AtomicU64::new(0);
+fn root_gate(root:u64)->&'static AtomicUsize{
+    &USER_ROOT_GATES[((root>>12) as usize)%ROOT_GATES]
+}
+pub(crate) struct RootReadLease(&'static AtomicUsize);
+impl Drop for RootReadLease{fn drop(&mut self){self.0.fetch_sub(1,Ordering::Release);}}
+pub(crate) fn read_user_root(root:u64)->RootReadLease{
+    let gate=root_gate(root);
+    loop{
+        let value=gate.load(Ordering::Acquire);
+        if value<ROOT_WRITER-1&&gate.compare_exchange_weak(value,value+1,Ordering::AcqRel,Ordering::Relaxed).is_ok(){
+            return RootReadLease(gate);
+        }
+        core::hint::spin_loop();
+    }
+}
+struct RootWriteLease(&'static AtomicUsize);
+impl Drop for RootWriteLease{fn drop(&mut self){self.0.store(0,Ordering::Release);}}
+fn write_user_root(root:u64)->RootWriteLease{
+    let gate=root_gate(root);
+    let mut waited=false;
+    loop{
+        let value=gate.load(Ordering::Acquire);
+        if value&ROOT_WRITER==0&&gate.compare_exchange_weak(value,value|ROOT_WRITER,Ordering::AcqRel,Ordering::Relaxed).is_ok(){
+            if value!=0{waited=true;}
+            break;
+        }
+        waited=true;core::hint::spin_loop();
+    }
+    while gate.load(Ordering::Acquire)!=ROOT_WRITER{core::hint::spin_loop();}
+    if waited{ROOT_WRITE_WAITS.fetch_add(1,Ordering::Relaxed);}
+    RootWriteLease(gate)
+}
+pub(crate) fn root_write_waits()->u64{ROOT_WRITE_WAITS.load(Ordering::Relaxed)}
+
 #[cfg(feature="hw-smp-next")]
 static MAPPING_EPOCH:core::sync::atomic::AtomicU64=core::sync::atomic::AtomicU64::new(0);
 #[cfg(feature="hw-smp-next")]
@@ -866,6 +909,7 @@ pub fn destroy_user_address_space(root: u64) {
     if root == 0 || root == unsafe { KERNEL_PML4_PHYSICAL } {
         return;
     }
+    let _lease=write_user_root(root);
     unsafe {
         let pml4 = table_for_physical(root);
         let mut pml4_idx = 0usize;
@@ -929,6 +973,7 @@ pub fn map_user_page(
     {
         return None;
     }
+    let _lease=write_user_root(root);
     unsafe {
         let pml4 = table_for_physical(root);
         let pdpt = user_next_table(pml4, index(virtual_address, 39))?;
@@ -942,6 +987,7 @@ pub fn map_user_page(
 }
 
 pub fn unmap_user_page(root: u64, virtual_address: u64) -> Option<u64> {
+    let _lease=write_user_root(root);
     note_private_mapping_change();
     let pt = user_leaf_table(root, virtual_address)?;
     unsafe {
@@ -960,6 +1006,7 @@ pub fn unmap_user_page(root: u64, virtual_address: u64) -> Option<u64> {
 }
 
 pub fn translate_user_page(root: u64, virtual_address: u64, write: bool) -> Option<u64> {
+    let _lease=read_user_root(root);
     let pt = user_leaf_table(root, virtual_address)?;
     unsafe {
         let entry = (*pt).entries[index(virtual_address, 12)];
@@ -1030,4 +1077,28 @@ pub fn installed() -> bool {
 
 pub fn frame_backed_mapping_enabled() -> bool {
     FRAME_ALLOCATOR_READY.load(Ordering::SeqCst)
+}
+
+#[cfg(test)]
+#[test]
+fn private_root_writer_waits_for_reader_and_unrelated_root_is_independent(){
+    use core::sync::atomic::AtomicBool;
+    let root=0x12345000;
+    let reader=read_user_root(root);
+    let started=AtomicBool::new(false);
+    let acquired=AtomicBool::new(false);
+    std::thread::scope(|scope|{
+        scope.spawn(||{
+            started.store(true,Ordering::Release);
+            let _writer=write_user_root(root);
+            acquired.store(true,Ordering::Release);
+        });
+        while !started.load(Ordering::Acquire)||root_gate(root).load(Ordering::Acquire)&ROOT_WRITER==0{
+            core::hint::spin_loop();
+        }
+        assert!(!acquired.load(Ordering::Acquire));
+        {let _unrelated=write_user_root(root+4096);}
+        drop(reader);
+    });
+    assert!(acquired.load(Ordering::Acquire));
 }

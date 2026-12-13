@@ -118,7 +118,7 @@ impl<const N:usize> SharedRunQueues<N>{
         debug_assert!(self.entries[i].is_some_and(|e|e.allowed.contains(cpu)));
         Some(self.remove_at(i))
     }
-    fn steal(&mut self,cpu:usize,nodes:&[u32;MAX_EXECUTORS])->Option<ScheduleRecord>{
+    fn steal(&mut self,cpu:usize,nodes:&[u32;MAX_EXECUTORS])->Option<(ScheduleRecord,usize)>{
         let mut best=None;
         let mut score=(false,0);
         for donor in 0..MAX_EXECUTORS{
@@ -133,7 +133,7 @@ impl<const N:usize> SharedRunQueues<N>{
                 i=self.next[i];
             }
         }
-        best.map(|i|self.remove_at(i))
+        best.map(|i|{let donor=self.entries[i].unwrap().cpu;(self.remove_at(i),donor)})
     }
     fn move_to(&mut self,i:usize,cpu:usize){
         let old=self.entries[i].expect("runnable pool entry").cpu;
@@ -263,6 +263,7 @@ pub struct Mtss<
     admission_cursor: usize,
     current_cpu: usize,
     steals: u64,
+    remote_steals:u64,
     stats: MtssStats,
     need_resched: bool,
     events: [Option<MtssEvent>; EVENT_QUEUE_DEPTH],
@@ -294,7 +295,7 @@ impl<
             cpu_mask: CpuSet::BSP,
             admission_cursor: 0,
             current_cpu: 0,
-            steals: 0,
+            steals: 0,remote_steals:0,
             stats: MtssStats::new(),
             need_resched: false,
             events: [None; EVENT_QUEUE_DEPTH],
@@ -514,11 +515,18 @@ impl<
     fn preferred_admission(&mut self,thread:ThreadId,allowed:CpuSet)->usize {
         let eligible=allowed.intersection(self.cpu_mask);
         if let Some(last)=self.find_thread_index(thread).and_then(|i|self.last_executor[i]) {
-            if eligible.contains(last) {
-                let best=(0..MAX_EXECUTORS).filter(|&c|eligible.contains(c))
-                    .min_by_key(|&c|self.run_queues.counts[c]).unwrap_or(last);
-                if self.run_queues.counts[last]<=self.run_queues.counts[best].saturating_add(2) {
-                    return last;
+            let best=(0..MAX_EXECUTORS).filter(|&c|eligible.contains(c))
+                .min_by_key(|&c|self.run_queues.counts[c]);
+            if let Some(best)=best{
+                let local=(0..MAX_EXECUTORS).filter(|&c|eligible.contains(c)&&self.nodes[c]==self.nodes[last])
+                    .min_by_key(|&c|self.run_queues.counts[c]);
+                if let Some(local)=local{
+                    // Keep same-node cache/memory locality unless remote
+                    // queue pressure is substantially lower.
+                    if self.run_queues.counts[local]<=self.run_queues.counts[best].saturating_add(4){
+                        if eligible.contains(last)&&self.run_queues.counts[last]<=self.run_queues.counts[local].saturating_add(2){return last;}
+                        return local;
+                    }
                 }
                 return best;
             }
@@ -536,6 +544,7 @@ impl<
     }
 
     pub fn work_steals(&self)->u64 {self.steals}
+    pub fn remote_work_steals(&self)->u64{self.remote_steals}
 
     /// Prefer the local queue; steal a runnable record from the busiest
     /// other enabled queue when empty. The BSP owns queue transitions.
@@ -552,8 +561,9 @@ impl<
         let record=if let Some(record)=self.run_queues.next(cpu){record}
         else {
             if !allow_steal{return Ok(None);}
-            let Some(record)=self.run_queues.steal(cpu,&self.nodes) else{return Ok(None);};
+            let Some((record,donor))=self.run_queues.steal(cpu,&self.nodes) else{return Ok(None);};
             self.steals=self.steals.saturating_add(1);
+            if self.nodes[cpu]!=self.nodes[donor]{self.remote_steals=self.remote_steals.saturating_add(1);}
             record
         };
         self.current_cpu=cpu;

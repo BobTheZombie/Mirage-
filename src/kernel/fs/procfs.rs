@@ -263,7 +263,7 @@ fn render<const P:usize,const M:usize>(kernel:&Kernel<P,M>,node:Node,out:&mut Sn
             writeln!(out,"executor_capacity: {}",cpu::MAX_CORES)?;
             writeln!(out,"processes: {}",kernel.process_table.iter().flatten().count())?;
             writeln!(out,"threads: {}",kernel.thread_table.iter().flatten().count())?;
-            writeln!(out,"work_steals: {}",kernel.mtss_scheduler.work_steals())?;
+            writeln!(out,"work_steals: {}\nremote_work_steals: {}\nroot_write_waits: {}",kernel.mtss_scheduler.work_steals(),kernel.mtss_scheduler.remote_work_steals(),x86_64::paging::root_write_waits())?;
             writeln!(out,"queued_runnable: {}",kernel.mtss_scheduler.runnable_count())?;
             #[cfg(all(feature="qfs-mtss-workers",target_os="none",not(feature="emergency-boot"),not(test)))]
             writeln!(out,"owned_storage_active: {}",x86_64::owned_storage_active())?;
@@ -286,6 +286,10 @@ fn render<const P:usize,const M:usize>(kernel:&Kernel<P,M>,node:Node,out:&mut Sn
                 #[cfg(all(feature="hw-mtss-kthreads",target_os="none",not(feature="emergency-boot"),not(test)))]
                 {let (queued,slices,preemptions,completed)=x86_64::kthreads::diagnostic(id);writeln!(out,"cpu{}_kthreads: queued={} slices={} preemptions={} completed={}",id,queued,slices,preemptions,completed)?;}
                 writeln!(out,"cpu{}_fast_getpid: {}",id,x86_64::diagnostic_fast_getpid(id))?;
+                #[cfg(all(feature="hw-smp-mtss",target_os="none",not(feature="emergency-boot"),not(test)))]
+                writeln!(out,"cpu{}_numa_node: {}",id,x86_64::executor_node(id))?;
+                #[cfg(all(feature="hw-mtss-pmu",target_os="none",not(feature="emergency-boot"),not(test)))]
+                {let (mode,tsc,instructions,cycles)=x86_64::perf::diagnostic(id);writeln!(out,"cpu{}_perf: mode={} tsc_ticks={} instructions={} core_cycles={}",id,mode,tsc,instructions,cycles)?;}
                 let (waits,yields,pid)=x86_64::diagnostic_polling(id);
                 writeln!(out,"cpu{}_poll: wait4_nohang={} yield={} last_poll_pid={}",id,waits,yields,pid)?;
                 write!(out,"cpu{}: dispatch_cycles={} idle_cycles={} user_ns={} hlt_idle_ns={} queued={}",id,state.local_ticks,state.idle_ticks,user,idle,kernel.mtss_scheduler.queued_on(id))?;
