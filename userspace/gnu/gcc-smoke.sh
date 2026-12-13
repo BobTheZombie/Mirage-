@@ -23,13 +23,13 @@ int main(void) {
     return result;
 }
 EOF
-gcc --version
+gcc -no-canonical-prefixes --version
 as --version
 ld --version
-gcc -E hello.c -o hello.i
-gcc -O2 -S hello.c -o hello.s
-gcc -O2 -c hello.c -o hello.o
-gcc -no-pie hello.o -o hello
+gcc -no-canonical-prefixes -E hello.c -o hello.i
+gcc -no-canonical-prefixes -O2 -S hello.c -o hello.s
+gcc -no-canonical-prefixes -O2 -c hello.c -o hello.o
+gcc -no-canonical-prefixes -no-pie hello.o -o hello
 readelf -h hello
 readelf -l hello
 ./hello
