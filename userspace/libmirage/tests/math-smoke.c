@@ -7,7 +7,9 @@
 #include <ctype.h>
 #include <time.h>
 int main(void){
+    assert(!isascii(-1)&&!isascii(-128)&&!isascii(256));
     for(int c=0;c<256;c++){
+        assert(!!isascii(c)==(c<128));
         unsigned mask=(unsigned char)_ctype_[c+1];
         assert(!!(mask&_U)==!!isupper(c));
         assert(!!(mask&_L)==!!islower(c));

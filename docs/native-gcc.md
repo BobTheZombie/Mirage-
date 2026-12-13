@@ -85,3 +85,7 @@ The clean runtime build advanced to native GCC configure, which reported unknown
 ## GCC driver environment compatibility
 
 After endianness configuration passed, gcc.cc and lto-wrapper.cc required putenv. libmirage now provides a weak POSIX putenv implementation that installs caller-owned strings without copying, supports replacing setenv-owned strings, and implements the GNU name-only removal extension. The existing single-threaded environment mutation contract and 64-entry capacity remain unchanged. GNU smoke tests cover pointer identity, mutable values, replacing borrowed strings, empty values and removal. Native GCC refreshes the installed runtime header copies before its C++ link probe, which now references putenv. Rebuild the SDK and directly resume the native GCC stage to retain the successfully built arithmetic and C++ runtime prerequisites. Native guest execution remains to be verified.
+
+## Native GCC cc1 link prerequisite
+
+The compiler backend compiled to libbackend.a, but linking cc1 exposed GMP's unresolved isascii reference. libmirage now provides the actual ASCII range predicate (0 through 127) as a C-linkage function, with declaration and exhaustive byte-range regression tests. The native compiler link must still be repeated. The separate crtend.o GNU-stack warning is not the cause of this failure and is not changed here. Rebuild the SDK and directly resume the native GCC stage; the native GCC fingerprint may reconfigure that stage, but the already-built arithmetic and C++ runtime prerequisites do not need a full clean.

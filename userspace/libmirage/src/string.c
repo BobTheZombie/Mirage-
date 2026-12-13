@@ -43,6 +43,7 @@ char *strdup(const char *s){return strndup(s,strlen(s));}
 void bzero(void *p,size_t n){memset(p,0,n);}
 void bcopy(const void *s,void *d,size_t n){memmove(d,s,n);}
 int bcmp(const void *a,const void *b,size_t n){return memcmp(a,b,n);}
+int isascii(int c){return (unsigned int)c<=127u;}
 int isdigit(int c){return c>='0'&&c<='9';}
 int isupper(int c){return c>='A'&&c<='Z';}
 int islower(int c){return c>='a'&&c<='z';}
