@@ -29,6 +29,8 @@ ld --version
 gcc -E hello.c -o hello.i
 gcc -O2 -S hello.c -o hello.s
 gcc -O2 -c hello.c -o hello.o
-gcc hello.o -o hello
+gcc -no-pie hello.o -o hello
+readelf -h hello
+readelf -l hello
 ./hello
 echo "Mirage native GCC compile/assemble/link/execute PASS"

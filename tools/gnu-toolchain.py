@@ -35,7 +35,8 @@ GCC_FLAGS = ["--target="+TRIPLE, "--enable-languages=c",
              "--disable-shared", "--disable-threads", "--disable-libssp",
              "--disable-libquadmath", "--disable-libgomp", "--disable-libatomic",
              "--disable-libsanitizer", "--disable-libstdcxx", "--disable-lto",
-             "--disable-plugin", "--with-newlib"]
+             "--disable-plugin", "--disable-default-pie", "--disable-default-ssp",
+             "--enable-initfini-array", "--with-newlib"]
 
 def run(args, **kw):
     print("+", shlex.join(map(str, args)), flush=True)
@@ -214,7 +215,7 @@ def bootstrap(sources, build, runtime=False):
     if runtime:
         cross_flags=[flag for flag in cross_flags if flag!="--disable-libstdcxx"]
         args += ["--with-headers="+str(sdk/"include"),
-                 "--enable-libstdcxx", "--enable-hosted-libstdcxx", "--enable-initfini-array",
+                 "--enable-libstdcxx", "--enable-hosted-libstdcxx",
                  "--with-native-system-header-dir=/usr/include",
                  "--disable-libstdcxx-pch", "--disable-libstdcxx-verbose",
                  "--disable-libstdcxx-filesystem-ts", "--disable-libstdcxx-backtrace",

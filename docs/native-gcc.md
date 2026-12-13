@@ -50,3 +50,18 @@ guest-verified. Keep the previously tested Bash/SMP branch unchanged.
 The separate C++ startup object initializes TLS and invokes ordered static constructor arrays. It registers reverse-order finalizers, and the libc exit registry implements C atexit plus bounded Itanium ABI __cxa_atexit/__cxa_finalize registration. The separate C++ link script preserves unwind metadata and rejects legacy constructor sections rather than silently skipping them. Ordinary C and Rust use their original link script and entry object. The C++ runtime probe must link actual libstdc++ with these objects before GCC can be attempted. This is not yet an exception/unwind, full libstdc++, or native compiler acceptance claim.
 
 The C SDK now supplies missing ISO C declarations and implementations required by libstdc++'s cstdlib/cstdio wrappers: division result types, bsearch, llabs, atoll, _Exit, system via native fork/exec/wait, fpos_t, fgetpos/fsetpos, getc/putc symbols, and anonymous tmpfile via mkstemp/unlink. These are real operations, not link-only stubs. system retains the existing single-threaded fork restriction; tmpfile requires writable storage. Smoke coverage is added for the new numeric and file-position interfaces.
+
+## Recommended first build
+
+On the Linux build machine (Debian/Ubuntu package names):
+
+```sh
+sudo apt install build-essential binutils bison flex texinfo libgmp-dev libmpfr-dev libmpc-dev
+make gnu-sysroot-check
+make gnu-binutils
+make gnu-gcc-math
+make gnu-cxx-runtime
+make gnu-gcc
+```
+
+Stop at the first failing stage and retain its configure/build diagnostics. Host compiler availability or successful native ELF linking alone does not establish execution. The native C compiler specs request the existing Mirage static executable layout and default target identity, and the guest test explicitly links non-PIE and inspects the resulting ELF before executing it. The full port remains pending until all stages and guest acceptance complete.
