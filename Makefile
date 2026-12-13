@@ -29,6 +29,11 @@ USER_TARGET_JSON := $(BUILD_DIR)/targets/x86_64-mirage-user.json
 USER_TARGET_JSON_SOURCE := targets/x86_64-mirage-user.json
 CARGO_JSON_TARGET_SPEC_FLAG := $(shell RUSTC_BOOTSTRAP=$(RUSTC_BOOTSTRAP) $(CARGO) -Z help 2>/dev/null | sed -n "s/.*-Z json-target-spec.*/-Z json-target-spec/p")
 UNSTABLE_OPTIONS_FLAG := -Z unstable-options
+# Cargo concatenates rustflags arrays from ancestor .cargo/config files.
+# A linker script must be passed exactly once. Scope the highest-priority
+# encoded flags to cross-target Cargo commands; host tools remain unaffected.
+# Keep .cargo/config.toml for direct Cargo invocations in standalone checkouts.
+MIRAGE_LINK_ENV = CARGO_ENCODED_RUSTFLAGS="$(printf '%s\037%s\037%s' '-Clink-arg=-T$(1)' '-Clink-arg=--gc-sections' '-Clink-arg=--no-eh-frame-hdr')"
 KERNEL_ELF := target/x86_64-mirage/release/mirage-kernel
 SPIDER_RS_ELF := target/x86_64-mirage-user/release/spider-rs
 SPIDER_RSD_ELF := target/x86_64-mirage-user/release/spider-rsd
@@ -63,7 +68,7 @@ spider-rs-clean:
 	rm -rf $(BUILD_DIR)/spider-rt $(BUILD_DIR)/spider-rt.img
 
 spider-rs-check: rust-src check-rust-src $(USER_TARGET_JSON)
-	+RUSTC=$(RUSTC) RUSTC_BOOTSTRAP=$(RUSTC_BOOTSTRAP) $(CARGO) check --release -p spider-rs --bins --no-default-features \
+	+$(call MIRAGE_LINK_ENV,linker/x86_64-user.ld) RUSTC=$(RUSTC) RUSTC_BOOTSTRAP=$(RUSTC_BOOTSTRAP) $(CARGO) check --release -p spider-rs --bins --no-default-features \
 		--target $(USER_TARGET_JSON) \
 		$(CARGO_JSON_TARGET_SPEC_FLAG) \
 		$(UNSTABLE_OPTIONS_FLAG) \
@@ -71,7 +76,7 @@ spider-rs-check: rust-src check-rust-src $(USER_TARGET_JSON)
 		-Z build-std-features=compiler-builtins-mem
 
 userspace-spider-rs: rust-src check-rust-src $(USER_TARGET_JSON)
-	+RUSTC=$(RUSTC) RUSTC_BOOTSTRAP=$(RUSTC_BOOTSTRAP) $(CARGO) build --release -p spider-rs --bins --no-default-features \
+	+$(call MIRAGE_LINK_ENV,linker/x86_64-user.ld) RUSTC=$(RUSTC) RUSTC_BOOTSTRAP=$(RUSTC_BOOTSTRAP) $(CARGO) build --release -p spider-rs --bins --no-default-features \
 		--target $(USER_TARGET_JSON) \
 		$(CARGO_JSON_TARGET_SPEC_FLAG) \
 		$(UNSTABLE_OPTIONS_FLAG) \
@@ -235,7 +240,7 @@ kernel: config-generate rust-src check-rust-src $(TARGET_JSON)
 	else \
 		features=""; \
 	fi; \
-	RUSTC=$(RUSTC) RUSTC_BOOTSTRAP=$(RUSTC_BOOTSTRAP) $(CARGO) build --release --no-default-features --features "$$features" --bin mirage-kernel \
+	$(call MIRAGE_LINK_ENV,linker/x86_64.ld) RUSTC=$(RUSTC) RUSTC_BOOTSTRAP=$(RUSTC_BOOTSTRAP) $(CARGO) build --release --no-default-features --features "$$features" --bin mirage-kernel \
 		--target $(TARGET_JSON) \
 		$(CARGO_JSON_TARGET_SPEC_FLAG) \
 		$(UNSTABLE_OPTIONS_FLAG) \
@@ -259,7 +264,7 @@ qemu-kernel: config-generate rust-src check-rust-src $(TARGET_JSON)
 	else \
 		features=""; \
 	fi; \
-	RUSTC=$(RUSTC) RUSTC_BOOTSTRAP=$(RUSTC_BOOTSTRAP) $(CARGO) build --release --no-default-features --features "$$features" --bin mirage-kernel \
+	$(call MIRAGE_LINK_ENV,linker/x86_64.ld) RUSTC=$(RUSTC) RUSTC_BOOTSTRAP=$(RUSTC_BOOTSTRAP) $(CARGO) build --release --no-default-features --features "$$features" --bin mirage-kernel \
 		--target $(TARGET_JSON) \
 		$(CARGO_JSON_TARGET_SPEC_FLAG) \
 		$(UNSTABLE_OPTIONS_FLAG) \
