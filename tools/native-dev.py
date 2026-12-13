@@ -11,8 +11,31 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 t = SourceFileLoader("mirage_native_toolchain", str(ROOT/"tools/gnu-toolchain.py")).load_module()
 
+def make_source(sources,build):
+    pristine=t.source(sources,"make-4.4.1")
+    src=build/"toolchain/make-mirage-source"
+    name="src/makeint.h"
+    original=(pristine/name).read_text()
+    guard="#if !defined (__GNU_LIBRARY__) && !defined (POSIX) && !defined (_POSIX_VERSION) && !defined(WINDOWS32)"
+    if original.count(guard)!=1:
+        raise SystemExit("Unexpected GNU Make legacy prototype guard")
+    patched=original.replace(guard,guard+" && !defined(__MIRAGE__)")
+    if src.is_symlink():
+        raise SystemExit("Refusing symlinked Make source directory")
+    if not src.exists():
+        shutil.copytree(pristine,src,symlinks=True)
+    stamp=".mirage-source-sha256"
+    if not (src/stamp).is_file() or (src/stamp).read_bytes()!=(pristine/stamp).read_bytes():
+        raise SystemExit("Unexpected private GNU Make source directory")
+    dest=src/name
+    if dest.is_symlink():
+        raise SystemExit("Refusing symlinked makeint.h")
+    if dest.read_text()!=patched:
+        dest.write_text(patched)
+    return src
+
 def build_make(sources, build):
-    src=t.source(sources,"make-4.4.1")
+    src=make_source(sources,build)
     env=t.clean_env()
     inputs=t.native_cc(build,env)
     out=build/"toolchain/native-make"
@@ -21,7 +44,7 @@ def build_make(sources, build):
     # POSIX spawn, dlopen, Guile, or jobserver FIFO on this target.
     t.configure(src,out,["--build="+t.host_triplet(src),"--host="+t.TRIPLE,
                          "--prefix=/usr","--disable-nls","--without-guile",
-                         "--disable-load"],env,inputs+[Path(__file__)])
+                         "--disable-load"],env,inputs+[Path(__file__),src/"src/makeint.h"])
     t.native_make(out,env,"all")
     t.check_native(out/"make")
     print("Native GNU Make link validation passed; guest test required.")

@@ -46,3 +46,14 @@ This branch is experimental; do not replace the saved v4 disk with v5.
 
 No Rust/kernel/guest tests were run by the patch author. Validate locally.
 Do not execute Mirage ELF directly on Linux; it uses a distinct syscall ABI.
+
+## GNU Make 4.4.1 first compile correction
+
+The first native build exposed a legacy getcwd(void) declaration in
+src/makeint.h and missing ar.h. The private Make source copy now excludes
+that obsolete prototype block for __MIRAGE__, without globally defining
+_POSIX_VERSION or claiming full POSIX conformance. The native SDK supplies
+the standard 60-byte ASCII archive member header; header-order tests check
+its size and field offsets. The Make build fingerprint includes the patched
+header, so the dedicated native-make build is reconfigured automatically.
+No kernel or other toolchain build changes are required.
