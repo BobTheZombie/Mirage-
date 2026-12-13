@@ -49,9 +49,10 @@ metadata limit. It does not yet implement deletion, shrinking, links,
 permissions, POSIX timestamps, directory enumeration, snapshots, clones,
 metadata journaling separate from COW, persistent free-space tree, true
 on-disk indexed lookup, read-ahead, asynchronous MTSS I/O or root boot.
-These must be added before production use. Whole-catalog rewrites and
-page-sized COW I/O are baseline correctness mechanisms, not a demonstrated
-performance improvement. Do not claim crash safety without power-loss
+These must be added before production use. Whole-catalog rewrites remain a scalability bottleneck. Aligned contiguous
+read/write runs and full checkpoint pages coalesce up to 64 KiB; partial
+pages use COW read-modify-write. CRC32C uses a lookup table. No performance
+improvement is claimed without benchmarks. Do not claim crash safety without power-loss
 tests on the intended transport.
 
 ## Test
@@ -62,7 +63,7 @@ cargo test --features qfs-std --lib qfs_next
 
 Sparse mock device tests cover 255-byte names, 4096-byte paths, data
 crossing the 5 GiB boundary and page boundaries, 1 TiB logical extension,
-10,000 entries, rename, remount, extent coalescing, corrupt newest
+100,000 entries, rename, remount, extent coalescing, corrupt newest
 checkpoint fallback, and a failed flush. They do not write 5 GiB of
 physical data or verify a physical NVMe transport. Build and run before
 merging. Existing qfs tests and native GCC root stay on v4.
@@ -72,3 +73,27 @@ merging. Existing qfs tests and native GCC root stay on v4.
 - Microsoft HPFS overview: https://learn.microsoft.com/en-us/troubleshoot/windows-client/backup-and-storage/fat-hpfs-and-ntfs-file-systems
 - Apple HFS Plus TN1150: https://developer.apple.com/library/archive/technotes/tn/tn1150.html
 - Apple APFS overview: https://developer.apple.com/documentation/Foundation/about-apple-file-system
+
+## Hosted image exerciser
+
+The separate binary never modifies a v4 image and mkfs refuses an existing
+path. Example with a sparse 8 GiB host image (not the QFS root image):
+
+```sh
+cargo build --features qfs-std --bin qfs-next
+Q=target/debug/qfs-next
+$Q mkfs qfs-next-test.img 8589934592
+$Q touch qfs-next-test.img /large
+printf 'Mirage' > /tmp/qfs-next-payload
+$Q write qfs-next-test.img /large 5368709120 /tmp/qfs-next-payload
+$Q extend qfs-next-test.img /large 1099511627776
+$Q stat qfs-next-test.img /large
+$Q read qfs-next-test.img /large 5368709120 6
+$Q check qfs-next-test.img
+```
+
+Expected: size 1099511627776, allocated_pages=1, read returns Mirage.
+The check command validates mountable catalog/checkpoint metadata, not
+file data checksums or a full offline repair. Run one tool process at a
+time; no interprocess image locking yet. Host file errors during write
+abort publication. Existing native GCC QFS v4 volume is unaffected.

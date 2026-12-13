@@ -55,6 +55,11 @@ name = "qfsprogs"
 path = "src/bin/qfsprogs.rs"
 required-features = ["qfs-std"]
 
+[[bin]]
+name = "qfs-next"
+path = "src/bin/qfs-next.rs"
+required-features = ["qfs-std"]
+
 [features]
 default = ["mock"]
 mock = []

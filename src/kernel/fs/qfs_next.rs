@@ -20,12 +20,19 @@ const ROOT: u64 = 1;
 pub enum Error { Io, Invalid, Corrupt, NoSpace, Exists, NotFound, NotDirectory, IsDirectory, Uncertain }
 type Result<T> = core::result::Result<T,Error>;
 
+const fn crc_table()->[u32;256]{
+    let mut table=[0;256];let mut i=0;
+    while i<256{
+        let mut c=i as u32;let mut j=0;
+        while j<8{c=(c>>1)^(0x82f63b78&0u32.wrapping_sub(c&1));j+=1;}
+        table[i]=c;i+=1;
+    }
+    table
+}
+const CRC_TABLE:[u32;256]=crc_table();
 fn crc32c(b: &[u8]) -> u32 {
     let mut crc = !0u32;
-    for &v in b {
-        crc ^= v as u32;
-        for _ in 0..8 { crc = (crc >> 1) ^ (0x82f63b78 & 0u32.wrapping_sub(crc & 1)); }
-    }
+    for &v in b { crc = (crc>>8)^CRC_TABLE[((crc^v as u32)&255) as usize]; }
     !crc
 }
 fn put64(b: &mut Vec<u8>, v:u64) { b.extend_from_slice(&v.to_le_bytes()); }
@@ -194,11 +201,12 @@ impl FreeRuns{
     }
     // HPFS-inspired locality: prefer the file's last physical run, otherwise
     // its parent-derived band. Fall back to the next free run, then wrap.
-    fn allocate(&mut self,hint:u64)->Result<u64>{
+    fn allocate(&mut self,hint:u64,want:u64)->Result<(u64,u64)>{
         let containing=self.0.range(..=hint).next_back().and_then(|(&s,&e)|if hint<e{Some((s,e,hint))}else{None});
         let (s,e,p)=containing.or_else(||self.0.range(hint..).next().map(|(&s,&e)|(s,e,s)))
             .or_else(||self.0.iter().next().map(|(&s,&e)|(s,e,s))).ok_or(Error::NoSpace)?;
-        self.0.remove(&s);if s<p{self.0.insert(s,p);}if p+1<e{self.0.insert(p+1,e);}Ok(p)
+        let n=want.min(e-p);
+        self.0.remove(&s);if s<p{self.0.insert(s,p);}if p+n<e{self.0.insert(p+n,e);}Ok((p,n))
     }
 }
 fn total_pages(d:&dyn BlockStorageDevice)->Result<u64>{
@@ -214,13 +222,30 @@ fn write_page(d:&dyn BlockStorageDevice,p:u64,b:&[u8;PAGE])->Result<()>{
     if p>=total_pages(d)?{return Err(Error::NoSpace);}
     if d.write_sectors(p*8,b).map_err(|_|Error::Io)?!=PAGE{return Err(Error::Io);}Ok(())
 }
+const IO_PAGES:u64=16;
+fn transfer_bounds(d:&dyn BlockStorageDevice,p:u64,n:usize)->Result<()>{
+    if n==0||n%PAGE!=0||n/PAGE>IO_PAGES as usize{return Err(Error::Invalid);}
+    if p.checked_add((n/PAGE) as u64).ok_or(Error::Invalid)?>total_pages(d)?{return Err(Error::Corrupt);}
+    Ok(())
+}
+fn read_run(d:&dyn BlockStorageDevice,p:u64,b:&mut [u8])->Result<()>{
+    transfer_bounds(d,p,b.len())?;
+    if d.read_sectors(p*8,b).map_err(|_|Error::Io)?!=b.len(){return Err(Error::Io);}Ok(())
+}
+fn write_run(d:&dyn BlockStorageDevice,p:u64,b:&[u8])->Result<()>{
+    transfer_bounds(d,p,b.len())?;
+    if d.write_sectors(p*8,b).map_err(|_|Error::Io)?!=b.len(){return Err(Error::Io);}Ok(())
+}
 fn flush(d:&dyn BlockStorageDevice)->Result<()>{d.flush().map_err(|_|Error::Io)}
-fn checkpoint(d:&dyn BlockStorageDevice,slot:u64,generation:u64,c:&Catalog)->Result<()>{
-    let body=c.encode()?;
+fn checkpoint(d:&dyn BlockStorageDevice,slot:u64,generation:u64,body:&[u8])->Result<()>{
     let base=slot*SLOT_PAGES;
-    for (idx,chunk) in body.chunks(PAGE).enumerate(){
-        let mut page=[0;PAGE];page[..chunk.len()].copy_from_slice(chunk);
-        write_page(d,base+1+idx as u64,&page)?;
+    let full=body.len()/PAGE*PAGE;
+    for (idx,chunk) in body[..full].chunks(IO_PAGES as usize*PAGE).enumerate(){
+        write_run(d,base+1+idx as u64*IO_PAGES,chunk)?;
+    }
+    if full<body.len(){
+        let mut page=[0;PAGE];page[..body.len()-full].copy_from_slice(&body[full..]);
+        write_page(d,base+1+(full/PAGE) as u64,&page)?;
     }
     // Data and catalog must be durable before the new root becomes visible.
     flush(d)?;
@@ -229,7 +254,7 @@ fn checkpoint(d:&dyn BlockStorageDevice,slot:u64,generation:u64,c:&Catalog)->Res
     h[16..24].copy_from_slice(&generation.to_le_bytes());
     h[24..32].copy_from_slice(&total_pages(d)?.to_le_bytes());
     h[32..40].copy_from_slice(&(body.len() as u64).to_le_bytes());
-    h[40..44].copy_from_slice(&crc32c(&body).to_le_bytes());
+    h[40..44].copy_from_slice(&crc32c(body).to_le_bytes());
     let sum=crc32c(&h[..44]);h[44..48].copy_from_slice(&sum.to_le_bytes());
     write_page(d,base,&h)?;flush(d)
 }
@@ -256,7 +281,7 @@ impl<'a> Volume<'a>{
     pub fn format(device:&'a dyn BlockStorageDevice)->Result<Self>{
         total_pages(device)?;let mut page=[0;PAGE];
         for slot in 0..2{read_page(device,slot*SLOT_PAGES,&mut page)?;if page.iter().any(|&v|v!=0){return Err(Error::Exists);}}
-        let current=Catalog::new();checkpoint(device,0,1,&current)?;
+        let current=Catalog::new();checkpoint(device,0,1,&current.encode()?)?;
         Ok(Self{device,current,previous:None,slot:0,generation:1,uncertain:false})
     }
     pub fn mount(device:&'a dyn BlockStorageDevice)->Result<Self>{
@@ -276,6 +301,7 @@ impl<'a> Volume<'a>{
     pub fn generation(&self)->u64{self.generation}
     pub fn inode_count(&self)->usize{self.current.inodes.len()}
     pub fn stat(&self,path:&[u8])->Result<(u64,u64,bool)>{
+        if self.uncertain{return Err(Error::Uncertain);}
         let id=self.current.lookup(path)?;let i=self.current.inodes.get(&id).ok_or(Error::Corrupt)?;
         Ok((i.size,i.extents.values().map(|e|e.pages).sum(),i.directory))
     }
@@ -288,8 +314,23 @@ impl<'a> Volume<'a>{
         let mut pos=0;
         while pos<n{
             let at=offset+pos as u64;let within=(at%PAGE as u64) as usize;
+            let logical=at/PAGE as u64;
+            if within==0 && n-pos>=PAGE {
+                if let Some((&start,e))=i.extents.range(..=logical).next_back(){
+                    let delta=logical-start;
+                    if delta<e.pages {
+                        let pages=(e.pages-delta).min(IO_PAGES).min(((n-pos)/PAGE) as u64);
+                        let count=pages as usize*PAGE;
+                        read_run(self.device,e.physical+delta,&mut out[pos..pos+count])?;
+                        pos+=count;continue;
+                    }
+                }
+                let next=i.extents.range(logical..).next().map(|(&start,_)|start).unwrap_or(u64::MAX);
+                let pages=(next-logical).min(((n-pos)/PAGE) as u64);
+                if pages>0{let count=pages as usize*PAGE;out[pos..pos+count].fill(0);pos+=count;continue;}
+            }
             let count=(PAGE-within).min(n-pos);
-            if let Some(p)=i.page(at/PAGE as u64){let mut page=[0;PAGE];read_page(self.device,p,&mut page)?;out[pos..pos+count].copy_from_slice(&page[within..within+count]);}
+            if let Some(p)=i.page(logical){let mut page=[0;PAGE];read_page(self.device,p,&mut page)?;out[pos..pos+count].copy_from_slice(&page[within..within+count]);}
             else{out[pos..pos+count].fill(0);}
             pos+=count;
         }
@@ -307,8 +348,8 @@ impl<'a> Volume<'a>{
         let generation=self.generation.checked_add(1).ok_or(Error::NoSpace)?;
         let slot=1-self.slot;
         // Encoding errors are reported before any checkpoint modification.
-        tx.catalog.encode()?;
-        if checkpoint(self.device,slot,generation,&tx.catalog).is_err(){
+        let body=tx.catalog.encode()?;
+        if checkpoint(self.device,slot,generation,&body).is_err(){
             self.uncertain=true;return Err(Error::Uncertain);
         }
         self.previous=Some(core::mem::replace(&mut self.current,tx.catalog));
@@ -352,13 +393,21 @@ impl Transaction<'_>{
         while pos<data.len(){
             let at=offset+pos as u64;let logical=at/PAGE as u64;
             let within=(at%PAGE as u64) as usize;let count=(PAGE-within).min(data.len()-pos);
-            let mut page=[0;PAGE];
-            if count!=PAGE{if let Some(p)=i.page(logical){read_page(self.device,p,&mut page)?;}}
-            page[within..within+count].copy_from_slice(&data[pos..pos+count]);
-            let bands=(self.total-DATA_START)/BAND_PAGES+1;
+            let bands=(self.total-DATA_START-1)/BAND_PAGES+1;
             let default=DATA_START+(id%bands)*BAND_PAGES;
             let hint=i.extents.range(..=logical).next_back().map(|(_,e)|e.physical+e.pages).unwrap_or(default);
-            let p=self.free.allocate(hint)?;
+            if within==0 && data.len()-pos>=PAGE {
+                let want=(((data.len()-pos)/PAGE) as u64).min(IO_PAGES);
+                let (p,pages)=self.free.allocate(hint,want)?;
+                let bytes=pages as usize*PAGE;
+                write_run(self.device,p,&data[pos..pos+bytes])?;
+                for k in 0..pages{i.replace(logical+k,p+k);}
+                pos+=bytes;continue;
+            }
+            let mut page=[0;PAGE];
+            if let Some(p)=i.page(logical){read_page(self.device,p,&mut page)?;}
+            page[within..within+count].copy_from_slice(&data[pos..pos+count]);
+            let (p,_)=self.free.allocate(hint,1)?;
             write_page(self.device,p,&page)?;i.replace(logical,p);pos+=count;
         }
         i.size=i.size.max(end);Ok(pos)
@@ -376,16 +425,23 @@ mod tests {
         fn sector_size(&self)->usize{512}
         fn sector_count(&self)->u64{(1u64<<24)*8}
         fn read_sectors(&self,s:u64,b:&mut [u8])->core::result::Result<usize,DeviceError>{
-            if s%8!=0||b.len()!=PAGE{return Err(DeviceError::Unsupported);}
-            if let Some(p)=self.pages.borrow().get(&(s/8)){b.copy_from_slice(p);}else{b.fill(0);}Ok(PAGE)
+            if s%8!=0||b.len()%PAGE!=0{return Err(DeviceError::Unsupported);}
+            let pages=self.pages.borrow();
+            for (i,chunk) in b.chunks_mut(PAGE).enumerate(){
+                if let Some(p)=pages.get(&(s/8+i as u64)){chunk.copy_from_slice(p);}else{chunk.fill(0);}
+            }Ok(b.len())
         }
         fn write_sectors(&self,s:u64,b:&[u8])->core::result::Result<usize,DeviceError>{
-            if s%8!=0||b.len()!=PAGE{return Err(DeviceError::Unsupported);}
-            self.pages.borrow_mut().insert(s/8,b.try_into().unwrap());Ok(PAGE)
+            if s%8!=0||b.len()%PAGE!=0{return Err(DeviceError::Unsupported);}
+            let mut pages=self.pages.borrow_mut();
+            for (i,chunk) in b.chunks(PAGE).enumerate(){pages.insert(s/8+i as u64,chunk.try_into().unwrap());}
+            Ok(b.len())
         }
         fn flush(&self)->core::result::Result<(),DeviceError>{if self.fail_flush.get(){Err(DeviceError::Unsupported)}else{Ok(())}}
         fn discard(&self,_:u64,_:u64)->core::result::Result<(),DeviceError>{Err(DeviceError::Unsupported)}
     }
+    #[test]
+    fn crc32c_reference(){assert_eq!(crc32c(b"123456789"),0xe3069283);}
     #[test]
     fn long_names_sparse_large_file_and_remount(){
         let d=Disk::new();let mut v=Volume::format(&d).unwrap();
@@ -423,10 +479,10 @@ mod tests {
         v.transaction(|t|{
             let mut p=Vec::new();
             for _ in 0..16{p.push(b'/');p.extend_from_slice(&[b'a';255]);t.mkdir(&p)?;}
-            for n in 0..10000{let p=alloc::format!("/entry-{n:05}");t.create(p.as_bytes())?;}
+            for n in 0..100000{let p=alloc::format!("/entry-{n:06}");t.create(p.as_bytes())?;}
             Ok(())
         }).unwrap();drop(v);
-        let v=Volume::mount(&d).unwrap();assert_eq!(v.inode_count(),10017);
-        assert!(v.stat(b"/entry-09999").is_ok());
+        let v=Volume::mount(&d).unwrap();assert_eq!(v.inode_count(),100017);
+        assert!(v.stat(b"/entry-099999").is_ok());
     }
 }
