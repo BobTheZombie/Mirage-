@@ -31,7 +31,7 @@ CARGO_JSON_TARGET_SPEC_FLAG := $(shell RUSTC_BOOTSTRAP=$(RUSTC_BOOTSTRAP) $(CARG
 UNSTABLE_OPTIONS_FLAG := -Z unstable-options
 # Cargo concatenates rustflags arrays from ancestor .cargo/config files.
 # A linker script must be passed exactly once. Scope the highest-priority
-# encoded flags to cross-target Cargo commands; host tools remain unaffected.
+# encoded flags to userspace Cargo commands; leave kernel and host builds unchanged.
 # Keep .cargo/config.toml for direct Cargo invocations in standalone checkouts.
 MIRAGE_LINK_ENV = CARGO_ENCODED_RUSTFLAGS="$$(printf '%s\037%s\037%s' '-Clink-arg=-T$(1)' '-Clink-arg=--gc-sections' '-Clink-arg=--no-eh-frame-hdr')"
 KERNEL_ELF := target/x86_64-mirage/release/mirage-kernel
@@ -240,7 +240,7 @@ kernel: config-generate rust-src check-rust-src $(TARGET_JSON)
 	else \
 		features=""; \
 	fi; \
-	$(call MIRAGE_LINK_ENV,linker/x86_64.ld) RUSTC=$(RUSTC) RUSTC_BOOTSTRAP=$(RUSTC_BOOTSTRAP) $(CARGO) build --release --no-default-features --features "$$features" --bin mirage-kernel \
+	RUSTC=$(RUSTC) RUSTC_BOOTSTRAP=$(RUSTC_BOOTSTRAP) $(CARGO) build --release --no-default-features --features "$$features" --bin mirage-kernel \
 		--target $(TARGET_JSON) \
 		$(CARGO_JSON_TARGET_SPEC_FLAG) \
 		$(UNSTABLE_OPTIONS_FLAG) \
@@ -264,7 +264,7 @@ qemu-kernel: config-generate rust-src check-rust-src $(TARGET_JSON)
 	else \
 		features=""; \
 	fi; \
-	$(call MIRAGE_LINK_ENV,linker/x86_64.ld) RUSTC=$(RUSTC) RUSTC_BOOTSTRAP=$(RUSTC_BOOTSTRAP) $(CARGO) build --release --no-default-features --features "$$features" --bin mirage-kernel \
+	RUSTC=$(RUSTC) RUSTC_BOOTSTRAP=$(RUSTC_BOOTSTRAP) $(CARGO) build --release --no-default-features --features "$$features" --bin mirage-kernel \
 		--target $(TARGET_JSON) \
 		$(CARGO_JSON_TARGET_SPEC_FLAG) \
 		$(UNSTABLE_OPTIONS_FLAG) \

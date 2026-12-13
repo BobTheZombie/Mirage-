@@ -42,7 +42,7 @@ git status --short --branch
 
 Both Rust target specs use LLVM `x86_64-unknown-none`, static relocation and no red zone. The kernel uses the kernel code model and `linker/x86_64.ld`; userspace uses the small code model and `linker/x86_64-user.ld`. Do not substitute Linux executables or use the kernel linker script for userspace. `make target-json` generates compiler-compatible specs under `build/targets/`.
 
-Use Make for cross-target builds: its target-specific `CARGO_ENCODED_RUSTFLAGS` prevents duplicate linker arguments inherited from parent Cargo configuration. The host-side QFS tools and other host commands are separate from the cross-target flags.
+Use Make for cross-target builds. The userspace recipes set `CARGO_ENCODED_RUSTFLAGS` to prevent duplicate linker arguments inherited from parent Cargo configuration. Kernel recipes retain their original Cargo target configuration; host tools are unaffected.
 
 ## First boot: native QFS and GNU Bash
 
