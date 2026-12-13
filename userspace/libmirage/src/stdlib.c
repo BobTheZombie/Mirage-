@@ -352,3 +352,67 @@ void qsort(void *base,size_t n,size_t width,int (*cmp)(const void *,const void *
     for(size_t i=n/2;i>0;--i)sort_sift(p,i-1,n,width,cmp);
     for(size_t i=n-1;i>0;--i){sort_swap(p,p+i*width,width);sort_sift(p,0,i,width,cmp);}
 }
+
+/* Resolve one component at a time: the current VFS lstat/readlink operate
+ * on final symlinks without traversing intermediate symlinks. Never collapse
+ * ".." before testing its preceding component or expanding a link. */
+char *realpath(const char *path,char *resolved){
+    if(!path){errno=EINVAL;return NULL;}
+    if(!*path){errno=ENOENT;return NULL;}
+    char pending[PATH_MAX],current[PATH_MAX],target[PATH_MAX];
+    size_t n=strnlen(path,sizeof pending);
+    if(n==sizeof pending){errno=ENAMETOOLONG;return NULL;}
+    memcpy(pending,path,n+1);
+    if(path[0]=='/'){current[0]='/';current[1]=0;}
+    else if(!getcwd(current,sizeof current))return NULL;
+    unsigned links=0;
+    size_t at=0;
+    for(;;){
+        while(pending[at]=='/')++at;
+        if(!pending[at])break;
+        size_t start=at;
+        while(pending[at]&&pending[at]!='/')++at;
+        size_t len=at-start;
+        int more=pending[at]=='/';
+        struct stat st;
+        if(len==1&&pending[start]=='.'){
+            if(access(current,X_OK)<0)return NULL;
+            continue;
+        }
+        if(len==2&&pending[start]=='.'&&pending[start+1]=='.'){
+            if(access(current,X_OK)<0)return NULL;
+            char *slash=strrchr(current,'/');
+            if(slash==current)current[1]=0;else *slash=0;
+            continue;
+        }
+        if(len>NAME_MAX){errno=ENAMETOOLONG;return NULL;}
+        if(access(current,X_OK)<0)return NULL;
+        size_t parent=strlen(current);
+        size_t sep=parent!=1;
+        if(parent+sep+len>=sizeof current){errno=ENAMETOOLONG;return NULL;}
+        if(sep)current[parent]='/';
+        memcpy(current+parent+sep,pending+start,len);
+        current[parent+sep+len]=0;
+        if(lstat(current,&st)<0)return NULL;
+        if(S_ISLNK(st.st_mode)){
+            if(++links>40){errno=ELOOP;return NULL;}
+            ssize_t got=readlink(current,target,sizeof target);
+            if(got<0)return NULL;
+            if(!got){errno=ENOENT;return NULL;}
+            if((size_t)got>=sizeof target){errno=ENAMETOOLONG;return NULL;}
+            size_t tail=strlen(pending+at);
+            if((size_t)got+tail>=sizeof pending){errno=ENAMETOOLONG;return NULL;}
+            memmove(pending+got,pending+at,tail+1);
+            memcpy(pending,target,(size_t)got);
+            if(target[0]=='/')current[1]=0;else current[parent]=0;
+            at=0;
+            continue;
+        }
+        if(more&&!S_ISDIR(st.st_mode)){errno=ENOTDIR;return NULL;}
+        if(more&&access(current,X_OK)<0)return NULL;
+    }
+    if(!resolved)return strdup(current);
+    memcpy(resolved,current,strlen(current)+1);
+    return resolved;
+}
+char *canonicalize_file_name(const char *path){return realpath(path,NULL);}

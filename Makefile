@@ -762,3 +762,14 @@ qemu-smp-qfs-binutils:
 	+$(MAKE) qemu-smp-qfs GNU_FULL_PORTS="coreutils bash" GNU_TOOLCHAIN=binutils
 qemu-smp-qfs-gcc:
 	+$(MAKE) qemu-smp-qfs GNU_FULL_PORTS="coreutils bash" GNU_TOOLCHAIN=gcc
+
+# Explicit experimental development tools; never replace the verified C build.
+.PHONY: gnu-make gnu-make-build gnu-python-probe
+gnu-make-build: gnu-sysroot-check
+	python3 tools/gnu-fetch.py --directory "$(abspath $(GNU_SOURCE_DIR))" --offline $(GNU_OFFLINE) --extract make
+	python3 tools/native-dev.py make "$(abspath $(GNU_SOURCE_DIR))" "$(abspath $(BUILD_DIR))"
+gnu-make: gnu-make-build
+	python3 tools/native-dev.py stage-make "$(abspath $(GNU_SOURCE_DIR))" "$(abspath $(BUILD_DIR))"
+gnu-python-probe: gnu-sysroot-check
+	python3 tools/gnu-fetch.py --directory "$(abspath $(GNU_SOURCE_DIR))" --offline $(GNU_OFFLINE) --extract python
+	python3 tools/native-dev.py python "$(abspath $(GNU_SOURCE_DIR))" "$(abspath $(BUILD_DIR))"

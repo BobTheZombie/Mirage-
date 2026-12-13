@@ -24,6 +24,8 @@ int posix_memalign(void **,size_t,size_t);
 /* BSD-style program name access, initialized before main. */
 const char *getprogname(void);
 void setprogname(const char *);
+char *realpath(const char *,char *);
+char *canonicalize_file_name(const char *);
 char *getenv(const char *);
 int setenv(const char *,const char *,int);
 int unsetenv(const char *);

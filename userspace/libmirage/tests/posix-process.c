@@ -174,6 +174,22 @@ int main(int argc,char **argv){
     errno=0;
     assert(execve(bad_args[0],bad_args,environ)==-1 && errno==EINVAL);
     free(too_long);
+    /* Realpath must examine each component before interpreting dot-dot. */
+    char *canonical=realpath("/usr//bin/../bin/true",NULL);
+    assert(canonical && !strcmp(canonical,"/usr/bin/true"));free(canonical);
+    errno=0;assert(!realpath("/usr/bin/true/..",NULL)&&errno==ENOTDIR);
+    errno=0;assert(!realpath("",NULL)&&errno==ENOENT);
+    char rpath[129];
+    assert(realpath("/usr/./bin/true",rpath)==rpath&&!strcmp(rpath,"/usr/bin/true"));
+    /* A writable native root supports symlinks; recovery Ext4 may not. */
+    if(symlink("/usr/bin/true","/tmp/realpath-test-link")==0){
+        canonical=canonicalize_file_name("/tmp/realpath-test-link");
+        assert(canonical&&!strcmp(canonical,"/usr/bin/true"));free(canonical);
+        assert(unlink("/tmp/realpath-test-link")==0);
+        assert(symlink("realpath-test-loop","/tmp/realpath-test-loop")==0);
+        errno=0;assert(!realpath("/tmp/realpath-test-loop",NULL)&&errno==ELOOP);
+        assert(unlink("/tmp/realpath-test-loop")==0);
+    }
     pthread_t unavailable;
     errno=0;assert(pthread_create(&unavailable,NULL,never_started,NULL)==EAGAIN && errno==0);
     sigset_t before,block,observed;
