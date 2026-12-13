@@ -15,7 +15,11 @@ pub const PAGE_FAULT_IST_INDEX: u8 = 2;
 pub const INTERRUPT_IST_INDEX: u8 = 3;
 
 const STACK_SIZE: usize = 16 * 1024;
-const GDT_ENTRIES: usize = 7;
+// SYSRET requires data immediately before the 64-bit user code selector.
+// Keep the original IRET/TSS descriptors and add dedicated aliases.
+const GDT_ENTRIES: usize = 9;
+pub const SYSRET_DATA_SELECTOR:u16=0x3b;
+pub const SYSRET_CODE_SELECTOR:u16=0x43;
 
 #[repr(C, packed)]
 struct DescriptorTablePointer {
@@ -73,7 +77,7 @@ pub fn initialize_core(index:usize){
         TSS[index].interrupt_stack_table[(INTERRUPT_IST_INDEX-1) as usize]=stack_top(core::ptr::addr_of!(INTERRUPT_STACKS[index]));
         TSS[index].privilege_stack_table[0]=kernel_stack_top(index);
         let (low,high)=tss_descriptor(core::ptr::addr_of!(TSS[index]));
-        GDT[index]=[0,code_descriptor(0,true),data_descriptor(0),code_descriptor(3,true),data_descriptor(3),low,high];
+        GDT[index]=[0,code_descriptor(0,true),data_descriptor(0),code_descriptor(3,true),data_descriptor(3),low,high,data_descriptor(3),code_descriptor(3,true)];
         load(index);
     }
 }

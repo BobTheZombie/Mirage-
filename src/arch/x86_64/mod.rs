@@ -115,6 +115,9 @@ pub struct PerCpuState {
     pub kernel_fx:u64,
     // Assembly-visible flag: only explicitly admitted stackful workers.
     pub kernel_worker:u64,
+    pub fast_pid:u64,
+    pub fast_budget:u64,
+    pub fast_getpid:u64,
 }
 
 impl PerCpuState {
@@ -122,7 +125,7 @@ impl PerCpuState {
         Self {
             kernel_stack_top: 0,
             user_rsp: 0,
-            scheduler_rsp:0,core_index:u64::MAX,thread_raw:0,user_fx:0,kernel_fx:0,kernel_worker:0,
+            scheduler_rsp:0,core_index:u64::MAX,thread_raw:0,user_fx:0,kernel_fx:0,kernel_worker:0,fast_pid:0,fast_budget:0,fast_getpid:0,
         }
     }
 }
@@ -199,6 +202,7 @@ static USER_TIMER_TRAPS:AtomicU64=AtomicU64::new(0);
 pub fn user_timer_traps()->u64{USER_TIMER_TRAPS.load(Ordering::Acquire)}
 static DISPATCH_CLAIMS:mirage_mtss::dispatch_claim::DispatchClaims<MAX_CORES,{crate::kernel::thread::MAX_THREADS}>=mirage_mtss::dispatch_claim::DispatchClaims::new();
 const _:()={assert!(core::mem::offset_of!(PerCpuState,scheduler_rsp)==16);assert!(core::mem::offset_of!(PerCpuState,core_index)==24);assert!(core::mem::offset_of!(PerCpuState,thread_raw)==32);assert!(core::mem::offset_of!(PerCpuState,user_fx)==40);assert!(core::mem::offset_of!(PerCpuState,kernel_fx)==48);};
+const _:()={assert!(core::mem::offset_of!(PerCpuState,fast_pid)==64);assert!(core::mem::offset_of!(PerCpuState,fast_budget)==72);assert!(core::mem::offset_of!(PerCpuState,fast_getpid)==80);};
 static mut PER_CPU: [PerCpuState; MAX_CORES] = [PerCpuState::new(); MAX_CORES];
 
 /// Perform one-time CPU and memory initialisation.
@@ -350,7 +354,15 @@ fn record_syscall(cpu:usize,pid:u64,number:u64,arg2:u64){
         LAST_POLL_PID[cpu].store(pid,Ordering::Relaxed);
     }
 }
-pub(crate) fn diagnostic_syscall_count(n:usize)->u64{SYSCALL_COUNTS[n].load(Ordering::Relaxed)}
+pub(crate) fn diagnostic_fast_getpid(cpu:usize)->u64{
+    if cpu>=MAX_CORES{return 0;}
+    // Assembly uses LOCK INC; all concurrent observations are atomic.
+    unsafe{AtomicU64::from_ptr(core::ptr::addr_of_mut!(PER_CPU[cpu].fast_getpid)).load(Ordering::Relaxed)}
+}
+pub(crate) fn diagnostic_syscall_count(n:usize)->u64{
+    let ordinary=SYSCALL_COUNTS[n].load(Ordering::Relaxed);
+    if n==0{ordinary.saturating_add((0..MAX_CORES).map(diagnostic_fast_getpid).sum::<u64>())}else{ordinary}
+}
 pub(crate) fn diagnostic_polling(cpu:usize)->(u64,u64,u64){
     (POLL_WAITS[cpu].load(Ordering::Relaxed),POLL_YIELDS[cpu].load(Ordering::Relaxed),LAST_POLL_PID[cpu].load(Ordering::Relaxed))
 }
@@ -456,6 +468,8 @@ fn enter_thread_slice_checked(run_context: &mut ThreadSliceRunContext<'_>, fpu: 
     unsafe{PER_CPU[core].thread_raw=run_context.thread.raw();
         PER_CPU[core].user_fx=fpu as *mut FpuState as u64;
         PER_CPU[core].kernel_fx=&mut kernel_fpu as *mut FpuState as u64;
+        PER_CPU[core].fast_pid=run_context.process.raw();
+        PER_CPU[core].fast_budget=if cfg!(feature="hw-mtss-sysret") && run_context.process.raw()>1 && run_context.context.privilege_mode==crate::kernel::thread::PrivilegeMode::User{64}else{0};
     }
     #[cfg(test)]
     let _ = (fpu, &mut kernel_fpu);
@@ -481,7 +495,7 @@ fn enter_thread_slice_checked(run_context: &mut ThreadSliceRunContext<'_>, fpu: 
     CURRENT_CONTEXT[core].store(0,Ordering::Release);
     CURRENT_THREAD[core].store(0,Ordering::Release);
     #[cfg(not(test))]
-    unsafe{PER_CPU[core].thread_raw=0;PER_CPU[core].user_fx=0;PER_CPU[core].kernel_fx=0;}
+    unsafe{PER_CPU[core].thread_raw=0;PER_CPU[core].user_fx=0;PER_CPU[core].kernel_fx=0;PER_CPU[core].fast_pid=0;PER_CPU[core].fast_budget=0;}
     if core==0 || cfg!(test){
         __mirage_current_thread.store(0, Ordering::SeqCst);
         __mirage_current_core.store(usize::MAX, Ordering::SeqCst);

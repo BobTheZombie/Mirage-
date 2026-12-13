@@ -74,10 +74,12 @@ pub fn enable_syscall_entry(entry: usize, kernel_code_selector: u16, user_code_s
         let efer = read(IA32_EFER);
         write(IA32_EFER, efer | EFER_SYSCALL_ENABLE);
 
-        let star = ((user_code_selector as u64 - 16) << 48) | ((kernel_code_selector as u64) << 32);
+        let _=user_code_selector;
+        let star = ((super::gdt::SYSRET_CODE_SELECTOR as u64 - 16) << 48) | ((kernel_code_selector as u64) << 32);
         write(IA32_STAR, star);
         write(IA32_LSTAR, entry as u64);
-        write(IA32_FMASK, RFLAGS_INTERRUPT_ENABLE | RFLAGS_DIRECTION);
+        // Mask IF, DF, TF, NT and AC on entry before touching kernel memory.
+        write(IA32_FMASK, RFLAGS_INTERRUPT_ENABLE | RFLAGS_DIRECTION | (1<<8) | (1<<14) | (1<<18));
     }
 
     #[cfg(test)]

@@ -183,13 +183,15 @@ impl CpuContext {
 
     pub fn sanitize_user_return_frame(&mut self) -> Option<()> {
         if self.privilege_mode != PrivilegeMode::User
-            || self.cs != USER_CODE_SELECTOR
-            || self.ss != USER_DATA_SELECTOR
+            || !((self.cs==USER_CODE_SELECTOR && self.ss==USER_DATA_SELECTOR)
+                || (self.cs==0x43 && self.ss==0x3b))
             || !is_canonical_user_address(self.rip)
             || !is_canonical_user_address(self.rsp)
         {
             return None;
         }
+        // Normalize SYSRET aliases before subsequent full IRET handoffs.
+        self.cs=USER_CODE_SELECTOR;self.ss=USER_DATA_SELECTOR;
         self.rflags = (self.rflags | 0x202) & !(1 << 8); // keep IF/reserved bit, clear TF
         self.trap_vector = 0;
         Some(())

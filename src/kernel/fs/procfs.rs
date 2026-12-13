@@ -285,6 +285,7 @@ fn render<const P:usize,const M:usize>(kernel:&Kernel<P,M>,node:Node,out:&mut Sn
                 let (user,idle)=x86_64::diagnostic_cpu_time(id);
                 #[cfg(all(feature="hw-mtss-kthreads",target_os="none",not(feature="emergency-boot"),not(test)))]
                 {let (queued,slices,preemptions,completed)=x86_64::kthreads::diagnostic(id);writeln!(out,"cpu{}_kthreads: queued={} slices={} preemptions={} completed={}",id,queued,slices,preemptions,completed)?;}
+                writeln!(out,"cpu{}_fast_getpid: {}",id,x86_64::diagnostic_fast_getpid(id))?;
                 let (waits,yields,pid)=x86_64::diagnostic_polling(id);
                 writeln!(out,"cpu{}_poll: wait4_nohang={} yield={} last_poll_pid={}",id,waits,yields,pid)?;
                 write!(out,"cpu{}: dispatch_cycles={} idle_cycles={} user_ns={} hlt_idle_ns={} queued={}",id,state.local_ticks,state.idle_ticks,user,idle,kernel.mtss_scheduler.queued_on(id))?;
