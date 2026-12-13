@@ -85,6 +85,8 @@ struct Controller {
     mmio: u64, stride: usize, depth: u16, admin: Queue, io: Queue,
     extra: [Option<IoLane>;MAX_IO_QUEUES-1],
     queue_count: usize,
+    #[cfg(feature="nvme-parallel-io")]
+    runtime_extra:[Option<Dma>;MAX_IO_QUEUES],
     data: Dma, cid: u16, namespace: Namespace, failed: bool, pci: u32,
     #[cfg(feature="nvme-msix")]
     completion_irq:Option<CompletionIrq>,
@@ -436,6 +438,8 @@ pub fn bring_up(platform: &PlatformRegistry<MAX_PLATFORM_DEVICE_EVENTS>, hhdm: O
         let mut c = Controller {
             mmio, stride, depth, admin: Queue::new(hhdm)?, io: Queue::new(hhdm)?,
             extra: [const {None};MAX_IO_QUEUES-1], queue_count:1,
+            #[cfg(feature="nvme-parallel-io")]
+            runtime_extra:[None;MAX_IO_QUEUES],
             data: Dma::new(hhdm)?, cid: 0, failed: false, pci,
             #[cfg(feature="nvme-msix")]
             completion_irq:None,
@@ -453,6 +457,8 @@ pub fn bring_up(platform: &PlatformRegistry<MAX_PLATFORM_DEVICE_EVENTS>, hhdm: O
         let result = (|| {
             wait_ready(mmio, true)?;
             c.identify(0, 1)?;
+            #[cfg(feature="nvme-parallel-io")]
+            let mdts=c.data.byte(77);
             if c.data.u32(516) == 0 { return Err("NVMe no namespaces"); }
             // Active namespace list, rather than assuming NSID 1 exists.
             c.identify(0, 2)?;
@@ -493,6 +499,15 @@ pub fn bring_up(platform: &PlatformRegistry<MAX_PLATFORM_DEVICE_EVENTS>, hhdm: O
                 c.submit(0,command(1,0,sq,qsize,((lane as u32)<<16)|1,0))?;
             }
             c.queue_count=negotiated;
+            #[cfg(feature="nvme-parallel-io")]
+            {
+                // CAP.MPSMIN=0 is already required above. MDTS=0 means
+                // unlimited; all other legal values permit at least 8 KiB.
+                if mdts==0 || mdts>=1{
+                    for i in 0..negotiated{c.runtime_extra[i]=Dma::new(hhdm).ok();}
+                }
+                crate::kprintln!("[NVMe] runtime PRP2 lanes={} mdts={}",c.runtime_extra.iter().flatten().count(),mdts);
+            }
             c.read_one(0)?;
             #[cfg(feature="nvme-msix")]
             crate::kprintln!("[NVMe] completion_mode={} irq_epoch={}",

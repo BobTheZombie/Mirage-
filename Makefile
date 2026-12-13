@@ -484,6 +484,11 @@ qemu-smp-qfs-mtss-lowlatency:
 qemu-smp-qfs-mtss-kthreads:
 	+$(MAKE) qemu-smp-qfs-mtss-lowlatency SMP_KTHREADS=1
 
+# Combined benchmark profile: opt in to storage optimizations and kernel threads.
+.PHONY: qemu-smp-qfs-mtss-bench
+qemu-smp-qfs-mtss-bench:
+	+$(MAKE) qemu-smp-qfs-mtss-kthreads QFS_PERFORMANCE=1 NVME_PARALLEL_IO=1
+
 # Experimental storage optimization: keep separate from the validated baseline.
 .PHONY: qemu-smp-qfs-perf qfs-perf-check
 qemu-smp-qfs-perf:

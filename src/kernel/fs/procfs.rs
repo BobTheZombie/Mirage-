@@ -324,6 +324,8 @@ fn render<const P:usize,const M:usize>(kernel:&Kernel<P,M>,node:Node,out:&mut Sn
                     else {writeln!(out,"writeback: disabled")?;}
                     if let Some((bytes,error))=sequential {writeln!(out,"sequential_pending_bytes: {}\nsequential_error: {}",bytes,error)?;}
                     else {writeln!(out,"sequential_staging: disabled")?;}
+                    #[cfg(feature="qfs-performance")]
+                    {let (writes,merges,commits,bytes)=qfs.diagnostic_staging();writeln!(out,"staged_writes: {}\nstaged_merges: {}\nstaged_commits: {}\nstaged_committed_bytes: {}",writes,merges,commits,bytes)?;}
                     Ok(())
                 }
                 RootFileSystem::Ext4(_)=>writeln!(out,"root_filesystem: ext4\nqfs_root: unavailable"),

@@ -7,7 +7,7 @@ use crate::kernel::sync::SpinLockGuard;
 
 #[derive(Clone,Copy)]
 struct Config{mmio:u64,stride:usize,depth:u16,ns:Namespace,count:usize}
-struct Lane{queue:Queue,data:Dma,cid:u16}
+struct Lane{queue:Queue,data:Dma,second:Option<Dma>,cid:u16}
 static CONFIG:SpinLock<Option<Config>>=SpinLock::new(None);
 static LANES:[SpinLock<Option<Lane>>;MAX_IO_QUEUES]=[const{SpinLock::new(None)};MAX_IO_QUEUES];
 static FAILED:AtomicBool=AtomicBool::new(false);
@@ -45,7 +45,7 @@ pub(super) fn publish(c:&Controller){
         let (queue,data)=if i==0{(c.io,c.data)}else{
             let lane=c.extra[i-1].as_ref().unwrap();(lane.queue,lane.data)
         };
-        *LANES[i].lock()=Some(Lane{queue,data,cid:c.cid});
+        *LANES[i].lock()=Some(Lane{queue,data,second:c.runtime_extra[i],cid:c.cid});
     }
     *CONFIG.lock()=Some(Config{mmio:c.mmio,stride:c.stride,depth:c.depth,ns:c.namespace,count:c.queue_count});
 }
@@ -153,7 +153,8 @@ fn transfer_inner(c:Config,first:u64,mut read:Option<&mut [u8]>,write:Option<&[u
             if next==len{break;}
             let Some(guard)=LANES[i].try_lock() else{continue;};
             if guard.is_none(){return Err(fail());}
-            let count=(len-next).min(PAGE);
+            let capacity=if guard.as_ref().unwrap().second.is_some(){2*PAGE}else{PAGE};
+            let count=(len-next).min(capacity);
             offsets[i]=next;sizes[i]=count;next+=count;
             claims[i]=Some(guard);
         }
@@ -164,12 +165,18 @@ fn transfer_inner(c:Config,first:u64,mut read:Option<&mut [u8]>,write:Option<&[u
             let Some(lane)=claims[i].as_mut().and_then(|g|g.as_mut()) else{continue;};
             let offset=offsets[i];let count=sizes[i];
             let lba=first+(offset/block) as u64;
-            let nlb=run_nlb(count,block).map_err(|_|fail())?;
+            let second=if count>PAGE{Some(lane.second.ok_or_else(fail)?)}else{None};
+            let mut cmd=command(if write.is_some(){1}else{2},c.ns.nsid,lane.data.phys,lba as u32,(lba>>32) as u32,(count/block-1) as u32);
+            if let Some(page)=second{cmd[8]=page.phys as u32;cmd[9]=(page.phys>>32) as u32;}
             unsafe{
                 if let Some(src)=write{
-                    core::ptr::copy_nonoverlapping(src[offset..offset+count].as_ptr(),lane.data.virt as *mut u8,count);
+                    let first=count.min(PAGE);
+                    core::ptr::copy_nonoverlapping(src.as_ptr().add(offset),lane.data.virt as *mut u8,first);
+                    if let Some(page)=second{
+                        core::ptr::copy_nonoverlapping(src.as_ptr().add(offset+PAGE),page.virt as *mut u8,count-PAGE);
+                    }
                 }
-                lane.submit(c,(i+1) as u16,command(if write.is_some(){1}else{2},c.ns.nsid,lane.data.phys,lba as u32,(lba>>32) as u32,nlb))?;
+                lane.submit(c,(i+1) as u16,cmd)?;
             }
         }
         unsafe{complete_group(c,&mut claims)?;}
@@ -177,7 +184,10 @@ fn transfer_inner(c:Config,first:u64,mut read:Option<&mut [u8]>,write:Option<&[u
             for i in 0..c.count{
                 if let Some(lane)=claims[i].as_ref().and_then(|g|g.as_ref()){
                     let offset=offsets[i];let count=sizes[i];
-                    unsafe{core::ptr::copy_nonoverlapping(lane.data.virt as *const u8,out[offset..offset+count].as_mut_ptr(),count);}
+                    unsafe{
+                        core::ptr::copy_nonoverlapping(lane.data.virt as *const u8,out.as_mut_ptr().add(offset),count.min(PAGE));
+                        if count>PAGE{let second=lane.second.ok_or_else(fail)?;core::ptr::copy_nonoverlapping(second.virt as *const u8,out.as_mut_ptr().add(offset+PAGE),count-PAGE);}
+                    }
                 }
             }
         }

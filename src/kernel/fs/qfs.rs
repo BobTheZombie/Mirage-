@@ -324,6 +324,14 @@ impl PendingWrites {
 #[cfg(feature="qfs-performance")]
 const SEQUENTIAL_BYTES:usize=64*1024;
 #[cfg(feature="qfs-performance")]
+static STAGED_WRITES:core::sync::atomic::AtomicU64=core::sync::atomic::AtomicU64::new(0);
+#[cfg(feature="qfs-performance")]
+static STAGED_MERGES:core::sync::atomic::AtomicU64=core::sync::atomic::AtomicU64::new(0);
+#[cfg(feature="qfs-performance")]
+static STAGED_COMMITS:core::sync::atomic::AtomicU64=core::sync::atomic::AtomicU64::new(0);
+#[cfg(feature="qfs-performance")]
+static STAGED_BYTES:core::sync::atomic::AtomicU64=core::sync::atomic::AtomicU64::new(0);
+#[cfg(feature="qfs-performance")]
 struct SequentialWrite {
     file:Option<File>, offset:u64, len:usize, admitted_at:u128,
     error:Option<FsError>, bytes:[u8;SEQUENTIAL_BYTES],
@@ -546,7 +554,7 @@ impl QfsFileSystem {
         if let Some(e)=staged.error{return Err(e);}
         let Some(file)=staged.file else{return Ok(false);};
         match self.pwrite_inner(&file,&staged.bytes[..staged.len],staged.offset){
-            Ok(n) if n==staged.len=>{staged.file=None;staged.len=0;Ok(true)}
+            Ok(n) if n==staged.len=>{STAGED_COMMITS.fetch_add(1,core::sync::atomic::Ordering::Relaxed);STAGED_BYTES.fetch_add(n as u64,core::sync::atomic::Ordering::Relaxed);staged.file=None;staged.len=0;Ok(true)}
             other=>{
                 let e=other.err().unwrap_or(FsError::Io);
                 staged.error=Some(e);Err(e)
@@ -588,7 +596,7 @@ impl QfsFileSystem {
                 state.inode_by_id(file.inode())
             }else{None}
         };
-        let eligible=data.len()>=8192 && data.len()<=SEQUENTIAL_BYTES &&
+        let eligible=data.len()>=4096 && data.len()<=SEQUENTIAL_BYTES &&
             self.block_device.is_some() && record.is_some_and(|r|
                 r.links!=0 && decode_inode_kind(r.kind)==InodeKind::RegularFile);
         if eligible {
@@ -604,6 +612,8 @@ impl QfsFileSystem {
                 let start=staged.len;
                 staged.bytes[start..start+data.len()].copy_from_slice(data);
                 staged.len+=data.len();
+                STAGED_WRITES.fetch_add(1,core::sync::atomic::Ordering::Relaxed);
+                STAGED_MERGES.fetch_add(1,core::sync::atomic::Ordering::Relaxed);
                 return Ok(Some(data.len()));
             }
         }
@@ -619,6 +629,7 @@ impl QfsFileSystem {
         staged.file=Some(*file);staged.offset=offset;staged.len=data.len();
         staged.admitted_at=crate::kernel::time::KERNEL_TIME.now().as_nanos();
         staged.bytes[..data.len()].copy_from_slice(data);
+        STAGED_WRITES.fetch_add(1,core::sync::atomic::Ordering::Relaxed);
         Ok(Some(data.len()))
     }
 
@@ -835,6 +846,11 @@ impl QfsFileSystem {
         (pending, sequential)
     }
 
+    #[cfg(feature="qfs-performance")]
+    pub(crate) fn diagnostic_staging(&self)->(u64,u64,u64,u64){
+        use core::sync::atomic::Ordering::Relaxed;
+        (STAGED_WRITES.load(Relaxed),STAGED_MERGES.load(Relaxed),STAGED_COMMITS.load(Relaxed),STAGED_BYTES.load(Relaxed))
+    }
     pub fn cached_table_counts(&self) -> (usize, usize, usize, usize, usize) {
         self.state.lock().cached_counts()
     }
@@ -1356,7 +1372,7 @@ impl QfsFileSystem {
     }
 
     // Bytes physically contiguous from a logical offset, stopping before
-    // the next book header or extent end. Limit each request to 16 KiB.
+    // the next book header or extent end. Bound transfers to 64 KiB in the performance profile.
     fn contiguous_extent_bytes(record:QfsInodeRecord,offset:u64)->Option<usize>{
         let page_bytes=u64::from(QFS_PAGE_SECTORS)*QFS_SECTOR_SIZE as u64;
         let page=offset/page_bytes;
@@ -1366,7 +1382,7 @@ impl QfsFileSystem {
         let physical_page=Self::extent_start(record)?.checked_add(page)?;
         let book_left=per-physical_page%per;
         let left=book_left.min(pages-page)*page_bytes-offset%page_bytes;
-        Some(left.min(16384) as usize)
+        Some(left.min(if cfg!(feature="qfs-performance"){65536}else{16384}) as usize)
     }
 
     /// Allocate a new run or extend the current run. Copy and zero data
@@ -1397,19 +1413,26 @@ impl QfsFileSystem {
         const PAGE_BYTES: usize = QFS_PAGE_SECTORS as usize * QFS_SECTOR_SIZE;
         let mut page = [0u8; PAGE_BYTES];
         let first = if old == Some(start) { old_pages } else { 0 };
-        for p in first..pages {
-            let target = Self::page_sector(&sb, start + p).ok_or(FsError::NoSpace)?;
-            if p < old_pages {
-                let source = Self::page_sector(&sb, old.ok_or(FsError::CorruptFilesystem)? + p)
+        let mut p=first;
+        static ZERO_RUN:[u8;16*PAGE_BYTES]=[0;16*PAGE_BYTES];
+        while p<pages {
+            let target=Self::page_sector(&sb,start+p).ok_or(FsError::NoSpace)?;
+            if p<old_pages{
+                let source=Self::page_sector(&sb,old.ok_or(FsError::CorruptFilesystem)?+p)
                     .ok_or(FsError::CorruptFilesystem)?;
-                if device.read_sectors(source, &mut page).map_err(map_device_error)? != PAGE_BYTES {
+                if device.read_sectors(source,&mut page).map_err(map_device_error)?!=PAGE_BYTES ||
+                   device.write_sectors(target,&page).map_err(map_device_error)?!=PAGE_BYTES{
                     return Err(FsError::Unsupported);
                 }
-            } else {
-                page.fill(0);
-            }
-            if device.write_sectors(target, &page).map_err(map_device_error)? != PAGE_BYTES {
-                return Err(FsError::Unsupported);
+                p+=1;
+            }else{
+                let per=u64::from(QFS_BOOK_PAGES)-1;
+                let run=(pages-p).min(per-(start+p)%per).min(16);
+                let count=run as usize*PAGE_BYTES;
+                if device.write_sectors(target,&ZERO_RUN[..count]).map_err(map_device_error)?!=count{
+                    return Err(FsError::Unsupported);
+                }
+                p+=run;
             }
         }
         Self::set_extent(record, start, pages16);
@@ -1440,7 +1463,7 @@ impl QfsFileSystem {
                     #[cfg(feature="qfs-performance")]
                     self.data_cache.lock().invalidate(target,n);
                     #[cfg(all(feature="qfs-mtss-workers",target_os="none",not(feature="emergency-boot"),not(test)))]
-                    if n>=2*AP_IO_BYTES{
+                    if !cfg!(feature="nvme-parallel-io") && n>=2*AP_IO_BYTES{
                         let count=2*AP_IO_BYTES;
                         if let Some(result)=self.ap_write_pair(target,&data[written..written+count]){
                             result?;
@@ -1973,7 +1996,7 @@ impl QfsFileSystem {
                             read+=n;continue;
                         }
                         #[cfg(all(feature="qfs-mtss-workers",target_os="none",not(feature="emergency-boot"),not(test)))]
-                        if n>=2*AP_IO_BYTES {
+                        if !cfg!(feature="nvme-parallel-io") && n>=2*AP_IO_BYTES {
                             let count=2*AP_IO_BYTES;
                             if let Some(result)=self.ap_read_pair(file.inode().raw(),target,&mut buffer[read..read+count]){
                                 result?;
@@ -3487,8 +3510,9 @@ mod tests {
         let f=fs.open(path("/sequential"),OpenFlags::RDWR.union(OpenFlags::CREATE),cred).unwrap();
         let tx=fs.state.lock().next_transaction_id;
         let bytes=vec![0x55;16384];
-        for i in 0..4{
-            assert_eq!(fs.pwrite(&f,&bytes,i*16384).unwrap(),16384);
+        // Sixteen 4 KiB requests should share a single durable transaction.
+        for i in 0..16{
+            assert_eq!(fs.pwrite(&f,&bytes[..4096],i*4096).unwrap(),4096);
         }
         assert_eq!(fs.sequential.lock().len,65536);
         assert_eq!(fs.state.lock().next_transaction_id,tx);
