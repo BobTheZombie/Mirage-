@@ -6,6 +6,8 @@
 //! the loader validates the executable image and constructs the initial process
 //! stack itself.
 
+#[path = "elf_dynamic.rs"]
+pub mod dynamic;
 use crate::kernel::fs::{AccessMode, FileSystem, InodeKind, OpenFlags, VfsError};
 use crate::kernel::memory::{self, MemoryProtection, PAGE_SIZE};
 use crate::kernel::process::{

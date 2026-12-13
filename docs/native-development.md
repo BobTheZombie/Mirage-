@@ -1,0 +1,48 @@
+# Native development bring-up
+
+Verified native C source baseline: milestone/native-c-verified, commit
+447edb7bd66e50218cb312dacb58273a33196d06. The guest GCC smoke passed twice.
+This branch is experimental; do not replace the saved v4 disk with v5.
+
+## Build order
+
+1. `make gnu-sysroot-check` builds the component-wise realpath and regression
+   test. Existing VFS limits still apply; this does not make kernel stat/open
+   follow symlinks. The path walk uses lstat/readlink and validates each
+   preceding directory; realpath(NULL) allocation, dot/dot-dot, links and
+   loops are covered. Full POSIX conformance remains a guest validation task.
+2. `make gnu-make` builds GNU Make 4.4.1 from the pinned archive against the
+   native static SDK and stages make plus its smoke script into build/rootfs.
+   Rebuild a **new** v4 root only after backing up the old disk. The existing
+   GCC and Binutils staged binaries need not be rebuilt. Run
+   `bash /usr/share/mirage/make-smoke.sh` inside the guest. Only serial make
+   is the initial acceptance target; jobserver/parallel support is not proven.
+3. `make gnu-gcc-cxx` builds GCC's native C/C++ front ends in a separate
+   directory and stages C++ startup files, compiler-owned SDK headers and
+   static libstdc++ into build/native-cxx-stage/rootfs. It uses the existing
+   cross-runtime and arithmetic libraries. If the preflight rejects stale or
+   absent runtime files, build those prerequisites explicitly. The full
+   header tree does not fit the v4 inode table. It must not be blindly
+   copied into the old root. C++ smoke uses explicit cxx.specs and exercises
+   std::string, std::vector and constructor initialization. Exceptions and
+   RTTI are not acceptance targets yet.
+4. `cargo test --features qfs-std --lib qfs_next` includes a read-only
+   FileSystem/MountTable integration test. Live root remains v4. Writable v5
+   integration, permissions, executable bits, long-path and dirent ABI,
+   open handles and boot migration are separate required milestones.
+5. `cargo test --lib elf::dynamic` exercises the restricted, checked
+   R_X86_64_RELATIVE relocator. This is not a dynamic loader. PT_INTERP,
+   auxv, library search, symbol lookup, dependency graphs, TLS, RELRO,
+   mmap/mprotect and dlopen/dlsym require actual ABI and loader work.
+   No shared objects or dynamic executables are admitted by these changes.
+6. `MIRAGE_BUILD_PYTHON=/path/to/python3.12 make gnu-python-probe` configures
+   pinned CPython 3.12.10 with a Mirage-specific platform identity in a private
+   source copy, static modules and dynamic-loading stub. A matching build-host
+   interpreter is required. `make gnu-python-build` attempts a native static
+   interpreter build and only stages validated ELF and an uncompressed
+   stdlib zip to build/native-python-stage/rootfs after successful link.
+   This is not a completed Python port. Missing libc/POSIX APIs, configure
+   probes and optional module dependencies must be addressed from build logs.
+
+No Rust/kernel/guest tests were run by the patch author. Validate locally.
+Do not execute Mirage ELF directly on Linux; it uses a distinct syscall ABI.

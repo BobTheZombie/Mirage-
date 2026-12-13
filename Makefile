@@ -778,3 +778,8 @@ gnu-python-probe: gnu-sysroot-check
 .PHONY: gnu-gcc-cxx
 gnu-gcc-cxx: gnu-sysroot-check gnu-toolchain-sources
 	python3 tools/gnu-toolchain.py gcc-cxx "$(abspath $(GNU_SOURCE_DIR))" "$(abspath $(BUILD_DIR))" --stage
+
+.PHONY: gnu-python-build
+gnu-python-build: gnu-sysroot-check
+	python3 tools/gnu-fetch.py --directory "$(abspath $(GNU_SOURCE_DIR))" --offline $(GNU_OFFLINE) --extract python
+	python3 tools/native-dev.py build-python "$(abspath $(GNU_SOURCE_DIR))" "$(abspath $(BUILD_DIR))"
