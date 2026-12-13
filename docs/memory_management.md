@@ -214,3 +214,7 @@ With the existing `hw-mtss-local-window` profile, after the frame-backed heap is
 ### Experimental private anonymous mapping reuse
 
 The restored C arena is unchanged. Its mapped-block fallback now retains at most eight free mappings with a maximum total requested length of 512 KiB and maximum block length of 128 KiB per process. Reuse checks actual pointer alignment and usable capacity, rejects more than 2x slack, and moves a mapping from the cache to the active list under the existing heap mutex. Larger/excess mappings follow the prior munmap path. malloc does not promise zeroes; calloc still explicitly clears the requested bytes. Mappings remain process-private and the kernel reclaims them on process exit. This deliberately avoids the previously reverted arena layout rewrite. Guest smoke checks reuse and calloc clearing; use the UserMap/UserUnmap syscall histogram to compare mapping churn. Cached capacity remains charged to the process until reused or exit; this is a bounded throughput/memory tradeoff.
+
+### Isolated userspace comparison optimization
+
+Only `memcmp` is reintroduced: bounded 64-bit integer loads, first differing byte selection, scalar tail. All other C string/memory primitives are still the verified baseline. The smoke test exercises equal ranges and each possible first mismatch for lengths 0–64 and unaligned offsets. Native Bash acceptance is required before enabling other primitives in independent commits.

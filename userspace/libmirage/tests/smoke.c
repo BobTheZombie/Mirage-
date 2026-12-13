@@ -78,6 +78,18 @@ int main(int argc,char **argv) {
     assert(cache_second && (uintptr_t)cache_second==cached_address);
     for(size_t i=0;i<80*1024;i++)assert(cache_second[i]==0);
     free(cache_second);
+    /* Exact byte-order result for each mismatch, unaligned and tail sizes. */
+    unsigned char cmp_a[80],cmp_b[80];
+    for(size_t n=0;n<=64;n++)for(size_t off=0;off<8;off++){
+        for(size_t i=0;i<80;i++)cmp_a[i]=cmp_b[i]=(unsigned char)(i*17+11);
+        assert(memcmp(cmp_a+off,cmp_b+off,n)==0);
+        for(size_t j=0;j<n;j++){
+            unsigned char old=cmp_b[off+j];
+            cmp_b[off+j]=(unsigned char)(old^0x80);
+            assert(memcmp(cmp_a+off,cmp_b+off,n)==(int)old-(int)cmp_b[off+j]);
+            cmp_b[off+j]=old;
+        }
+    }
     srand(123);int first_random=rand(),second_random=rand();
     srand(123);assert(rand()==first_random&&rand()==second_random);
     assert(first_random>=0&&second_random>=0);
