@@ -1,0 +1,74 @@
+# QFS v5 experimental engine
+
+This branch preserves the working v4 root and native GCC branch. The new
+`kernel::fs::qfs_next` module operates on the existing BlockStorageDevice
+interface; no Linux filesystem calls are needed in the engine. **It is not
+yet wired into the FileSystem trait or boot mount selection.** Never use
+experimental images for important data.
+
+## Implemented mechanisms
+
+- 255-byte binary-safe component names (except NUL, slash, dot and dot-dot);
+  4096-byte absolute lookup paths, stable 64-bit inode IDs, dynamically
+  allocated in-memory B-tree catalog and extent indexes.
+- 64-bit logical and physical page positions, counts and file lengths.
+  Sparse extension and reads of holes return zero without reserving pages.
+  Page-level COW updates split runs and merge physically/logically adjacent
+  runs. Allocation uses free-run intervals and locality hints with 64 MiB
+  allocation bands (HPFS-inspired), not a disk-sized in-memory bitmap.
+- Two checksummed metadata checkpoints, ordered data/catalog flush before
+  header publication and a second flush after it. Both live generations'
+  data are excluded from allocation; failed publication poisons the mounted
+  writer until remount. CRC32C detects accidental metadata damage; not a
+  cryptographic integrity mechanism. Serialized writer; caller owns the
+  device exclusively.
+- Batch transactions amortize catalog publication. Metadata indexing is
+  inspired by HFS+ catalog/overflow extent trees; APFS-inspired sparse
+  mapping and alternate COW checkpoint publication. No APFS compatibility.
+
+## Wire format (experimental, little endian)
+
+4096-byte pages, 512-byte sectors. Two fixed metadata regions of 8192 pages
+each (32 MiB each), then data. Header at the start of each slot; catalog body
+starts at the next page. Header bytes: magic MIRQFS5 NUL (0..8), version u32
+(8..12), reserved (12..16), generation u64 (16..24), volume pages u64
+(24..32), catalog byte length u64 (32..40), body CRC32C (40..44), header
+CRC32C of bytes 0..44 (44..48). Remaining header bytes reserved. Catalog
+contains next inode ID, inode count and name count (all u64), then each
+inode: ID u64, kind byte (0 file / 1 dir), size u64, extent count u64,
+and sorted triples of logical page / physical page / page count (u64).
+Then directory entries: parent ID u64, inode ID u64, name length u8 and
+name bytes. Root ID 1. Validate bounds, references, cycles, extent
+overlaps and checksums on mount. Old v4 images are not relabelled or
+automatically upgraded.
+
+This is a full-catalog checkpoint implementation, not a persistent
+page-granular B+ tree. Catalog size is bounded by the metadata slot and
+heap availability. It eliminates the fixed 256-inode table, not every
+metadata limit. It does not yet implement deletion, shrinking, links,
+permissions, POSIX timestamps, directory enumeration, snapshots, clones,
+metadata journaling separate from COW, persistent free-space tree, true
+on-disk indexed lookup, read-ahead, asynchronous MTSS I/O or root boot.
+These must be added before production use. Whole-catalog rewrites and
+page-sized COW I/O are baseline correctness mechanisms, not a demonstrated
+performance improvement. Do not claim crash safety without power-loss
+tests on the intended transport.
+
+## Test
+
+```sh
+cargo test --features qfs-std --lib qfs_next
+```
+
+Sparse mock device tests cover 255-byte names, 4096-byte paths, data
+crossing the 5 GiB boundary and page boundaries, 1 TiB logical extension,
+10,000 entries, rename, remount, extent coalescing, corrupt newest
+checkpoint fallback, and a failed flush. They do not write 5 GiB of
+physical data or verify a physical NVMe transport. Build and run before
+merging. Existing qfs tests and native GCC root stay on v4.
+
+## Design sources
+
+- Microsoft HPFS overview: https://learn.microsoft.com/en-us/troubleshoot/windows-client/backup-and-storage/fat-hpfs-and-ntfs-file-systems
+- Apple HFS Plus TN1150: https://developer.apple.com/library/archive/technotes/tn/tn1150.html
+- Apple APFS overview: https://developer.apple.com/documentation/Foundation/about-apple-file-system

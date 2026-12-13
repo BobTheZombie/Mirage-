@@ -16,6 +16,8 @@ pub mod qfs;
 #[cfg(feature="qfs-performance")]
 mod qfs_cache;
 pub mod qfs_format;
+// Experimental v5 engine; deliberately not selected by the root mount.
+pub mod qfs_next;
 #[cfg(feature = "qfs-std")]
 pub mod qfs_std;
 pub mod ssd_usb;

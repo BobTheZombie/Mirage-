@@ -1,0 +1,432 @@
+//! Experimental QFS v5 engine. Not a VFS root backend yet.
+//! All addresses and logical file offsets are 64-bit. Disk format is distinct
+//! from v2-v4; the only publication point is an alternate checkpoint header.
+extern crate alloc;
+use self::alloc::{collections::{BTreeMap, BTreeSet}, vec, vec::Vec};
+use crate::kernel::device::BlockStorageDevice;
+
+pub const PAGE: usize = 4096;
+pub const NAME_MAX: usize = 255;
+pub const PATH_MAX: usize = 4096;
+pub const VERSION: u32 = 5;
+const MAGIC: &[u8;8] = b"MIRQFS5\0";
+const SLOT_PAGES: u64 = 8192;
+const DATA_START: u64 = SLOT_PAGES * 2;
+const BAND_PAGES: u64 = 16384;
+const MAX_META: usize = (SLOT_PAGES as usize - 1)*PAGE;
+const ROOT: u64 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Error { Io, Invalid, Corrupt, NoSpace, Exists, NotFound, NotDirectory, IsDirectory, Uncertain }
+type Result<T> = core::result::Result<T,Error>;
+
+fn crc32c(b: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for &v in b {
+        crc ^= v as u32;
+        for _ in 0..8 { crc = (crc >> 1) ^ (0x82f63b78 & 0u32.wrapping_sub(crc & 1)); }
+    }
+    !crc
+}
+fn put64(b: &mut Vec<u8>, v:u64) { b.extend_from_slice(&v.to_le_bytes()); }
+fn get64(b:&[u8], p:usize)->Result<u64> {
+    Ok(u64::from_le_bytes(b.get(p..p.checked_add(8).ok_or(Error::Corrupt)?)
+        .ok_or(Error::Corrupt)?.try_into().map_err(|_|Error::Corrupt)?))
+}
+fn get32(b:&[u8], p:usize)->Result<u32> {
+    Ok(u32::from_le_bytes(b.get(p..p.checked_add(4).ok_or(Error::Corrupt)?)
+        .ok_or(Error::Corrupt)?.try_into().map_err(|_|Error::Corrupt)?))
+}
+struct Decoder<'a> { b:&'a [u8], p:usize }
+impl<'a> Decoder<'a> {
+    fn take(&mut self,n:usize)->Result<&'a [u8]> {
+        let end=self.p.checked_add(n).ok_or(Error::Corrupt)?;
+        let b=self.b.get(self.p..end).ok_or(Error::Corrupt)?;
+        self.p=end; Ok(b)
+    }
+    fn u64(&mut self)->Result<u64>{Ok(u64::from_le_bytes(self.take(8)?.try_into().map_err(|_|Error::Corrupt)?))}
+    fn byte(&mut self)->Result<u8>{Ok(self.take(1)?[0])}
+}
+fn valid_name(n:&[u8])->bool {
+    !n.is_empty() && n.len()<=NAME_MAX && n!=b"." && n!=b".." &&
+        !n.iter().any(|&v| v==0||v==b'/')
+}
+fn pages_for(size:u64)->u64 { size/PAGE as u64+u64::from(size%PAGE as u64!=0) }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Extent { pub physical:u64, pub pages:u64 }
+#[derive(Clone, Debug)]
+struct Inode { directory:bool, size:u64, extents:BTreeMap<u64,Extent> }
+impl Inode {
+    fn new(directory:bool)->Self{Self{directory,size:0,extents:BTreeMap::new()}}
+    fn page(&self,logical:u64)->Option<u64>{
+        let (&start,e)=self.extents.range(..=logical).next_back()?;
+        let delta=logical-start;
+        if delta<e.pages { e.physical.checked_add(delta) } else { None }
+    }
+    // Replace a single logical page, preserving the surrounding extents.
+    fn replace(&mut self,logical:u64,physical:u64){
+        if let Some((&start,&e))=self.extents.range(..=logical).next_back(){
+            let delta=logical-start;
+            if delta<e.pages{
+                self.extents.remove(&start);
+                if delta>0 {self.extents.insert(start,Extent{physical:e.physical,pages:delta});}
+                if delta+1<e.pages{self.extents.insert(logical+1,Extent{physical:e.physical+delta+1,pages:e.pages-delta-1});}
+            }
+        }
+        let mut start=logical; let mut e=Extent{physical,pages:1};
+        if let Some((&prev,&p))=self.extents.range(..logical).next_back(){
+            if prev+p.pages==logical && p.physical+p.pages==physical{
+                self.extents.remove(&prev); start=prev; e=Extent{physical:p.physical,pages:p.pages+1};
+            }
+        }
+        if let Some(&next)=self.extents.get(&(logical+1)){
+            if e.physical+e.pages==next.physical {
+                self.extents.remove(&(logical+1)); e.pages+=next.pages;
+            }
+        }
+        self.extents.insert(start,e);
+    }
+}
+#[derive(Clone)]
+struct Catalog {
+    next:u64,
+    inodes:BTreeMap<u64,Inode>,
+    names:BTreeMap<(u64,Vec<u8>),u64>,
+}
+impl Catalog {
+    fn new()->Self{
+        let mut inodes=BTreeMap::new();inodes.insert(ROOT,Inode::new(true));
+        Self{next:ROOT+1,inodes,names:BTreeMap::new()}
+    }
+    fn lookup(&self,path:&[u8])->Result<u64>{
+        if path.first()!=Some(&b'/')||path.len()>PATH_MAX||path.contains(&0){return Err(Error::Invalid);}
+        let mut id=ROOT;
+        for n in path.split(|&v|v==b'/').filter(|n|!n.is_empty()){
+            if !valid_name(n){return Err(Error::Invalid);}
+            if !self.inodes.get(&id).ok_or(Error::Corrupt)?.directory{return Err(Error::NotDirectory);}
+            id=*self.names.get(&(id,n.to_vec())).ok_or(Error::NotFound)?;
+        }
+        Ok(id)
+    }
+    fn parent(&self,path:&[u8])->Result<(u64,Vec<u8>)>{
+        if path.len()>PATH_MAX||path.first()!=Some(&b'/'){return Err(Error::Invalid);}
+        let split=path.iter().rposition(|&v|v==b'/').ok_or(Error::Invalid)?;
+        let name=&path[split+1..];
+        if !valid_name(name){return Err(Error::Invalid);}
+        let parent=self.lookup(if split==0{b"/"}else{&path[..split]})?;
+        if !self.inodes.get(&parent).ok_or(Error::Corrupt)?.directory{return Err(Error::NotDirectory);}
+        Ok((parent,name.to_vec()))
+    }
+    fn create(&mut self,path:&[u8],directory:bool)->Result<u64>{
+        let key=self.parent(path)?;
+        if self.names.contains_key(&key){return Err(Error::Exists);}
+        let id=self.next;self.next=id.checked_add(1).ok_or(Error::NoSpace)?;
+        self.inodes.insert(id,Inode::new(directory));self.names.insert(key,id);Ok(id)
+    }
+    fn encode(&self)->Result<Vec<u8>>{
+        let mut b=Vec::new();
+        put64(&mut b,self.next);put64(&mut b,self.inodes.len() as u64);put64(&mut b,self.names.len() as u64);
+        for (&id,i) in &self.inodes {
+            put64(&mut b,id);b.push(u8::from(i.directory));put64(&mut b,i.size);put64(&mut b,i.extents.len() as u64);
+            for (&logical,e) in &i.extents{put64(&mut b,logical);put64(&mut b,e.physical);put64(&mut b,e.pages);}
+            if b.len()>MAX_META{return Err(Error::NoSpace);}
+        }
+        for ((parent,name),&id) in &self.names{
+            put64(&mut b,*parent);put64(&mut b,id);b.push(name.len() as u8);b.extend_from_slice(name);
+            if b.len()>MAX_META{return Err(Error::NoSpace);}
+        }
+        Ok(b)
+    }
+    fn decode(b:&[u8],total:u64)->Result<Self>{
+        let mut d=Decoder{b,p:0};let next=d.u64()?;let ni=d.u64()?;let nn=d.u64()?;
+        if ni==0||ni>b.len() as u64/25||nn!=ni-1{return Err(Error::Corrupt);}
+        let mut inodes=BTreeMap::new();
+        let mut used=Vec::new();
+        for _ in 0..ni{
+            let id=d.u64()?;let kind=d.byte()?;let size=d.u64()?;let ne=d.u64()?;
+            if id==0||id>=next||kind>1||ne>b.len() as u64/24||(kind==1&&(size!=0||ne!=0)){return Err(Error::Corrupt);}
+            let mut i=Inode{directory:kind==1,size,extents:BTreeMap::new()};
+            let mut logical_end=0;
+            for _ in 0..ne{
+                let l=d.u64()?;let p=d.u64()?;let n=d.u64()?;
+                let le=l.checked_add(n).ok_or(Error::Corrupt)?;
+                let pe=p.checked_add(n).ok_or(Error::Corrupt)?;
+                if n==0||l<logical_end||le>pages_for(size)||p<DATA_START||pe>total{return Err(Error::Corrupt);}
+                logical_end=le;i.extents.insert(l,Extent{physical:p,pages:n});used.push((p,pe));
+            }
+            if inodes.insert(id,i).is_some(){return Err(Error::Corrupt);}
+        }
+        if !inodes.get(&ROOT).map_or(false,|i|i.directory){return Err(Error::Corrupt);}
+        used.sort_unstable();
+        if used.windows(2).any(|w|w[0].1>w[1].0){return Err(Error::Corrupt);}
+        let mut names=BTreeMap::new();let mut parents=BTreeMap::new();
+        for _ in 0..nn{
+            let p=d.u64()?;let id=d.u64()?;let len=d.byte()? as usize;let name=d.take(len)?;
+            if !valid_name(name)||!inodes.get(&p).map_or(false,|i|i.directory)||id==ROOT||!inodes.contains_key(&id)||
+                parents.insert(id,p).is_some()||names.insert((p,name.to_vec()),id).is_some(){return Err(Error::Corrupt);}
+        }
+        // Memoized reachability avoids quadratic traversal of large directories.
+        let mut rooted=BTreeSet::new();rooted.insert(ROOT);
+        for &id in inodes.keys(){
+            let mut chain=BTreeSet::new();let mut at=id;
+            while !rooted.contains(&at){
+                if !chain.insert(at){return Err(Error::Corrupt);}
+                at=*parents.get(&at).ok_or(Error::Corrupt)?;
+            }
+            rooted.extend(chain);
+        }
+        if d.p!=b.len(){return Err(Error::Corrupt);}
+        Ok(Self{next,inodes,names})
+    }
+    fn occupied(&self,out:&mut Vec<(u64,u64)>){
+        for i in self.inodes.values(){for e in i.extents.values(){out.push((e.physical,e.physical+e.pages));}}
+    }
+}
+struct FreeRuns(BTreeMap<u64,u64>);
+impl FreeRuns{
+    fn new(total:u64,current:&Catalog,previous:Option<&Catalog>)->Self{
+        let mut used=Vec::new();current.occupied(&mut used);
+        if let Some(p)=previous{p.occupied(&mut used);}
+        used.sort_unstable();let mut free=BTreeMap::new();let mut at=DATA_START;
+        for (s,e) in used{if s>at{free.insert(at,s);}at=at.max(e);}
+        if at<total{free.insert(at,total);}Self(free)
+    }
+    // HPFS-inspired locality: prefer the file's last physical run, otherwise
+    // its parent-derived band. Fall back to the next free run, then wrap.
+    fn allocate(&mut self,hint:u64)->Result<u64>{
+        let containing=self.0.range(..=hint).next_back().and_then(|(&s,&e)|if hint<e{Some((s,e,hint))}else{None});
+        let (s,e,p)=containing.or_else(||self.0.range(hint..).next().map(|(&s,&e)|(s,e,s)))
+            .or_else(||self.0.iter().next().map(|(&s,&e)|(s,e,s))).ok_or(Error::NoSpace)?;
+        self.0.remove(&s);if s<p{self.0.insert(s,p);}if p+1<e{self.0.insert(p+1,e);}Ok(p)
+    }
+}
+fn total_pages(d:&dyn BlockStorageDevice)->Result<u64>{
+    if d.sector_size()!=512||d.sector_count()%8!=0{return Err(Error::Invalid);}
+    let n=d.sector_count()/8;
+    if n<=DATA_START{return Err(Error::NoSpace);}Ok(n)
+}
+fn read_page(d:&dyn BlockStorageDevice,p:u64,b:&mut [u8;PAGE])->Result<()>{
+    if p>=total_pages(d)?{return Err(Error::Corrupt);}
+    if d.read_sectors(p*8,b).map_err(|_|Error::Io)?!=PAGE{return Err(Error::Io);}Ok(())
+}
+fn write_page(d:&dyn BlockStorageDevice,p:u64,b:&[u8;PAGE])->Result<()>{
+    if p>=total_pages(d)?{return Err(Error::NoSpace);}
+    if d.write_sectors(p*8,b).map_err(|_|Error::Io)?!=PAGE{return Err(Error::Io);}Ok(())
+}
+fn flush(d:&dyn BlockStorageDevice)->Result<()>{d.flush().map_err(|_|Error::Io)}
+fn checkpoint(d:&dyn BlockStorageDevice,slot:u64,generation:u64,c:&Catalog)->Result<()>{
+    let body=c.encode()?;
+    let base=slot*SLOT_PAGES;
+    for (idx,chunk) in body.chunks(PAGE).enumerate(){
+        let mut page=[0;PAGE];page[..chunk.len()].copy_from_slice(chunk);
+        write_page(d,base+1+idx as u64,&page)?;
+    }
+    // Data and catalog must be durable before the new root becomes visible.
+    flush(d)?;
+    let mut h=[0;PAGE];h[..8].copy_from_slice(MAGIC);
+    h[8..12].copy_from_slice(&VERSION.to_le_bytes());
+    h[16..24].copy_from_slice(&generation.to_le_bytes());
+    h[24..32].copy_from_slice(&total_pages(d)?.to_le_bytes());
+    h[32..40].copy_from_slice(&(body.len() as u64).to_le_bytes());
+    h[40..44].copy_from_slice(&crc32c(&body).to_le_bytes());
+    let sum=crc32c(&h[..44]);h[44..48].copy_from_slice(&sum.to_le_bytes());
+    write_page(d,base,&h)?;flush(d)
+}
+fn read_checkpoint(d:&dyn BlockStorageDevice,slot:u64)->Result<(u64,Catalog)>{
+    let base=slot*SLOT_PAGES;let mut page=[0;PAGE];read_page(d,base,&mut page)?;
+    if &page[..8]!=MAGIC||get32(&page,8)?!=VERSION||get32(&page,44)?!=crc32c(&page[..44])||
+        get64(&page,24)?!=total_pages(d)?{return Err(Error::Corrupt);}
+    let g=get64(&page,16)?;let n=get64(&page,32)?;let sum=get32(&page,40)?;
+    if g==0||n<24||n>MAX_META as u64{return Err(Error::Corrupt);}
+    let mut b=Vec::new();b.try_reserve_exact(n as usize).map_err(|_|Error::NoSpace)?;
+    for i in 0..pages_for(n){
+        read_page(d,base+1+i,&mut page)?;
+        let count=(n as usize-b.len()).min(PAGE);b.extend_from_slice(&page[..count]);
+    }
+    if crc32c(&b)!=sum{return Err(Error::Corrupt);}
+    Ok((g,Catalog::decode(&b,total_pages(d)?)?))
+}
+pub struct Volume<'a>{
+    device:&'a dyn BlockStorageDevice,
+    current:Catalog, previous:Option<Catalog>, slot:u64, generation:u64, uncertain:bool,
+}
+impl<'a> Volume<'a>{
+    /// Only blank header pages are accepted. Use a fresh, disposable image.
+    pub fn format(device:&'a dyn BlockStorageDevice)->Result<Self>{
+        total_pages(device)?;let mut page=[0;PAGE];
+        for slot in 0..2{read_page(device,slot*SLOT_PAGES,&mut page)?;if page.iter().any(|&v|v!=0){return Err(Error::Exists);}}
+        let current=Catalog::new();checkpoint(device,0,1,&current)?;
+        Ok(Self{device,current,previous:None,slot:0,generation:1,uncertain:false})
+    }
+    pub fn mount(device:&'a dyn BlockStorageDevice)->Result<Self>{
+        total_pages(device)?;
+        let a=read_checkpoint(device,0);let b=read_checkpoint(device,1);
+        let (slot,generation,current,previous)=match (a,b){
+            (Ok((ga,a)),Ok((gb,b))) if ga>gb && ga-gb==1=>(0,ga,a,Some(b)),
+            (Ok((ga,a)),Ok((gb,b))) if gb>ga && gb-ga==1=>(1,gb,b,Some(a)),
+            (Ok((g,c)),Err(Error::Corrupt))=>(0,g,c,None),
+            (Err(Error::Corrupt),Ok((g,c)))=>(1,g,c,None),
+            (Err(Error::Io),_)|(_,Err(Error::Io))=>return Err(Error::Io),
+            (Err(Error::NoSpace),_)|(_,Err(Error::NoSpace))=>return Err(Error::NoSpace),
+            _=>return Err(Error::Corrupt),
+        };
+        Ok(Self{device,current,previous,slot,generation,uncertain:false})
+    }
+    pub fn generation(&self)->u64{self.generation}
+    pub fn inode_count(&self)->usize{self.current.inodes.len()}
+    pub fn stat(&self,path:&[u8])->Result<(u64,u64,bool)>{
+        let id=self.current.lookup(path)?;let i=self.current.inodes.get(&id).ok_or(Error::Corrupt)?;
+        Ok((i.size,i.extents.values().map(|e|e.pages).sum(),i.directory))
+    }
+    pub fn read(&self,path:&[u8],offset:u64,out:&mut [u8])->Result<usize>{
+        if self.uncertain{return Err(Error::Uncertain);}
+        let id=self.current.lookup(path)?;let i=self.current.inodes.get(&id).ok_or(Error::Corrupt)?;
+        if i.directory{return Err(Error::IsDirectory);}
+        if offset>=i.size{return Ok(0);}
+        let n=out.len().min((i.size-offset).min(usize::MAX as u64) as usize);
+        let mut pos=0;
+        while pos<n{
+            let at=offset+pos as u64;let within=(at%PAGE as u64) as usize;
+            let count=(PAGE-within).min(n-pos);
+            if let Some(p)=i.page(at/PAGE as u64){let mut page=[0;PAGE];read_page(self.device,p,&mut page)?;out[pos..pos+count].copy_from_slice(&page[within..within+count]);}
+            else{out[pos..pos+count].fill(0);}
+            pos+=count;
+        }
+        Ok(n)
+    }
+    /// One writer; caller must serialize access to this device. A failed
+    /// publication requires remount, since a flush error can be ambiguous.
+    pub fn transaction<T>(&mut self,f:impl FnOnce(&mut Transaction<'_>)->Result<T>)->Result<T>{
+        if self.uncertain{return Err(Error::Uncertain);}
+        let total=total_pages(self.device)?;
+        let mut tx=Transaction{device:self.device,catalog:self.current.clone(),
+            free:FreeRuns::new(total,&self.current,self.previous.as_ref()),total,failed:false};
+        let result=f(&mut tx)?;
+        if tx.failed{return Err(Error::Io);}
+        let generation=self.generation.checked_add(1).ok_or(Error::NoSpace)?;
+        let slot=1-self.slot;
+        // Encoding errors are reported before any checkpoint modification.
+        tx.catalog.encode()?;
+        if checkpoint(self.device,slot,generation,&tx.catalog).is_err(){
+            self.uncertain=true;return Err(Error::Uncertain);
+        }
+        self.previous=Some(core::mem::replace(&mut self.current,tx.catalog));
+        self.slot=slot;self.generation=generation;Ok(result)
+    }
+}
+pub struct Transaction<'a>{device:&'a dyn BlockStorageDevice,catalog:Catalog,free:FreeRuns,total:u64,failed:bool}
+impl Transaction<'_>{
+    pub fn mkdir(&mut self,path:&[u8])->Result<u64>{self.catalog.create(path,true)}
+    pub fn create(&mut self,path:&[u8])->Result<u64>{self.catalog.create(path,false)}
+    /// No replacement or hard links in this first engine. Directory moves
+    /// are checked for cycles, and preserve the stable inode identity.
+    pub fn rename(&mut self,old:&[u8],new:&[u8])->Result<()>{
+        let old=self.catalog.parent(old)?;let new=self.catalog.parent(new)?;
+        let id=*self.catalog.names.get(&old).ok_or(Error::NotFound)?;
+        if old==new{return Ok(());}
+        if self.catalog.names.contains_key(&new){return Err(Error::Exists);}
+        let mut at=new.0;
+        while at!=ROOT{
+            if at==id{return Err(Error::Invalid);}
+            at=self.catalog.names.iter().find_map(|((p,_),&v)|if v==at{Some(*p)}else{None}).ok_or(Error::Corrupt)?;
+        }
+        self.catalog.names.remove(&old);self.catalog.names.insert(new,id);Ok(())
+    }
+    /// Extend a file logically, without allocating holes.
+    pub fn extend(&mut self,path:&[u8],size:u64)->Result<()>{
+        let id=self.catalog.lookup(path)?;let i=self.catalog.inodes.get_mut(&id).ok_or(Error::Corrupt)?;
+        if i.directory{return Err(Error::IsDirectory);}
+        if size<i.size{return Err(Error::Invalid);}i.size=size;Ok(())
+    }
+    pub fn write(&mut self,path:&[u8],offset:u64,data:&[u8])->Result<usize>{
+        let result=self.write_inner(path,offset,data);
+        if result.is_err(){self.failed=true;}result
+    }
+    fn write_inner(&mut self,path:&[u8],offset:u64,data:&[u8])->Result<usize>{
+        let end=offset.checked_add(data.len() as u64).ok_or(Error::Invalid)?;
+        let id=self.catalog.lookup(path)?;let i=self.catalog.inodes.get_mut(&id).ok_or(Error::Corrupt)?;
+        if i.directory{return Err(Error::IsDirectory);}
+        if data.is_empty(){return Ok(0);}
+        let mut pos=0;
+        while pos<data.len(){
+            let at=offset+pos as u64;let logical=at/PAGE as u64;
+            let within=(at%PAGE as u64) as usize;let count=(PAGE-within).min(data.len()-pos);
+            let mut page=[0;PAGE];
+            if count!=PAGE{if let Some(p)=i.page(logical){read_page(self.device,p,&mut page)?;}}
+            page[within..within+count].copy_from_slice(&data[pos..pos+count]);
+            let bands=(self.total-DATA_START)/BAND_PAGES+1;
+            let default=DATA_START+(id%bands)*BAND_PAGES;
+            let hint=i.extents.range(..=logical).next_back().map(|(_,e)|e.physical+e.pages).unwrap_or(default);
+            let p=self.free.allocate(hint)?;
+            write_page(self.device,p,&page)?;i.replace(logical,p);pos+=count;
+        }
+        i.size=i.size.max(end);Ok(pos)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::cell::{Cell,RefCell};
+    use crate::kernel::device::DeviceError;
+    struct Disk { pages:RefCell<BTreeMap<u64,[u8;PAGE]>>, fail_flush:Cell<bool> }
+    impl Disk{fn new()->Self{Self{pages:RefCell::new(BTreeMap::new()),fail_flush:Cell::new(false)}}}
+    impl BlockStorageDevice for Disk{
+        fn sector_size(&self)->usize{512}
+        fn sector_count(&self)->u64{(1u64<<24)*8}
+        fn read_sectors(&self,s:u64,b:&mut [u8])->core::result::Result<usize,DeviceError>{
+            if s%8!=0||b.len()!=PAGE{return Err(DeviceError::Unsupported);}
+            if let Some(p)=self.pages.borrow().get(&(s/8)){b.copy_from_slice(p);}else{b.fill(0);}Ok(PAGE)
+        }
+        fn write_sectors(&self,s:u64,b:&[u8])->core::result::Result<usize,DeviceError>{
+            if s%8!=0||b.len()!=PAGE{return Err(DeviceError::Unsupported);}
+            self.pages.borrow_mut().insert(s/8,b.try_into().unwrap());Ok(PAGE)
+        }
+        fn flush(&self)->core::result::Result<(),DeviceError>{if self.fail_flush.get(){Err(DeviceError::Unsupported)}else{Ok(())}}
+        fn discard(&self,_:u64,_:u64)->core::result::Result<(),DeviceError>{Err(DeviceError::Unsupported)}
+    }
+    #[test]
+    fn long_names_sparse_large_file_and_remount(){
+        let d=Disk::new();let mut v=Volume::format(&d).unwrap();
+        let mut path=vec![b'/'];path.extend_from_slice(&[b'x';255]);
+        let offset=(5u64<<30)+4093;
+        v.transaction(|t|{t.create(&path)?;t.write(&path,offset,b"abcdef")?;t.extend(&path,1u64<<40)?;Ok(())}).unwrap();
+        assert_eq!(v.stat(&path).unwrap(),(1u64<<40,2,false));
+        drop(v);let mut v=Volume::mount(&d).unwrap();
+        let mut b=[9;10];assert_eq!(v.read(&path,offset-2,&mut b).unwrap(),10);
+        assert_eq!(&b,b"\0\0abcdef\0\0");
+        v.transaction(|t|t.rename(&path,b"/new")).unwrap();
+        assert_eq!(v.stat(&path),Err(Error::NotFound));assert_eq!(v.stat(b"/new").unwrap().0,1u64<<40);
+    }
+    #[test]
+    fn sequential_extent_coalescing_and_checkpoint_fallback(){
+        let d=Disk::new();let mut v=Volume::format(&d).unwrap();
+        v.transaction(|t|{t.create(b"/f")?;t.write(b"/f",0,&[1;PAGE*3])?;Ok(())}).unwrap();
+        let id=v.current.lookup(b"/f").unwrap();assert_eq!(v.current.inodes[&id].extents.len(),1);
+        v.transaction(|t|{t.write(b"/f",PAGE as u64,b"changed")?;Ok(())}).unwrap();
+        let slot=v.slot;drop(v);
+        d.pages.borrow_mut().get_mut(&(slot*SLOT_PAGES)).unwrap()[0]^=1;
+        let v=Volume::mount(&d).unwrap();let mut b=[0;7];v.read(b"/f",PAGE as u64,&mut b).unwrap();assert_eq!(b,[1;7]);
+    }
+    #[test]
+    fn failed_publication_requires_remount(){
+        let d=Disk::new();let mut v=Volume::format(&d).unwrap();d.fail_flush.set(true);
+        assert_eq!(v.transaction(|t|t.create(b"/lost")),Err(Error::Uncertain));
+        assert_eq!(v.transaction(|t|t.create(b"/another")),Err(Error::Uncertain));
+        d.fail_flush.set(false);let v=Volume::mount(&d).unwrap();
+        assert_eq!(v.stat(b"/lost"),Err(Error::NotFound));
+    }
+    #[test]
+    fn deep_paths_and_dynamic_catalog(){
+        let d=Disk::new();let mut v=Volume::format(&d).unwrap();
+        v.transaction(|t|{
+            let mut p=Vec::new();
+            for _ in 0..16{p.push(b'/');p.extend_from_slice(&[b'a';255]);t.mkdir(&p)?;}
+            for n in 0..10000{let p=alloc::format!("/entry-{n:05}");t.create(p.as_bytes())?;}
+            Ok(())
+        }).unwrap();drop(v);
+        let v=Volume::mount(&d).unwrap();assert_eq!(v.inode_count(),10017);
+        assert!(v.stat(b"/entry-09999").is_ok());
+    }
+}
