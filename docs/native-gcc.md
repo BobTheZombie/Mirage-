@@ -97,3 +97,18 @@ GCC's main installed specs file rejects %rename commands, even though an explici
 ## Native filename canonicalization return defect
 
 The guest GCC driver and cc1 faulted reading low addresses (0x8000 and 0x40). GDB identified canonical_filename_eq calling strcmp with invalid pointers. The native libiberty config has neither HAVE_REALPATH nor HAVE_CANONICALIZE_FILE_NAME. GCC's 2023 Windows canonicalization change removed the portable final strdup return (see https://sourceware.org/pipermail/binutils-cvs/2023-June/062199.html), leaving undefined behavior on such systems. The version-specific, idempotent tools/patch-gcc-lrealpath.py restores that fallback before native GCC compilation. This copies the original name rather than resolving symlinks or dot components; full POSIX realpath remains future work. No scheduler or allocator changes are required for this defect. To reuse the existing configured native GCC objects, run the patch manually and invoke all-gcc in build/toolchain/native-gcc with the original cross-runtime PATH and native build tool assignments; then validate and stage the relinked executables. The ordinary native GCC driver path may invalidate its configuration fingerprint after the script change. Guest validation is still needed for the fix and the separate header-processing stall.
+
+## Native Binutils canonicalization
+
+After the exec string limit fix, native GCC smoke reached ld, which faulted
+at RIP 0x4c6400 reading address 0x0a with both string argument registers
+set to 0x0a. The June 2023 binutils libiberty synchronization imported
+the missing lrealpath fallback as well (sourceware commit mail linked above).
+The same guarded source patch now runs before native Binutils builds.
+Confirm the faulting symbol using addr2line on native-binutils/ld/ld-new;
+this change is based on the matching upstream defect and symptom, not a
+confirmed guest backtrace. To avoid rebuilding GCC, apply the script to
+sources/binutils-2.41 and rebuild all-binutils all-gas all-ld in the existing
+native-binutils build directory, then stage the relinked tools with
+stage_files. Recreate or update the guest root disk to actually install
+those binaries; simply rebuilding the kernel will not update a reused disk.

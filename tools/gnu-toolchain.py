@@ -178,6 +178,9 @@ def host_triplet(src):
 
 def binutils(sources, build, stage):
     src = source(sources, BINUTILS)
+    # The June 2023 libiberty sync imported the same missing fallback
+    # as GCC. Apply the guarded source fix before building native tools.
+    run([sys.executable, ROOT/"tools/patch-gcc-lrealpath.py", src])
     env = clean_env()
     inputs = native_cc(build, env)
     env["CXX"] = "false"  # C-only BFD/GAS/ld; do not link host C++.
