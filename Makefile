@@ -773,3 +773,8 @@ gnu-make: gnu-make-build
 gnu-python-probe: gnu-sysroot-check
 	python3 tools/gnu-fetch.py --directory "$(abspath $(GNU_SOURCE_DIR))" --offline $(GNU_OFFLINE) --extract python
 	python3 tools/native-dev.py python "$(abspath $(GNU_SOURCE_DIR))" "$(abspath $(BUILD_DIR))"
+
+# Build C++ separately; staging intentionally does not alter build/rootfs.
+.PHONY: gnu-gcc-cxx
+gnu-gcc-cxx: gnu-sysroot-check gnu-toolchain-sources
+	python3 tools/gnu-toolchain.py gcc-cxx "$(abspath $(GNU_SOURCE_DIR))" "$(abspath $(BUILD_DIR))" --stage

@@ -405,10 +405,12 @@ def verify_native_byte_order(build, env):
     env["ac_cv_c_bigendian"]="no"
     print("Native GCC host byte order verified: x86-64 little-endian",flush=True)
 
-def native_gcc(sources, build, stage):
+def native_gcc(sources, build, stage, cxx_frontend=False):
     # Modern GCC itself requires a real Mirage C++ runtime, even for C only.
     # Do not silently substitute the Linux host compiler/runtime.
     cxx = os.environ.get("MIRAGE_GCC_CXX")
+    if cxx_frontend and cxx:
+        raise SystemExit("Native C++ staging requires the internal cross-runtime SDK")
     deps_value = os.environ.get("MIRAGE_GCC_DEPS",str(build/"toolchain/native-deps"))
     if not cxx:
         cxx=str(build/"toolchain/mirage-cxx")
@@ -450,17 +452,21 @@ def native_gcc(sources, build, stage):
     run([*shlex.split(cxx), "-O2", probe, "-o", elf], env=env)
     check_native(elf)
     verify_native_byte_order(build,env)
-    out = build/"toolchain/native-gcc"
+    out = build/"toolchain"/("native-gcc-cxx" if cxx_frontend else "native-gcc")
+    native_flags = ["--enable-languages=c,c++" if cxx_frontend and f=="--enable-languages=c" else f
+                    for f in GCC_FLAGS]
     configure(src, out, ["--build="+host_triplet(src), "--host="+TRIPLE,
                          "--prefix=/usr", "--libexecdir=/usr/libexec",
                          "--without-isl", "--with-as=/usr/bin/as", "--with-ld=/usr/bin/ld",
                          "--with-local-prefix=/usr", "--with-build-time-tools="+str(prefix/TRIPLE/"bin"),
                          "--with-gmp="+str(deps), "--with-mpfr="+str(deps),
-                         "--with-mpc="+str(deps), *GCC_FLAGS], env, inputs+libs+headers)
+                         "--with-mpc="+str(deps), *native_flags], env, inputs+libs+headers)
     native_make(out, env, "all-gcc")
     internal = "usr/libexec/gcc/"+TRIPLE+"/"+VERSION+"/"
     files = {"usr/bin/gcc":out/"gcc/xgcc", internal+"cc1":out/"gcc/cc1",
              internal+"collect2":out/"gcc/collect2"}
+    if cxx_frontend:
+        files.update({"usr/bin/g++":out/"gcc/xg++",internal+"cc1plus":out/"gcc/cc1plus"})
     if not stage:
         for p in files.values():
             check_native(p)
@@ -484,11 +490,41 @@ def native_gcc(sources, build, stage):
     specs=ROOT/"userspace/gnu/mirage-gcc.specs"
     data.append((specs,gcc_lib+"specs"))
     data.append((ROOT/"userspace/gnu/gcc-smoke.sh","usr/share/mirage/gcc-smoke.sh"))
-    stage_files(build, files, data)
+    if cxx_frontend:
+        cxx=prefix/"bin"/(TRIPLE+"-g++")
+        def runtime_file(name):
+            p=Path(subprocess.check_output([str(cxx),"-print-file-name="+name],text=True).strip())
+            if not p.is_file() or not p.resolve().is_relative_to(prefix.resolve()):
+                raise SystemExit("Missing target C++ runtime component: "+name)
+            return p
+        libstd=runtime_file("libstdc++.a")
+        for name in ("crtbegin.o","crtend.o","libgcc_eh.a"):
+            data.append((runtime_file(name),"usr/lib/mirage/"+name))
+        data += [(libstd,"usr/lib/mirage/libstdc++.a"),
+                 (sdk/"lib/libc.a","usr/lib/mirage/libm.a"),
+                 (sdk/"lib/crt0-cxx.o","usr/lib/mirage/crt0-cxx.o"),
+                 (ROOT/"linker/x86_64-cxx.ld","usr/lib/mirage/x86_64-cxx.ld"),
+                 (ROOT/"userspace/gnu/mirage-cxx.specs","usr/lib/mirage/cxx.specs"),
+                 (ROOT/"userspace/gnu/cxx-smoke.sh","usr/share/mirage/cxx-smoke.sh")]
+        candidates=[prefix/TRIPLE/"include/c++"/VERSION,prefix/"include/c++"/VERSION]
+        cpp=next((p for p in candidates if (p/"vector").is_file()),None)
+        if cpp is None:
+            raise SystemExit("Missing target libstdc++ header tree")
+        for p in sorted(cpp.rglob("*")):
+            if p.is_file():
+                if not p.resolve().is_relative_to(prefix.resolve()):
+                    raise SystemExit("C++ header escapes target SDK: "+str(p))
+                data.append((p,"usr/include/c++/"+VERSION+"/"+str(p.relative_to(cpp))))
+        # The v4 root has only 256 records and cannot hold this complete SDK.
+        # Do not touch the known-good C root or claim boot readiness.
+        stage_files(build/"native-cxx-stage",files,data)
+        print("C++ payload staged separately in",build/"native-cxx-stage/rootfs")
+    else:
+        stage_files(build, files, data)
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("mode", choices=("binutils", "bootstrap", "math", "runtime", "gcc"))
+    p.add_argument("mode", choices=("binutils", "bootstrap", "math", "runtime", "gcc", "gcc-cxx"))
     p.add_argument("sources", type=Path)
     p.add_argument("build", type=Path)
     p.add_argument("--stage", action="store_true")
@@ -503,6 +539,8 @@ def main():
             bootstrap(sources,build,runtime=a.mode=="runtime")
             if a.mode=="runtime":
                 install_cxx_wrapper(build)
+    elif a.mode=="gcc-cxx":
+        native_gcc(sources,build,a.stage,cxx_frontend=True)
     else:
         (binutils if a.mode == "binutils" else native_gcc)(sources, build, a.stage)
 
