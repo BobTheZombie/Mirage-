@@ -202,6 +202,13 @@ static CURRENT_CONTEXT: [AtomicUsize;MAX_CORES] = [const {AtomicUsize::new(0)};M
 static CURRENT_THREAD: [AtomicU64;MAX_CORES] = [const {AtomicU64::new(0)};MAX_CORES];
 static USER_TIMER_TRAPS:AtomicU64=AtomicU64::new(0);
 pub fn user_timer_traps()->u64{USER_TIMER_TRAPS.load(Ordering::Acquire)}
+// Lifetime counts of returned real ring-3 timer frames, by executor.
+// Only run_local_thread_slice publishes this evidence, after context restore returns.
+static USER_TIMER_TRAPS_BY_CPU: [AtomicU64; MAX_CORES] =
+    [const { AtomicU64::new(0) }; MAX_CORES];
+pub(crate) fn user_timer_traps_on(cpu: usize) -> u64 {
+    USER_TIMER_TRAPS_BY_CPU.get(cpu).map_or(0, |n| n.load(Ordering::Acquire))
+}
 static DISPATCH_CLAIMS:mirage_mtss::dispatch_claim::DispatchClaims<MAX_CORES,{crate::kernel::thread::MAX_THREADS}>=mirage_mtss::dispatch_claim::DispatchClaims::new();
 const _:()={assert!(core::mem::offset_of!(PerCpuState,scheduler_rsp)==16);assert!(core::mem::offset_of!(PerCpuState,core_index)==24);assert!(core::mem::offset_of!(PerCpuState,thread_raw)==32);assert!(core::mem::offset_of!(PerCpuState,user_fx)==40);assert!(core::mem::offset_of!(PerCpuState,kernel_fx)==48);};
 const _:()={assert!(core::mem::offset_of!(PerCpuState,fast_pid)==64);assert!(core::mem::offset_of!(PerCpuState,fast_budget)==72);assert!(core::mem::offset_of!(PerCpuState,fast_getpid)==80);};
@@ -420,7 +427,11 @@ fn run_local_thread_slice(mut run_context: ThreadSliceRunContext<'_>, fpu: &mut 
         },
         13 | 14 => ThreadRunOutcome::UserEntryInvalid,
         TIMER_INTERRUPT_VECTOR | 0xe2 => {
-            USER_TIMER_TRAPS.fetch_add(1,Ordering::Release);
+            #[cfg(all(target_os="none", not(test)))]
+            if run_context.context.privilege_mode == crate::kernel::thread::PrivilegeMode::User {
+                USER_TIMER_TRAPS_BY_CPU[run_context.core_index].fetch_add(1, Ordering::Release);
+                USER_TIMER_TRAPS.fetch_add(1, Ordering::Release);
+            }
             run_context.context.clear_trap();
             ThreadRunOutcome::TimerPreempted
         }

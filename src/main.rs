@@ -374,10 +374,10 @@ pub extern "Rust" fn kernel_main(boot_info: BootInfo) -> ! {
                     kso_transition(
                         KsoBootNode::Mtss,
                         KsoState::Degraded,
-                        "timer/preemption backend pending",
+                        "awaiting hardware timer/context evidence",
                     );
                     bootflow(9, "mtss_init", "ok");
-                    mirage::kprintln!("MTSS [DEGRADED: timer/preemption backend pending]");
+                    mirage::kprintln!("MTSS [DEGRADED: awaiting hardware timer/context evidence]");
                 } else {
                     kso_transition(
                         KsoBootNode::Mtss,
@@ -447,7 +447,9 @@ pub extern "Rust" fn kernel_main(boot_info: BootInfo) -> ! {
         boot_phase_validate_no_unresolved();
         drop(spider_image);
         let mut observed_timer_ticks = x86_64::timer_ticks();
-        let mut reported_user_timer=false;
+        let mut last_user_timer_traps = x86_64::user_timer_traps();
+        let mut last_preempted_cpus = 0;
+        let mut all_executors_observed = false;
         let mut reference_seen=false;
         // A cooperative task must be dispatched again after every syscall or
         // yield, even when no hardware timer is delivering interrupts.
@@ -457,6 +459,14 @@ pub extern "Rust" fn kernel_main(boot_info: BootInfo) -> ! {
                     Ok(true)=>{
                         boot_deps.pid1_runnable=true;
                         observed_timer_ticks=x86_64::timer_ticks();
+                        last_user_timer_traps=x86_64::user_timer_traps();
+                        last_preempted_cpus=0;
+                        all_executors_observed=false;
+                        reference_seen=false;
+                        boot_deps.mtss.timer_ready=false;
+                        boot_deps.mtss.preemption_ready=false;
+                        kso_transition(KsoBootNode::Mtss, KsoState::Degraded,
+                            "awaiting current-runtime hardware evidence");
                         continue;
                     }
                     Ok(false)=>{},
@@ -467,9 +477,36 @@ pub extern "Rust" fn kernel_main(boot_info: BootInfo) -> ! {
                 }
             }
             kernel.service_terminal_irq();
-            if !reported_user_timer && x86_64::user_timer_traps()!=0 {
-                reported_user_timer=true;
-                mirage::kprintln!("[MTSS] hardware ring-3 timer preemption observed");
+            // The reference IRQ must have been accounted by the scheduler.
+            // A returned ring-3 timer frame proves the hardware context path;
+            // per-CPU evidence distinguishes online from all-executor coverage.
+            let traps = x86_64::user_timer_traps();
+            if !boot_deps.mtss.failed && (!boot_deps.mtss.timer_ready
+                || (!all_executors_observed && traps != last_user_timer_traps)) {
+                last_user_timer_traps = traps;
+                let hardware = kernel.mtss_hardware_status();
+                if hardware.timer_ready() && !boot_deps.mtss.timer_ready {
+                    boot_deps.mtss.timer_ready = true;
+                    mirage::kprintln!("MTSS TIMER [READY: hardware IRQ accounted]");
+                }
+                if hardware.preemption_ready() && !boot_deps.mtss.preemption_ready {
+                    boot_deps.mtss.preemption_ready = true;
+                    mirage::kprintln!("MTSS PREEMPTION [READY: hardware ring-3 timer return]");
+                    if boot_deps.mtss.fully_online() {
+                        kso_transition(KsoBootNode::Mtss, KsoState::Online, "online");
+                        mirage::kprintln!("MTSS [ ONLINE: HARDWARE RING-3 PREEMPTION ]");
+                    }
+                }
+                if hardware.preempted_cpus != last_preempted_cpus {
+                    last_preempted_cpus = hardware.preempted_cpus;
+                    mirage::kprintln!("[MTSS] hardware preemption coverage: {}/{} admitted CPUs; {} returns",
+                        hardware.preempted_cpus, hardware.online_cpus, hardware.user_preemptions);
+                }
+                if hardware.all_executors_observed() && !all_executors_observed {
+                    all_executors_observed = true;
+                    mirage::kprintln!("[MTSS] FULL HARDWARE RING-3 PREEMPTION COVERAGE [{}/{}]",
+                        hardware.preempted_cpus, hardware.online_cpus);
+                }
             }
             if !kernel.terminal_active() && x86_64::poll_debug_shell_hotkey() {
                 debug_shell::enter_early_debug_shell(kernel);

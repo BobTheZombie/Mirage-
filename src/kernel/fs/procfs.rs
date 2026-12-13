@@ -243,6 +243,11 @@ fn render<const P:usize,const M:usize>(kernel:&Kernel<P,M>,node:Node,out:&mut Sn
         Node::Mtss=>{
             writeln!(out,"runtime_generation: {}",kernel.runtime_generation())?;
             writeln!(out,"initialized: {}",kernel.mtss_initialized)?;
+            let hardware=kernel.mtss_hardware_status();
+            writeln!(out,"hardware_state: {}\nreference_irqs: {}\ntimer_ready: {}\npreemption_ready: {}\nuser_preemptions: {}\npreempted_cpus: {}\nall_executors_observed: {}",
+                hardware.state(), hardware.reference_irqs, hardware.timer_ready(),
+                hardware.preemption_ready(), hardware.user_preemptions,
+                hardware.preempted_cpus, hardware.all_executors_observed())?;
             writeln!(out,"scheduler_ticks: {}",kernel.mtss_ticks)?;
             writeln!(out,"timer_target_hz: {}",x86_64::clock::MTSS_TIMER_HZ)?;
             writeln!(out,"pit_divisor: {}",x86_64::clock::PIT_DIVISOR)?;
@@ -284,6 +289,7 @@ fn render<const P:usize,const M:usize>(kernel:&Kernel<P,M>,node:Node,out:&mut Sn
             }
             for (id,state) in kernel.core_states.iter().enumerate().filter(|(_,s)|s.online) {
                 let (user,idle)=x86_64::diagnostic_cpu_time(id);
+                writeln!(out,"cpu{}_runtime_user_preemptions: {}",id,kernel.mtss_cpu_preemptions(id))?;
                 #[cfg(all(feature="hw-mtss-kthreads",target_os="none",not(feature="emergency-boot"),not(test)))]
                 {let (queued,slices,preemptions,completed)=x86_64::kthreads::diagnostic(id);writeln!(out,"cpu{}_kthreads: queued={} slices={} preemptions={} completed={}",id,queued,slices,preemptions,completed)?;}
                 writeln!(out,"cpu{}_fast_getpid: {}",id,x86_64::diagnostic_fast_getpid(id))?;

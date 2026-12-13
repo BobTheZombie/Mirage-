@@ -896,6 +896,37 @@ pub enum MtssReadiness {
     Failed { reason: &'static str },
 }
 
+/// Evidence from the current runtime generation, not feature flags.
+/// Coverage is over admitted executor CPUs, not merely CPUID-detected CPUs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MtssHardwareStatus {
+    pub initialized: bool,
+    pub reference_irqs: u64,
+    pub scheduler_ticks: u64,
+    pub user_preemptions: u64,
+    pub online_cpus: usize,
+    pub preempted_cpus: usize,
+}
+
+impl MtssHardwareStatus {
+    pub const fn timer_ready(&self) -> bool {
+        self.initialized && self.reference_irqs != 0 && self.scheduler_ticks != 0
+    }
+    pub const fn preemption_ready(&self) -> bool {
+        self.timer_ready() && self.user_preemptions != 0 && self.preempted_cpus != 0
+    }
+    pub const fn all_executors_observed(&self) -> bool {
+        self.preemption_ready() && self.online_cpus != 0 && self.preempted_cpus == self.online_cpus
+    }
+    pub const fn state(&self) -> &'static str {
+        if !self.initialized { "offline" }
+        else if !self.timer_ready() { "waiting_reference_timer" }
+        else if !self.preemption_ready() { "waiting_ring3_preemption" }
+        else if self.all_executors_observed() { "hardware_preemptive_all_executors_observed" }
+        else { "hardware_preemptive_partial_coverage" }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MtssInitReport {
     pub core_ready: bool,
@@ -1043,6 +1074,8 @@ pub struct Kernel<const MAX_PROC: usize, const MSG_DEPTH: usize> {
     mtss_core: CoreMtss<MAX_PROCESSES, MAX_THREADS, MAX_THREADS>,
     mtss_initialized: bool,
     mtss_ticks: u64,
+    mtss_reference_baseline: u64,
+    mtss_preempt_baseline: [u64; cpu::MAX_CORES],
     pending_mtss_decision: Option<KernelThreadScheduleRecord>,
     security: SecurityKernel<MAX_PROC>,
     devices: DeviceManager<MAX_DEVICES>,
@@ -1223,6 +1256,8 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             mtss_core: CoreMtss::new(),
             mtss_initialized: false,
             mtss_ticks: 0,
+            mtss_reference_baseline: 0,
+            mtss_preempt_baseline: [0; cpu::MAX_CORES],
             pending_mtss_decision: None,
             security: SecurityKernel::new(),
             devices: DeviceManager::new(),
@@ -1659,8 +1694,8 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         count
     }
 
-    /// Initialize the kernel-facing MTSS integration without installing a
-    /// CPU-specific timer/preemption backend for this milestone.
+    /// Initialize MTSS and begin a fresh hardware-evidence generation.
+    /// Do not claim timer or context-switch readiness before actual delivery.
     pub fn kernel_mtss_init(&mut self) -> Result<MtssInitReport, KernelError> {
         self.mtss_core = CoreMtss::new();
         self.mtss_scheduler = Self::new_mtss_scheduler();
@@ -1684,16 +1719,48 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                 self.mtss_scheduler.set_cpu_node(cpu,x86_64::executor_node(cpu));
             }
         }
+        self.mtss_reference_baseline = x86_64::timer_ticks();
+        for id in 0..cpu::MAX_CORES {
+            self.mtss_preempt_baseline[id] = x86_64::user_timer_traps_on(id);
+        }
         self.mtss_initialized = true;
 
+        let hardware = self.mtss_hardware_status();
         Ok(MtssInitReport {
             core_ready: true,
             scheduler_ready: true,
-            timer_ready: false,
-            preemption_ready: false,
+            timer_ready: hardware.timer_ready(),
+            preemption_ready: hardware.preemption_ready(),
             idle_ready: true,
             api_ready: true,
         })
+    }
+
+    /// Number of real ring-3 timer returns on this CPU since MTSS init.
+    pub fn mtss_cpu_preemptions(&self, id: usize) -> u64 {
+        if !self.mtss_initialized || id >= cpu::MAX_CORES { return 0; }
+        x86_64::user_timer_traps_on(id).saturating_sub(self.mtss_preempt_baseline[id])
+    }
+
+    pub fn mtss_hardware_status(&self) -> MtssHardwareStatus {
+        let mut status = MtssHardwareStatus {
+            initialized: self.mtss_initialized,
+            reference_irqs: if self.mtss_initialized {
+                x86_64::timer_ticks().saturating_sub(self.mtss_reference_baseline)
+            } else { 0 },
+            scheduler_ticks: self.mtss_ticks,
+            user_preemptions: 0,
+            online_cpus: 0,
+            preempted_cpus: 0,
+        };
+        for (id, core) in self.core_states.iter().enumerate() {
+            if !core.online { continue; }
+            status.online_cpus += 1;
+            let count = self.mtss_cpu_preemptions(id);
+            status.user_preemptions = status.user_preemptions.saturating_add(count);
+            if count != 0 { status.preempted_cpus += 1; }
+        }
+        status
     }
 
     /// Let MTSS account the timer tick before kernel-owned timer, wakeup, and
@@ -7996,6 +8063,28 @@ mod tests {
         assert!(online.is_fully_online());
         assert!(online.required_components_ready());
         assert!(online.pid1_handoff_allowed(true));
+    }
+
+    #[test]
+    fn hardware_readiness_requires_real_timer_and_preemption_coverage() {
+        let mut status = MtssHardwareStatus {
+            initialized: false, reference_irqs: 0, scheduler_ticks: 0,
+            user_preemptions: 0, online_cpus: 6, preempted_cpus: 0,
+        };
+        assert_eq!(status.state(), "offline");
+        status.initialized = true;
+        status.reference_irqs = 1;
+        assert!(!status.timer_ready());
+        status.scheduler_ticks = 1;
+        assert!(status.timer_ready());
+        assert!(!status.preemption_ready());
+        status.user_preemptions = 10;
+        assert!(!status.preemption_ready());
+        status.preempted_cpus = 1;
+        assert!(status.preemption_ready());
+        assert!(!status.all_executors_observed());
+        status.preempted_cpus = 6;
+        assert!(status.all_executors_observed());
     }
 
     #[test]
