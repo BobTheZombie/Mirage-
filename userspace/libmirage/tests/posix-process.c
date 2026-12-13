@@ -34,6 +34,13 @@ static void nested_handler(int sig){
     else {assert(sig==SIGUSR2 && nested_seen==1);nested_seen=2;}
 }
 int main(int argc,char **argv){
+    if(argc==3 && !strcmp(argv[1],"--exec-long-child")){
+        assert(strlen(argv[2])==5000);
+        for(size_t i=0;i<5000;i++)assert(argv[2][i]=='a'+i%26);
+        const char *value=getenv("MIRAGE_LONG");
+        assert(value && strlen(value)==5000 && !strcmp(value,argv[2]));
+        return 25;
+    }
     if(argc==2 && !strcmp(argv[1],"--exec-child")){
         assert(getenv("MIRAGE_EXEC") && !strcmp(getenv("MIRAGE_EXEC"),"ok"));
         assert(getppid()>0);assert(umask(027)==027);return 23;
@@ -142,6 +149,31 @@ int main(int argc,char **argv){
         }
         assert(waitpid(child,&status,0)==child && WIFEXITED(status) && WEXITSTATUS(status)==24);
     }
+    /* GCC passes long COLLECT_GCC_OPTIONS / COMPILER_PATH strings to
+       collect2. Exercise both argv and envp across page boundaries. */
+    char *long_data=mmap(NULL, 8192, PROT_READ|PROT_WRITE,
+                         MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    assert(long_data!=MAP_FAILED);
+    char *long_arg=long_data+3000;
+    for(size_t i=0;i<5000;i++)long_arg[i]='a'+i%26;
+    long_arg[5000]=0;
+    char *long_env=malloc(5013);assert(long_env);
+    strcpy(long_env,"MIRAGE_LONG=");strcat(long_env,long_arg);
+    child=fork();assert(child>=0);
+    if(!child){
+        char *args[]={"/usr/bin/posix-process","--exec-long-child",long_arg,NULL};
+        char *env[]={long_env,NULL};
+        execve(args[0],args,env);perror("exec long strings");_exit(99);
+    }
+    assert(waitpid(child,&status,0)==child && WIFEXITED(status) && WEXITSTATUS(status)==25);
+    assert(munmap(long_data,8192)==0);free(long_env);
+    /* Reject a string exceeding the independent exec string cap. */
+    char *too_long=malloc(16385);assert(too_long);
+    memset(too_long,'x',16384);too_long[16384]=0;
+    char *bad_args[]={"/usr/bin/posix-process",too_long,NULL};
+    errno=0;
+    assert(execve(bad_args[0],bad_args,environ)==-1 && errno==EINVAL);
+    free(too_long);
     pthread_t unavailable;
     errno=0;assert(pthread_create(&unavailable,NULL,never_started,NULL)==EAGAIN && errno==0);
     sigset_t before,block,observed;
