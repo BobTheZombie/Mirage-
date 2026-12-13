@@ -349,44 +349,65 @@ impl<const HEAP_SIZE: usize, const MAX_AREAS: usize> MemoryManager<HEAP_SIZE, MA
         ptr: Option<NonNull<u8>>,
         new_size: usize,
     ) -> Option<NonNull<u8>> {
+        self.realloc_aligned_for(owner, ptr, new_size, core::mem::size_of::<usize>())
+    }
+
+    /// Preserve the original caller's layout alignment on a move. Grow into
+    /// adjacent free space or the bump frontier without copying when possible.
+    pub fn realloc_aligned_for(
+        &mut self, owner: ProcessId, ptr: Option<NonNull<u8>>, new_size: usize, align: usize,
+    ) -> Option<NonNull<u8>> {
+        if !Self::valid_alignment(align) { return None; }
         match (ptr, new_size) {
             (None, 0) => None,
-            (None, size) => self.malloc_for(owner, size),
-            (Some(p), 0) => {
-                self.free_for(owner, p);
-                None
-            }
+            (None, size) => self.malloc_aligned_for(owner, size, align),
+            (Some(p), 0) => { self.free_for(owner, p); None }
             (Some(p), size) => {
                 let offset = self.offset_for_ptr(p)?;
                 let idx = self.find_allocation_index(owner, offset)?;
-                let mut record = match self.allocations[idx] {
-                    Some(r) => r,
-                    None => return None,
-                };
-                if record.kind != AllocationKind::Heap {
-                    return None;
-                }
+                let mut record = self.allocations[idx]?;
+                if record.kind != AllocationKind::Heap { return None; }
+                let aligned_new = self.align_up(size, core::mem::size_of::<usize>())?;
 
-                let align = core::mem::size_of::<usize>();
-                let aligned_new = self.align_up(size, align)?;
-
-                if aligned_new <= record.size {
-                    let leftover = record.size.saturating_sub(aligned_new);
-                    if leftover > 0 {
-                        let free_offset = record.offset + aligned_new;
-                        self.insert_free_region(FreeRegion::new(free_offset, leftover));
-                        self.update_stats_on_free(leftover);
+                if (p.as_ptr() as usize) & (align - 1) == 0 {
+                    if aligned_new <= record.size {
+                        let leftover = record.size - aligned_new;
+                        if leftover != 0 {
+                            self.insert_free_region(FreeRegion::new(record.offset + aligned_new, leftover));
+                            self.update_stats_on_free(leftover);
+                        }
+                        record.size = aligned_new;
+                        self.allocations[idx] = Some(record);
+                        return Some(p);
                     }
-                    record.size = aligned_new;
-                    self.allocations[idx] = Some(record);
-                    return Some(p);
+
+                    let end = record.offset.checked_add(record.size)?;
+                    let extra = aligned_new - record.size;
+                    let adjacent = self.free_regions.iter().position(|slot|
+                        slot.is_some_and(|r| r.offset == end && r.size >= extra));
+                    let frontier = end == self.bump_offset
+                        && end.checked_add(extra).is_some_and(|next| next <= self.capacity());
+                    // Commit any newly needed backing before changing metadata.
+                    if (adjacent.is_some() || frontier)
+                        && self.ensure_backing(record.offset, aligned_new, record.protection).is_some()
+                    {
+                        if let Some(i) = adjacent {
+                            let region = self.free_regions[i]?;
+                            self.free_regions[i] = if region.size == extra { None }
+                                else { Some(FreeRegion::new(end + extra, region.size - extra)) };
+                        } else {
+                            self.bump_offset = end + extra;
+                        }
+                        record.size = aligned_new;
+                        self.allocations[idx] = Some(record);
+                        self.update_stats_on_alloc(extra);
+                        return Some(p);
+                    }
                 }
 
                 let copy_len = cmp::min(record.size, size);
-                let new_ptr = self.malloc_for(owner, size)?;
-                unsafe {
-                    ptr::copy_nonoverlapping(p.as_ptr(), new_ptr.as_ptr(), copy_len);
-                }
+                let new_ptr = self.malloc_aligned_for(owner, size, align)?;
+                unsafe { ptr::copy_nonoverlapping(p.as_ptr(), new_ptr.as_ptr(), copy_len); }
                 self.free_for(owner, p);
                 Some(new_ptr)
             }
@@ -759,15 +780,19 @@ unsafe impl GlobalAlloc for KernelGlobalAllocator {
         }
     }
 
-    unsafe fn realloc(&self, ptr: *mut u8, _layout: Layout, new_size: usize) -> *mut u8 {
-        let Some(ptr) = NonNull::new(ptr) else {
-            let layout = unsafe {
-                Layout::from_size_align_unchecked(new_size, core::mem::align_of::<usize>())
-            };
-            return unsafe { self.alloc(layout) };
-        };
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        if layout.size() == 0 { return self.alloc(layout); }
+        memalloc_zeroed(layout.size(), layout.align())
+            .map(NonNull::as_ptr).unwrap_or(ptr::null_mut())
+    }
 
-        realloc(Some(ptr), new_size)
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        let Ok(new_layout) = Layout::from_size_align(new_size, layout.align()) else {
+            return ptr::null_mut();
+        };
+        let Some(ptr) = NonNull::new(ptr) else { return self.alloc(new_layout); };
+        MEMORY_MANAGER.lock()
+            .realloc_aligned_for(KERNEL_PROCESS_ID, Some(ptr), new_size, layout.align())
             .map(NonNull::as_ptr)
             .unwrap_or(ptr::null_mut())
     }
@@ -920,6 +945,14 @@ pub fn malloc_aligned(size: usize, align: usize) -> Option<NonNull<u8>> {
 
 pub fn malloc_aligned_for(owner: ProcessId, size: usize, align: usize) -> Option<NonNull<u8>> {
     MEMORY_MANAGER.lock().malloc_aligned_for(owner, size, align)
+}
+
+/// Allocate zero-filled kernel memory with an explicit power-of-two alignment.
+/// The caller owns the allocation and must release it with the existing free API.
+pub fn memalloc_zeroed(size: usize, align: usize) -> Option<NonNull<u8>> {
+    let block = malloc_aligned(size, align)?;
+    unsafe { ptr::write_bytes(block.as_ptr(), 0, size); }
+    Some(block)
 }
 
 pub fn realloc(ptr: Option<NonNull<u8>>, new_size: usize) -> Option<NonNull<u8>> {
@@ -1588,6 +1621,23 @@ mod tests {
             }
         }
         assert!(manager.free(new_ptr));
+    }
+
+    #[test]
+    fn realloc_preserves_alignment_on_move_and_reuses_adjacent_space() {
+        let mut manager: MemoryManager<8192, 32> = MemoryManager::new();
+        let owner = KERNEL_PROCESS_ID;
+        let a = manager.malloc_aligned_for(owner, 32, 128).unwrap();
+        let b = manager.malloc_for(owner, 512).unwrap();
+        unsafe { a.as_ptr().write(0x42); }
+        let moved = manager.realloc_aligned_for(owner, Some(a), 1024, 128).unwrap();
+        assert_eq!(moved.as_ptr() as usize % 128, 0);
+        assert_eq!(unsafe { moved.as_ptr().read() }, 0x42);
+        assert!(manager.free(b));
+        let grown = manager.realloc_aligned_for(owner, Some(moved), 1088, 128).unwrap();
+        assert_eq!(grown, moved);
+        assert!(manager.free(grown));
+        assert_eq!(manager.statistics().allocated_bytes, 0);
     }
 
     #[test]

@@ -6,96 +6,103 @@ use core::ptr;
 
 use super::stdlib::malloc;
 
+// Integer-only x86-64 string operations. REP MOVSB/STOSB are baseline
+// instructions and use fast-string hardware where available. Do not use
+// SIMD state in arbitrary kernel context, or leave DF set across interrupts.
+#[inline]
+unsafe fn copy_forward(d: *mut u8, s: *const u8, n: usize) {
+    core::arch::asm!("cld", "rep movsb",
+        inout("rdi") d => _, inout("rsi") s => _, inout("rcx") n => _,
+        options(nostack));
+}
+
+#[inline]
+unsafe fn load_word(p: *const u8) -> u64 {
+    let value: u64;
+    core::arch::asm!("mov {value}, qword ptr [{address}]",
+        value = out(reg) value, address = in(reg) p,
+        options(nostack, readonly, preserves_flags));
+    value
+}
+
+#[inline]
+unsafe fn store_word(p: *mut u8, value: u64) {
+    core::arch::asm!("mov qword ptr [{address}], {value}",
+        address = in(reg) p, value = in(reg) value,
+        options(nostack, preserves_flags));
+}
+
 #[cfg_attr(not(test), no_mangle)]
 pub unsafe extern "C" fn memcpy(dest: *mut c_void, src: *const c_void, n: usize) -> *mut c_void {
-    let dest_bytes = dest as *mut u8;
-    let src_bytes = src as *const u8;
-
-    let mut i = 0;
-    while i < n {
-        *dest_bytes.add(i) = *src_bytes.add(i);
-        i += 1;
-    }
-
+    copy_forward(dest.cast(), src.cast(), n);
     dest
 }
 
 #[cfg_attr(not(test), no_mangle)]
-pub unsafe extern "C" fn memmove(dest: *mut c_void, src: *const c_void, n: usize) -> *mut c_void {
-    let dest_bytes = dest as *mut u8;
-    let src_bytes = src as *const u8;
-
-    if dest_bytes == src_bytes as *mut u8 || n == 0 {
+pub unsafe extern "C" fn memmove(dest: *mut c_void, src: *const c_void, mut n: usize) -> *mut c_void {
+    let d = dest.cast::<u8>();
+    let s = src.cast::<u8>();
+    if n == 0 || d == s as *mut u8 { return dest; }
+    if (d as usize) < (s as usize) || (d as usize).wrapping_sub(s as usize) >= n {
+        copy_forward(d, s, n);
         return dest;
     }
-
-    let dest_addr = dest_bytes as usize;
-    let src_addr = src_bytes as usize;
-    let src_end = src_addr.saturating_add(n);
-
-    if dest_addr < src_addr || dest_addr >= src_end {
-        let mut i = 0;
-        while i < n {
-            *dest_bytes.add(i) = *src_bytes.add(i);
-            i += 1;
-        }
-    } else {
-        let mut i = n;
-        while i != 0 {
-            i -= 1;
-            *dest_bytes.add(i) = *src_bytes.add(i);
-        }
+    // Backward overlapping copies leave the direction flag clear.
+    while n >= 8 {
+        n -= 8;
+        store_word(d.add(n), load_word(s.add(n)));
     }
-
+    while n != 0 {
+        n -= 1;
+        *d.add(n) = *s.add(n);
+    }
     dest
 }
 
 #[cfg_attr(not(test), no_mangle)]
 pub unsafe extern "C" fn memset(dest: *mut c_void, value: c_int, n: usize) -> *mut c_void {
-    let dest_bytes = dest as *mut u8;
-    let byte = (value & 0xFF) as u8;
-
-    let mut i = 0;
-    while i < n {
-        *dest_bytes.add(i) = byte;
-        i += 1;
-    }
-
+    core::arch::asm!("cld", "rep stosb",
+        inout("rdi") dest => _, inout("rcx") n => _, in("al") value as u8,
+        options(nostack));
     dest
 }
 
 #[cfg_attr(not(test), no_mangle)]
-pub unsafe extern "C" fn memcmp(lhs: *const c_void, rhs: *const c_void, n: usize) -> c_int {
-    let left = lhs as *const u8;
-    let right = rhs as *const u8;
-
-    let mut i = 0;
-    while i < n {
-        let a = *left.add(i);
-        let b = *right.add(i);
-        if a != b {
-            return (a as i32 - b as i32) as c_int;
+pub unsafe extern "C" fn memcmp(lhs: *const c_void, rhs: *const c_void, mut n: usize) -> c_int {
+    let mut left = lhs.cast::<u8>();
+    let mut right = rhs.cast::<u8>();
+    while n >= 8 {
+        let a = load_word(left);
+        let b = load_word(right);
+        let diff = a ^ b;
+        if diff != 0 {
+            let shift = diff.trailing_zeros() & !7;
+            return ((a >> shift) as u8 as c_int) - ((b >> shift) as u8 as c_int);
         }
-        i += 1;
+        left = left.add(8);
+        right = right.add(8);
+        n -= 8;
     }
-
+    while n != 0 {
+        let a = *left;
+        let b = *right;
+        if a != b { return a as c_int - b as c_int; }
+        left = left.add(1);
+        right = right.add(1);
+        n -= 1;
+    }
     0
 }
 
 #[cfg_attr(not(test), no_mangle)]
-pub unsafe extern "C" fn memchr(ptr: *const c_void, value: c_int, n: usize) -> *mut c_void {
-    let bytes = ptr as *const u8;
-    let target = (value & 0xFF) as u8;
-
-    let mut i = 0;
-    while i < n {
-        if *bytes.add(i) == target {
-            return bytes.add(i) as *mut c_void;
-        }
-        i += 1;
-    }
-
-    ptr::null_mut()
+pub unsafe extern "C" fn memchr(p: *const c_void, value: c_int, n: usize) -> *mut c_void {
+    if n == 0 { return ptr::null_mut(); }
+    let mut bytes = p.cast::<u8>();
+    let found: u8;
+    core::arch::asm!("cld", "repne scasb", "sete {found}",
+        inout("rdi") bytes, inout("rcx") n => _, in("al") value as u8,
+        found = lateout(reg_byte) found, options(nostack));
+    if found != 0 { bytes.sub(1) as *mut c_void } else { ptr::null_mut() }
 }
 
 #[cfg_attr(not(test), no_mangle)]

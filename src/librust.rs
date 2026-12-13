@@ -48,6 +48,33 @@ mod tests {
     }
 
     #[test]
+    fn x86_memory_primitives_match_byte_reference_for_unaligned_and_overlap() {
+        for n in 0..=64 {
+            for d in 0..8 {
+                for s in 0..8 {
+                    let mut a = [0u8; 96];
+                    for (i, byte) in a.iter_mut().enumerate() { *byte = (i * 13 + 7) as u8; }
+                    let mut expected = a;
+                    let original = a;
+                    for i in 0..n { expected[d+i] = original[s+i]; }
+                    unsafe {
+                        let p = a.as_mut_ptr();
+                        memmove(p.add(d).cast(), p.add(s).cast(), n);
+                        assert_eq!(a, expected);
+                        memset(a.as_mut_ptr().add(d).cast(), 0x89, n);
+                        for i in 0..n { expected[d+i] = 0x89; }
+                        assert_eq!(a, expected);
+                        assert_eq!(memcmp(a.as_ptr().cast(), expected.as_ptr().cast(), a.len()), 0);
+                        let found = memchr(a.as_ptr().add(d).cast(), 0x89, n);
+                        if n == 0 { assert!(found.is_null()); }
+                        else { assert_eq!(found as *const u8, a.as_ptr().add(d)); }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn strlen_counts_bytes() {
         let s = c_str(b"hello");
         unsafe {

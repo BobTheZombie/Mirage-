@@ -200,3 +200,7 @@ must not keep DMA authority after the supervisor restarts it.
   scoped PAT manager exists.
 * Keep the boot framebuffer as an early diagnostic object only; long-lived GPU
   and scanout ownership must move to supervised graphics services.
+
+## Integer x86-64 memory primitives and allocator fast paths
+
+Kernel C-runtime and native libmirage use integer-only REP MOVSB/STOSB, bounded 64-bit compare and backward-overlap copy, and REPNE SCASB. No SIMD context requirements, speculative page overreads or backwards direction-flag windows are introduced. These instructions are baseline x86-64; fast-string acceleration is hardware-dependent. The process-private C arena keeps allocated ranges in address order, finds gaps in one pass, uses binary lookup for arena blocks, and grows reallocations in place when adjacent space permits. Large/aligned requests retain private anonymous mappings and overflow checks. Kernel realloc may extend into an adjacent free range or bump frontier after backing commits; Rust GlobalAlloc preserves layout alignment on moves and uses the zeroed aligned memalloc helper. Existing allocation ownership, locks, syscall ABI, heap limits and initial page layout remain unchanged. No arbitrary ring-0 allocation/preemption safety or throughput gain is asserted without guest acceptance and measurements.

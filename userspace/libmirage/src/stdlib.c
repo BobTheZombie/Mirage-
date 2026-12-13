@@ -11,55 +11,81 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <time.h>
-/* Bounded, process-private arena: never expose the kernel's backing pointers.
- * Serialize both arena and mapped-block metadata with a process-private mutex. */
+/* Compact address-ordered process-private arena. Keep mapping metadata
+ * in userspace and serialize both structures with the existing mutex. */
 #define HEAP_BYTES (128UL*1024)
 #define BLOCKS 256
 static _Alignas(4096) unsigned char arena[HEAP_BYTES];
-static struct allocation { size_t offset, size; int used; } blocks[BLOCKS];
-/* Small allocations use the existing arena. Large/exhausted allocations
- * are private anonymous mappings, linked by metadata in userspace. */
+static struct allocation { size_t offset, size; } blocks[BLOCKS];
+static size_t block_count;
 struct mapped_block { struct mapped_block *next; void *user; size_t length, size; };
 static struct mapped_block *mapped;
 static void *allocate_mapped(size_t n,size_t align){
-    if(n>SIZE_MAX-sizeof(struct mapped_block)-align){errno=ENOMEM;return 0;}
-    size_t len=n+sizeof(struct mapped_block)+align;
+    const size_t max=(size_t)PTRDIFF_MAX;
+    if(n>max-sizeof(struct mapped_block)||align-1>max-sizeof(struct mapped_block)-n){errno=ENOMEM;return 0;}
+    size_t len=n+sizeof(struct mapped_block)+align-1;
     struct mapped_block *b=mmap(0,len,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
     if(b==MAP_FAILED)return 0;
     uintptr_t address=((uintptr_t)(b+1)+align-1)&~(uintptr_t)(align-1);
     *b=(struct mapped_block){mapped,(void*)address,len,n};mapped=b;return b->user;
 }
-static void *allocate_unlocked(size_t n,size_t align) {
+static void *allocate_unlocked(size_t n,size_t align){
     if(!n)n=1;
-    if(!align || (align&(align-1)) || align>4096){errno=EINVAL;return 0;}
-    int slot=-1;
-    for(int i=0;i<BLOCKS;i++)if(!blocks[i].used){slot=i;break;}
-    if(slot<0||n>HEAP_BYTES/2)return allocate_mapped(n,align);
+    if(!align||(align&(align-1))){errno=EINVAL;return 0;}
+    if(n>(size_t)PTRDIFF_MAX){errno=ENOMEM;return 0;}
+    if(block_count==BLOCKS||n>HEAP_BYTES/2||align>4096)return allocate_mapped(n,align);
     size_t at=0;
-    while(at<=HEAP_BYTES-n){
+    for(size_t i=0;i<=block_count;i++){
         at=(at+align-1)&~(align-1);
-        if(at>HEAP_BYTES-n)break;
-        int collision=0;
-        for(int i=0;i<BLOCKS;i++)if(blocks[i].used && at<blocks[i].offset+blocks[i].size && blocks[i].offset<at+n){
-            at=blocks[i].offset+blocks[i].size;collision=1;break;
+        size_t end=i<block_count?blocks[i].offset:HEAP_BYTES;
+        if(at<=end&&n<=end-at){
+            for(size_t j=block_count;j>i;j--)blocks[j]=blocks[j-1];
+            blocks[i]=(struct allocation){at,n};++block_count;return arena+at;
         }
-        if(!collision){blocks[slot]=(struct allocation){at,n,1};return arena+at;}
+        if(i<block_count)at=blocks[i].offset+blocks[i].size;
     }
     return allocate_mapped(n,align);
+}
+static size_t find_arena(const void *p){
+    uintptr_t base=(uintptr_t)arena,address=(uintptr_t)p;
+    if(address<base||address-base>=HEAP_BYTES)return block_count;
+    size_t offset=(size_t)(address-base),lo=0,hi=block_count;
+    while(lo<hi){size_t mid=lo+(hi-lo)/2;if(blocks[mid].offset<offset)lo=mid+1;else hi=mid;}
+    return lo<block_count&&blocks[lo].offset==offset?lo:block_count;
 }
 static pthread_mutex_t heap_lock=PTHREAD_MUTEX_INITIALIZER;
 static void lock_heap(void){if(pthread_mutex_lock(&heap_lock))abort();}
 static void unlock_heap(void){if(pthread_mutex_unlock(&heap_lock))abort();}
 static void *allocate(size_t n,size_t align){lock_heap();void *p=allocate_unlocked(n,align);unlock_heap();return p;}
 void *malloc(size_t n){return allocate(n,16);}
-static void free_unlocked(void *p){if(!p)return;for(int i=0;i<BLOCKS;i++)if(blocks[i].used&&p==arena+blocks[i].offset){blocks[i].used=0;return;}
+static void free_unlocked(void *p){
+    if(!p)return;
+    size_t i=find_arena(p);
+    if(i<block_count){for(size_t j=i+1;j<block_count;j++)blocks[j-1]=blocks[j];--block_count;return;}
     struct mapped_block **link=&mapped;
     while(*link){struct mapped_block *b=*link;if(b->user==p){struct mapped_block *next=b->next;size_t len=b->length;
         *link=next;if(munmap(b,len)!=0){b->next=next;*link=b;}return;}link=&b->next;}
 }
-void free(void *p){lock_heap();free_unlocked(p);unlock_heap();}
+void free(void *p){if(!p)return;int saved=errno;lock_heap();free_unlocked(p);unlock_heap();errno=saved;}
 void *calloc(size_t n,size_t s){if(s&&n>SIZE_MAX/s){errno=ENOMEM;return 0;}void *p=malloc(n*s);if(p)memset(p,0,n*s);return p;}
-static void *realloc_unlocked(void *p,size_t n){if(!p)return allocate_unlocked(n,16);if(!n){free_unlocked(p);return 0;}for(int i=0;i<BLOCKS;i++)if(blocks[i].used&&p==arena+blocks[i].offset){size_t old=blocks[i].size;if(n<=old){blocks[i].size=n;return p;}void *q=allocate_unlocked(n,16);if(q){memcpy(q,p,old);free_unlocked(p);}return q;}for(struct mapped_block *b=mapped;b;b=b->next)if(b->user==p){if(n<=b->size){b->size=n;return p;}void *q=allocate_unlocked(n,16);if(q){memcpy(q,p,b->size);free_unlocked(p);}return q;}errno=EINVAL;return 0;}
+static void *realloc_unlocked(void *p,size_t n){
+    if(!p)return allocate_unlocked(n,16);
+    if(!n){free_unlocked(p);return 0;}
+    size_t i=find_arena(p),old=0;
+    if(i<block_count){
+        old=blocks[i].size;
+        size_t end=i+1<block_count?blocks[i+1].offset:HEAP_BYTES;
+        if(n<=end-blocks[i].offset){blocks[i].size=n;return p;}
+    }else{
+        struct mapped_block *b=mapped;
+        while(b&&b->user!=p)b=b->next;
+        if(!b){errno=EINVAL;return 0;}
+        old=b->size;
+        size_t capacity=b->length-((uintptr_t)b->user-(uintptr_t)b);
+        if(n<=capacity){b->size=n;return p;}
+    }
+    void *q=allocate_unlocked(n,16);if(q){memcpy(q,p,old);free_unlocked(p);}return q;
+}
 void *realloc(void *p,size_t n){lock_heap();void *q=realloc_unlocked(p,n);unlock_heap();return q;}
 void *reallocarray(void *p,size_t n,size_t s){if(s&&n>SIZE_MAX/s){errno=ENOMEM;return 0;}return realloc(p,n*s);}
 void *memalign(size_t a,size_t n){return allocate(n,a);}
