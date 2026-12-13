@@ -11,6 +11,9 @@ EOF
 cat > Makefile <<'EOF'
 CC = gcc
 CFLAGS = -O2
+ifneq ($(filter output-sync,$(.FEATURES)),)
+$(error Native record locking has not been validated)
+endif
 all: hello
 hello: main.o
 	$(CC) -no-pie main.o -o hello

@@ -40,6 +40,10 @@ def build_make(sources, build):
     inputs=t.native_cc(build,env)
     out=build/"toolchain/native-make"
     env["CXX"]="false"
+    # POSIX advisory record locks are not implemented by libmirage or
+    # the kernel. GNU Make 4.4.1 provides this upstream feature guard
+    # across posixos.c, output.c, output.h and main.c. Do not fake locks.
+    env["CPPFLAGS"]="-DNO_OUTPUT_SYNC=1"
     # GNU Make uses fork/exec, pipes, wait and signals. Do not claim
     # POSIX spawn, dlopen, Guile, or jobserver FIFO on this target.
     t.configure(src,out,["--build="+t.host_triplet(src),"--host="+t.TRIPLE,

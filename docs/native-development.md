@@ -57,3 +57,15 @@ the standard 60-byte ASCII archive member header; header-order tests check
 its size and field offsets. The Make build fingerprint includes the patched
 header, so the dedicated native-make build is reconfigured automatically.
 No kernel or other toolchain build changes are required.
+
+## GNU Make output synchronization
+
+Native fcntl currently supports descriptor duplication and descriptor/status
+flags, not advisory byte-range locks. GNU Make 4.4.1's osync_acquire and
+osync_release require struct flock, F_SETLKW, F_WRLCK and F_UNLCK. The Make
+port now compiles with its existing NO_OUTPUT_SYNC feature guard via target
+CPPFLAGS, leaving other GNU ports unchanged. The smoke test checks that
+output-sync is absent from .FEATURES. Serial builds remain the acceptance
+target; parallel jobserver operation is not yet validated. Implement real
+process-owned record locks and interruptible waiters before enabling
+output synchronization; do not provide success-returning lock stubs.
