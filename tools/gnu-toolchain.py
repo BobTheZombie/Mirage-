@@ -418,6 +418,9 @@ def native_gcc(sources, build, stage):
         if not p.is_file():
             raise SystemExit("Missing native GCC prerequisite: "+str(p))
     src = source(sources, GCC)
+    # GCC 14.2.0 libiberty lost its fallback return in a 2023 Windows
+    # canonicalization change. Restore it before compiling native tools.
+    run([sys.executable, ROOT/"tools/patch-gcc-lrealpath.py", src])
     env = clean_env()
     inputs = native_cc(build, env)
     inputs += [ROOT/"linker/x86_64-cxx.ld",build/"sysroot/usr/lib/crt0-cxx.o"]
