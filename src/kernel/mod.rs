@@ -2835,6 +2835,22 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         Ok(pcb.process_group.raw())
     }
 
+    // The dispatcher launches Bash without job-control support. Give the
+    // console its own session/group before its first instruction; forked
+    // commands inherit both and remain foreground without tcsetpgrp.
+    // Do not include the privileged dispatcher or its other services.
+    fn establish_bash_console_session(&mut self, shell: ProcessId) -> KernelResult<()> {
+        let index=self.locate_process(shell)?;
+        let pcb=self.process_table[index].as_mut().ok_or(KernelError::UnknownProcess)?;
+        let group=ProcessGroupId::new(shell.raw());
+        pcb.set_session(SessionId::new(shell.raw()));
+        pcb.set_process_group(group);
+        self.terminal_job_group=Some(group);
+        self.terminal_foreground=None;
+        self.terminal_controller=None;
+        Ok(())
+    }
+
     fn terminal_can_read(&self, pid: ProcessId) -> bool {
         let Some(owner) = self.terminal_owner else { return false; };
         if let Some(group) = self.terminal_job_group {
@@ -3988,6 +4004,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             }
             self.process_table[index].as_mut().ok_or(KernelError::UnknownProcess)?.files = files;
             if bash_console {
+                self.establish_bash_console_session(child)?;
                 // Bash's current no-Readline build needs the kernel to echo,
                 // edit and deliver complete lines. Preserve the legacy raw
                 // discipline for Terminator's userspace line editor.
@@ -9717,6 +9734,37 @@ mod tests {
             attempts += 1;
         }
         assert!(saw_child);
+    }
+
+    #[test]
+    fn bash_console_session_authorizes_foreground_children_not_dispatcher() {
+        let mut kernel=boot_kernel();
+        let dispatcher=kernel.spawn_initial_process(Credentials::system()).unwrap();
+        let shell=kernel.spawn_child_process(dispatcher,0,ProcessPriority::Normal,Credentials::system()).unwrap();
+        kernel.establish_bash_console_session(shell).unwrap();
+        kernel.terminal_owner=Some(shell);
+        let child=kernel.spawn_child_process(shell,0,ProcessPriority::Normal,Credentials::system()).unwrap();
+        let pcb=kernel.process_table[kernel.locate_process(child).unwrap()].unwrap();
+        assert_eq!(pcb.session,SessionId::new(shell.raw()));
+        assert_eq!(pcb.process_group,ProcessGroupId::new(shell.raw()));
+        assert!(kernel.terminal_can_read(shell));
+        assert!(kernel.terminal_can_read(child));
+        assert!(!kernel.terminal_can_read(dispatcher));
+
+        // The no-job-control shell's child can change console settings.
+        // stdout is already a console descriptor in this test harness.
+        let mut mode=tty_line::Termios::raw();
+        mode.lflag=tty_line::ICANON|tty_line::ECHO;
+        mode.iflag=tty_line::ICRNL;
+        let args=[1,0x5402,&mode as *const _ as u64,0,0,0];
+        assert_eq!(kernel.syscall_ioctl(SyscallContext::new(child,None,args)).unwrap(),0);
+        assert_eq!(kernel.terminal_line.settings,mode);
+        assert!(kernel.syscall_ioctl(SyscallContext::new(dispatcher,None,args)).is_err());
+
+        // A separate job in the same session is not automatically foreground.
+        let i=kernel.locate_process(child).unwrap();
+        kernel.process_table[i].as_mut().unwrap().set_process_group(ProcessGroupId::new(child.raw()));
+        assert!(!kernel.terminal_can_read(child));
     }
 
     #[test]
