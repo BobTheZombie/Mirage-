@@ -299,23 +299,32 @@ int main(int argc,char **argv) {
     assert(strftime(msg,4,"%Y",&calendar)==0);
     FILE *mounts=setmntent(MOUNTED,"r");
     if(mounts){
-        struct mntent *m=getmntent(mounts);
-        assert(m && !strcmp(m->mnt_dir,"/") && !strcmp(m->mnt_type,"ext4"));
-        assert(hasmntopt(m,"ro") && !hasmntopt(m,"rw"));
-        assert(!getmntent(mounts));endmntent(mounts);
+        /* Both supported root profiles must agree with the mount table,
+         * typed filesystem statistics and descriptor-based queries. */
         struct statvfs usage;
         assert(statvfs("/",&usage)==0);
+        int qfs_root=!strcmp(usage.f_basetype,"qfs");
+        const char *root_type=qfs_root?"qfs":"ext4";
+        unsigned long root_magic=qfs_root?0x514653UL:0xef53UL;
+        assert(!strcmp(usage.f_basetype,root_type) && usage.f_type==root_magic);
         assert(usage.f_bsize>0 && usage.f_blocks>=usage.f_bfree &&
-               usage.f_bfree>=usage.f_bavail && (usage.f_flag&ST_RDONLY));
-        assert(!strcmp(usage.f_basetype,"ext4") && usage.f_type==0xef53);
+               usage.f_bfree>=usage.f_bavail);
+        assert(!!(usage.f_flag&ST_RDONLY)==!qfs_root);
+        struct mntent *m=getmntent(mounts);
+        assert(m && !strcmp(m->mnt_dir,"/") && !strcmp(m->mnt_type,root_type));
+        assert(hasmntopt(m,qfs_root?"rw":"ro") && !hasmntopt(m,qfs_root?"ro":"rw"));
+        assert(!getmntent(mounts));endmntent(mounts);
         struct statfs fs_usage;
         assert(statfs("/",&fs_usage)==0);
-        assert(fs_usage.f_type==usage.f_type && !strcmp(fs_usage.f_fstypename,"ext4"));
+        assert(fs_usage.f_type==root_magic && !strcmp(fs_usage.f_fstypename,root_type));
         assert(fs_usage.f_blocks==usage.f_blocks && fs_usage.f_frsize==usage.f_frsize);
         assert(fs_usage.f_namelen==usage.f_namemax && fs_usage.f_fsid==usage.f_fsid);
         int fs_fd=open("/",O_RDONLY|O_DIRECTORY);assert(fs_fd>=0);
-        assert(fstatfs(fs_fd,&fs_usage)==0 && fs_usage.f_type==0xef53);
-        assert(fstatvfs(fs_fd,&usage)==0 && !strcmp(usage.f_basetype,"ext4"));
+        assert(fstatfs(fs_fd,&fs_usage)==0 && fs_usage.f_type==root_magic &&
+               !strcmp(fs_usage.f_fstypename,root_type));
+        assert(fstatvfs(fs_fd,&usage)==0 && usage.f_type==root_magic &&
+               !strcmp(usage.f_basetype,root_type) &&
+               !!(usage.f_flag&ST_RDONLY)==!qfs_root);
         assert(close(fs_fd)==0);
         errno=0;assert(statfs("/no-mirage-such-file",&fs_usage)==-1 && errno==ENOENT);
         errno=0;assert(fstatfs(-1,&fs_usage)==-1 && errno==EBADF);
