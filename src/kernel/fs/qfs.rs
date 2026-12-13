@@ -387,18 +387,6 @@ impl Drop for InodeGuard<'_> {
 // user virtual address. The BSP copies only after every AP has joined.
 #[cfg(all(feature="qfs-mtss-workers",target_os="none",not(feature="emergency-boot"),not(test)))]
 const AP_IO_BYTES:usize=4096;
-#[cfg(all(feature="qfs-mtss-workers",target_os="none",not(feature="emergency-boot"),not(test)))]
-struct ApIoSlot {
-    bytes:[u8;AP_IO_BYTES],
-    result:Option<Result<usize,DeviceError>>,
-}
-#[cfg(all(feature="qfs-mtss-workers",target_os="none",not(feature="emergency-boot"),not(test)))]
-static AP_IO_SLOTS:[SpinLock<ApIoSlot>;2]=[const{
-    SpinLock::new(ApIoSlot{bytes:[0;AP_IO_BYTES],result:None})
-};2];
-#[cfg(all(feature="qfs-mtss-workers",target_os="none",not(feature="emergency-boot"),not(test)))]
-static AP_IO_BATCH:SpinLock<()>=SpinLock::new(());
-
 /// Heap-free, block-backed QFS filesystem implementation.
 pub struct QfsFileSystem {
     device_id: u64,
@@ -467,67 +455,24 @@ impl QfsFileSystem {
         &self.inode_gates[(inode % INODE_GATES as u64) as usize]
     }
 
-    // A contiguous 8 KiB extent can be split into two disjoint sector
-    // reads. APs execute under the shared kernel root while the BSP holds
-    // the volume gate and the inode read lease. Serial device drivers
-    // remain legal: this does not assert hardware queue parallelism.
+    // The BSP retains the inode and volume leases; only owned block
+    // requests cross the AP boundary. Both requests are submitted before
+    // either completion is collected.
     #[cfg(all(feature="qfs-mtss-workers",target_os="none",not(feature="emergency-boot"),not(test)))]
-    fn ap_read_pair(&self,inode:u64,first:u64,out:&mut [u8])->Option<Result<(),FsError>> {
+    fn ap_read_pair(&self,_inode:u64,first:u64,out:&mut [u8])->Option<Result<(),FsError>>{
         if out.len()!=2*AP_IO_BYTES{return None;}
         let device=self.block_device?.smp_view()?;
         if device.sector_size()!=QFS_SECTOR_SIZE{return None;}
-        let _batch=AP_IO_BATCH.try_lock()?;
-        let gate=self.inode_gate(inode);
-        for slot in &AP_IO_SLOTS{slot.lock().result=None;}
-        let job=|index:usize|{
-            let _reader=gate.read();
-            let mut slot=AP_IO_SLOTS[index].lock();
-            let result=device.read_sectors(first+(index*AP_IO_BYTES/QFS_SECTOR_SIZE) as u64,&mut slot.bytes);
-            slot.result=Some(result);
-        };
-        if !crate::arch::x86_64::run_storage_workers(2,&job){return None;}
-        // Validate both results before publishing any bytes to the caller.
-        for slot in &AP_IO_SLOTS{
-            match slot.lock().result {
-                Some(Ok(n)) if n==AP_IO_BYTES=>{},
-                Some(Err(e))=>return Some(Err(map_device_error(e))),
-                _=>return Some(Err(FsError::Io)),
-            }
-        }
-        for (index,slot) in AP_IO_SLOTS.iter().enumerate(){
-            out[index*AP_IO_BYTES..(index+1)*AP_IO_BYTES].copy_from_slice(&slot.lock().bytes);
-        }
-        Some(Ok(()))
+        let pair=crate::arch::x86_64::submit_owned_pair(device,first,None)?;
+        Some(crate::arch::x86_64::collect_owned_pair(pair,Some(out)).map_err(map_device_error))
     }
-
-    // BSP owns the exclusive inode lease and allocation snapshot. Workers
-    // receive copied bytes for disjoint full-sector ranges; they must join
-    // before the caller flushes data or publishes journal metadata.
     #[cfg(all(feature="qfs-mtss-workers",target_os="none",not(feature="emergency-boot"),not(test)))]
-    fn ap_write_pair(&self,first:u64,data:&[u8])->Option<Result<(),FsError>> {
+    fn ap_write_pair(&self,first:u64,data:&[u8])->Option<Result<(),FsError>>{
         if data.len()!=2*AP_IO_BYTES{return None;}
         let device=self.block_device?.smp_view()?;
         if device.sector_size()!=QFS_SECTOR_SIZE{return None;}
-        let _batch=AP_IO_BATCH.try_lock()?;
-        for (index,slot) in AP_IO_SLOTS.iter().enumerate(){
-            let mut slot=slot.lock();
-            slot.result=None;
-            slot.bytes.copy_from_slice(&data[index*AP_IO_BYTES..(index+1)*AP_IO_BYTES]);
-        }
-        let job=|index:usize|{
-            let mut slot=AP_IO_SLOTS[index].lock();
-            let result=device.write_sectors(first+(index*AP_IO_BYTES/QFS_SECTOR_SIZE) as u64,&slot.bytes);
-            slot.result=Some(result);
-        };
-        if !crate::arch::x86_64::run_storage_workers(2,&job){return None;}
-        for slot in &AP_IO_SLOTS{
-            match slot.lock().result{
-                Some(Ok(n)) if n==AP_IO_BYTES=>{},
-                Some(Err(e))=>return Some(Err(map_device_error(e))),
-                _=>return Some(Err(FsError::Io)),
-            }
-        }
-        Some(Ok(()))
+        let pair=crate::arch::x86_64::submit_owned_pair(device,first,Some(data))?;
+        Some(crate::arch::x86_64::collect_owned_pair(pair,None).map_err(map_device_error))
     }
 
     /// Caller holds operation lock. Retire exactly one FIFO work item only

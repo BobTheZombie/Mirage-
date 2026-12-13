@@ -1979,3 +1979,6 @@ mod tests {
         assert_eq!(CURRENT_THREAD[1].load(Ordering::SeqCst), 0);
     }
 }
+
+#[cfg(all(feature="qfs-mtss-workers",target_os="none",not(feature="emergency-boot"),not(test)))]
+pub(crate) use smp_probe::{submit_owned_pair,collect_owned_pair,owned_pair_ready,owned_storage_active};

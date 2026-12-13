@@ -1347,6 +1347,8 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         }
         #[cfg(all(feature="hw-mtss-kthreads",target_os="none",not(feature="emergency-boot"),not(test)))]
         if x86_64::kthreads::active()!=0{return Err(KernelError::Filesystem(VfsError::Busy));}
+        #[cfg(all(feature="qfs-mtss-workers",target_os="none",not(feature="emergency-boot"),not(test)))]
+        if x86_64::owned_storage_active()!=0{return Err(KernelError::Filesystem(VfsError::Busy));}
         self.runtime_restart_image()?;
         self.sync_runtime_restart_root()?;
         self.runtime_restart_requested=true;

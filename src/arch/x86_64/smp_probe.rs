@@ -764,7 +764,7 @@ pub(super) fn run_storage_workers<F:Fn(usize)+Sync>(count:usize,work:&F)->bool {
         let cpu=1+(first+offset)%(MAX_CORES-1);
         if DISPATCH_READY[cpu].load(Ordering::Acquire) &&
             DISPATCH[cpu].state.load(Ordering::Acquire)==0 &&
-            STORAGE_WORK[cpu].state.load(Ordering::Acquire)==0 {
+            STORAGE_WORK[cpu].state.load(Ordering::Acquire)==0 && OWNED_IO[cpu].state.load(Ordering::Acquire)==0 {
             cpus[found]=cpu;found+=1;
             if found==count{break;}
         }
@@ -808,6 +808,124 @@ fn service_storage_slot(cpu:usize)->bool{
     STORAGE_COMPLETED[cpu].fetch_add(1,Ordering::Relaxed);
     let elapsed=crate::kernel::time::KERNEL_TIME.now().as_nanos().saturating_sub(start);
     STORAGE_NS[cpu].fetch_add(elapsed.min(u64::MAX as u128) as u64,Ordering::Relaxed);
+    slot.state.store(2,Ordering::Release);
+    true
+}
+
+// Independently published, owned device requests. No user pointer, borrowed
+// closure, inode lease or QFS object crosses the mailbox boundary. BSP
+// reserves and collects; the AP owns the payload exclusively in state 1.
+// A completed slot stays pinned until the matching generation is collected.
+#[cfg(feature="qfs-mtss-workers")]
+const OWNED_IO_BYTES:usize=4096;
+#[cfg(feature="qfs-mtss-workers")]
+struct OwnedIo{
+    device:&'static (dyn crate::kernel::device::BlockStorageDevice+Sync),
+    first:u64,write:bool,bytes:[u8;OWNED_IO_BYTES],
+    result:Option<Result<usize,crate::kernel::device::DeviceError>>,
+}
+#[cfg(feature="qfs-mtss-workers")]
+struct OwnedMailbox{
+    state:AtomicU64,generation:AtomicU64,
+    payload:core::cell::UnsafeCell<core::mem::MaybeUninit<OwnedIo>>,
+}
+#[cfg(feature="qfs-mtss-workers")]
+unsafe impl Sync for OwnedMailbox{}
+#[cfg(feature="qfs-mtss-workers")]
+static OWNED_IO:[OwnedMailbox;MAX_CORES]=[const{OwnedMailbox{
+    state:AtomicU64::new(0),generation:AtomicU64::new(0),
+    payload:core::cell::UnsafeCell::new(core::mem::MaybeUninit::uninit())
+}};MAX_CORES];
+#[cfg(feature="qfs-mtss-workers")]
+#[derive(Clone,Copy)]
+pub(crate) struct OwnedIoPair{cpus:[usize;2],generations:[u64;2]}
+#[cfg(feature="qfs-mtss-workers")]
+pub(crate) fn owned_storage_active()->usize{
+    OWNED_IO.iter().filter(|s|s.state.load(Ordering::Acquire)!=0).count()
+}
+#[cfg(feature="qfs-mtss-workers")]
+pub(crate) fn submit_owned_pair(
+    device:&'static (dyn crate::kernel::device::BlockStorageDevice+Sync),
+    first:u64,source:Option<&[u8]>,
+)->Option<OwnedIoPair>{
+    if super::diagnostic_current_cpu()!=Some(0){return None;}
+    let block=device.sector_size();
+    if block==0 || OWNED_IO_BYTES%block!=0 || source.is_some_and(|b|b.len()!=2*OWNED_IO_BYTES){return None;}
+    let sectors=(OWNED_IO_BYTES/block) as u64;
+    if first.checked_add(2*sectors).is_none_or(|end|end>device.sector_count()){return None;}
+    let mut pair=OwnedIoPair{cpus:[0;2],generations:[0;2]};
+    let mut found=0;
+    let cursor=(STORAGE_CURSOR.load(Ordering::Relaxed) as usize)%(MAX_CORES-1);
+    for offset in 0..MAX_CORES-1{
+        let cpu=1+(cursor+offset)%(MAX_CORES-1);
+        if !DISPATCH_READY[cpu].load(Ordering::Acquire)||
+            DISPATCH[cpu].state.load(Ordering::Acquire)!=0||
+            STORAGE_WORK[cpu].state.load(Ordering::Acquire)!=0{continue;}
+        if OWNED_IO[cpu].state.compare_exchange(0,3,Ordering::AcqRel,Ordering::Relaxed).is_err(){continue;}
+        pair.cpus[found]=cpu;found+=1;
+        if found==2{break;}
+    }
+    if found!=2{
+        for &cpu in &pair.cpus[..found]{OWNED_IO[cpu].state.store(0,Ordering::Release);}
+        return None;
+    }
+    STORAGE_CURSOR.store(pair.cpus[1] as u64,Ordering::Relaxed);
+    for i in 0..2{
+        let slot=&OWNED_IO[pair.cpus[i]];
+        pair.generations[i]=slot.generation.fetch_add(1,Ordering::Relaxed)+1;
+        let mut job=OwnedIo{device,first:first+i as u64*sectors,write:source.is_some(),bytes:[0;OWNED_IO_BYTES],result:None};
+        if let Some(data)=source{job.bytes.copy_from_slice(&data[i*OWNED_IO_BYTES..(i+1)*OWNED_IO_BYTES]);}
+        unsafe{(*slot.payload.get()).write(job);}
+        slot.state.store(1,Ordering::SeqCst);
+    }
+    for &cpu in &pair.cpus{wake_executor(cpu);}
+    Some(pair)
+}
+#[cfg(feature="qfs-mtss-workers")]
+pub(crate) fn owned_pair_ready(pair:&OwnedIoPair)->bool{
+    (0..2).all(|i|{
+        let slot=&OWNED_IO[pair.cpus[i]];
+        slot.generation.load(Ordering::Acquire)==pair.generations[i]&&slot.state.load(Ordering::Acquire)==2
+    })
+}
+#[cfg(feature="qfs-mtss-workers")]
+pub(crate) fn collect_owned_pair(pair:OwnedIoPair,mut output:Option<&mut [u8]>)->Result<(),crate::kernel::device::DeviceError>{
+    use crate::kernel::device::DeviceError;
+    assert_eq!(super::diagnostic_current_cpu(),Some(0));
+    // Durability/read visibility fence. No early return or cancellation
+    // after submission: the underlying extent may not be reused yet.
+    while !owned_pair_ready(&pair){core::hint::spin_loop();}
+    let mut result=Ok(());
+    for &cpu in &pair.cpus{
+        let job=unsafe{(*OWNED_IO[cpu].payload.get()).assume_init_ref()};
+        match job.result{
+            Some(Ok(OWNED_IO_BYTES))=>{},
+            Some(Err(e))=>{result=Err(e);},
+            _=>{result=Err(DeviceError::Unsupported);}
+        }
+    }
+    if let Some(out)=output.as_mut(){
+        if out.len()!=2*OWNED_IO_BYTES{result=Err(DeviceError::BufferTooSmall);}
+        if result.is_ok(){
+            for (i,&cpu) in pair.cpus.iter().enumerate(){
+                let job=unsafe{(*OWNED_IO[cpu].payload.get()).assume_init_ref()};
+                out[i*OWNED_IO_BYTES..(i+1)*OWNED_IO_BYTES].copy_from_slice(&job.bytes);
+            }
+        }
+    }
+    for &cpu in &pair.cpus{OWNED_IO[cpu].state.store(0,Ordering::Release);}
+    result
+}
+#[cfg(feature="qfs-mtss-workers")]
+fn service_owned_io(cpu:usize)->bool{
+    let slot=&OWNED_IO[cpu];
+    if slot.state.load(Ordering::Acquire)!=1{return false;}
+    let job=unsafe{(*slot.payload.get()).assume_init_mut()};
+    let start=crate::kernel::time::KERNEL_TIME.now().as_nanos();
+    job.result=Some(if job.write{job.device.write_sectors(job.first,&job.bytes)}
+        else{job.device.read_sectors(job.first,&mut job.bytes)});
+    STORAGE_COMPLETED[cpu].fetch_add(1,Ordering::Relaxed);
+    STORAGE_NS[cpu].fetch_add(crate::kernel::time::KERNEL_TIME.now().as_nanos().saturating_sub(start).min(u64::MAX as u128) as u64,Ordering::Relaxed);
     slot.state.store(2,Ordering::Release);
     true
 }
@@ -906,7 +1024,7 @@ fn executor_has_work(cpu:usize)->bool{
     #[cfg(feature="hw-mtss-clock")]
     if TSC_REQUEST[cpu].load(Ordering::SeqCst)==1{return true;}
     #[cfg(feature="qfs-mtss-workers")]
-    if STORAGE_WORK[cpu].state.load(Ordering::SeqCst)==1{return true;}
+    if STORAGE_WORK[cpu].state.load(Ordering::SeqCst)==1 || OWNED_IO[cpu].state.load(Ordering::SeqCst)==1{return true;}
     false
 }
 #[cfg(feature="hw-smp-mtss")]
@@ -939,6 +1057,8 @@ fn run_ap_workers(cpu:usize)->! {
         if service_tsc_sample(cpu){warm=true;continue;}
         #[cfg(feature="qfs-mtss-workers")]
         if service_storage_slot(cpu){warm=true;continue;}
+        #[cfg(feature="qfs-mtss-workers")]
+        if service_owned_io(cpu){warm=true;continue;}
         if slot.state.load(Ordering::Acquire)==1 {
             #[cfg(feature="hw-smp-next")]
             flush_pending_tlb(cpu);

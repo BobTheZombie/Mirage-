@@ -265,6 +265,8 @@ fn render<const P:usize,const M:usize>(kernel:&Kernel<P,M>,node:Node,out:&mut Sn
             writeln!(out,"threads: {}",kernel.thread_table.iter().flatten().count())?;
             writeln!(out,"work_steals: {}",kernel.mtss_scheduler.work_steals())?;
             writeln!(out,"queued_runnable: {}",kernel.mtss_scheduler.runnable_count())?;
+            #[cfg(all(feature="qfs-mtss-workers",target_os="none",not(feature="emergency-boot"),not(test)))]
+            writeln!(out,"owned_storage_active: {}",x86_64::owned_storage_active())?;
             #[cfg(all(feature="hw-mtss-kthreads",target_os="none",not(feature="emergency-boot"),not(test)))]
             writeln!(out,"kernel_workers_active: {}",x86_64::kthreads::active())?;
             writeln!(out,"io_wait_slots: {}",kernel.io_wait_slots.count())?;
