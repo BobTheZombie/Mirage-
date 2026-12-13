@@ -192,6 +192,45 @@ def binutils(sources, build, stage):
         for p in files.values():
             check_native(p)
 
+def sync_runtime_headers(sdk_include, prefix):
+    """Refresh GCC's private target header copies, preserving compiler files."""
+    for name in ("include", "sys-include"):
+        target = prefix/TRIPLE/name
+        for source_header in sorted(sdk_include.rglob("*")):
+            if not source_header.is_file():
+                continue
+            dest = target/source_header.relative_to(sdk_include)
+            if dest.resolve() == source_header.resolve():
+                continue
+            if dest.is_file() and dest.read_bytes() == source_header.read_bytes():
+                continue
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source_header, dest)
+    print("Refreshed GCC target SDK header copies:", prefix/TRIPLE, flush=True)
+
+def check_runtime_headers(out, prefix, sdk_include, env):
+    # Match the target header search order used by libstdc++'s build.
+    # The trace shows the actual selected files, including include-fixed.
+    probe = out/"mirage-runtime-header-probe.cc"
+    probe.write_text(
+        "#include <math.h>\n#include <ctype.h>\n#include <time.h>\n"
+        "#include <stdio.h>\n"
+        "double (*math_probe[])(double) = {acos, asin, atan, cos, cosh, exp, "
+        "log, log10, sin, sinh, tan, tanh};\n"
+        "double (*binary_probe[])(double,double) = {atan2,pow};\n"
+        "double (*time_probe)(time_t,time_t) = difftime;\n"
+        "int masks[] = {_U,_L,_N,_S,_P,_C,_X,_B};\n"
+        "const char *table_probe = _ctype_;\n"
+        "FILE *stream_probe = 0;\n")
+    gcc = out/"gcc"
+    run([gcc/"xgcc", "-B"+str(gcc)+"/",
+         "-B"+str(prefix/TRIPLE/"bin")+"/",
+         "-isystem", prefix/TRIPLE/"include",
+         "-isystem", prefix/TRIPLE/"sys-include",
+         "-isystem", sdk_include, "-D__MIRAGE__=1", "-std=gnu++98",
+         "-x", "c++", "-fsyntax-only", "-H", probe], env=env)
+    print("Mirage C++ SDK header preflight PASS", flush=True)
+
 def bootstrap(sources, build, runtime=False):
     # These programs run on the Linux build machine, NEVER in the guest.
     env = clean_env()
@@ -240,10 +279,23 @@ def bootstrap(sources, build, runtime=False):
             "-L"+str(target_lib)])
     else:
         args += ["--without-headers"]
+    if runtime:
+        # The configured SDK and the source tree must agree before the
+        # expensive cross build; a stale local checkout needs a git pull.
+        for name in ("math.h", "ctype.h", "time.h", "stdio.h"):
+            original=ROOT/"userspace/libmirage/include"/name
+            installed=sdk/"include"/name
+            if not installed.is_file() or original.read_bytes()!=installed.read_bytes():
+                raise SystemExit("Stale installed SDK header: "+str(installed)+
+                                 "; run make gnu-sysroot-check")
+        sync_runtime_headers(sdk/"include",prefix)
     configure(src, out, [*args,*cross_flags], env, inputs)
     make(out, env, "all-gcc", "all-target-libgcc")
     make(out, env, "install-gcc", "install-target-libgcc")
     if runtime:
+        # GCC configure/install may retain or recreate private header trees.
+        sync_runtime_headers(sdk/"include",prefix)
+        check_runtime_headers(out,prefix,sdk/"include",env)
         make(out, env, "all-target-libstdc++-v3")
         make(out, env, "install-target-libstdc++-v3")
     print("Build-host cross compiler:", prefix/"bin"/(TRIPLE+"-gcc"))
