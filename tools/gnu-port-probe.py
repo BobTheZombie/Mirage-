@@ -82,6 +82,10 @@ parallel_gnu = os.environ.get("MIRAGE_GNU_THREADS", "0")
 if parallel_gnu not in ("0", "1"):
     raise SystemExit("MIRAGE_GNU_THREADS must be 0 or 1")
 digest.update(("gnu-threads=" + parallel_gnu).encode("utf-8"))
+bash_utf8 = os.environ.get("MIRAGE_BASH_UTF8", "0")
+if bash_utf8 not in ("0", "1"):
+    raise SystemExit("MIRAGE_BASH_UTF8 must be 0 or 1")
+digest.update(("bash-utf8=" + bash_utf8).encode("utf-8"))
 digest.update(shlex.join(cc + flags + link).encode("utf-8"))
 digest.update(subprocess.check_output(cc + ["--version"]))
 fingerprint = digest.hexdigest()
@@ -107,7 +111,7 @@ for key in ("CPATH","C_INCLUDE_PATH","CPLUS_INCLUDE_PATH","LIBRARY_PATH","PKG_CO
 env["PKG_CONFIG_LIBDIR"]=str(sdk/"lib/pkgconfig")
 # Gnulib locale discovery runs linked conftest programs directly (even in
 # cross builds in older releases). Mirage ELF files must not execute under
-# the build host's Linux syscall ABI. The SDK supports only C/POSIX, so these
+# the build host's Linux syscall ABI. The SDK supports C and English UTF-8 locales, so these
 # are known target facts, not optimistic guesses about missing functions.
 # Supply explicitly, overriding any inherited build-host locale cache values.
 for locale_cache in ("gt_cv_locale_fr", "gt_cv_locale_fr_utf8",
@@ -189,7 +193,8 @@ if package == "bash":
     # Initial native shell: isolate parsing, fork/exec, pipelines and redirection
     # from termcap/Readline and unvalidated interactive job control.
     args += ["--without-bash-malloc","--disable-readline","--disable-job-control",
-             "--disable-nls","--disable-progcomp","--disable-multibyte",
+             "--disable-nls","--disable-progcomp",
+             "--enable-multibyte" if bash_utf8 == "1" else "--disable-multibyte",
              "--disable-process-substitution","--disable-net-redirections"]
 if package == "python":
     args += ["--disable-shared","--without-ensurepip","--with-build-python="+sys.executable]
