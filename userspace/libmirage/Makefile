@@ -25,6 +25,15 @@ $(INC)/mirage/abi-numbers.h: gen-abi.py $(ABI)
 $(OBJDIR)/%.o: src/%.c $(addprefix $(INC)/,$(patsubst include/%,%,$(HEADERS))) $(INC)/mirage/abi-numbers.h
 	mkdir -p $(OBJDIR)
 	$(CC) $(CFLAGS) -c $< -o $@
+# Unicode data comes from the build Python, not the host libc.
+.PHONY: unicode-data-check
+unicode-data-check:
+	$(PYTHON) gen-unicode.py $(OBJDIR)/unicode-data.h
+$(OBJDIR)/unicode-data.h: gen-unicode.py
+	$(PYTHON) gen-unicode.py $@
+$(OBJDIR)/locale.o: src/locale.c $(OBJDIR)/unicode-data.h $(addprefix $(INC)/,$(patsubst include/%,%,$(HEADERS))) $(INC)/mirage/abi-numbers.h
+	mkdir -p $(OBJDIR)
+	$(CC) $(CFLAGS) -I$(OBJDIR) -c $< -o $@
 # Floating-point and variadic stdio use the x87/SSE2 userspace ABI.
 # Kernel code and other bootstrap libc objects remain unchanged.
 FP_CFLAGS = $(filter-out -mgeneral-regs-only,$(CFLAGS)) -msse2 -mno-avx
