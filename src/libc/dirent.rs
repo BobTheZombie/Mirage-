@@ -20,7 +20,7 @@ pub(crate) unsafe fn mirage_getdents64_with_kernel(
         kernel,
         caller,
         syscall::MIRAGE_SYSCALL_GETDENTS64,
-        [fd as u64, entries as u64, count as u64, 0, 0, 0],
+        [fd as u64, entries as u64, count as u64, core::mem::size_of::<CDirEntry>() as u64, 0, 0],
     )
 }
 
@@ -31,6 +31,6 @@ pub unsafe extern "C" fn getdents64(fd: i32, entries: *mut CDirEntry, count: usi
     }
     errno::return_or_errno(raw_syscall_runtime(
         syscall::MIRAGE_SYSCALL_GETDENTS64,
-        [fd as u64, entries as u64, count as u64, 0, 0, 0],
+        [fd as u64, entries as u64, count as u64, core::mem::size_of::<CDirEntry>() as u64, 0, 0],
     ))
 }
