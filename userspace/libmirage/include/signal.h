@@ -35,6 +35,11 @@ typedef void (*sighandler_t)(int);
 /* Native one-argument signal handlers. */
 #define SA_NOCLDSTOP 1UL
 #define SA_ONSTACK 0x08000000UL
+/* Source compatibility for programs that test !SA_RESTART and retry EINTR.
+ * The kernel currently interrupts blocking calls rather than restarting them.
+ * Use the zero-valued portability fallback, not an unsupported ABI flag.
+ * A nonzero SA_RESTART requires real kernel restart semantics. */
+#define SA_RESTART 0UL
 #define SA_NODEFER 0x40000000UL
 #define SA_RESETHAND 0x80000000UL
 #define SS_ONSTACK 1
