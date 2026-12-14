@@ -134,6 +134,28 @@ print("Mirage target locale availability:", ", ".join(
 # This is a source-based cross-build assertion, pending guest smoke tests.
 env["gl_cv_func_fflush_stdin"] = "guessing yes"
 
+# Diffutils 3.12 bundles Gnulib strcasecmp.m4 serial 2, whose
+# AC_RUN_IFELSE has an empty cross-compilation branch (upstream fixed
+# 2025-04-10). Seed only this behavioral cache, not the existence check.
+# Native strcasecmp delegates to strncasecmp with unsigned-byte ASCII
+# case folding. The supported locales are C and UTF-8, not Latin-1.
+# Check the SDK symbols link before using the source-based cross guess.
+if re.search(r"\bgl_cv_func_strcasecmp_works\b", (src / "configure").read_text(errors="replace")):
+    probe = out / ".mirage-strcasecmp.c"
+    binary = out / ".mirage-strcasecmp"
+    probe.write_text(
+        '#include <strings.h>\n'
+        'int main(int argc, char **argv) {\n'
+        '  return strcasecmp(argv[0], "a") || strncasecmp(argv[0], "A", argc);\n'
+        '}\n')
+    try:
+        subprocess.run([str(wrapper), str(probe), "-o", str(binary)], env=env, check=True)
+    finally:
+        probe.unlink(missing_ok=True)
+        binary.unlink(missing_ok=True)
+    env["gl_cv_func_strcasecmp_works"] = "guessing yes"
+    print("Mirage strcasecmp: native link probe passed; using cross-build cache", flush=True)
+
 guess = next(src.rglob("config.guess"),None)
 if guess is None: raise SystemExit("no config.guess")
 host_build = subprocess.check_output(["sh",str(guess)],text=True).strip()
