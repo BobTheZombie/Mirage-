@@ -4891,36 +4891,40 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         }
     }
     fn syscall_getdents64(&mut self, context: SyscallContext) -> KernelResult<u64> {
-        let entries = user_slice_mut_typed::<CDirEntry>(context.arg(1), context.arg(2) as usize)?;
-        let fd = context.arg(0) as usize;
-        let description = self.fd_description(context.caller, fd)?;
-        let file = self
-            .open_files
-            .get(description)
-            .map_err(map_file_table_error)?;
-        let mut cursor = file.cursor() as usize;
+        use fs::stdlib::LegacyCDirEntry;
+        let capacity=context.arg(2) as usize;
+        let (mut legacy,mut extended)=match context.arg(3) {
+            0|56 => (Some(user_slice_mut_typed::<LegacyCDirEntry>(context.arg(1),capacity)?),None),
+            280 => (None,Some(user_slice_mut_typed::<CDirEntry>(context.arg(1),capacity)?)),
+            _ => return Err(KernelError::InvalidArgument),
+        };
+        let description=self.fd_description(context.caller,context.arg(0) as usize)?;
+        let file=self.open_files.get(description).map_err(map_file_table_error)?;
+        let mut cursor=file.cursor() as usize;
         let virtual_dev=file.path()=="/dev";
-        let mut written = 0usize;
-        while written < entries.len() {
-            if virtual_dev&&cursor<3 {
-                entries[written]=match cursor{0=>fs::null::dirent(),1=>fs::console::dirent(),_=>fs::zero::dirent()};
-                cursor+=1;written+=1;continue;
+        let mut written=0usize;
+        while written<capacity {
+            let entry=if virtual_dev&&cursor<3 {
+                match cursor{0=>fs::null::dirent(),1=>fs::console::dirent(),_=>fs::zero::dirent()}
+            }else{
+                let mut kernel_entry=[DirEntry::empty();1];
+                let count=self.root_fs.readdir_inode(file.inode(),cursor-if virtual_dev{3}else{0},&mut kernel_entry)
+                    .map_err(KernelError::Filesystem)?;
+                if count==0{break;}
+                if virtual_dev&&matches!(kernel_entry[0].name(),"null"|"console"|"zero"){cursor+=count;continue;}
+                CDirEntry::from_kernel(&kernel_entry[0],cursor+count)
+            };
+            if let Some(entries)=extended.as_deref_mut(){entries[written]=entry;}
+            else if let Some(entries)=legacy.as_deref_mut(){
+                match LegacyCDirEntry::from_extended(entry){
+                    Ok(e)=>entries[written]=e,
+                    Err(e) if written==0=>return Err(KernelError::Filesystem(e)),
+                    Err(_)=>break,
+                }
             }
-            let mut kernel_entry = [DirEntry::empty(); 1];
-            let count = self
-                .root_fs
-                .readdir_inode(file.inode(), cursor-if virtual_dev{3}else{0}, &mut kernel_entry)
-                .map_err(KernelError::Filesystem)?;
-            if count == 0 {break;}
-            cursor += count;
-            if virtual_dev&&matches!(kernel_entry[0].name(),"null"|"console"|"zero"){continue;}
-            entries[written] = CDirEntry::from_kernel(&kernel_entry[0], cursor);
-            written += 1;
+            cursor+=1;written+=1;
         }
-        self.open_files
-            .get_mut(description)
-            .map_err(map_file_table_error)?
-            .seek(cursor as u64);
+        self.open_files.get_mut(description).map_err(map_file_table_error)?.seek(cursor as u64);
         Ok(written as u64)
     }
 
