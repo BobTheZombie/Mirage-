@@ -3372,6 +3372,46 @@ mod tests {
         assert_eq!((stat.uid, stat.gid), (0, 0));
     }
 
+    #[test]
+    fn wide_inode_v5_crosses_legacy_limit_and_survives_remount() {
+        use crate::kernel::fs::qfs_format::initialize_image_with_inodes;
+        let device=Box::leak(Box::new(MemBlockDevice::new(2049)));
+        let sb=initialize_image_with_inodes(device,2049,true).unwrap();
+        assert_eq!(sb.version,QFS_WIDE_INODE_VERSION);
+        assert_eq!(sb.inode_table,QfsPageLocation::new(3,1));
+        assert_eq!(QfsFileSystem::data_pages(&sb),126);
+        let cred=Credentials::kernel();
+        {
+            let fs=QfsFileSystem::new_on_block_device(false,device);
+            fs.refresh_from_block_device().unwrap();
+            assert_eq!(fs.usage().unwrap(),(1008,1008,512,511));
+            for n in 0..300 {
+                let name=format!("/entry{n:03}");
+                fs.mkdir(path(&name),Permissions::new(0o755,0,0),cred).unwrap();
+            }
+            let file=fs.open(path("/payload"),OpenFlags::RDWR.union(OpenFlags::CREATE),cred).unwrap();
+            assert_eq!(fs.pwrite(&file,&[0x5a;4096],0).unwrap(),4096);
+            fs.fsync(&file).unwrap();
+            fs.close(file).unwrap();
+            assert_eq!(fs.usage().unwrap(),(1008,1000,512,210));
+        }
+        let again=QfsFileSystem::new_on_block_device(false,device);
+        again.refresh_from_block_device().unwrap();
+        assert_eq!(again.usage().unwrap(),(1008,1000,512,210));
+        assert!(again.stat(path("/entry299")).is_ok());
+        let f=again.open(path("/payload"),OpenFlags::RDONLY,cred).unwrap();
+        let mut bytes=[0;4096];
+        assert_eq!(again.pread(&f,&mut bytes,0).unwrap(),bytes.len());
+        assert!(bytes.iter().all(|b|*b==0x5a));
+        again.close(f).unwrap();
+        // A legacy volume still exposes its original capacity.
+        let old=Box::leak(Box::new(MemBlockDevice::new(2049)));
+        initialize_image(old,2049).unwrap();
+        let legacy=QfsFileSystem::new_on_block_device(false,old);
+        legacy.refresh_from_block_device().unwrap();
+        assert_eq!(legacy.usage().unwrap().2,256);
+    }
+
     #[cfg(feature = "qfs-writeback")]
     #[test]
     fn deferred_overwrite_coalesces_and_drains_at_barriers() {
