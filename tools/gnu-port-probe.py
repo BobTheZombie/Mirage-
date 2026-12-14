@@ -109,19 +109,24 @@ env = dict(os.environ, CC=str(wrapper), CFLAGS="-O2", CPPFLAGS="", LDFLAGS="", L
 for key in ("CPATH","C_INCLUDE_PATH","CPLUS_INCLUDE_PATH","LIBRARY_PATH","PKG_CONFIG_PATH","PKG_CONFIG_LIBDIR"):
     env.pop(key,None)
 env["PKG_CONFIG_LIBDIR"]=str(sdk/"lib/pkgconfig")
-# Gnulib locale discovery runs linked conftest programs directly (even in
-# cross builds in older releases). Mirage ELF files must not execute under
-# the build host's Linux syscall ABI. The SDK supports C and English UTF-8 locales, so these
-# are known target facts, not optimistic guesses about missing functions.
-# Supply explicitly, overriding any inherited build-host locale cache values.
-for locale_cache in ("gt_cv_locale_fr", "gt_cv_locale_fr_utf8",
-                     "gt_cv_locale_ja", "gt_cv_locale_zh_CN"):
-    env[locale_cache] = "none"
-# Newer Gnulib (including gzip 1.14) also probes an English Unicode
-# locale. The native SDK recognizes this exact name; never run the
-# target conftest on Linux to discover it. This is a target locale
-# availability assertion, not a claim that all multibyte probes pass.
-env["gt_cv_locale_en_utf8"] = "en_US.UTF-8"
+# Gnulib locale discovery can execute native conftests even when
+# cross_compiling=yes. Cache target availability, not host locale facts.
+# Match only the language/country availability cache namespace, never
+# functional locale probes (e.g. gt_cv_func_uselocale_works).
+import re
+locale_caches = {
+    "gt_cv_locale_fr", "gt_cv_locale_fr_utf8",
+    "gt_cv_locale_ja", "gt_cv_locale_zh_CN",
+    "gt_cv_locale_tr_utf8", "gt_cv_locale_en_utf8",
+}
+locale_caches.update(re.findall(
+    r"\bgt_cv_locale_[a-z]{2,3}(?:_[A-Z]{2})?(?:_utf8)?\b",
+    (src / "configure").read_text(errors="replace")))
+for locale_cache in sorted(locale_caches):
+    env[locale_cache] = ("en_US.UTF-8" if locale_cache == "gt_cv_locale_en_utf8"
+                         else "none")
+print("Mirage target locale availability:", ", ".join(
+    f"{key}={env[key]}" for key in sorted(locale_caches)), flush=True)
 # Gnulib 2020's fflush probe assumes read-ahead buffering and cannot
 # distinguish an unbuffered implementation. Native fflush now restores
 # the seekable input offset and discards pushback; fseeko also accounts for
