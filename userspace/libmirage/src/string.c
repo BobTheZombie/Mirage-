@@ -86,8 +86,6 @@ char *strtok_r(char *s,const char *sep,char **save){
 char *strtok(char *s,const char *sep){
     return strtok_r(s,sep,&__mirage_tls_current()->strtok_cursor);
 }
-int strcoll(const char *a,const char *b){return strcmp(a,b);}
-size_t strxfrm(char *d,const char *s,size_t n){size_t len=strlen(s);if(n){size_t k=len<n?len+1:n;memcpy(d,s,k);}return len;}
 
 /* Read-only classification table for the C/POSIX locale, including EOF. */
 const char _ctype_[257]={
