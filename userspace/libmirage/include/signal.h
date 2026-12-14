@@ -46,6 +46,7 @@ struct sigaction { sighandler_t sa_handler; sigset_t sa_mask; unsigned long sa_f
 int sigaction(int,const struct sigaction *,struct sigaction *);
 int sigprocmask(int,const sigset_t *,sigset_t *);
 int sigsuspend(const sigset_t *);
+int sigwait(const sigset_t *,int *);
 int pthread_sigmask(int,const sigset_t *,sigset_t *);
 int sigemptyset(sigset_t *);
 int sigfillset(sigset_t *);
