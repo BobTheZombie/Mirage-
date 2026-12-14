@@ -365,7 +365,7 @@ pub struct QfsExtentRecord {
     pub logical_page: u64,
     pub book_id: u32,
     pub first_page: u16,
-    pub page_count: u16,
+    pub page_count: u32,
 }
 
 impl QfsExtentRecord {
@@ -1294,6 +1294,10 @@ pub fn parse_volume_inode_sector(sb:&QfsSuperblock,sector:&[u8;QFS_SECTOR_SIZE],
     parse_inode_records(&prefix,out)?;
     if let Some(r)=out[0].as_mut(){
         r.name_len=len;
+        for (i,e) in r.extents.iter_mut().enumerate(){
+            let off=480+i*2;
+            e.page_count|=u32::from(u16::from_le_bytes([sector[off],sector[off+1]]))<<16;
+        }
         r.name[QFS_LEGACY_NAME_BYTES..].copy_from_slice(&sector[256..256+QFS_NAME_BYTES-QFS_LEGACY_NAME_BYTES]);
     }
     Ok(())
@@ -1306,10 +1310,15 @@ pub fn serialize_volume_inode_sector(sb:&QfsSuperblock,records:&[Option<QfsInode
         // Preserve the full pathname identity, not a truncated-name hash.
         if r.path_identity==0 && r.name_len!=0 { r.refresh_path_identity(); }
         r.name_len=r.name_len.min(QFS_LEGACY_NAME_BYTES as u8);
+        for e in &mut r.extents {e.page_count &= 0xffff;}
     }
     serialize_inode_records(&[prefix],sector)?;
     if let Some(r)=records[0]{
         sector[33]=r.name_len;
+        for (i,e) in r.extents.iter().enumerate(){
+            let off=480+i*2;
+            sector[off..off+2].copy_from_slice(&((e.page_count>>16) as u16).to_le_bytes());
+        }
         sector[256..256+QFS_NAME_BYTES-QFS_LEGACY_NAME_BYTES].copy_from_slice(&r.name[QFS_LEGACY_NAME_BYTES..]);
     }
     Ok(())
@@ -1338,7 +1347,7 @@ pub fn parse_inode_records(
                     logical_page: cur.u64_at(extent_offset)?,
                     book_id: cur.u32_at(extent_offset + 8)?,
                     first_page: cur.u16_at(extent_offset + 12)?,
-                    page_count: cur.u16_at(extent_offset + 14)?,
+                    page_count: u32::from(cur.u16_at(extent_offset + 14)?),
                 };
                 extent_idx += 1;
             }
@@ -1436,7 +1445,7 @@ pub fn serialize_inode_records(
                 put_u64(sector, extent_offset, extent.logical_page)?;
                 put_u32(sector, extent_offset + 8, extent.book_id)?;
                 put_u16(sector, extent_offset + 12, extent.first_page)?;
-                put_u16(sector, extent_offset + 14, extent.page_count)?;
+                put_u16(sector, extent_offset + 14, u16::try_from(extent.page_count).map_err(|_|FsError::NoSpace)?)?;
                 extent_idx += 1;
             }
             sector[offset + 146..offset + 178].copy_from_slice(&record.name[..QFS_LEGACY_NAME_BYTES]);
