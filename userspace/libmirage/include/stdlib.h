@@ -6,9 +6,8 @@
 __BEGIN_DECLS
 #define EXIT_SUCCESS 0
 #define EXIT_FAILURE 1
-/* setlocale supports only C/POSIX, both single-byte locales.
- * Keep this consistent with MB_LEN_MAX in limits.h. */
-#define MB_CUR_MAX ((size_t)1)
+size_t __mirage_mb_cur_max(void);
+#define MB_CUR_MAX (__mirage_mb_cur_max())
 int wctomb(char *,wchar_t);
 int mbtowc(wchar_t *,const char *,size_t);
 int mblen(const char *,size_t);
