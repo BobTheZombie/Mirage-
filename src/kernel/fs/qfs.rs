@@ -40,7 +40,8 @@ use super::qfs_format::{
     QFS_JOURNAL_PAYLOAD_SECTOR_OFFSET, QFS_JOURNAL_SLOT_SECTORS, QFS_SUPERBLOCK_SECTOR,
     inode_table_sectors, QFS_INODES_PER_SECTOR, QFS_FULL_TABLE, QFS_LARGE_TABLE,
     read_time_table, serialize_time_sector, QfsTimes, QfsTimestamp, QfsTimeChange,
-    QFS_POSIX_TIMES, QFS_TIMES_PAGE, QFS_TIMES_SECTORS, QFS_TIMES_PER_SECTOR,
+    QFS_POSIX_TIMES, QFS_TIMES_SECTORS, QFS_TIMES_PER_SECTOR,
+    QFS_WIDE_INODE_VERSION, inode_table_location, time_table_location, time_table_sectors, reserved_book_count,
 };
 
 #[derive(Clone, Copy)]
@@ -1145,8 +1146,8 @@ impl QfsFileSystem {
     fn persist_times(&self,tx:QfsTransactionId)->Result<(),FsError> {
         let sb=self.state.lock().superblock;
         if sb.flags&QFS_POSIX_TIMES==0{return Ok(());}
-        let first=page_location_sector(&sb,QfsPageLocation::new(0,QFS_TIMES_PAGE)).ok_or(FsError::CorruptFilesystem)?;
-        for i in 0..QFS_TIMES_SECTORS {
+        let first=page_location_sector(&sb,time_table_location(&sb)).ok_or(FsError::CorruptFilesystem)?;
+        for i in 0..time_table_sectors(&sb) {
             let mut sector=[0;QFS_SECTOR_SIZE];
             {
                 let state=self.state.lock();
@@ -1294,7 +1295,7 @@ impl QfsFileSystem {
     }
 
     fn data_pages(sb: &QfsSuperblock) -> u64 {
-        u64::from(sb.total_books.saturating_sub(1)) * (u64::from(QFS_BOOK_PAGES) - 1)
+        u64::from(sb.total_books.saturating_sub(reserved_book_count(sb))) * (u64::from(QFS_BOOK_PAGES) - 1)
     }
 
     fn page_sector(sb: &QfsSuperblock, page: u64) -> Option<u64> {
@@ -1766,7 +1767,7 @@ impl QfsFileSystem {
         read_sector(device, QFS_SUPERBLOCK_SECTOR, &mut sector)?;
         let superblock = parse_superblock(&sector)?;
         let journal_page = if superblock.flags & QFS_LARGE_TABLE != 0 { 24 } else { 8 };
-        if superblock.flags & QFS_FULL_TABLE != 0 && (superblock.page_sectors != QFS_PAGE_SECTORS || superblock.book_pages != QFS_BOOK_PAGES || superblock.total_books == 0 || superblock.total_sectors != 1 + u64::from(superblock.total_books)*u64::from(QFS_BOOK_PAGES)*u64::from(QFS_PAGE_SECTORS) || superblock.total_sectors > device.sector_count() || superblock.inode_table != QfsPageLocation::new(0,1) || superblock.journal != QfsPageLocation::new(0,journal_page)) {
+        if superblock.flags & QFS_FULL_TABLE != 0 && (superblock.page_sectors != QFS_PAGE_SECTORS || superblock.book_pages != QFS_BOOK_PAGES || superblock.total_books == 0 || superblock.total_sectors != 1 + u64::from(superblock.total_books)*u64::from(QFS_BOOK_PAGES)*u64::from(QFS_PAGE_SECTORS) || superblock.total_sectors > device.sector_count() || superblock.inode_table != inode_table_location(&superblock) || (superblock.version == QFS_WIDE_INODE_VERSION && superblock.total_books < 3) || superblock.journal != QfsPageLocation::new(0,journal_page)) {
             return Err(FsError::CorruptFilesystem);
         }
         let mut next = QfsState::new();
