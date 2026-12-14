@@ -306,3 +306,59 @@ char *nl_langinfo(nl_item item){
         default:return empty;
     }
 }
+
+/* English bootstrap collation: Latin case/accent-insensitive primary
+ * weights, with byte-order tie breaking. C and C.UTF-8 retain byte order.
+ * Invalid UTF-8 remains sortable after valid Unicode scalars. LC_COLLATE
+ * must not depend on LC_CTYPE, so decode directly for this category. */
+static unsigned coll_next(const char **input){
+    const unsigned char *s=(const unsigned char *)*input;
+    while(*s){
+        unsigned cp=*s++,n=0,min=0;
+        if(cp>=0xc2&&cp<=0xdf){cp&=31;n=1;min=0x80;}
+        else if(cp>=0xe0&&cp<=0xef){cp&=15;n=2;min=0x800;}
+        else if(cp>=0xf0&&cp<=0xf4){cp&=7;n=3;min=0x10000;}
+        else if(cp>=0x80)cp+=0x110000;
+        if(n){
+            const unsigned char *p=s;
+            unsigned i=0;
+            while(i<n&&(*p&0xc0)==0x80){cp=(cp<<6)|(*p++&63);++i;}
+            if(i==n&&cp>=min&&cp<=0x10ffff&&!(cp>=0xd800&&cp<=0xdfff))s=p;
+            else cp=0x110000+s[-1];
+        }
+        *input=(const char *)s;
+        cp=case_map(cp,unicode_collation,sizeof unicode_collation/sizeof unicode_collation[0]);
+        if(cp)return cp;
+    }
+    return 0;
+}
+int strcoll(const char *a,const char *b){
+    if(!__mirage_locale_is_us(LC_COLLATE))return strcmp(a,b);
+    const char *p=a,*q=b;
+    for(;;){
+        unsigned x=coll_next(&p),y=coll_next(&q);
+        if(x!=y)return x<y?-1:1;
+        if(!x)return strcmp(a,b);
+    }
+}
+static void key_byte(char *dst,size_t n,size_t *len,unsigned byte){
+    if(*len<n)dst[*len]=(char)byte;
+    ++*len;
+}
+size_t strxfrm(char *dst,const char *s,size_t n){
+    if(!__mirage_locale_is_us(LC_COLLATE)){
+        size_t len=strlen(s);
+        if(n)memcpy(dst,s,len<n?len+1:n);
+        return len;
+    }
+    const char *p=s;size_t len=0;unsigned cp;
+    while((cp=coll_next(&p))!=0){
+        key_byte(dst,n,&len,2+((cp>>14)&127));
+        key_byte(dst,n,&len,2+((cp>>7)&127));
+        key_byte(dst,n,&len,2+(cp&127));
+    }
+    key_byte(dst,n,&len,1);
+    while(*s)key_byte(dst,n,&len,(unsigned char)*s++);
+    if(len<n)dst[len]=0;
+    return len;
+}
