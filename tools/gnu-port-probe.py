@@ -117,6 +117,11 @@ env["PKG_CONFIG_LIBDIR"]=str(sdk/"lib/pkgconfig")
 for locale_cache in ("gt_cv_locale_fr", "gt_cv_locale_fr_utf8",
                      "gt_cv_locale_ja", "gt_cv_locale_zh_CN"):
     env[locale_cache] = "none"
+# Newer Gnulib (including gzip 1.14) also probes an English Unicode
+# locale. The native SDK recognizes this exact name; never run the
+# target conftest on Linux to discover it. This is a target locale
+# availability assertion, not a claim that all multibyte probes pass.
+env["gt_cv_locale_en_utf8"] = "en_US.UTF-8"
 # Gnulib 2020's fflush probe assumes read-ahead buffering and cannot
 # distinguish an unbuffered implementation. Native fflush now restores
 # the seekable input offset and discards pushback; fseeko also accounts for
