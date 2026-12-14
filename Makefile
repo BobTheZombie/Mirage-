@@ -648,12 +648,13 @@ GNU_OFFLINE ?= 0
 gnu-sources:
 	python3 tools/gnu-fetch.py --directory "$(abspath $(GNU_SOURCE_DIR))" --offline $(GNU_OFFLINE) hello coreutils
 gnu-sources-all:
-	python3 tools/gnu-fetch.py --directory "$(abspath $(GNU_SOURCE_DIR))" --offline $(GNU_OFFLINE) --extract hello coreutils grep sed bash python binutils gcc
+	python3 tools/gnu-fetch.py --directory "$(abspath $(GNU_SOURCE_DIR))" --offline $(GNU_OFFLINE) --extract hello coreutils grep sed bash python binutils gcc make zlib tar gzip
 gnu-port-source:
 	@test -n "$(strip $(GNU_PORT))" || { echo "error: GNU_PORT must name a package" >&2; exit 1; }
 	python3 tools/gnu-fetch.py --directory "$(abspath $(GNU_SOURCE_DIR))" --offline $(GNU_OFFLINE) --extract "$(GNU_PORT)"
 # Optional full upstream ports; failed configure/build/ELF validation aborts ISO creation.
 GNU_FULL_PORTS ?=
+GNU_ARCHIVE_TOOLS ?= 0
 # Optional native toolchain staging: binutils or gcc (which includes binutils).
 GNU_TOOLCHAIN ?=
 .PHONY: gnu-programs install-gnu-programs
@@ -664,6 +665,7 @@ install-gnu-programs: gnu-programs
 	mkdir -p $(BUILD_DIR)/rootfs/usr/bin
 	install -m755 $(BUILD_DIR)/libmirage/gnu-smoke $(BUILD_DIR)/libmirage/posix-process $(BUILD_DIR)/libmirage/pthread-smoke $(BUILD_DIR)/libmirage/math-smoke $(BUILD_DIR)/libmirage/stdio-buffer-smoke $(BUILD_DIR)/libmirage/smp-scale-smoke $(BUILD_DIR)/libmirage/mtss-bench $(BUILD_DIR)/libmirage/kernel-restart $(BUILD_DIR)/gnu/bin/hello $(BUILD_DIR)/gnu/bin/true $(BUILD_DIR)/gnu/bin/false $(addprefix $(BUILD_DIR)/gnu/bin/,echo printenv basename dirname) $(BUILD_DIR)/rootfs/usr/bin/
 	+@set -e; $(foreach port,$(GNU_FULL_PORTS),echo "Installing GNU port: $(port)"; $(MAKE) gnu-port-install GNU_PORT="$(port)";) :
+	+@case "$(GNU_ARCHIVE_TOOLS)" in 0) ;; 1) $(MAKE) gnu-archive-tools ;; *) echo "invalid GNU_ARCHIVE_TOOLS" >&2; exit 1 ;; esac
 	+@case "$(GNU_TOOLCHAIN)" in "" ) ;; binutils) $(MAKE) gnu-binutils ;; gcc) $(MAKE) gnu-gcc ;; *) echo "invalid GNU_TOOLCHAIN" >&2; exit 1 ;; esac
 
 # Experimental cross-configure probe for upstream packages (not an ISO dependency).
@@ -787,3 +789,17 @@ gnu-gcc-cxx-stage:
 gnu-python-build: gnu-sysroot-check
 	python3 tools/gnu-fetch.py --directory "$(abspath $(GNU_SOURCE_DIR))" --offline $(GNU_OFFLINE) --extract python
 	python3 tools/native-dev.py build-python "$(abspath $(GNU_SOURCE_DIR))" "$(abspath $(BUILD_DIR))"
+
+# Native static compression SDK and upstream archive commands.
+.PHONY: gnu-zlib gnu-tar gnu-gzip gnu-archive-tools
+gnu-zlib: gnu-sysroot-check
+	python3 tools/gnu-fetch.py --directory "$(abspath $(GNU_SOURCE_DIR))" --offline $(GNU_OFFLINE) --extract zlib
+	python3 tools/native-zlib.py "$(abspath $(GNU_SOURCE_DIR))" "$(abspath $(BUILD_DIR))"
+gnu-tar:
+	+$(MAKE) gnu-port-install GNU_PORT=tar
+gnu-gzip:
+	+$(MAKE) gnu-port-install GNU_PORT=gzip
+gnu-archive-tools: gnu-zlib
+	+$(MAKE) gnu-tar
+	+$(MAKE) gnu-gzip
+	install -Dm644 userspace/gnu/archive-smoke.sh $(BUILD_DIR)/rootfs/usr/share/mirage/archive-smoke.sh
