@@ -647,9 +647,15 @@ pub fn mkfs_image<P: AsRef<std::path::Path>>(
 pub fn mkfs_image_with_inodes<P: AsRef<std::path::Path>>(
     path: P, sector_count: u64, wide_inodes: bool,
 ) -> Result<QfsFormatReport, QfsToolError> {
-    use crate::kernel::device::BlockStorageDevice;
-    use crate::kernel::fs::qfs_format::initialize_image_with_inodes;
+    mkfs_image_layout(path,sector_count,wide_inodes,None)
+}
 
+pub fn mkfs_image_v6<P: AsRef<std::path::Path>>(path:P,sector_count:u64,inodes:usize)->Result<QfsFormatReport,QfsToolError>{
+    mkfs_image_layout(path,sector_count,true,Some(inodes))
+}
+fn mkfs_image_layout<P: AsRef<std::path::Path>>(path:P,sector_count:u64,wide_inodes:bool,inodes:Option<usize>)->Result<QfsFormatReport,QfsToolError>{
+    use crate::kernel::device::BlockStorageDevice;
+    use crate::kernel::fs::qfs_format::{initialize_image_with_inodes,initialize_image_v6};
     let file = std::fs::OpenOptions::new()
         .create(true)
         .read(true)
@@ -657,7 +663,7 @@ pub fn mkfs_image_with_inodes<P: AsRef<std::path::Path>>(
         .truncate(true)
         .open(path)?;
     let device = StdQfsBlockDevice::create_sized(file, QFS_SECTOR_SIZE, sector_count)?;
-    let superblock = initialize_image_with_inodes(&device, sector_count, wide_inodes)?;
+    let superblock = match inodes {Some(n)=>initialize_image_v6(&device,sector_count,n)?,None=>initialize_image_with_inodes(&device,sector_count,wide_inodes)?};
     device.flush()?;
 
     Ok(QfsFormatReport {
