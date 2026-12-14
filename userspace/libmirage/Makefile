@@ -82,7 +82,7 @@ header-order-check: headers
 	$(CC) -Itests/gnulib-headers $(CFLAGS) -fsyntax-only tests/header-order.c
 	$(CC) -Itests/gnulib-headers $(CFLAGS) -DMIRAGE_TIME_FIRST -fsyntax-only tests/header-order.c
 	$(CC) -Itests/gnulib-headers $(CFLAGS) -DMIRAGE_STDINT_FIRST -fsyntax-only tests/header-order.c
-check: $(OBJDIR)/sigwait-wctype-smoke $(OBJDIR)/glob-smoke all header-order-check $(OBJDIR)/kernel-restart $(OBJDIR)/gnu-smoke $(OBJDIR)/posix-process $(OBJDIR)/math-smoke $(OBJDIR)/pthread-smoke $(OBJDIR)/stdio-buffer-smoke $(OBJDIR)/smp-scale-smoke $(OBJDIR)/mtss-bench
+check: $(OBJDIR)/locale $(OBJDIR)/locale-smoke $(OBJDIR)/sigwait-wctype-smoke $(OBJDIR)/glob-smoke all header-order-check $(OBJDIR)/kernel-restart $(OBJDIR)/gnu-smoke $(OBJDIR)/posix-process $(OBJDIR)/math-smoke $(OBJDIR)/pthread-smoke $(OBJDIR)/stdio-buffer-smoke $(OBJDIR)/smp-scale-smoke $(OBJDIR)/mtss-bench
 	test -z "$($(NM) -u $(OBJDIR)/mtss-bench)"
 	test -z "$($(NM) -u $(OBJDIR)/smp-scale-smoke)"
 	test -z "$($(NM) -u $(OBJDIR)/stdio-buffer-smoke)"
@@ -98,4 +98,9 @@ $(OBJDIR)/glob-smoke: tests/glob-smoke.c $(LIB)/libc.a $(LIB)/crt0.o
 	$(CC) $(CFLAGS) -nostdlib -static -no-pie -Wl,-e,_start -Wl,-z,noexecstack -Wl,--build-id=none -Wl,-T,$(ROOT)/linker/x86_64-user.ld $(LIB)/crt0.o $< $(LIB)/libc.a -o $@
 
 $(OBJDIR)/sigwait-wctype-smoke: tests/sigwait-wctype-smoke.c $(LIB)/libc.a $(LIB)/crt0.o
+	$(CC) $(CFLAGS) -nostdlib -static -no-pie -Wl,-e,_start -Wl,-z,noexecstack -Wl,--build-id=none -Wl,-T,$(ROOT)/linker/x86_64-user.ld $(LIB)/crt0.o $< $(LIB)/libc.a -o $@
+
+$(OBJDIR)/locale-smoke: tests/locale-smoke.c $(LIB)/libc.a $(LIB)/crt0.o
+	$(CC) $(CFLAGS) -nostdlib -static -no-pie -Wl,-e,_start -Wl,-z,noexecstack -Wl,--build-id=none -Wl,-T,$(ROOT)/linker/x86_64-user.ld $(LIB)/crt0.o $< $(LIB)/libc.a -o $@
+$(OBJDIR)/locale: tools/locale.c $(LIB)/libc.a $(LIB)/crt0.o
 	$(CC) $(CFLAGS) -nostdlib -static -no-pie -Wl,-e,_start -Wl,-z,noexecstack -Wl,--build-id=none -Wl,-T,$(ROOT)/linker/x86_64-user.ld $(LIB)/crt0.o $< $(LIB)/libc.a -o $@
