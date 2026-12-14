@@ -63,9 +63,10 @@ fn pages_for(size:u64)->u64 { size/PAGE as u64+u64::from(size%PAGE as u64!=0) }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Extent { pub physical:u64, pub pages:u64 }
 #[derive(Clone, Debug)]
-struct Inode { directory:bool, size:u64, extents:BTreeMap<u64,Extent> }
+struct Inode { directory:bool, size:u64, extents:BTreeMap<u64,Extent>, mode:u16, uid:u16, gid:u16 }
 impl Inode {
-    fn new(directory:bool)->Self{Self{directory,size:0,extents:BTreeMap::new()}}
+    fn new(directory:bool)->Self{Self{directory,size:0,extents:BTreeMap::new(),
+        mode:if directory{0o755}else{0o644},uid:0,gid:0}}
     fn page(&self,logical:u64)->Option<u64>{
         let (&start,e)=self.extents.range(..=logical).next_back()?;
         let delta=logical-start;
@@ -144,6 +145,16 @@ impl Catalog {
             put64(&mut b,*parent);put64(&mut b,id);b.push(name.len() as u8);b.extend_from_slice(name);
             if b.len()>MAX_META{return Err(Error::NoSpace);}
         }
+        // Optional tagged extension after the original v5 catalog. Older
+        // images have no trailer and retain conservative root-owned modes.
+        // Old readers reject the extended catalog rather than ignore modes.
+        b.extend_from_slice(b"Q5MODE01");
+        for i in self.inodes.values(){
+            b.extend_from_slice(&i.mode.to_le_bytes());
+            b.extend_from_slice(&i.uid.to_le_bytes());
+            b.extend_from_slice(&i.gid.to_le_bytes());
+            if b.len()>MAX_META{return Err(Error::NoSpace);}
+        }
         Ok(b)
     }
     fn decode(b:&[u8],total:u64)->Result<Self>{
@@ -154,7 +165,7 @@ impl Catalog {
         for _ in 0..ni{
             let id=d.u64()?;let kind=d.byte()?;let size=d.u64()?;let ne=d.u64()?;
             if id==0||id>=next||kind>1||ne>b.len() as u64/24||(kind==1&&(size!=0||ne!=0)){return Err(Error::Corrupt);}
-            let mut i=Inode{directory:kind==1,size,extents:BTreeMap::new()};
+            let mut i=Inode::new(kind==1);i.size=size;
             let mut logical_end=0;
             for _ in 0..ne{
                 let l=d.u64()?;let p=d.u64()?;let n=d.u64()?;
@@ -183,6 +194,15 @@ impl Catalog {
                 at=*parents.get(&at).ok_or(Error::Corrupt)?;
             }
             rooted.extend(chain);
+        }
+        if d.p!=b.len(){
+            if d.take(8)?!=b"Q5MODE01"{return Err(Error::Corrupt);}
+            for i in inodes.values_mut(){
+                i.mode=u16::from_le_bytes(d.take(2)?.try_into().map_err(|_|Error::Corrupt)?);
+                i.uid=u16::from_le_bytes(d.take(2)?.try_into().map_err(|_|Error::Corrupt)?);
+                i.gid=u16::from_le_bytes(d.take(2)?.try_into().map_err(|_|Error::Corrupt)?);
+                if i.mode&!0o777!=0{return Err(Error::Corrupt);}
+            }
         }
         if d.p!=b.len(){return Err(Error::Corrupt);}
         Ok(Self{next,inodes,names,parents})
@@ -444,8 +464,209 @@ impl super::FileSystem for ReadOnlyVfs<'_>{
     }
 }
 
+
+use super::{FileSystem,File,InodeId,InodeKind,InodeMetadata,Permissions,FsCredentials,
+    AccessMode,OpenFlags,Path,DirEntry,SuperBlock,VfsError};
+use crate::kernel::sync::SpinLock;
+type VResult<T>=core::result::Result<T,VfsError>;
+
+/// Experimental writable VFS adapter. Serialize the entire COW transaction,
+/// including append offset selection and publication. No live root hookup.
+/// One adapter must exclusively own its device; no concurrent host mounts.
+pub struct WritableVfs<'a>{state:SpinLock<WritableState<'a>>}
+struct WritableState<'a>{volume:Volume<'a>,opens:BTreeMap<u64,usize>}
+impl<'a> WritableVfs<'a>{
+    pub fn mount(device:&'a dyn BlockStorageDevice)->Result<Self>{
+        Ok(Self{state:SpinLock::new(WritableState{volume:Volume::mount(device)?,opens:BTreeMap::new()})})
+    }
+}
+impl WritableState<'_>{
+    fn ready(&self)->VResult<()>{
+        if self.volume.uncertain{Err(VfsError::Io)}else{Ok(())}
+    }
+    fn meta(&self,id:u64)->VResult<InodeMetadata>{
+        self.ready()?;
+        let i=self.volume.current.inodes.get(&id).ok_or(VfsError::NotFound)?;
+        Ok(InodeMetadata::new(InodeId::new(id),
+            if i.directory{InodeKind::Directory}else{InodeKind::RegularFile},
+            i.size,Permissions::new(i.mode,i.uid,i.gid)))
+    }
+    fn resolve(&self,p:Path<'_>)->VResult<u64>{
+        self.ready()?;
+        self.volume.current.lookup(p.as_str().as_bytes()).map_err(vfs_error)
+    }
+    // Validate search permissions in every ancestor. Call for operations
+    // carrying credentials; trait lookup itself has no credential argument.
+    fn search(&self,mut id:u64,c:FsCredentials)->VResult<()>{
+        while id!=ROOT{
+            id=*self.volume.current.parents.get(&id).ok_or(VfsError::CorruptFilesystem)?;
+            if !self.meta(id)?.permissions.allows(c,AccessMode::Execute){return Err(VfsError::PermissionDenied);}
+        }
+        Ok(())
+    }
+    fn parent_write(&self,p:Path<'_>,c:FsCredentials)->VResult<()>{
+        self.ready()?;
+        let (id,_)=self.volume.current.parent(p.as_str().as_bytes()).map_err(vfs_error)?;
+        self.search(id,c)?;
+        let m=self.meta(id)?;
+        if !m.permissions.allows(c,AccessMode::Write)||!m.permissions.allows(c,AccessMode::Execute){
+            return Err(VfsError::PermissionDenied);
+        }
+        Ok(())
+    }
+    fn open_id(&self,id:u64)->VResult<()>{
+        if self.opens.contains_key(&id){Ok(())}else{Err(VfsError::InvalidHandle)}
+    }
+    fn remove(&mut self,p:Path<'_>,dir:bool,c:FsCredentials)->VResult<()>{
+        self.parent_write(p,c)?;
+        let id=self.resolve(p)?;
+        if id==ROOT{return Err(VfsError::Busy);}
+        if (self.meta(id)?.kind==InodeKind::Directory)!=dir{
+            return Err(if dir{VfsError::NotDirectory}else{VfsError::IsDirectory});
+        }
+        // Until open-unlink lifetime tracking is integrated with the
+        // descriptor table, reject deletion of an open inode explicitly.
+        if self.opens.contains_key(&id){return Err(VfsError::Busy);}
+        self.volume.transaction(|t|t.remove(p.as_str().as_bytes())).map_err(vfs_error)
+    }
+    fn entries(&self,id:u64,offset:usize,entries:&mut [DirEntry])->VResult<usize>{
+        if self.meta(id)?.kind!=InodeKind::Directory{return Err(VfsError::NotDirectory);}
+        let mut n=0;
+        for ((_,name),child) in self.volume.current.names.range((id,Vec::new())..)
+            .take_while(|((p,_),_)|*p==id).skip(offset).take(entries.len()){
+            let name=core::str::from_utf8(name).map_err(|_|VfsError::InvalidInput)?;
+            let m=self.meta(*child)?;
+            entries[n]=DirEntry::new(m.id,m.kind,name)?;n+=1;
+        }
+        Ok(n)
+    }
+}
+impl FileSystem for WritableVfs<'_>{
+    fn root_inode(&self)->InodeId{InodeId::ROOT}
+    fn super_block(&self)->SuperBlock{
+        let s=self.state.lock();
+        let total=total_pages(s.volume.device).unwrap_or(0);
+        let free=FreeRuns::new(total,&s.volume.current,s.volume.previous.as_ref());
+        SuperBlock{device:0,block_size:PAGE as u32,total_blocks:total,
+            free_blocks:if s.volume.uncertain{0}else{free.0.iter().map(|(&a,&b)|b-a).sum()},
+            root:InodeId::ROOT,read_only:s.volume.uncertain}
+    }
+    fn lookup(&self,p:Path<'_>)->VResult<InodeMetadata>{
+        let s=self.state.lock();s.meta(s.resolve(p)?)
+    }
+    fn lookup_inode(&self,id:InodeId)->VResult<InodeMetadata>{self.state.lock().meta(id.raw())}
+    fn open(&self,p:Path<'_>,flags:OpenFlags,c:FsCredentials)->VResult<File>{
+        self.open_with_mode(p,flags,Permissions::new(0o666,c.uid,c.gid),c)
+    }
+    fn open_with_mode(&self,p:Path<'_>,flags:OpenFlags,mode:Permissions,c:FsCredentials)->VResult<File>{
+        let mut s=self.state.lock();s.ready()?;
+        let access=match flags.access_mode(){
+            super::FileMode::ReadOnly=>AccessMode::Read,
+            super::FileMode::WriteOnly=>AccessMode::Write,
+            super::FileMode::ReadWrite=>AccessMode::ReadWrite,
+        };
+        if flags.contains(OpenFlags::TRUNCATE)&&!flags.access_mode().can_write(){return Err(VfsError::InvalidArgument);}
+        let id=match s.resolve(p){
+            Ok(id)=>{
+                s.search(id,c)?;
+                if flags.contains(OpenFlags::CREATE)&&flags.contains(OpenFlags::EXCLUSIVE){return Err(VfsError::AlreadyExists);}
+                let m=s.meta(id)?;
+                if flags.contains(OpenFlags::DIRECTORY)&&m.kind!=InodeKind::Directory{return Err(VfsError::NotDirectory);}
+                if m.kind==InodeKind::Directory&&flags.access_mode().can_write(){return Err(VfsError::IsDirectory);}
+                if !m.permissions.allows(c,access){return Err(VfsError::PermissionDenied);}
+                if s.opens.get(&id)==Some(&usize::MAX){return Err(VfsError::Busy);}
+                if flags.contains(OpenFlags::TRUNCATE){
+                    s.volume.transaction(|t|t.truncate_inode(id,0)).map_err(vfs_error)?;
+                }
+                id
+            }
+            Err(VfsError::NotFound) if flags.contains(OpenFlags::CREATE)=>{
+                if flags.contains(OpenFlags::DIRECTORY){return Err(VfsError::NotDirectory);}
+                s.parent_write(p,c)?;
+                s.volume.transaction(|t|{
+                    let id=t.create(p.as_str().as_bytes())?;
+                    t.set_inode_permissions(id,mode.bits(),c.uid,c.gid)?;Ok(id)
+                }).map_err(vfs_error)?
+            }
+            Err(e)=>return Err(e),
+        };
+        *s.opens.entry(id).or_insert(0)+=1;
+        Ok(File::with_flags(InodeId::new(id),flags).with_path(p))
+    }
+    fn close(&self,file:File)->VResult<()>{
+        let mut s=self.state.lock();let id=file.inode().raw();
+        let refs=s.opens.get_mut(&id).ok_or(VfsError::InvalidHandle)?;
+        *refs-=1;if *refs==0{s.opens.remove(&id);}Ok(())
+    }
+    fn pread(&self,file:&File,out:&mut [u8],offset:u64)->VResult<usize>{
+        let s=self.state.lock();s.open_id(file.inode().raw())?;
+        if !file.mode().can_read(){return Err(VfsError::PermissionDenied);}
+        s.volume.read_inode(file.inode().raw(),offset,out).map_err(vfs_error)
+    }
+    fn pwrite(&self,file:&File,data:&[u8],offset:u64)->VResult<usize>{
+        let mut s=self.state.lock();let id=file.inode().raw();s.open_id(id)?;
+        if !file.mode().can_write(){return Err(VfsError::PermissionDenied);}
+        s.volume.transaction(|t|t.write_inode(id,offset,data)).map_err(vfs_error)
+    }
+    fn write(&self,file:&mut File,data:&[u8])->VResult<usize>{
+        let mut s=self.state.lock();let id=file.inode().raw();s.open_id(id)?;
+        if !file.mode().can_write(){return Err(VfsError::PermissionDenied);}
+        let offset=if file.is_append(){s.meta(id)?.size}else{file.cursor()};
+        let n=s.volume.transaction(|t|t.write_inode(id,offset,data)).map_err(vfs_error)?;
+        file.seek(offset+n as u64);Ok(n)
+    }
+    fn mkdir(&self,p:Path<'_>,mode:Permissions,c:FsCredentials)->VResult<()>{
+        let mut s=self.state.lock();s.parent_write(p,c)?;
+        s.volume.transaction(|t|{
+            let id=t.mkdir(p.as_str().as_bytes())?;
+            t.set_inode_permissions(id,mode.bits(),c.uid,c.gid)
+        }).map_err(vfs_error)
+    }
+    fn unlink(&self,p:Path<'_>,c:FsCredentials)->VResult<()>{self.state.lock().remove(p,false,c)}
+    fn rmdir(&self,p:Path<'_>,c:FsCredentials)->VResult<()>{self.state.lock().remove(p,true,c)}
+    fn rename(&self,old:Path<'_>,new:Path<'_>,c:FsCredentials)->VResult<()>{
+        let mut s=self.state.lock();s.parent_write(old,c)?;s.parent_write(new,c)?;
+        s.volume.transaction(|t|t.rename(old.as_str().as_bytes(),new.as_str().as_bytes())).map_err(vfs_error)
+    }
+    fn truncate(&self,p:Path<'_>,size:u64,c:FsCredentials)->VResult<()>{
+        let mut s=self.state.lock();let id=s.resolve(p)?;s.search(id,c)?;
+        if !s.meta(id)?.permissions.allows(c,AccessMode::Write){return Err(VfsError::PermissionDenied);}
+        s.volume.transaction(|t|t.truncate_inode(id,size)).map_err(vfs_error)
+    }
+    fn ftruncate(&self,f:&File,size:u64,_:FsCredentials)->VResult<()>{
+        let mut s=self.state.lock();let id=f.inode().raw();s.open_id(id)?;
+        if !f.mode().can_write(){return Err(VfsError::PermissionDenied);}
+        s.volume.transaction(|t|t.truncate_inode(id,size)).map_err(vfs_error)
+    }
+    fn chmod(&self,p:Path<'_>,mode:u16,c:FsCredentials)->VResult<()>{
+        let mut s=self.state.lock();let id=s.resolve(p)?;s.search(id,c)?;
+        let m=s.meta(id)?;
+        if !c.is_kernel&&c.uid!=0&&c.uid!=m.permissions.owner(){return Err(VfsError::PermissionDenied);}
+        s.volume.transaction(|t|t.set_inode_permissions(id,mode,m.permissions.owner(),m.permissions.group())).map_err(vfs_error)
+    }
+    fn fsync(&self,f:&File)->VResult<()>{
+        let s=self.state.lock();s.ready()?;s.open_id(f.inode().raw())?;
+        flush(s.volume.device).map_err(vfs_error)
+    }
+    fn readdir(&self,p:Path<'_>,off:usize,entries:&mut [DirEntry])->VResult<usize>{
+        let s=self.state.lock();s.entries(s.resolve(p)?,off,entries)
+    }
+    fn readdir_inode(&self,id:InodeId,off:usize,entries:&mut [DirEntry])->VResult<usize>{
+        self.state.lock().entries(id.raw(),off,entries)
+    }
+}
+
 pub struct Transaction<'a>{device:&'a dyn BlockStorageDevice,catalog:Catalog,free:FreeRuns,total:u64,failed:bool}
 impl Transaction<'_>{
+    pub fn set_permissions(&mut self,path:&[u8],mode:u16,uid:u16,gid:u16)->Result<()>{
+        let id=self.catalog.lookup(path)?;
+        self.set_inode_permissions(id,mode,uid,gid)
+    }
+    fn set_inode_permissions(&mut self,id:u64,mode:u16,uid:u16,gid:u16)->Result<()>{
+        if mode&!0o777!=0{return Err(Error::Invalid);}
+        let i=self.catalog.inodes.get_mut(&id).ok_or(Error::NotFound)?;
+        i.mode=mode;i.uid=uid;i.gid=gid;Ok(())
+    }
     pub fn mkdir(&mut self,path:&[u8])->Result<u64>{self.catalog.create(path,true)}
     pub fn create(&mut self,path:&[u8])->Result<u64>{self.catalog.create(path,false)}
     /// No replacement or hard links in this first engine. Directory moves
@@ -477,12 +698,15 @@ impl Transaction<'_>{
     /// Shrink or sparsely extend. COW the last partial page when shrinking,
     /// so subsequent extension never exposes bytes beyond the truncated EOF.
     pub fn truncate(&mut self,path:&[u8],size:u64)->Result<()>{
-        let result=self.truncate_inner(path,size);
+        let id=self.catalog.lookup(path)?;
+        self.truncate_inode(id,size)
+    }
+    fn truncate_inode(&mut self,id:u64,size:u64)->Result<()>{
+        let result=self.truncate_inner(id,size);
         if result.is_err(){self.failed=true;}result
     }
-    fn truncate_inner(&mut self,path:&[u8],size:u64)->Result<()>{
-        let id=self.catalog.lookup(path)?;
-        let i=self.catalog.inodes.get_mut(&id).ok_or(Error::Corrupt)?;
+    fn truncate_inner(&mut self,id:u64,size:u64)->Result<()>{
+        let i=self.catalog.inodes.get_mut(&id).ok_or(Error::NotFound)?;
         if i.directory{return Err(Error::IsDirectory);}
         if size<i.size{
             let limit=pages_for(size);
@@ -510,12 +734,16 @@ impl Transaction<'_>{
         if size<i.size{return Err(Error::Invalid);}i.size=size;Ok(())
     }
     pub fn write(&mut self,path:&[u8],offset:u64,data:&[u8])->Result<usize>{
-        let result=self.write_inner(path,offset,data);
+        let id=self.catalog.lookup(path)?;
+        self.write_inode(id,offset,data)
+    }
+    fn write_inode(&mut self,id:u64,offset:u64,data:&[u8])->Result<usize>{
+        let result=self.write_inner(id,offset,data);
         if result.is_err(){self.failed=true;}result
     }
-    fn write_inner(&mut self,path:&[u8],offset:u64,data:&[u8])->Result<usize>{
+    fn write_inner(&mut self,id:u64,offset:u64,data:&[u8])->Result<usize>{
         let end=offset.checked_add(data.len() as u64).ok_or(Error::Invalid)?;
-        let id=self.catalog.lookup(path)?;let i=self.catalog.inodes.get_mut(&id).ok_or(Error::Corrupt)?;
+        let i=self.catalog.inodes.get_mut(&id).ok_or(Error::NotFound)?;
         if i.directory{return Err(Error::IsDirectory);}
         if data.is_empty(){return Ok(0);}
         let mut pos=0;
@@ -642,6 +870,46 @@ mod tests {
         assert_eq!(fs.pwrite(&f,b"x",0),Err(VfsError::ReadOnly));
         let mut entries=[DirEntry::empty();2];assert_eq!(fs.readdir(Path::new("/dir").unwrap(),0,&mut entries).unwrap(),1);
         assert_eq!(entries[0].name(),"file");
+    }
+
+    #[test]
+    fn writable_vfs_persistent_modes_and_stable_handles(){
+        let d=Disk::new();drop(Volume::format(&d).unwrap());
+        let v=WritableVfs::mount(&d).unwrap();
+        let c=FsCredentials::kernel();let p=Path::new("/data").unwrap();
+        let flags=OpenFlags::RDWR.union(OpenFlags::CREATE);
+        let mut f=v.open_with_mode(p,flags,Permissions::new(0o640,0,0),c).unwrap();
+        assert_eq!(v.pwrite(&f,b"abc",5u64<<30).unwrap(),3);
+        let new=Path::new("/renamed").unwrap();v.rename(p,new,c).unwrap();
+        let mut bytes=[0;3];assert_eq!(v.pread(&f,&mut bytes,5u64<<30).unwrap(),3);
+        assert_eq!(&bytes,b"abc");
+        assert_eq!(v.unlink(new,c),Err(VfsError::Busy));
+        v.ftruncate(&f,2,c).unwrap();v.write(&mut f,b"xy").unwrap();
+        v.close(f).unwrap();drop(v);
+        let v=WritableVfs::mount(&d).unwrap();
+        assert_eq!(v.lookup(new).unwrap().permissions.bits(),0o640);
+        assert_eq!(v.lookup(new).unwrap().size,2);
+        assert_eq!(v.open(new,OpenFlags::RDONLY,FsCredentials::user(12,12)),Err(VfsError::PermissionDenied));
+        let f=v.open(new,OpenFlags::RDONLY,c).unwrap();
+        let mut bytes=[0;2];v.pread(&f,&mut bytes,0).unwrap();assert_eq!(&bytes,b"xy");
+        v.close(f).unwrap();v.unlink(new,c).unwrap();
+        assert_eq!(v.lookup(new),Err(VfsError::NotFound));
+    }
+    #[test]
+    fn writable_vfs_append_and_search_permissions(){
+        let d=Disk::new();drop(Volume::format(&d).unwrap());
+        let v=WritableVfs::mount(&d).unwrap();let c=FsCredentials::kernel();
+        v.mkdir(Path::new("/private").unwrap(),Permissions::new(0o700,0,0),c).unwrap();
+        let p=Path::new("/private/f").unwrap();
+        let flags=OpenFlags::WRONLY.union(OpenFlags::CREATE).union(OpenFlags::APPEND);
+        let mut a=v.open(p,flags,c).unwrap();
+        let mut b=v.open(p,flags,c).unwrap();
+        v.write(&mut a,b"A").unwrap();v.write(&mut b,b"B").unwrap();
+        v.close(a).unwrap();v.close(b).unwrap();
+        assert_eq!(v.open(p,OpenFlags::RDONLY,FsCredentials::user(42,42)),Err(VfsError::PermissionDenied));
+        let f=v.open(p,OpenFlags::RDONLY,c).unwrap();
+        let mut out=[0;2];v.pread(&f,&mut out,0).unwrap();assert_eq!(&out,b"AB");
+        v.close(f).unwrap();
     }
     #[test]
     fn deep_paths_and_dynamic_catalog(){

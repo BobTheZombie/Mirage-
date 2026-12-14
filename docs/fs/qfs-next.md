@@ -121,3 +121,27 @@ C dirent ABI still constrain it to 32/128 bytes; enumeration rejects larger
 names instead of silently truncating. Metadata mode is synthetic read-only
 and no executable mode is fabricated. Persisted POSIX metadata, writable
 handles, root selection and a versioned long-name ABI remain required.
+
+## Writable VFS milestone (experimental)
+
+WritableVfs serializes operations and checkpoint publication under the existing
+kernel SpinLock. It supports create, open, read/write, sparse truncate, append,
+rename without replacement, mkdir/rmdir, unlink of closed files, chmod, fsync,
+and directory iteration. A tagged Q5MODE01 catalog trailer stores mode/uid/gid
+in inode-ID order. Updated readers accept older v5 catalogs with root-owned
+0755 directories and 0644 files. Old v5 readers cannot interpret the extension;
+use separate fresh test images and the matching tools. No v4 changes.
+
+Stable inode-based reads/writes survive rename. Deletion of an open inode is
+rejected with Busy until descriptor lifetime/orphan semantics are integrated.
+Search permissions are enforced for credential-bearing path operations; lookup
+and directory iteration do not carry credentials in the legacy trait. Hard
+links, symlinks, timestamps, replacement rename, fchmod/chown, credential-aware
+lookup and complete POSIX semantics are not implemented. SpinLock serializes
+I/O but is not a scalable or validated blocking-I/O policy. Do not install as
+live root yet. The old path/dirent ABI and root selection are unchanged.
+
+Run cargo test --features qfs-std --lib qfs_next on Linux. Tests cover
+persistent modes, offsets beyond 4 GiB, stable handles across rename, append,
+search permissions and refusal to delete open files. No kernel/guest validation
+has been performed by the patch author.
