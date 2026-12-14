@@ -4,7 +4,7 @@ set -eu
 export PATH=/usr/bin:/bin
 export LC_ALL=C
 xz --version
-bzip2 --version
+bzip2 --version </dev/null >/dev/null
 diff --version
 patch --version
 lzma-smoke
