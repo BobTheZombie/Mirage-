@@ -6,6 +6,9 @@
 //! goes through [`BlockStorageDevice`].
 
 use core::cmp::min;
+extern crate alloc;
+use self::alloc::vec::Vec;
+use core::ops::{Deref,DerefMut};
 
 use crate::kernel::{
     device::{BlockStorageDevice, DeviceError},
@@ -38,29 +41,49 @@ use super::qfs_format::{
     max_u16, max_u64, next_journal_slot, page_location_sector, parse_superblock, read_sector,
     serialize_journal_record, write_sector, QFS_BOOK_HEADER_SECTORS,
     QFS_JOURNAL_PAYLOAD_SECTOR_OFFSET, QFS_JOURNAL_SLOT_SECTORS, QFS_SUPERBLOCK_SECTOR,
-    inode_table_sectors, QFS_INODES_PER_SECTOR, QFS_FULL_TABLE, QFS_LARGE_TABLE,
+    inode_table_sectors, QFS_FULL_TABLE, QFS_LARGE_TABLE,
     read_time_table, serialize_time_sector, QfsTimes, QfsTimestamp, QfsTimeChange,
     QFS_POSIX_TIMES, QFS_TIMES_SECTORS, QFS_TIMES_PER_SECTOR,
-    QFS_WIDE_INODE_VERSION, inode_table_location, time_table_location, time_table_sectors, reserved_book_count,
+    QFS_WIDE_INODE_VERSION, QFS_SCALABLE_VERSION, inode_table_location, time_table_sectors, reserved_book_count,
+    inode_capacity,inode_records_per_sector,inode_sector_at,time_sector_at,serialize_volume_inode_sector,
+    validate_v6_layout,name_capacity,
 };
 
-#[derive(Clone, Copy)]
+// Keep const construction for the bootstrap root and legacy test devices.
+// A v6 mount allocates only its declared table size, never a large stack array.
+enum CachedTable<T,const N:usize> { Inline([T;N]), Heap(Vec<T>) }
+impl<T,const N:usize> Deref for CachedTable<T,N>{
+    type Target=[T];
+    fn deref(&self)->&[T]{match self{Self::Inline(v)=>v,Self::Heap(v)=>v}}
+}
+impl<T,const N:usize> DerefMut for CachedTable<T,N>{
+    fn deref_mut(&mut self)->&mut [T]{match self{Self::Inline(v)=>v,Self::Heap(v)=>v}}
+}
+impl<T:Clone,const N:usize> CachedTable<T,N>{
+    fn resize_heap(&mut self,n:usize,value:T)->Result<(),FsError>{
+        let mut v=Vec::new();
+        v.try_reserve_exact(n).map_err(|_|FsError::NoSpace)?;
+        v.resize(n,value);
+        *self=Self::Heap(v);
+        Ok(())
+    }
+}
 struct QfsState {
     mounted: bool,
     superblock: QfsSuperblock,
     book_headers: [Option<QfsBookHeader>; QFS_MAX_BOOKS],
     book_index: [Option<QfsBookIndexEntry>; QFS_MAX_BOOK_INDEX_ENTRIES],
     chapter_index: [Option<QfsChapterIndexEntry>; QFS_MAX_CHAPTER_INDEX_ENTRIES],
-    inodes: [Option<QfsInodeRecord>; QFS_MAX_INODE_RECORDS],
+    inodes: CachedTable<Option<QfsInodeRecord>, QFS_MAX_INODE_RECORDS>,
     // Each cached record carries a dirty bit; a sector is dirty if either slot is dirty.
-    inode_dirty: [bool; QFS_MAX_INODE_RECORDS],
-    times: [QfsTimes; QFS_MAX_INODE_RECORDS],
-    time_dirty: [bool; QFS_TIMES_SECTORS],
+    inode_dirty: CachedTable<bool, QFS_MAX_INODE_RECORDS>,
+    times: CachedTable<QfsTimes, QFS_MAX_INODE_RECORDS>,
+    time_dirty: CachedTable<bool, QFS_TIMES_SECTORS>,
     journal: [Option<QfsJournalRecord>; QFS_MAX_JOURNAL_RECORDS],
     next_transaction_id: QfsTransactionId,
     next_journal_slot: usize,
     mutation_pending: bool,
-    open_refs: [Option<(InodeId, u16)>; QFS_MAX_INODE_RECORDS],
+    open_refs: CachedTable<Option<(InodeId, u16)>, QFS_MAX_INODE_RECORDS>,
 }
 
 impl QfsState {
@@ -73,16 +96,29 @@ impl QfsState {
             book_headers: [None; QFS_MAX_BOOKS],
             book_index: [None; QFS_MAX_BOOK_INDEX_ENTRIES],
             chapter_index: [None; QFS_MAX_CHAPTER_INDEX_ENTRIES],
-            inodes,
-            inode_dirty: [false; QFS_MAX_INODE_RECORDS],
-            times: [QfsTimes::EMPTY; QFS_MAX_INODE_RECORDS],
-            time_dirty: [false; QFS_TIMES_SECTORS],
+            inodes: CachedTable::Inline(inodes),
+            inode_dirty: CachedTable::Inline([false; QFS_MAX_INODE_RECORDS]),
+            times: CachedTable::Inline([QfsTimes::EMPTY; QFS_MAX_INODE_RECORDS]),
+            time_dirty: CachedTable::Inline([false; QFS_TIMES_SECTORS]),
             journal: [None; QFS_MAX_JOURNAL_RECORDS],
             next_transaction_id: 1,
             next_journal_slot: 0,
             mutation_pending: false,
-            open_refs: [None; QFS_MAX_INODE_RECORDS],
+            open_refs: CachedTable::Inline([None; QFS_MAX_INODE_RECORDS]),
         }
+    }
+
+    fn prepare_mount_tables(&mut self,sb:&QfsSuperblock)->Result<(),FsError>{
+        if sb.version==QFS_SCALABLE_VERSION {
+            validate_v6_layout(sb)?;
+            let n=inode_capacity(sb);
+            self.inodes.resize_heap(n,None)?;
+            self.inode_dirty.resize_heap(n,false)?;
+            self.times.resize_heap(n,QfsTimes::EMPTY)?;
+            self.time_dirty.resize_heap(time_table_sectors(sb),false)?;
+            self.open_refs.resize_heap(n,None)?;
+        }
+        Ok(())
     }
 
     fn set_inode(&mut self, slot: usize, value: Option<QfsInodeRecord>) {
@@ -100,7 +136,7 @@ impl QfsState {
     fn reconcile_times(&mut self) {
         if self.superblock.flags&QFS_POSIX_TIMES==0 {return;}
         let now=QfsTimestamp::now().unwrap_or(QfsTimestamp::ZERO);
-        for i in 0..QFS_MAX_INODE_RECORDS {
+        for i in 0..self.inodes.len() {
             match self.inodes[i] {
                 None=>self.set_time(i,QfsTimes::EMPTY),
                 Some(r) if self.times[i].inode!=r.inode=>{
@@ -115,7 +151,7 @@ impl QfsState {
         if self.superblock.flags&QFS_POSIX_TIMES==0 {return;}
         self.reconcile_times();
         let Some(now)=QfsTimestamp::now() else{return;};
-        for i in 0..QFS_MAX_INODE_RECORDS {
+        for i in 0..self.inodes.len() {
             if inode!=0&&self.times[i].inode==inode {
                 let mut t=self.times[i];t.ctime=now;
                 if data {t.mtime=now;}
@@ -125,7 +161,7 @@ impl QfsState {
     }
     fn normalize_object_metadata(&mut self) {
         let mut idx = 0usize;
-        while idx < QFS_MAX_INODE_RECORDS {
+        while idx < self.inodes.len() {
             if let Some(mut record) = self.inodes[idx] {
                 if record.object_id == 0 {
                     record.object_id = record.inode;
@@ -139,7 +175,7 @@ impl QfsState {
 
     fn mark_all_inode_mutations(&mut self, transaction_id: QfsTransactionId) {
         let mut idx = 0usize;
-        while idx < QFS_MAX_INODE_RECORDS {
+        while idx < self.inodes.len() {
             if let Some(mut record) = self.inodes[idx] {
                 record.mark_mutation(transaction_id);
                 self.set_inode(idx, Some(record));
@@ -150,7 +186,7 @@ impl QfsState {
 
     fn inode_by_id(&self, inode: InodeId) -> Option<QfsInodeRecord> {
         let mut idx = 0usize;
-        while idx < QFS_MAX_INODE_RECORDS {
+        while idx < self.inodes.len() {
             if let Some(record) = self.inodes[idx] {
                 if record.inode == inode.raw() {
                     return Some(record);
@@ -163,7 +199,7 @@ impl QfsState {
 
     fn child_by_name(&self, parent: InodeId, name: &str) -> Option<QfsInodeRecord> {
         let mut idx = 0usize;
-        while idx < QFS_MAX_INODE_RECORDS {
+        while idx < self.inodes.len() {
             if let Some(record) = self.inodes[idx] {
                 if record.parent_inode == parent.raw() && record.name() == name && record.links != 0 {
                     return Some(record);
@@ -194,7 +230,7 @@ impl QfsState {
 
     fn child_slot_by_name(&self, parent: InodeId, name: &str) -> Option<usize> {
         let mut idx = 0usize;
-        while idx < QFS_MAX_INODE_RECORDS {
+        while idx < self.inodes.len() {
             if let Some(record) = self.inodes[idx] {
                 if record.parent_inode == parent.raw() && record.name() == name && record.links != 0 {
                     return Some(idx);
@@ -207,7 +243,7 @@ impl QfsState {
 
     fn inode_slot_by_id(&self, inode: InodeId) -> Option<usize> {
         let mut idx = 0usize;
-        while idx < QFS_MAX_INODE_RECORDS {
+        while idx < self.inodes.len() {
             if let Some(record) = self.inodes[idx] {
                 if record.inode == inode.raw() {
                     return Some(idx);
@@ -220,7 +256,7 @@ impl QfsState {
 
     fn free_inode_slot(&self) -> Option<usize> {
         let mut idx = 0usize;
-        let limit = if self.mounted { inode_table_sectors(&self.superblock) * QFS_INODES_PER_SECTOR } else { QFS_MAX_INODE_RECORDS };
+        let limit = if self.mounted { inode_capacity(&self.superblock) } else { self.inodes.len() };
         while idx < limit {
             if self.inodes[idx].is_none() {
                 return Some(idx);
@@ -233,7 +269,7 @@ impl QfsState {
     fn next_inode_id(&self) -> InodeId {
         let mut next = InodeId::ROOT.raw().saturating_add(1);
         let mut idx = 0usize;
-        while idx < QFS_MAX_INODE_RECORDS {
+        while idx < self.inodes.len() {
             if let Some(record) = self.inodes[idx] {
                 if record.inode >= next {
                     next = record.inode.saturating_add(1);
@@ -246,7 +282,7 @@ impl QfsState {
 
     fn set_link_count(&mut self, inode: InodeId, links: u16) {
         let mut idx = 0usize;
-        while idx < QFS_MAX_INODE_RECORDS {
+        while idx < self.inodes.len() {
             if let Some(mut record) = self.inodes[idx] {
                 if record.inode == inode.raw() {
                     record.links = links;
@@ -260,7 +296,7 @@ impl QfsState {
     fn link_count(&self, inode: InodeId) -> u16 {
         let mut count = 0u16;
         let mut idx = 0usize;
-        while idx < QFS_MAX_INODE_RECORDS {
+        while idx < self.inodes.len() {
             if let Some(record) = self.inodes[idx] {
                 if record.inode == inode.raw() {
                     count = count.saturating_add(1);
@@ -1115,14 +1151,14 @@ impl QfsFileSystem {
         let Some(device) = self.block_device else { return Ok(()); };
         if device.sector_size() != QFS_SECTOR_SIZE { return Err(FsError::Unsupported); }
         let superblock = self.state.lock().superblock;
-        let first = page_location_sector(&superblock, superblock.inode_table).ok_or(FsError::Unsupported)?;
+        let per=inode_records_per_sector(&superblock);
         let count = inode_table_sectors(&superblock);
         let mut sector = [0u8; QFS_SECTOR_SIZE];
         for i in 0..count {
-            let offset = i * QFS_INODES_PER_SECTOR;
+            let offset = i * per;
             {
                 let mut state = self.state.lock();
-                let end = offset + QFS_INODES_PER_SECTOR;
+                let end = offset + per;
                 if !state.inode_dirty[offset..end].iter().any(|dirty| *dirty) { continue; }
                 if superblock.flags & QFS_FULL_TABLE != 0 {
                     for slot in offset..end {
@@ -1135,9 +1171,9 @@ impl QfsFileSystem {
                 }
                 // Serialize the complete cached sector, preserving its clean neighbour.
                 // No disk read is needed; the cache is authoritative under operation lock.
-                serialize_inode_records(&state.inodes[offset..end], &mut sector)?;
+                serialize_volume_inode_sector(&superblock,&state.inodes[offset..end], &mut sector)?;
             }
-            self.journal_write(transaction_id, QfsJournalRecordKind::MetadataWrite, 0, first + i as u64, &sector)?;
+            self.journal_write(transaction_id, QfsJournalRecordKind::MetadataWrite, 0, inode_sector_at(&superblock,i).ok_or(FsError::CorruptFilesystem)?, &sector)?;
         }
         // Bits remain set until the commit and checkpoint are durable.
         Ok(())
@@ -1146,7 +1182,6 @@ impl QfsFileSystem {
     fn persist_times(&self,tx:QfsTransactionId)->Result<(),FsError> {
         let sb=self.state.lock().superblock;
         if sb.flags&QFS_POSIX_TIMES==0{return Ok(());}
-        let first=page_location_sector(&sb,time_table_location(&sb)).ok_or(FsError::CorruptFilesystem)?;
         for i in 0..time_table_sectors(&sb) {
             let mut sector=[0;QFS_SECTOR_SIZE];
             {
@@ -1155,7 +1190,7 @@ impl QfsFileSystem {
                 let off=i*QFS_TIMES_PER_SECTOR;
                 serialize_time_sector(&state.times[off..off+QFS_TIMES_PER_SECTOR],&mut sector)?;
             }
-            self.journal_write(tx,QfsJournalRecordKind::MetadataWrite,0,first+i as u64,&sector)?;
+            self.journal_write(tx,QfsJournalRecordKind::MetadataWrite,0,time_sector_at(&sb,i).ok_or(FsError::CorruptFilesystem)?,&sector)?;
         }
         Ok(())
     }
@@ -1183,7 +1218,7 @@ impl QfsFileSystem {
         {
             let mut state=self.state.lock();
             state.reconcile_times();
-            for i in 0..QFS_MAX_INODE_RECORDS {
+            for i in 0..state.inodes.len() {
                 if state.times[i].inode!=record.inode{continue;}
                 let mut t=state.times[i];
                 for (j,change) in changes.iter().enumerate(){
@@ -1235,7 +1270,7 @@ impl QfsFileSystem {
         for (i,r) in state.inodes.iter().enumerate() {
             let Some(record)=r else{continue;};
             if Self::extent_start(*record).is_some() &&
-                !state.inodes[..i].iter().flatten().any(|other|other.inode==record.inode) {
+                (record.links<=1 || !state.inodes[..i].iter().flatten().any(|other|other.inode==record.inode)) {
                 allocated=allocated.saturating_add(u64::from(record.extents[0].page_count));
             }
         }
@@ -1246,7 +1281,7 @@ impl QfsFileSystem {
     pub fn usage(&self) -> Option<(u64,u64,u64,u64)> {
         let state=self.state.lock();
         if state.superblock.flags & QFS_FULL_TABLE == 0 {return None;}
-        let capacity=(inode_table_sectors(&state.superblock)*QFS_INODES_PER_SECTOR) as u64;
+        let capacity=inode_capacity(&state.superblock) as u64;
         let free=capacity.saturating_sub(count_options(&state.inodes) as u64);
         Some((Self::data_pages(&state.superblock)*u64::from(QFS_PAGE_SECTORS),
               Self::free_data_sectors(&state),capacity,free))
@@ -1262,14 +1297,14 @@ impl QfsFileSystem {
         for (i,record) in state.inodes.iter().enumerate() {
             let Some(r)=record else{continue;};
             if r.inode!=InodeId::ROOT.raw() && r.links!=0 {
-                if r.name_len==0 || r.name_len as usize>QFS_NAME_BYTES || r.name().is_empty() || r.name().contains('/') || matches!(r.name(),"."|"..") {
+                if r.name_len==0 || r.name_len as usize>name_capacity(&state.superblock) || r.name().is_empty() || r.name().contains('/') || matches!(r.name(),"."|"..") {
                     return Err(FsError::CorruptFilesystem);
                 }
                 let mut parent=r.parent_inode;
                 let mut depth=0;
                 while parent!=InodeId::ROOT.raw() {
                     let p=state.inode_by_id(InodeId::new(parent)).ok_or(FsError::CorruptFilesystem)?;
-                    if decode_inode_kind(p.kind)!=InodeKind::Directory || p.links==0 || depth>=QFS_MAX_INODE_RECORDS {return Err(FsError::CorruptFilesystem);}
+                    if decode_inode_kind(p.kind)!=InodeKind::Directory || p.links==0 || depth>=state.inodes.len() {return Err(FsError::CorruptFilesystem);}
                     parent=p.parent_inode;depth+=1;
                 }
                 if state.inodes[..i].iter().flatten().any(|other| other.links!=0 && other.parent_inode==r.parent_inode && other.name()==r.name()) {return Err(FsError::CorruptFilesystem);}
@@ -1467,7 +1502,7 @@ impl QfsFileSystem {
     fn update_file_data(&self, record: QfsInodeRecord) {
         let mut state = self.state.lock();
         // Hard-link records share the data mapping and file contents.
-        for slot in 0..QFS_MAX_INODE_RECORDS {
+        for slot in 0..state.inodes.len() {
             if let Some(mut entry) = state.inodes[slot].filter(|r| r.inode == record.inode) {
                 entry.size = record.size;
                 entry.inline_data_len = record.inline_data_len;
@@ -1591,7 +1626,7 @@ impl QfsFileSystem {
             );
             pending = next;
         }
-        if pending.len() > QFS_NAME_BYTES {
+        if pending.len() > name_capacity(&self.state.lock().superblock) {
             return Err(FsError::NameTooLong);
         }
         let mut name = [0u8; QFS_NAME_BYTES];
@@ -1766,6 +1801,7 @@ impl QfsFileSystem {
         let mut sector = [0u8; QFS_SECTOR_SIZE];
         read_sector(device, QFS_SUPERBLOCK_SECTOR, &mut sector)?;
         let superblock = parse_superblock(&sector)?;
+        validate_v6_layout(&superblock)?;
         let journal_page = if superblock.flags & QFS_LARGE_TABLE != 0 { 24 } else { 8 };
         if superblock.flags & QFS_FULL_TABLE != 0 && (superblock.page_sectors != QFS_PAGE_SECTORS || superblock.book_pages != QFS_BOOK_PAGES || superblock.total_books == 0 || superblock.total_sectors != 1 + u64::from(superblock.total_books)*u64::from(QFS_BOOK_PAGES)*u64::from(QFS_PAGE_SECTORS) || superblock.total_sectors > device.sector_count() || superblock.inode_table != inode_table_location(&superblock) || (superblock.version == QFS_WIDE_INODE_VERSION && superblock.total_books < 3) || superblock.journal != QfsPageLocation::new(0,journal_page)) {
             return Err(FsError::CorruptFilesystem);
@@ -1773,6 +1809,7 @@ impl QfsFileSystem {
         let mut next = QfsState::new();
         next.mounted = true;
         next.superblock = superblock;
+        next.prepare_mount_tables(&superblock)?;
 
         let books_to_cache = min(superblock.total_books as usize, QFS_MAX_BOOKS);
         let mut book_idx = 0usize;
@@ -1825,7 +1862,7 @@ impl QfsFileSystem {
                 let tx=self.begin_transaction()?;
                 {
                     let mut state = self.state.lock();
-                    for slot in 0..QFS_MAX_INODE_RECORDS {
+                    for slot in 0..state.inodes.len() {
                         if state.inodes[slot].is_some_and(|r| r.links==0) {
                             state.set_inode(slot, None);
                         }
@@ -2189,7 +2226,7 @@ impl QfsFileSystem {
         {
             let mut state = self.state.lock();
             let mut idx = 0usize;
-            while idx < QFS_MAX_INODE_RECORDS {
+            while idx < state.inodes.len() {
                 if let Some(child) = state.inodes[idx] {
                     if child.parent_inode == record.inode && child.inode != record.inode {
                         return Err(FsError::Busy);
@@ -2311,7 +2348,7 @@ impl QfsFileSystem {
                 loop {
                     if ancestor.raw() == record.inode { return Err(FsError::InvalidArgument); }
                     if ancestor == InodeId::ROOT { break; }
-                    if depth >= QFS_MAX_INODE_RECORDS { return Err(FsError::CorruptFilesystem); }
+                    if depth >= state.inodes.len() { return Err(FsError::CorruptFilesystem); }
                     let r = state.inode_by_id(ancestor).ok_or(FsError::CorruptFilesystem)?;
                     ancestor = InodeId::new(r.parent_inode);
                     depth += 1;
@@ -2503,7 +2540,7 @@ impl QfsFileSystem {
         {
             let mut state = self.state.lock();
             let mut idx = 0usize;
-            while idx < QFS_MAX_INODE_RECORDS {
+            while idx < state.inodes.len() {
                 if let Some(mut candidate) = state.inodes[idx] {
                     if candidate.inode == record.inode {
                         candidate.mode = mode & 0o777;
@@ -2549,7 +2586,7 @@ impl QfsFileSystem {
         {
             let mut state = self.state.lock();
             let mut idx = 0usize;
-            while idx < QFS_MAX_INODE_RECORDS {
+            while idx < state.inodes.len() {
                 if let Some(mut candidate) = state.inodes[idx] {
                     if candidate.inode == record.inode {
                         candidate.uid = uid;
@@ -2581,7 +2618,7 @@ impl QfsFileSystem {
         {
             let mut state = self.state.lock();
             let mut idx = 0usize;
-            while idx < QFS_MAX_INODE_RECORDS {
+            while idx < state.inodes.len() {
                 if let Some(mut candidate) = state.inodes[idx] {
                     if candidate.inode == record.inode {
                         candidate.size = size;
@@ -2617,7 +2654,7 @@ impl QfsFileSystem {
         {
             let mut state = self.state.lock();
             let mut idx = 0usize;
-            while idx < QFS_MAX_INODE_RECORDS {
+            while idx < state.inodes.len() {
                 if let Some(mut candidate) = state.inodes[idx] {
                     if candidate.inode == file.inode().raw() {
                         candidate.size = size;
@@ -2679,7 +2716,7 @@ impl QfsFileSystem {
         }
         let mut seen = 2usize;
         let mut idx = 0usize;
-        while idx < QFS_MAX_INODE_RECORDS && written < entries.len() {
+        while idx < state.inodes.len() && written < entries.len() {
             if let Some(record) = state.inodes[idx] {
                 if record.parent_inode == inode.raw() && record.inode != inode.raw() {
                     if seen >= offset {
@@ -2761,7 +2798,7 @@ impl FileSystem for QfsFileSystem {
                     let tx=self.begin_transaction()?;
                     {
                         let mut state=self.state.lock();
-                        for i in 0..QFS_MAX_INODE_RECORDS {
+                        for i in 0..state.inodes.len() {
                             if state.times[i].inode==file.inode().raw(){
                                 let mut t=state.times[i];t.atime=now;state.set_time(i,t);
                             }
