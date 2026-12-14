@@ -4,12 +4,28 @@
 #include <fnmatch.h>
 #include <stdio.h>
 #include <string.h>
+#include <strings.h>
+#include <locale.h>
 #include <stdlib.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #define CHECK(x) do { if(!(x)){printf("glob-smoke failed line %d\n",__LINE__);return 1;} } while(0)
 int main(void){
+    /* The supported C and UTF-8 locales use ASCII byte case folding.
+       Test ordering, prefixes, high bytes and the bounded variant. */
+    const char *locales[]={"C","C.UTF-8","en_US.UTF-8"};
+    for(size_t i=0;i<sizeof locales/sizeof locales[0];++i){
+        CHECK(setlocale(LC_ALL,locales[i])!=0);
+        CHECK(!strcasecmp("Alpha","aLPHA"));
+        CHECK(strcasecmp("abc","ABD")<0);
+        CHECK(strcasecmp("abcd","ABC")>0);
+        CHECK(!strncasecmp("abcX","ABCy",3));
+        CHECK(strncasecmp("abcX","ABCy",4)<0);
+        CHECK(!strncasecmp("a","b",0));
+        CHECK(strcasecmp("\xc3\x89","\xc3\xa9")<0);
+    }
+    CHECK(setlocale(LC_ALL,"C")!=0);
     static const struct { const char *path, *base, *dir; } cases[] = {
         {"", ".", "."}, {"/", "/", "/"}, {"////", "/", "/"},
         {"foo", "foo", "."}, {"foo///", "foo", "."},
