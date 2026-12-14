@@ -8,12 +8,19 @@ work=${1:-/usr/src/native}
 jobs=${JOBS:-2}
 mkdir -p "$work"
 cd "$work"
-if [ ! -f binutils-2.41/configure ]; then
+if [ ! -f .binutils-extracted ]; then
     test ! -e binutils-2.41 || { echo "Partial extraction: remove $work/binutils-2.41 before retrying" >&2; exit 1; }
     xz -t "$archive"
     tar -xJf "$archive"
+    test -f binutils-2.41/configure
+    touch .binutils-extracted
 fi
 src="$PWD/binutils-2.41"
+# Source extraction is independent of configure tool availability.
+for cmd in gcc as ld ar make grep sed awk; do
+    command -v "$cmd" >/dev/null 2>&1 || { echo "Native configure prerequisite missing: $cmd" >&2; exit 1; }
+done
+export MAKEINFO=true
 # Same narrowly scoped libiberty fallback as the cross-built native port.
 file="$src/libiberty/lrealpath.c"
 if ! grep -Fq 'Mirage: restore libiberty' "$file"; then
