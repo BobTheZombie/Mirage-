@@ -3752,6 +3752,71 @@ mod tests {
     }
 
     #[test]
+    fn rename_replacement_preserves_open_target_and_persists() {
+        let device=Box::leak(Box::new(MemBlockDevice::new(2049)));
+        initialize_image(device,2049).unwrap();
+        let root=Credentials::kernel();
+        {
+            let fs=QfsFileSystem::new_on_block_device(false,device);
+            fs.refresh_from_block_device().unwrap();
+            let flags=OpenFlags::RDWR.union(OpenFlags::CREATE);
+            let source=fs.open(path("/temp"),flags,root).unwrap();
+            let target=fs.open(path("/target"),flags,root).unwrap();
+            fs.pwrite(&source,&[0x41;4096],0).unwrap();
+            fs.pwrite(&target,&[0x42;4096],0).unwrap();
+            fs.rename(path("/temp"),path("/target"),root).unwrap();
+            assert_eq!(fs.lookup(path("/temp")),Err(FsError::NotFound));
+            assert_eq!(fs.lookup(path("/target")).unwrap().id,source.inode());
+            let mut data=[0;4096];
+            assert_eq!(fs.pread(&target,&mut data,0).unwrap(),4096);
+            assert!(data.iter().all(|b|*b==0x42));
+            assert_eq!(fs.pread(&source,&mut data,0).unwrap(),4096);
+            assert!(data.iter().all(|b|*b==0x41));
+            let old=target.inode();
+            fs.close(target).unwrap();
+            assert_eq!(fs.lookup_inode(old),Err(FsError::NotFound));
+            fs.close(source).unwrap();
+        }
+        let fs=QfsFileSystem::new_on_block_device(false,device);
+        fs.refresh_from_block_device().unwrap();
+        assert_eq!(fs.lookup(path("/temp")),Err(FsError::NotFound));
+        let file=fs.open(path("/target"),OpenFlags::RDONLY,root).unwrap();
+        let mut data=[0;4096];
+        assert_eq!(fs.pread(&file,&mut data,0).unwrap(),4096);
+        assert!(data.iter().all(|b|*b==0x41));
+        fs.close(file).unwrap();
+    }
+
+    #[test]
+    fn rename_replacement_hardlinks_and_directory_guards() {
+        let fs=QfsFileSystem::new(false);
+        let root=Credentials::kernel();
+        let flags=OpenFlags::RDWR.union(OpenFlags::CREATE);
+        let a=fs.open(path("/a"),flags,root).unwrap();
+        let b=fs.open(path("/b"),flags,root).unwrap();
+        fs.link(path("/b"),path("/alias"),root).unwrap();
+        fs.rename(path("/b"),path("/alias"),root).unwrap();
+        assert_eq!(fs.lookup(path("/b")).unwrap().id,b.inode());
+        fs.rename(path("/a"),path("/b"),root).unwrap();
+        assert_eq!(fs.lookup(path("/b")).unwrap().id,a.inode());
+        assert_eq!(fs.lookup(path("/alias")).unwrap().id,b.inode());
+        fs.rename(path("/b"),path("/b"),root).unwrap();
+        let mode=Permissions::new(0o755,0,0);
+        fs.mkdir(path("/dir"),mode,root).unwrap();
+        fs.mkdir(path("/dir/child"),mode,root).unwrap();
+        fs.mkdir(path("/empty"),mode,root).unwrap();
+        assert_eq!(fs.rename(path("/dir"),path("/dir/child/new"),root),Err(FsError::InvalidArgument));
+        assert_eq!(fs.rename(path("/b"),path("/dir"),root),Err(FsError::IsDirectory));
+        assert_eq!(fs.rename(path("/dir"),path("/b"),root),Err(FsError::NotDirectory));
+        assert_eq!(fs.rename(path("/empty"),path("/dir"),root),Err(FsError::AlreadyExists));
+        fs.rename(path("/dir"),path("/empty"),root).unwrap();
+        assert!(fs.lookup(path("/empty/child")).is_ok());
+        assert_eq!(fs.lookup(path("/dir")),Err(FsError::NotFound));
+        fs.close(a).unwrap();
+        fs.close(b).unwrap();
+    }
+
+    #[test]
     fn directory_create_remove_and_rename_operations() {
         let fs = QfsFileSystem::new(false);
         fs.mkdir(
