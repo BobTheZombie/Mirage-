@@ -27,7 +27,7 @@
 #define HOST_NAME_MAX 64
 #define NAME_MAX 32
 #define PATH_MAX 129
-#define MB_LEN_MAX 1
+#define MB_LEN_MAX 4
 /* POSIX character class name limit, excluding the terminating NUL. */
 #define _POSIX_CHARCLASS_NAME_MAX 14
 #define CHARCLASS_NAME_MAX _POSIX_CHARCLASS_NAME_MAX
