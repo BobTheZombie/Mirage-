@@ -34,9 +34,6 @@ wchar_t *wmemchr(const wchar_t *s,wchar_t c,size_t n){
     for(size_t i=0;i<n;i++)if(s[i]==c)return (wchar_t *)(s+i);
     return NULL;
 }
-size_t wcslen(const wchar_t *s){
-    const wchar_t *p=s;while(*p)++p;return (size_t)(p-s);
-}
 size_t wcsnlen(const wchar_t *s,size_t n){
     size_t i=0;while(i<n&&s[i])++i;return i;
 }
