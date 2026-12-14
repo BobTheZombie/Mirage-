@@ -388,6 +388,7 @@ struct FramebufferConsole {
     foreground: (u8, u8, u8),
     background: (u8, u8, u8),
     shadow: Option<Vec<u32>>,
+    shadow_origin: usize,
     dirty: Option<DirtyRect>,
     batching: bool,
 }
@@ -433,6 +434,7 @@ impl FramebufferConsole {
             foreground: DEFAULT_FOREGROUND,
             background: DEFAULT_BACKGROUND,
             shadow,
+            shadow_origin: 0,
             dirty: None,
             batching: false,
         })
@@ -520,7 +522,8 @@ impl FramebufferConsole {
         let count = pixels.len().min(self.mode.width()-x);
         if count == 0 { return; }
         if let Some(shadow) = self.shadow.as_mut() {
-            let start = y*self.mode.width()+x;
+            let physical_row=(self.shadow_origin+y)%self.mode.height();
+            let start = physical_row*self.mode.width()+x;
             shadow[start..start+count].copy_from_slice(&pixels[..count]);
             self.mark_dirty(DirtyRect{x0:x,y0:y,x1:x+count,y1:y+1});
             if !self.batching { self.present(); }
@@ -538,10 +541,19 @@ impl FramebufferConsole {
         let width = self.mode.width();
         let pitch = self.mode.pitch();
         for y in rect.y0..rect.y1 {
-            let source = &shadow[y*width+rect.x0..y*width+rect.x1];
+            let row=(self.shadow_origin+y)%self.mode.height();
+            let source = &shadow[row*width+rect.x0..row*width+rect.x1];
             let dest = y*pitch+rect.x0*4;
-            for (i,pixel) in source.iter().enumerate() {
-                self.scanout_pixel(dest+i*4,*pixel);
+            let ptr=unsafe { self.base.add(dest) };
+            if ptr.align_offset(core::mem::align_of::<u32>()) == 0 {
+                let ptr=ptr.cast::<u32>();
+                for (i,pixel) in source.iter().enumerate() {
+                    unsafe { ptr.add(i).write_volatile(pixel.to_le()); }
+                }
+            } else {
+                for (i,pixel) in source.iter().enumerate() {
+                    self.scanout_pixel(dest+i*4,*pixel);
+                }
             }
         }
     }
@@ -553,7 +565,10 @@ impl FramebufferConsole {
         let pixel=self.encode_pixel(color);
         if let Some(shadow)=self.shadow.as_mut() {
             let stride=self.mode.width();
-            for row in y..y1 { shadow[row*stride+x..row*stride+x1].fill(pixel); }
+            for y in y..y1 {
+                let row=(self.shadow_origin+y)%self.mode.height();
+                shadow[row*stride+x..row*stride+x1].fill(pixel);
+            }
             self.mark_dirty(DirtyRect{x0:x,y0:y,x1,y1});
             if !self.batching { self.present(); }
         } else {
@@ -595,17 +610,18 @@ impl FramebufferConsole {
             return;
         }
 
-        if let Some(shadow) = self.shadow.as_mut() {
+        if self.shadow.is_some() {
+            // The RAM shadow is a circular scanline buffer: scrolling
+            // advances its logical origin and clears only the exposed rows.
+            // No full-screen RAM copy and no scanout readback are needed.
+            self.shadow_origin=(self.shadow_origin+cell_height)%height;
             let width=self.mode.width();
-            // Only ordinary RAM is read; the scanout aperture is write-only
-            // in this path. Coalesce repeated scrolls in the same terminal write.
-            shadow.copy_within(cell_height*width..,0);
-            let pixel = self.encode_pixel(self.background);
-            if let Some(shadow)=self.shadow.as_mut() {
-                shadow[(height-cell_height)*width..].fill(pixel);
-            }
+            let was_batching=self.batching;
+            self.batching=true;
+            self.fill_rect(0,height-cell_height,width,cell_height,self.background);
             self.mark_dirty(DirtyRect{x0:0,y0:0,x1:width,y1:height});
-            if !self.batching { self.present(); }
+            self.batching=was_batching;
+            if !was_batching { self.present(); }
             return;
         }
 
@@ -924,6 +940,10 @@ mod tests {
         assert!(c.dirty.is_none());
         c.put_pixel(15,15,(0,0,255));
         assert_eq!(aperture[15*20+15],0xff);
+        c.scroll();
+        assert_eq!(aperture[7*20+15],0xff);
+        assert_eq!(aperture[15*20+15],0);
+        assert_eq!(c.shadow_origin,0);
     }
 
     #[test]
