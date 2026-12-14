@@ -18,6 +18,8 @@ _start:
     mov %r12,%rdi
     mov %r13,%rsi
     call __mirage_init_progname
+    /* C libraries may require constructors before any public API call. */
+    call __mirage_run_init_arrays
     mov %r12,%rdi
     mov %r13,%rsi
     mov %r14,%rdx
