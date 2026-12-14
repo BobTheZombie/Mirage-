@@ -2,7 +2,7 @@
 //! All addresses and logical file offsets are 64-bit. Disk format is distinct
 //! from v2-v4; the only publication point is an alternate checkpoint header.
 extern crate alloc;
-use self::alloc::{collections::{BTreeMap, BTreeSet}, vec, vec::Vec};
+use self::alloc::{collections::{BTreeMap, BTreeSet}, vec::Vec};
 use crate::kernel::device::BlockStorageDevice;
 
 pub const PAGE: usize = 4096;
@@ -428,7 +428,7 @@ impl super::FileSystem for ReadOnlyVfs<'_>{
     }
     fn readdir_inode(&self,id:super::InodeId,offset:usize,entries:&mut [super::DirEntry])
         ->core::result::Result<usize,super::VfsError>{
-        if self.metadata(id)?.kind!=super::InodeKind::Directory{return Err(super::VfsError::NotDirectory);}
+        if self.metadata(id.raw())?.kind!=super::InodeKind::Directory{return Err(super::VfsError::NotDirectory);}
         let mut n=0;
         for ((parent,name),child) in self.volume.current.names.range((id.raw(),Vec::new())..)
             .take_while(|((p,_),_)|*p==id.raw()).skip(offset).take(entries.len()){
@@ -574,7 +574,7 @@ mod tests {
     #[test]
     fn long_names_sparse_large_file_and_remount(){
         let d=Disk::new();let mut v=Volume::format(&d).unwrap();
-        let mut path=vec![b'/'];path.extend_from_slice(&[b'x';255]);
+        let mut path=alloc::vec![b'/'];path.extend_from_slice(&[b'x';255]);
         let offset=(5u64<<30)+4093;
         v.transaction(|t|{t.create(&path)?;t.write(&path,offset,b"abcdef")?;t.extend(&path,1u64<<40)?;Ok(())}).unwrap();
         assert_eq!(v.stat(&path).unwrap(),(1u64<<40,2,false));
