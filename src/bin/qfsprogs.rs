@@ -2,7 +2,7 @@ use std::env;
 use std::process::ExitCode;
 
 use mirage::stdlib::qfs::{
-    dump_superblock, fsck_image, mkfs_image_with_inodes, populate_image, stat_image, QfsImageReport, QfsSuperblock,
+    dump_superblock, fsck_image, mkfs_image_with_inodes, mkfs_image_v6, populate_image, stat_image, QfsImageReport, QfsSuperblock,
     QFS_BOOK_PAGES, QFS_PAGE_SECTORS,
 };
 
@@ -24,8 +24,8 @@ fn run() -> Result<(), String> {
     match command.as_str() {
         "mkfs" => {
             let image = args.next().ok_or_else(usage)?;
-            let (sectors, wide_inodes) = parse_format_options(args)?;
-            let report = mkfs_image_with_inodes(&image, sectors, wide_inodes).map_err(|error| error.to_string())?;
+            let (sectors, wide_inodes, inodes) = parse_format_options(args)?;
+            let report = match inodes {Some(n)=>mkfs_image_v6(&image,sectors,n),None=>mkfs_image_with_inodes(&image,sectors,wide_inodes)}.map_err(|error| error.to_string())?;
             println!(
                 "formatted {image}: sectors={} books={} free_sectors={}",
                 report.sector_count, report.total_books, report.free_sectors
@@ -90,10 +90,11 @@ fn single_image_arg(mut args: impl Iterator<Item = String>) -> Result<String, St
     Ok(image)
 }
 
-fn parse_format_options(mut args: impl Iterator<Item = String>) -> Result<(u64,bool), String> {
+fn parse_format_options(mut args: impl Iterator<Item = String>) -> Result<(u64,bool,Option<usize>), String> {
     let mut sectors = DEFAULT_SECTORS;
     let mut seen_sectors = false;
     let mut wide = false;
+    let mut inodes = None;
     while let Some(flag) = args.next() {
         match flag.as_str() {
             "--sectors" if !seen_sectors => {
@@ -101,11 +102,14 @@ fn parse_format_options(mut args: impl Iterator<Item = String>) -> Result<(u64,b
                     .map_err(|_| "--sectors must be an unsigned integer".to_string())?;
                 seen_sectors = true;
             }
-            "--large-inodes" if !wide => wide = true,
+            "--large-inodes" if !wide && inodes.is_none() => wide = true,
+            "--inodes" if !wide && inodes.is_none() => {
+                inodes=Some(args.next().ok_or_else(usage)?.parse::<usize>().map_err(|_|"--inodes must be an unsigned integer".to_string())?);
+            }
             _ => return Err(usage()),
         }
     }
-    Ok((sectors,wide))
+    Ok((sectors,wide,inodes))
 }
 
 fn print_image_report(image: &str, report: &QfsImageReport) {
@@ -150,5 +154,5 @@ fn print_superblock(superblock: &QfsSuperblock) {
 }
 
 fn usage() -> String {
-    "usage:\n  qfsprogs mkfs <image> [--sectors N] [--large-inodes]\n  qfsprogs populate <image> <directory>\n  qfsprogs fsck <image>\n  qfsprogs dump-super <image>\n  qfsprogs stat <image> [path]".to_string()
+    "usage:\n  qfsprogs mkfs <image> [--sectors N] [--large-inodes | --inodes N]\n  qfsprogs populate <image> <directory>\n  qfsprogs fsck <image>\n  qfsprogs dump-super <image>\n  qfsprogs stat <image> [path]".to_string()
 }
