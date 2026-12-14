@@ -2261,48 +2261,97 @@ impl QfsFileSystem {
         new_path: Path<'_>,
         credentials: Credentials,
     ) -> Result<(), FsError> {
-        if self.read_only {
-            return Err(FsError::ReadOnly);
-        }
-        let record = self.state.lock().resolve_inode(old_path)?;
+        if self.read_only { return Err(FsError::ReadOnly); }
+        if old_path.is_root() || new_path.is_root() { return Err(FsError::Busy); }
         let (new_parent, new_name, new_name_len) = self.parent_and_name(new_path)?;
-        let transaction_id = self.begin_transaction()?;
-        {
-            let mut state = self.state.lock();
-            let old_parent = state
-                .inode_by_id(InodeId::new(record.parent_inode))
+        let new_name_str = core::str::from_utf8(&new_name[..new_name_len as usize])
+            .map_err(|_| FsError::InvalidArgument)?;
+        // The outer VFS operation lock serializes namespace changes. Validate
+        // both entries before beginning the journal transaction.
+        let (record, slot, replacement) = {
+            let state = self.state.lock();
+            let record = state.resolve_inode(old_path)?;
+            let old_parent = state.inode_by_id(InodeId::new(record.parent_inode))
                 .ok_or(FsError::NotFound)?;
             let parent = state.inode_by_id(new_parent).ok_or(FsError::NotFound)?;
             if decode_inode_kind(parent.kind) != InodeKind::Directory {
                 return Err(FsError::NotDirectory);
             }
-            if !old_parent.metadata().permissions.allows(
-                credentials,
-                crate::kernel::fs::permissions::AccessMode::Write,
-            ) || !parent.metadata().permissions.allows(
-                credentials,
-                crate::kernel::fs::permissions::AccessMode::Write,
-            ) {
+            if !old_parent.metadata().permissions.allows(credentials, AccessMode::Write)
+                || !parent.metadata().permissions.allows(credentials, AccessMode::Write) {
                 return Err(FsError::PermissionDenied);
             }
-            let new_name_str =
-                core::str::from_utf8(&new_name[..new_name_len as usize]).unwrap_or("");
-            if state.child_by_name(new_parent, new_name_str).is_some() {
-                return Err(FsError::AlreadyExists);
-            }
-            let slot = state
-                .child_slot_by_name(InodeId::new(record.parent_inode), record.name())
+            let slot = state.child_slot_by_name(InodeId::new(record.parent_inode), record.name())
                 .ok_or(FsError::NotFound)?;
-            let mut updated = state.inodes[slot].ok_or(FsError::NotFound)?;
+            let source_dir = decode_inode_kind(record.kind) == InodeKind::Directory;
+            let replacement = if let Some(dst_slot) = state.child_slot_by_name(new_parent, new_name_str) {
+                let dst = state.inodes[dst_slot].ok_or(FsError::NotFound)?;
+                // POSIX: identical names and two hard links to one inode are no-ops.
+                if dst.inode == record.inode { return Ok(()); }
+                let target_dir = decode_inode_kind(dst.kind) == InodeKind::Directory;
+                if source_dir && !target_dir { return Err(FsError::NotDirectory); }
+                if !source_dir && target_dir { return Err(FsError::IsDirectory); }
+                if target_dir {
+                    // EEXIST is permitted for replacing a nonempty directory.
+                    if state.inodes.iter().flatten().any(|r|
+                        r.links != 0 && r.parent_inode == dst.inode && r.inode != dst.inode) {
+                        return Err(FsError::AlreadyExists);
+                    }
+                    // Preserve existing QFS policy for open directory handles.
+                    if state.open_refs.iter().flatten().any(|(id,_)| id.raw() == dst.inode) {
+                        return Err(FsError::Busy);
+                    }
+                }
+                Some((dst_slot, dst))
+            } else { None };
+            // Moving a directory into its own descendant would create a cycle.
+            if source_dir {
+                let mut ancestor = new_parent;
+                let mut depth = 0;
+                loop {
+                    if ancestor.raw() == record.inode { return Err(FsError::InvalidArgument); }
+                    if ancestor == InodeId::ROOT { break; }
+                    if depth >= QFS_MAX_INODE_RECORDS { return Err(FsError::CorruptFilesystem); }
+                    let r = state.inode_by_id(ancestor).ok_or(FsError::CorruptFilesystem)?;
+                    ancestor = InodeId::new(r.parent_inode);
+                    depth += 1;
+                }
+            }
+            (record, slot, replacement)
+        };
+        let transaction_id = self.begin_transaction()?;
+        {
+            let mut state = self.state.lock();
+            if let Some((dst_slot, dst)) = replacement {
+                let inode = InodeId::new(dst.inode);
+                let links = state.link_count(inode).saturating_sub(1);
+                // Keep an overwritten open file alive until its final close,
+                // exactly as unlink does. Other hard links retain their data.
+                if links == 0 && state.open_refs.iter().flatten().any(|(id,_)| *id == inode) {
+                    let mut orphan = dst;
+                    orphan.links = 0;
+                    orphan.parent_inode = 0;
+                    orphan.name_len = 0;
+                    orphan.name.fill(0);
+                    orphan.refresh_path_identity();
+                    state.set_inode(dst_slot, Some(orphan));
+                } else {
+                    state.set_inode(dst_slot, None);
+                    state.set_link_count(inode, links);
+                }
+                state.stamp(dst.inode, false);
+            }
+            let mut updated = record;
             updated.parent_inode = new_parent.raw();
             updated.name = new_name;
             updated.name_len = new_name_len;
             updated.refresh_path_identity();
             state.set_inode(slot, Some(updated));
-            state.stamp(record.parent_inode,true);
-            state.stamp(new_parent.raw(),true);
-            state.stamp(record.inode,false);
+            state.stamp(record.parent_inode, true);
+            state.stamp(new_parent.raw(), true);
+            state.stamp(record.inode, false);
         }
+        // Destination removal and source rename share one QFS journal commit.
         self.commit_inode_transaction(transaction_id)
     }
 
