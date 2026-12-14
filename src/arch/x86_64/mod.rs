@@ -45,6 +45,8 @@ pub mod early_console;
 pub mod early_debug;
 #[cfg(feature = "hw-framebuffer")]
 pub mod framebuffer_console;
+#[cfg(feature = "hw-amdgpu")]
+pub mod amdgpu_console;
 pub mod gdt;
 #[cfg(feature = "hw-i8042")]
 pub mod i8042;
@@ -1367,6 +1369,10 @@ fn initialize_platform_probes(
     boot_phase_start(BootPhase::AmdGpuRenoir);
     if renoir_gpu {
         boot_phase_detected(BootPhase::AmdGpuRenoir);
+        #[cfg(feature = "hw-amdgpu")]
+        if let Some(device) = registry.find_amdgpu_renoir() {
+            amdgpu_console::report(device, boot_info.framebuffer.is_some());
+        }
     } else {
         boot_phase_skipped(BootPhase::AmdGpuRenoir, "Renoir GPU PCI device not present");
     }
