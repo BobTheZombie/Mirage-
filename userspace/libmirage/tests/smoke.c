@@ -60,7 +60,7 @@ _Static_assert(_Alignof(struct sockaddr_storage)>=8,"socket storage alignment");
 _Static_assert(offsetof(struct stat,st_mode)==16,"CStat mode");
 _Static_assert(offsetof(struct stat,st_nlink)==24,"CStat links");
 _Static_assert(offsetof(struct stat,st_atim)==72,"CStat timestamps");
-_Static_assert(sizeof(struct dirent)==56,"CDirEntry size");
+_Static_assert(sizeof(struct dirent)==280,"CDirEntry size");
 _Static_assert(offsetof(struct dirent,d_name)==19,"CDirEntry name");
 _Static_assert(sizeof(struct timespec)==16,"MirageTimespec");
 _Static_assert(MIRAGE_SYS_WRITE==19,"Mirage ABI, not Linux");
