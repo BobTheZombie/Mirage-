@@ -50,6 +50,21 @@ def case_pairs(method):
         if len(mapped) == 1 and mapped != c:
             yield cp, ord(mapped)
 
+def collation_pairs():
+    # Bootstrap English primary weights: canonical Latin accents and case
+    # share the base letter. This is not the full Unicode Collation Algorithm.
+    for cp in range(0x110000):
+        ch = chr(cp)
+        if u.category(ch) in ("Mn", "Me"):
+            yield cp, 0
+            continue
+        d = u.normalize("NFD", ch)
+        base = d[0].lower()
+        if len(base) == 1 and "a" <= base <= "z" and all(
+                u.category(c) in ("Mn", "Me") for c in d[1:]):
+            if ord(base) != cp:
+                yield cp, ord(base)
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("output", type=Path)
@@ -63,6 +78,9 @@ def main():
         lines.append("static const struct unicode_case unicode_" + method + "[] = {")
         lines.extend("    {0x%x,0x%x}," % row for row in case_pairs(method))
         lines.append("};")
+    lines.append("static const struct unicode_case unicode_collation[] = {")
+    lines.extend("    {0x%x,0x%x}," % row for row in collation_pairs())
+    lines.append("};")
     data = "\n".join(lines) + "\n"
     args.output.parent.mkdir(parents=True, exist_ok=True)
     if not args.output.exists() or args.output.read_text() != data:
