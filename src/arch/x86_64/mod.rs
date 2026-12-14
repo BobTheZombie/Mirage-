@@ -287,6 +287,9 @@ fn initialize_framebuffer_console(boot_info: &BootInfo) {
             crate::kprintln!("  pitch: {}", framebuffer.pitch);
             crate::kprintln!("  bits per pixel: {}", framebuffer.bits_per_pixel);
             crate::kprintln!("  framebuffer address: {:#018x}", framebuffer.address.0);
+            crate::kprintln!("[FB-CONSOLE] {}", if framebuffer_console::shadow_scanout_active() {
+                "circular RAM shadow, batched 32-bit scanout"
+            } else { "direct scanout fallback" });
         }
         Ok(None) | Err(_) => {
             boot_phase_failed(BootPhase::Framebuffer, "framebuffer initialization failed");
