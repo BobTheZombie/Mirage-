@@ -1,4 +1,6 @@
 #include <glob.h>
+#include <libgen.h>
+#include <sys/resource.h>
 #include <fnmatch.h>
 #include <stdio.h>
 #include <string.h>
@@ -8,6 +10,22 @@
 
 #define CHECK(x) do { if(!(x)){printf("glob-smoke failed line %d\n",__LINE__);return 1;} } while(0)
 int main(void){
+    static const struct { const char *path, *base, *dir; } cases[] = {
+        {"", ".", "."}, {"/", "/", "/"}, {"////", "/", "/"},
+        {"foo", "foo", "."}, {"foo///", "foo", "."},
+        {"/foo", "foo", "/"}, {"foo//bar///", "bar", "foo"},
+        {"/usr/bin/xz", "xz", "/usr/bin"}, {"..", "..", "."},
+        {"//foo", "foo", "/"}
+    };
+    for (size_t i=0; i<sizeof cases/sizeof cases[0]; ++i) {
+        char a[64], b[64];
+        strcpy(a,cases[i].path); strcpy(b,cases[i].path);
+        CHECK(!strcmp(basename(a),cases[i].base));
+        CHECK(!strcmp(dirname(b),cases[i].dir));
+    }
+    CHECK(!strcmp(basename(NULL),"."));
+    CHECK(!strcmp(dirname(NULL),"."));
+    CHECK(RLIM_SAVED_CUR==RLIM_INFINITY && RLIM_SAVED_MAX==RLIM_INFINITY);
     CHECK(!fnmatch("a*[0-9]","abc9",0));
     CHECK(fnmatch("*",".hidden",FNM_PERIOD)==FNM_NOMATCH);
     CHECK(fnmatch("*","a/b",FNM_PATHNAME)==FNM_NOMATCH);
