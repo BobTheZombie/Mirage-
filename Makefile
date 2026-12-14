@@ -433,6 +433,8 @@ distclean: clean
 # Build a NEW QFS root disk atomically; keep the ISO recovery module Ext4.
 # The explicit qfs-root-nvme kernel feature selects only nvme0n1.
 QFS_ROOT_SECTORS ?= 262657
+# Use QFS v5 for new root images; old v4 images remain mountable.
+QFS_ROOT_FORMAT_FLAGS ?= --large-inodes
 QFS_ROOT_IMAGE := $(BUILD_DIR)/qfs-root.img
 .PHONY: qfs-root-image qemu-smp-qfs qemu-smp-qfs-reuse
 qfs-root-image: boot-rootfs-image
@@ -443,7 +445,7 @@ qfs-root-image: boot-rootfs-image
 	chmod 0777 $(BUILD_DIR)/qfs-staging/tmp
 	printf '%s\n' '# Mirage native QFS root' 'nvme0n1 / qfs rw 0 0' > $(BUILD_DIR)/qfs-staging/etc/mtab
 	rm -f $(QFS_ROOT_IMAGE).new
-	+$(CARGO) run --features qfs-std --bin qfsprogs -- mkfs $(QFS_ROOT_IMAGE).new --sectors $(QFS_ROOT_SECTORS)
+	+$(CARGO) run --features qfs-std --bin qfsprogs -- mkfs $(QFS_ROOT_IMAGE).new --sectors $(QFS_ROOT_SECTORS) $(QFS_ROOT_FORMAT_FLAGS)
 	+$(CARGO) run --features qfs-std --bin qfsprogs -- populate $(QFS_ROOT_IMAGE).new $(BUILD_DIR)/qfs-staging
 	+$(CARGO) run --features qfs-std --bin qfsprogs -- fsck $(QFS_ROOT_IMAGE).new
 	mv $(QFS_ROOT_IMAGE).new $(QFS_ROOT_IMAGE)
