@@ -3515,6 +3515,69 @@ mod tests {
     }
 
     #[test]
+    fn v6_crosses_512_records_and_remounts_long_names() {
+        use super::super::qfs_format::initialize_image_v6;
+        let device=Box::leak(Box::new(MemBlockDevice::new(4097)));
+        let sb=initialize_image_v6(device,4097,800).unwrap();
+        assert_eq!(sb.version,QFS_SCALABLE_VERSION);
+        assert_eq!(inode_capacity(&sb),896);
+        let cred=Credentials::kernel();
+        let directory=format!("/{}","d".repeat(255));
+        let filename=format!("{}/{}",directory,"f".repeat(255));
+        {
+            let fs=QfsFileSystem::new_on_block_device(false,device);
+            fs.refresh_from_block_device().unwrap();
+            for n in 0..600 {
+                let p=format!("/entry{n:04}");
+                fs.mkdir(path(&p),Permissions::new(0o755,0,0),cred).unwrap();
+            }
+            fs.mkdir(path(&directory),Permissions::new(0o755,0,0),cred).unwrap();
+            let file=fs.open(path(&filename),OpenFlags::RDWR.union(OpenFlags::CREATE),cred).unwrap();
+            fs.pwrite(&file,&[0x5a;4096],0).unwrap();
+            fs.fsync(&file).unwrap();
+            fs.close(file).unwrap();
+            assert_eq!(fs.usage().unwrap().2,896);
+            assert_eq!(fs.usage().unwrap().3,293);
+        }
+        let fs=QfsFileSystem::new_on_block_device(false,device);
+        fs.refresh_from_block_device().unwrap();
+        assert!(fs.lookup(path("/entry0599")).is_ok());
+        let file=fs.open(path(&filename),OpenFlags::RDONLY,cred).unwrap();
+        let mut data=[0;4096];
+        assert_eq!(fs.pread(&file,&mut data,0).unwrap(),4096);
+        assert!(data.iter().all(|b|*b==0x5a));
+        fs.close(file).unwrap();
+        let mut entries=[DirEntry::empty();3];
+        assert_eq!(fs.readdir(path(&directory),0,&mut entries).unwrap(),3);
+        assert_eq!(entries[2].name(),"f".repeat(255));
+    }
+
+    #[test]
+    fn v6_four_tib_geometry_and_wide_extent_codec() {
+        use super::super::qfs_format::{QFS_V6_MAX_SECTORS,QFS_V6_RECORDS_PER_BOOK,
+            parse_volume_inode_sector,serialize_volume_inode_sector};
+        let mut sb=QfsSuperblock::empty();
+        sb.version=QFS_SCALABLE_VERSION;
+        sb.flags=QFS_FULL_TABLE|QFS_LARGE_TABLE|QFS_POSIX_TIMES;
+        sb.total_books=(QFS_V6_MAX_SECTORS/512) as u32;
+        sb.total_sectors=1+u64::from(sb.total_books)*512;
+        sb.reserved[..4].copy_from_slice(&147u32.to_le_bytes());
+        sb.inode_table=inode_table_location(&sb);
+        validate_v6_layout(&sb).unwrap();
+        assert_eq!(inode_capacity(&sb),147*QFS_V6_RECORDS_PER_BOOK);
+        assert!(inode_sector_at(&sb,0).unwrap()>u64::from(u32::MAX));
+        assert!(time_sector_at(&sb,time_table_sectors(&sb)-1).unwrap()<sb.total_sectors);
+        let mut record=named_inode(2,1,InodeKind::RegularFile,&"n".repeat(255),0o644,0,0);
+        QfsFileSystem::set_extent(&mut record,1u64<<29,1u32<<20);
+        record.size=1u64<<32;
+        let mut sector=[0;QFS_SECTOR_SIZE];
+        serialize_volume_inode_sector(&sb,&[Some(record)],&mut sector).unwrap();
+        let mut out=[None];
+        parse_volume_inode_sector(&sb,&sector,&mut out).unwrap();
+        assert_eq!(out[0],Some(record));
+    }
+
+    #[test]
     fn wide_inode_v5_crosses_legacy_limit_and_survives_remount() {
         use crate::kernel::fs::qfs_format::initialize_image_with_inodes;
         let device=Box::leak(Box::new(MemBlockDevice::new(2049)));
