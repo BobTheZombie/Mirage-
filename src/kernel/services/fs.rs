@@ -358,7 +358,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> FileSystemService
                 fd as u64,
                 out.as_mut_ptr() as u64,
                 out.len() as u64,
-                0,
+                core::mem::size_of::<CDirEntry>() as u64,
                 0,
                 0,
             ],
