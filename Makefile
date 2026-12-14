@@ -839,3 +839,12 @@ stage-binutils-source:
 	install -d $(BUILD_DIR)/rootfs/usr/src $(BUILD_DIR)/rootfs/usr/share/mirage
 	install -m644 "$(GNU_SOURCE_DIR)/binutils-2.41.tar.xz" $(BUILD_DIR)/rootfs/usr/src/binutils-2.41.tar.xz
 	install -m644 userspace/gnu/binutils-self-build.sh $(BUILD_DIR)/rootfs/usr/share/mirage/binutils-self-build.sh
+
+# Dedicated development image, not an in-place conversion of a v4/v5 disk.
+# 4 GiB default disk, independently configurable inode reservation.
+QFS_DEV_INODES ?= 131072
+QFS_DEV_SECTORS ?= 8388609
+QFS_DEV_IMAGE ?= $(BUILD_DIR)/qfs-binutils-v6.img
+.PHONY: qfs-binutils-dev-image
+qfs-binutils-dev-image:
+	+$(MAKE) qfs-root-image GNU_FULL_PORTS="coreutils bash grep sed" GNU_ARCHIVE_TOOLS=1 GNU_EXTENDED_TOOLS=1 GNU_TOOLCHAIN=gcc GNU_BINUTILS_SOURCE=1 GNU_ROOTFS_SIZE=512M QFS_ROOT_SECTORS=$(QFS_DEV_SECTORS) QFS_ROOT_FORMAT_FLAGS="--inodes $(QFS_DEV_INODES)" QFS_ROOT_IMAGE="$(QFS_DEV_IMAGE)"
