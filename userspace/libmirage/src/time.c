@@ -1,6 +1,7 @@
 /* Gregorian calendar and C-locale formatting. Wall time comes from
  * CLOCK_REALTIME; local calendar policy is UTC only. */
 #include <time.h>
+#include <langinfo.h>
 #include <stdint.h>
 #include <errno.h>
 #include <limits.h>
@@ -122,11 +123,13 @@ static void fmt(struct writer *w,const char *f,const struct tm *t){
         case 'z':word(w,"+0000",5);break;
         case 'Z':word(w,utc,3);break;
         case 'F':fmt(w,"%Y-%m-%d",t);break;
-        case 'D':case 'x':fmt(w,"%m/%d/%y",t);break;
+        case 'D':fmt(w,"%m/%d/%y",t);break;
+        case 'x':fmt(w,nl_langinfo(D_FMT),t);break;
         case 'R':fmt(w,"%H:%M",t);break;
-        case 'T':case 'X':fmt(w,"%H:%M:%S",t);break;
+        case 'T':fmt(w,"%H:%M:%S",t);break;
+        case 'X':fmt(w,nl_langinfo(T_FMT),t);break;
         case 'r':fmt(w,"%I:%M:%S %p",t);break;
-        case 'c':fmt(w,"%a %b %e %T %Y",t);break;
+        case 'c':fmt(w,nl_langinfo(D_T_FMT),t);break;
         default:w->failed=1;break;
         }
     }
