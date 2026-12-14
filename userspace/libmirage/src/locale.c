@@ -277,3 +277,32 @@ wctrans_t wctrans(const char *name){
 wint_t towctrans(wint_t c,wctrans_t desc){
     return desc==1?towlower(c):desc==2?towupper(c):c;
 }
+
+char *nl_langinfo(nl_item item){
+    static const char *const days[]={"Sunday","Monday","Tuesday","Wednesday","Thursday","Friday","Saturday"};
+    static const char *const abdays[]={"Sun","Mon","Tue","Wed","Thu","Fri","Sat"};
+    static const char *const months[]={"January","February","March","April","May","June","July","August","September","October","November","December"};
+    static const char *const abmonths[]={"Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"};
+    unsigned bits=snapshot();int us=loc(bits,LC_TIME)==LOC_US;
+    if(item>=DAY_1&&item<=DAY_7)return (char *)days[item-DAY_1];
+    if(item>=ABDAY_1&&item<=ABDAY_7)return (char *)abdays[item-ABDAY_1];
+    if(item>=MON_1&&item<=MON_12)return (char *)months[item-MON_1];
+    if(item>=ABMON_1&&item<=ABMON_12)return (char *)abmonths[item-ABMON_1];
+    switch(item){
+        case CODESET:return loc(bits,LC_CTYPE)==LOC_C?"ISO-8859-1":"UTF-8";
+        case RADIXCHAR:return dot;
+        case THOUSEP:return loc(bits,LC_NUMERIC)==LOC_US?comma:empty;
+        case D_T_FMT:return us?"%a %d %b %Y %r":"%a %b %e %T %Y";
+        case D_FMT:return "%m/%d/%y";
+        case T_FMT:return us?"%r":"%H:%M:%S";
+        case T_FMT_AMPM:return "%I:%M:%S %p";
+        case AM_STR:return "AM";
+        case PM_STR:return "PM";
+        case YESEXPR:return "^[yY]";
+        case NOEXPR:return "^[nN]";
+        case YESSTR:return "yes";
+        case NOSTR:return "no";
+        case CRNCYSTR:return loc(bits,LC_MONETARY)==LOC_US?"-$":empty;
+        default:return empty;
+    }
+}
