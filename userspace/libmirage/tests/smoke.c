@@ -68,7 +68,17 @@ _Static_assert(CHARCLASS_NAME_MAX >= 14,"POSIX character class name limit");
 static int test_vsprintf(char *out,const char *fmt,...){
     va_list ap;va_start(ap,fmt);int n=vsprintf(out,fmt,ap);va_end(ap);return n;
 }
+/* C constructors run after TLS initialization and before main. */
+static volatile int init_sequence;
+static void preinit_test(void){init_sequence=1;}
+__attribute__((used,section(".preinit_array")))
+static void (*const preinit_entry)(void)=preinit_test;
+__attribute__((constructor(200)))
+static void init_first(void){assert(init_sequence==1);init_sequence=2;}
+__attribute__((constructor(300)))
+static void init_second(void){assert(init_sequence==2);init_sequence=3;}
 int main(int argc,char **argv) {
+    assert(init_sequence==3);
     /* Exercise the retained anonymous mapping path before other allocations.
      * This size exceeds the arena threshold but fits the cache. */
     unsigned char *cache_first=malloc(80*1024);
