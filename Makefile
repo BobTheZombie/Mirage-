@@ -661,6 +661,8 @@ GNU_ARCHIVE_TOOLS ?= 0
 GNU_EXTENDED_TOOLS ?= 0
 # Optional native toolchain staging: binutils or gcc (which includes binutils).
 GNU_TOOLCHAIN ?=
+# Stage a checksum-verified upstream archive for native self-builds.
+GNU_BINUTILS_SOURCE ?= 0
 .PHONY: gnu-programs install-gnu-programs
 gnu-programs: gnu-sysroot-check gnu-sources
 	$(MAKE) -C userspace/gnu ROOT=$(CURDIR) BUILD=$(abspath $(BUILD_DIR)) SOURCE_DIR=$(abspath $(GNU_SOURCE_DIR)) all
@@ -672,6 +674,7 @@ install-gnu-programs: gnu-programs
 	+@case "$(GNU_ARCHIVE_TOOLS)" in 0) ;; 1) $(MAKE) gnu-archive-tools ;; *) echo "invalid GNU_ARCHIVE_TOOLS" >&2; exit 1 ;; esac
 	+@case "$(GNU_EXTENDED_TOOLS)" in 0) ;; 1) $(MAKE) gnu-extended-tools ;; *) echo "invalid GNU_EXTENDED_TOOLS" >&2; exit 1 ;; esac
 	+@case "$(GNU_TOOLCHAIN)" in "" ) ;; binutils) $(MAKE) gnu-binutils ;; gcc) $(MAKE) gnu-gcc ;; *) echo "invalid GNU_TOOLCHAIN" >&2; exit 1 ;; esac
+	+@case "$(GNU_BINUTILS_SOURCE)" in 0) ;; 1) $(MAKE) stage-binutils-source ;; *) echo "invalid GNU_BINUTILS_SOURCE" >&2; exit 1 ;; esac
 
 # Experimental cross-configure probe for upstream packages (not an ISO dependency).
 GNU_PORT ?= coreutils
@@ -827,3 +830,12 @@ gnu-extended-tools:
 	+$(MAKE) gnu-diffutils
 	+$(MAKE) gnu-patch
 	install -Dm644 userspace/gnu/extended-tools-smoke.sh $(BUILD_DIR)/rootfs/usr/share/mirage/extended-tools-smoke.sh
+
+# Keep the source archive compressed in the image. Extraction and all
+# configure/build commands are intentionally performed by the guest.
+.PHONY: stage-binutils-source
+stage-binutils-source:
+	python3 tools/gnu-fetch.py --directory "$(abspath $(GNU_SOURCE_DIR))" --offline $(GNU_OFFLINE) binutils
+	install -d $(BUILD_DIR)/rootfs/usr/src $(BUILD_DIR)/rootfs/usr/share/mirage
+	install -m644 "$(GNU_SOURCE_DIR)/binutils-2.41.tar.xz" $(BUILD_DIR)/rootfs/usr/src/binutils-2.41.tar.xz
+	install -m644 userspace/gnu/binutils-self-build.sh $(BUILD_DIR)/rootfs/usr/share/mirage/binutils-self-build.sh
