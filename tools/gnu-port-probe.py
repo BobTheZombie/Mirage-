@@ -11,9 +11,9 @@ import sys
 package, sources, build = sys.argv[1:]
 sources, build = pathlib.Path(sources).resolve(), pathlib.Path(build).resolve()
 # Pinned source trees prepared by gnu-port-source; never execute host-built target binaries.
-allowed = {"coreutils":"coreutils-8.32", "grep":"grep-3.11", "sed":"sed-4.9", "bash":"bash-5.2", "python":"Python-3.12.10"}
+allowed = {"coreutils":"coreutils-8.32", "grep":"grep-3.11", "sed":"sed-4.9", "bash":"bash-5.2", "python":"Python-3.12.10", "tar":"tar-1.35", "gzip":"gzip-1.14"}
 if package not in allowed:
-    raise SystemExit("choose coreutils, grep, sed, bash or python")
+    raise SystemExit("choose coreutils, grep, sed, bash, tar, gzip or python")
 src = sources / allowed[package]
 if not (src / "configure").is_file():
     raise SystemExit(f"Run make gnu-port-source GNU_PORT={package} first")
@@ -125,7 +125,11 @@ if guess is None: raise SystemExit("no config.guess")
 host_build = subprocess.check_output(["sh",str(guess)],text=True).strip()
 # Generic freestanding canonical host until Mirage upstream config.sub support.
 args = [str(src/"configure"),"--build="+host_build,"--host=x86_64-unknown-none","--prefix=/usr"]
-if package in ("coreutils","grep","sed","bash"): args += ["--disable-nls"]
+if package in ("coreutils","grep","sed","bash","tar","gzip"): args += ["--disable-nls"]
+if package in ("tar", "gzip"):
+    args += ["--disable-threads"]
+    # Do not run linked target programs to discover build-host locale or ABI.
+    # Optional ACL/xattr support is detected by the target SDK, not forced.
 if package == "coreutils":
     # Opt-in Gnulib POSIX threading while the native lifecycle/TLS
     # implementation is under guest acceptance. Default remains serial.
