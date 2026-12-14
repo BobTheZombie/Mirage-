@@ -235,6 +235,11 @@ pub fn write_terminal(data: &[u8]) {
     }
 }
 
+/// True when the console is using the RAM-backed, write-only scanout path.
+pub fn shadow_scanout_active() -> bool {
+    CONSOLE.lock().as_ref().is_some_and(|c| c.shadow.is_some())
+}
+
 /// TIOCGWINSZ wire layout: rows, columns, x pixels, y pixels (u16).
 pub fn terminal_geometry() -> Option<[u16; 4]> {
     CONSOLE.lock().as_ref().map(|c| [
@@ -888,6 +893,53 @@ mod tests {
             blue_mask_size: 8,
             blue_mask_shift: 0,
         }
+    }
+
+    #[test]
+    fn shadow_scanout_batches_and_scrolls_without_reading_aperture() {
+        // The scanout has four padding pixels per row. Its initial contents
+        // intentionally disagree with the RAM shadow.
+        let mut aperture = vec![0xdead_beefu32; 20*16];
+        let mut info = framebuffer_info();
+        info.address = VirtualAddress(aperture.as_mut_ptr() as u64);
+        info.width = 16;
+        info.height = 16;
+        info.pitch = 80;
+        let mut c = FramebufferConsole::new(info).unwrap();
+        assert!(c.shadow.is_some());
+        c.clear(DEFAULT_BACKGROUND);
+        c.batching = true;
+        c.fill_rect(0,0,16,8,(255,0,0));
+        c.fill_rect(0,8,16,8,(0,255,0));
+        // No scanout writes until the end of the batch.
+        assert_eq!(aperture[0],0);
+        c.scroll();
+        c.batching = false;
+        c.present();
+        for y in 0..16 {
+            let expected=if y<8 {0x0000_ff00} else {0};
+            assert!(aperture[y*20..y*20+16].iter().all(|p|*p==expected));
+            assert!(aperture[y*20+16..y*20+20].iter().all(|p|*p==0xdead_beef));
+        }
+        assert!(c.dirty.is_none());
+        c.put_pixel(15,15,(0,0,255));
+        assert_eq!(aperture[15*20+15],0xff);
+    }
+
+    #[test]
+    fn direct_fallback_renders_and_clips() {
+        let mut aperture=vec![0xdead_beefu32; 20*16];
+        let mut info=framebuffer_info();
+        info.address=VirtualAddress(aperture.as_mut_ptr() as u64);
+        info.width=16;
+        info.height=16;
+        info.pitch=80;
+        let mut c=FramebufferConsole::new(info).unwrap();
+        c.shadow=None;
+        c.fill_rect(15,15,100,100,(255,0,0));
+        assert_eq!(aperture[15*20+15],0xff0000);
+        assert_eq!(aperture[15*20+16],0xdead_beef);
+        assert_eq!(aperture[14*20+15],0xdead_beef);
     }
 
     #[test]
