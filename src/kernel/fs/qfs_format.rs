@@ -22,6 +22,10 @@ pub const QFS_VERSION: u16 = 2;
 pub const QFS_EXTENDED_VERSION: u16 = 3;
 /// Version 4 adds a journaled, separate POSIX timestamp table in book zero.
 pub const QFS_POSIX_VERSION: u16 = 4;
+/// Version 5 reserves the final book for a 512-record metadata table.
+pub const QFS_WIDE_INODE_VERSION: u16 = 5;
+pub const QFS_LEGACY_INODES: usize = 256;
+pub const QFS_WIDE_TIMES_PAGE: u16 = 33;
 pub const QFS_POSIX_TIMES: u16 = 0x2000;
 pub const QFS_TIMES_PAGE: u16 = 18;
 pub const QFS_TIMES_PER_SECTOR: usize = 8;
@@ -40,7 +44,7 @@ pub const QFS_MAX_BOOK_INDEX_ENTRIES: usize = 16;
 /// Maximum number of chapter index entries cached by the in-kernel QFS mount state.
 pub const QFS_MAX_CHAPTER_INDEX_ENTRIES: usize = 32;
 /// Maximum number of inode records cached by the in-kernel QFS mount state.
-pub const QFS_MAX_INODE_RECORDS: usize = 256;
+pub const QFS_MAX_INODE_RECORDS: usize = 512;
 /// Maximum number of journal records cached by the in-kernel QFS mount state.
 pub const QFS_MAX_JOURNAL_RECORDS: usize = 160;
 /// Feature bit for the full, two-page inode table and ordered journal.
@@ -52,8 +56,27 @@ pub const QFS_INODES_PER_SECTOR: usize = QFS_SECTOR_SIZE / QFS_INODE_RECORD_BYTE
 pub const QFS_TABLE_SECTORS: usize = QFS_MAX_INODE_RECORDS / QFS_INODES_PER_SECTOR;
 pub const fn inode_table_sectors(sb: &QfsSuperblock) -> usize {
     if sb.flags & QFS_FULL_TABLE == 0 { 1 }
-    else if sb.flags & QFS_LARGE_TABLE != 0 { QFS_TABLE_SECTORS }
+    else if sb.version == QFS_WIDE_INODE_VERSION { QFS_TABLE_SECTORS }
+    else if sb.flags & QFS_LARGE_TABLE != 0 { QFS_LEGACY_INODES / QFS_INODES_PER_SECTOR }
     else { 16 }
+}
+/// The final metadata book is excluded from the ordinary data-page range.
+pub const fn reserved_book_count(sb: &QfsSuperblock) -> u32 {
+    if sb.version == QFS_WIDE_INODE_VERSION { 2 } else { 1 }
+}
+pub const fn inode_table_location(sb: &QfsSuperblock) -> QfsPageLocation {
+    if sb.version == QFS_WIDE_INODE_VERSION {
+        QfsPageLocation::new(sb.total_books.saturating_sub(1), 1)
+    } else { QfsPageLocation::new(0, 1) }
+}
+pub const fn time_table_location(sb: &QfsSuperblock) -> QfsPageLocation {
+    if sb.version == QFS_WIDE_INODE_VERSION {
+        QfsPageLocation::new(sb.total_books.saturating_sub(1), QFS_WIDE_TIMES_PAGE)
+    } else { QfsPageLocation::new(0, QFS_TIMES_PAGE) }
+}
+pub const fn time_table_sectors(sb: &QfsSuperblock) -> usize {
+    if sb.flags & QFS_POSIX_TIMES == 0 { 0 }
+    else { inode_table_sectors(sb) * QFS_INODES_PER_SECTOR / QFS_TIMES_PER_SECTOR }
 }
 /// Maximum number of bytes stored inline in one cached QFS inode record.
 pub const QFS_INLINE_DATA_BYTES: usize = 76;
@@ -498,9 +521,9 @@ pub fn parse_time_sector(sector: &[u8; QFS_SECTOR_SIZE], records: &mut [QfsTimes
 pub fn read_time_table(device: &dyn BlockStorageDevice, sb: &QfsSuperblock, records: &mut [QfsTimes; QFS_MAX_INODE_RECORDS]) -> Result<(), FsError> {
     records.fill(QfsTimes::EMPTY);
     if sb.flags & QFS_POSIX_TIMES == 0 { return Ok(()); }
-    let first=page_location_sector(sb,QfsPageLocation::new(0,QFS_TIMES_PAGE)).ok_or(FsError::CorruptFilesystem)?;
+    let first=page_location_sector(sb,time_table_location(sb)).ok_or(FsError::CorruptFilesystem)?;
     let mut sector=[0;QFS_SECTOR_SIZE];
-    for i in 0..QFS_TIMES_SECTORS {
+    for i in 0..time_table_sectors(sb) {
         read_sector(device,first+i as u64,&mut sector)?;
         let off=i*QFS_TIMES_PER_SECTOR;
         parse_time_sector(&sector,&mut records[off..off+QFS_TIMES_PER_SECTOR])?;
@@ -755,6 +778,15 @@ pub fn initialize_image(
     device: &dyn BlockStorageDevice,
     sector_count: u64,
 ) -> Result<QfsSuperblock, FsError> {
+    initialize_image_with_inodes(device, sector_count, false)
+}
+
+/// Format v4 for legacy callers or v5 with a dedicated final metadata book.
+pub fn initialize_image_with_inodes(
+    device: &dyn BlockStorageDevice,
+    sector_count: u64,
+    wide_inodes: bool,
+) -> Result<QfsSuperblock, FsError> {
     if device.sector_size() != QFS_SECTOR_SIZE {
         return Err(FsError::Unsupported);
     }
@@ -765,22 +797,24 @@ pub fn initialize_image(
     let total_books: u32 = ((sector_count - QFS_FIRST_BOOK_SECTOR) / book_size)
         .try_into()
         .map_err(|_| FsError::NoSpace)?;
+    if wide_inodes && total_books < 3 { return Err(FsError::NoSpace); }
     let formatted_sectors = QFS_FIRST_BOOK_SECTOR + u64::from(total_books) * book_size;
     if device.sector_count() < formatted_sectors {
         return Err(FsError::NoSpace);
     }
     // Book zero contains the full metadata table and journal. Reserve it
     // entirely; later books reserve page zero for their own headers/indexes.
-    let reserved_sectors = 1 + book_size
-        + u64::from(total_books.saturating_sub(1)) * u64::from(QFS_PAGE_SECTORS);
+    let metadata_books = if wide_inodes { 2u32 } else { 1u32 };
+    let reserved_sectors = 1 + u64::from(metadata_books) * book_size
+        + u64::from(total_books.saturating_sub(metadata_books)) * u64::from(QFS_PAGE_SECTORS);
     let superblock = QfsSuperblock {
         total_books,
         root_inode: InodeId::ROOT.raw(),
-        inode_table: QfsPageLocation::new(0, 1),
+        inode_table: QfsPageLocation::new(if wide_inodes { total_books - 1 } else { 0 }, 1),
         free_space_bitmap: QfsPageLocation::new(0, 17),
         journal: QfsPageLocation::new(0, 24),
         flags: QFS_FULL_TABLE | QFS_LARGE_TABLE | QFS_POSIX_TIMES,
-        version: QFS_POSIX_VERSION,
+        version: if wide_inodes { QFS_WIDE_INODE_VERSION } else { QFS_POSIX_VERSION },
         total_sectors: formatted_sectors,
         free_sectors: formatted_sectors.saturating_sub(reserved_sectors),
         ..QfsSuperblock::empty()
@@ -790,8 +824,8 @@ pub fn initialize_image(
 
     let mut header = QfsBookHeader::empty();
     header.book_id = 0;
-    header.chapter_count = 4;
-    header.index_entry_count = 4;
+    header.chapter_count = if wide_inodes { 2 } else { 4 };
+    header.index_entry_count = header.chapter_count;
     write_book_header(device, &superblock, &header)?;
 
     let mut sector = [0u8; QFS_SECTOR_SIZE];
@@ -832,9 +866,14 @@ pub fn initialize_image(
         QFS_BOOK_INDEX_ENTRY_BYTES * 2,
     )?;
     serialize_book_index_entry(&QfsBookIndexEntry {
-        chapter_id:4, first_page:QFS_TIMES_PAGE, page_count:(QFS_TIMES_SECTORS as u16)/QFS_PAGE_SECTORS,
+        chapter_id:4, first_page:QFS_TIMES_PAGE, page_count:((QFS_LEGACY_INODES / QFS_TIMES_PER_SECTOR) as u16)/QFS_PAGE_SECTORS,
         role:QfsBookRole::Inode, flags:0, reserved:[0;6],
     },&mut sector,QFS_BOOK_INDEX_ENTRY_BYTES*3)?;
+    if wide_inodes {
+        // Keep only the free-map and journal descriptors in book zero.
+        sector.copy_within(QFS_BOOK_INDEX_ENTRY_BYTES..3*QFS_BOOK_INDEX_ENTRY_BYTES, 0);
+        sector[2*QFS_BOOK_INDEX_ENTRY_BYTES..].fill(0);
+    }
     write_sector(
         device,
         book_start_sector(&superblock, 0) + QFS_BOOK_HEADER_SECTORS,
@@ -843,7 +882,7 @@ pub fn initialize_image(
 
     // Initialize every book's header and index. Data pages are zeroed
     // on allocation, not by formatting the entire volume.
-    for book in 1..total_books {
+    for book in 1..total_books - (if wide_inodes { 1 } else { 0 }) {
         let mut header = QfsBookHeader::empty();
         header.book_id = book;
         header.chapter_count = 1;
@@ -856,6 +895,23 @@ pub fn initialize_image(
         }, &mut sector, 0)?;
         write_sector(device,book_start_sector(&superblock,book)+QFS_BOOK_HEADER_SECTORS,&sector)?;
     }
+    if wide_inodes {
+        let mut header = QfsBookHeader::empty();
+        header.book_id = total_books - 1;
+        header.chapter_count = 2;
+        header.index_entry_count = 2;
+        write_book_header(device, &superblock, &header)?;
+        sector.fill(0);
+        serialize_book_index_entry(&QfsBookIndexEntry {
+            chapter_id:1, first_page:1, page_count:(QFS_TABLE_SECTORS as u16)/QFS_PAGE_SECTORS,
+            role:QfsBookRole::Inode, flags:0, reserved:[0;6],
+        }, &mut sector, 0)?;
+        serialize_book_index_entry(&QfsBookIndexEntry {
+            chapter_id:2, first_page:QFS_WIDE_TIMES_PAGE, page_count:(QFS_TIMES_SECTORS as u16)/QFS_PAGE_SECTORS,
+            role:QfsBookRole::Inode, flags:0, reserved:[0;6],
+        }, &mut sector, QFS_BOOK_INDEX_ENTRY_BYTES)?;
+        write_sector(device, book_start_sector(&superblock,total_books-1)+QFS_BOOK_HEADER_SECTORS, &sector)?;
+    }
     let first = page_location_sector(&superblock,superblock.inode_table).ok_or(FsError::CorruptFilesystem)?;
     sector.fill(0);
     serialize_inode_records(&[Some(QfsInodeRecord::root()),None],&mut sector)?;
@@ -864,13 +920,13 @@ pub fn initialize_image(
     for i in 1..inode_table_sectors(&superblock) {
         write_sector(device,first+i as u64,&sector)?;
     }
-    let time_first=page_location_sector(&superblock,QfsPageLocation::new(0,QFS_TIMES_PAGE)).ok_or(FsError::CorruptFilesystem)?;
+    let time_first=page_location_sector(&superblock,time_table_location(&superblock)).ok_or(FsError::CorruptFilesystem)?;
     let mut times=[QfsTimes::EMPTY;QFS_TIMES_PER_SECTOR];
     times[0]=QfsTimes::new(InodeId::ROOT.raw(),QfsTimestamp::now().unwrap_or(QfsTimestamp::ZERO));
     serialize_time_sector(&times,&mut sector)?;
     write_sector(device,time_first,&sector)?;
     sector.fill(0);
-    for i in 1..QFS_TIMES_SECTORS { write_sector(device,time_first+i as u64,&sector)?; }
+    for i in 1..time_table_sectors(&superblock) { write_sector(device,time_first+i as u64,&sector)?; }
     // Reformatting an existing device must never replay an old transaction.
     let zero = [0u8; QFS_SECTOR_SIZE];
     let journal = page_location_sector(&superblock, superblock.journal).ok_or(FsError::CorruptFilesystem)?;
@@ -1010,10 +1066,10 @@ pub fn parse_superblock(sector: &[u8; QFS_SECTOR_SIZE]) -> Result<QfsSuperblock,
     }
     let version = cur.u16_at(8)?;
     let flags=cur.u16_at(46)?;
-    if !matches!(version,QFS_VERSION|QFS_EXTENDED_VERSION|QFS_POSIX_VERSION)
+    if !matches!(version,QFS_VERSION|QFS_EXTENDED_VERSION|QFS_POSIX_VERSION|QFS_WIDE_INODE_VERSION)
         || (version!=QFS_VERSION)!=(flags&QFS_FULL_TABLE!=0)
-        || (version==QFS_POSIX_VERSION)!=(flags&QFS_POSIX_TIMES!=0)
-        || (version==QFS_POSIX_VERSION && flags&QFS_LARGE_TABLE==0) {
+        || (version>=QFS_POSIX_VERSION)!=(flags&QFS_POSIX_TIMES!=0)
+        || (version>=QFS_POSIX_VERSION && flags&QFS_LARGE_TABLE==0) {
         return Err(FsError::Unsupported);
     }
     let sector_size = cur.u16_at(10)?;
