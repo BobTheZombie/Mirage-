@@ -190,6 +190,28 @@ pub struct CDirEntry {
     pub d_name: [u8; MAX_COMPONENT_BYTES + 1],
 }
 
+/// Original 56-byte getdents64 ABI. An old caller must never receive a
+/// 280-byte record into its smaller buffer.
+#[repr(C)]
+#[derive(Clone,Copy)]
+pub struct LegacyCDirEntry {
+    pub d_ino:u64,
+    pub d_off:i64,
+    pub d_reclen:u16,
+    pub d_type:u8,
+    pub d_name:[u8;33],
+}
+impl LegacyCDirEntry {
+    pub fn from_extended(e:CDirEntry)->Result<Self,VfsError>{
+        if e.d_name[32]!=0 {return Err(VfsError::NameTooLong);}
+        let mut name=[0;33];
+        name.copy_from_slice(&e.d_name[..33]);
+        Ok(Self{d_ino:e.d_ino,d_off:e.d_off,d_reclen:core::mem::size_of::<Self>() as u16,d_type:e.d_type,d_name:name})
+    }
+}
+const _:()=assert!(core::mem::size_of::<LegacyCDirEntry>()==56);
+const _:()=assert!(core::mem::size_of::<CDirEntry>()==280);
+
 impl CDirEntry {
     pub const fn empty() -> Self {
         Self {
