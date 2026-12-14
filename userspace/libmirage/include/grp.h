@@ -15,6 +15,8 @@ int getgrgid_r(gid_t,struct group *,char *,size_t,struct group **);
 struct group *getgrent(void);
 void setgrent(void);
 void endgrent(void);
+int setgroups(size_t,const gid_t *);
+int initgroups(const char *,gid_t);
 int getgrouplist(const char *,gid_t,gid_t *,int *);
 __END_DECLS
 #endif
