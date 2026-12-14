@@ -2600,6 +2600,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             SyscallNumber::RtSigaction => self.syscall_rt_sigaction(context),
             SyscallNumber::RtSigprocmask => self.syscall_rt_sigprocmask(context),
             SyscallNumber::RtSigsuspend => self.syscall_rt_sigsuspend(context),
+            SyscallNumber::RtSigwait => self.syscall_rt_sigwait(context),
             SyscallNumber::Kill => self.syscall_kill(context),
             SyscallNumber::RtSigreturn => self.syscall_rt_sigreturn(context),
             SyscallNumber::Siglongjmp => self.syscall_siglongjmp(context),
@@ -3060,6 +3061,36 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         } else { None };
         if context.arg(2) != 0 { write_user_value(context.arg(2), old)?; }
         if let Some(mask) = requested { tcb.set_signal_mask(mask); }
+        Ok(0)
+    }
+
+    fn syscall_rt_sigwait(&mut self, context: SyscallContext) -> KernelResult<u64> {
+        let tid=context.thread.ok_or(KernelError::UnknownThread)?;
+        let ti=self.locate_thread(tid)?;
+        let t=self.thread_table[ti].ok_or(KernelError::UnknownThread)?;
+        if t.process!=context.caller || t.sigwait_mask.is_some() || t.suspend_mask.is_some(){
+            return Err(KernelError::InvalidArgument);
+        }
+        let mut mask=SignalMask::from_bits(context.arg(0));
+        mask.remove(SIGKILL);mask.remove(19);
+        // POSIX requires the caller to block the signals before waiting.
+        if mask.bits()==0 || mask.bits() & !t.signal_mask.bits()!=0 {
+            return Err(KernelError::InvalidArgument);
+        }
+        let pi=self.locate_process(context.caller)?;
+        if let Some(signal)=self.process_table[pi].as_mut().ok_or(KernelError::UnknownProcess)?
+            .pending_signals.take_matching(mask) {
+            return Ok(signal as u64);
+        }
+        // The BSP owns queue and scheduler transitions. No user output
+        // pointer is retained: the selected signal is returned in RAX.
+        self.thread_table[ti].as_mut().ok_or(KernelError::UnknownThread)?.sigwait_mask=Some(mask);
+        if let Err(e)=self.block_thread(tid){
+            if let Some(t)=self.thread_table[ti].as_mut(){t.sigwait_mask=None;}
+            return Err(e);
+        }
+        // Blocked syscall traps do not return until queue_signal supplies
+        // the actual result and wakes this thread.
         Ok(0)
     }
 
@@ -5675,7 +5706,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         if signal==18 {
             if let Some(p)=self.process_table[index].as_mut(){p.pending_signals.discard(&[19,20,21,22]);}
             self.continue_job(pid)?;
-            if pcb.signal_actions[18].handler<=1{return Ok(());}
+            if pcb.signal_actions[18].handler<=1 && !self.thread_table.iter().flatten().any(|t|t.process==pid && t.signal_mask.contains(18)){return Ok(());}
         } else if matches!(signal,19..=22) {
             if let Some(p)=self.process_table[index].as_mut(){p.pending_signals.discard(&[18]);}
             if signal==19{return self.stop_job(pid,signal);}
@@ -5683,7 +5714,22 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         if signal==SIGKILL {
             self.exit_process(pid,ExitStatus::signaled(signal));return Ok(());
         }
-        if pcb.signal_actions[signal as usize].handler==1 || (pcb.signal_actions[signal as usize].handler==0 && matches!(signal,SIGCHLD|18|23|28)){return Ok(());}
+        // A synchronous waiter consumes a selected signal before ordinary
+        // disposition or delivery. Wake exactly one waiter, without running
+        // a handler or exposing a pending signal to a sibling checkpoint.
+        if let Some(waiter)=self.thread_table.iter().flatten().find(|t|
+            t.process==pid && t.state!=ThreadState::Terminated &&
+            t.sigwait_mask.is_some_and(|m|m.contains(signal))).map(|t|t.id) {
+            let ti=self.locate_thread(waiter)?;
+            if let Some(t)=self.thread_table[ti].as_mut(){t.sigwait_mask=None;}
+            self.write_thread_syscall_result(waiter,signal as u64);
+            return self.wake_thread(waiter);
+        }
+        let default_ignored=pcb.signal_actions[signal as usize].handler==0 && matches!(signal,SIGCHLD|18|23|28);
+        if pcb.signal_actions[signal as usize].handler==1 ||
+            (default_ignored && !self.thread_table.iter().flatten().any(|t|t.process==pid && t.signal_mask.contains(signal))){
+            return Ok(());
+        }
         if matches!(signal,20..=22) && pcb.signal_actions[signal as usize].handler==0 && self.group_orphaned(pcb.session,pcb.process_group){return Ok(());}
         // Default stop of an entirely blocked process need not first awaken
         // its unrelated futex, child-wait, or timer operation.
@@ -5759,6 +5805,11 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         let thread_index = self.locate_thread(thread)?;
         let tcb = self.thread_table[thread_index].ok_or(KernelError::UnknownThread)?;
         let process_index = self.locate_process(pid)?;
+        // A spurious scheduling wake is not completion of a synchronous wait.
+        if tcb.sigwait_mask.is_some(){
+            if tcb.state!=ThreadState::Blocked{self.block_thread(thread)?;}
+            return Ok(());
+        }
         // Defer catchable signals only at the bounded nesting limit.
         let mask = if tcb.signal_depth==tcb.signal_frames.len() { SignalMask::from_bits(u64::MAX) } else { tcb.signal_mask };
         // When suspended, discard ignored signals and continue checking
@@ -9516,6 +9567,33 @@ mod tests {
             Err(KernelError::InvalidArgument)
         ));
         assert_eq!(process_state(&kernel, pid), ProcessState::Ready);
+    }
+
+    #[test]
+    fn sigwait_consumes_pending_and_wakes_only_for_selected_signal() {
+        let mut kernel=boot_kernel();
+        let pid=kernel.spawn_initial_process(Credentials::system()).unwrap();
+        let tid=kernel.first_thread_for_process(pid).unwrap();
+        let ti=kernel.locate_thread(tid).unwrap();
+        let pi=kernel.locate_process(pid).unwrap();
+        let mut mask=SignalMask::EMPTY;mask.insert(10);mask.insert(12);
+        kernel.thread_table[ti].as_mut().unwrap().signal_mask=mask;
+        let mut selected=SignalMask::EMPTY;selected.insert(10);
+        let ctx=||SyscallContext::new(pid,Some(tid),[selected.bits(),0,0,0,0,0]);
+        kernel.queue_signal(pid,10).unwrap();
+        assert_eq!(kernel.handle_syscall(SyscallNumber::RtSigwait.raw(),ctx()).unwrap(),10);
+        assert_eq!(kernel.handle_syscall(SyscallNumber::RtSigwait.raw(),ctx()).unwrap(),0);
+        assert_eq!(kernel.thread_table[ti].unwrap().state,ThreadState::Blocked);
+        kernel.queue_signal(pid,12).unwrap();
+        assert_eq!(kernel.thread_table[ti].unwrap().state,ThreadState::Blocked);
+        kernel.queue_signal(pid,10).unwrap();
+        let t=kernel.thread_table[ti].unwrap();
+        assert_eq!(t.state,ThreadState::Ready);
+        assert_eq!(t.sigwait_mask,None);
+        assert_eq!(t.signal_mask,mask);
+        assert_eq!(t.context.rax,10);
+        assert_eq!(kernel.process_table[pi].as_mut().unwrap().pending_signals.take_matching(mask),Some(12));
+        assert_eq!(kernel.process_table[pi].as_mut().unwrap().pending_signals.take_matching(mask),None);
     }
 
     #[test]
