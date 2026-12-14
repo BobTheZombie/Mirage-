@@ -558,7 +558,8 @@ impl QfsFileSystem {
         if end<=QFS_INLINE_DATA_BYTES as u64{return true;}
         let page_bytes=u64::from(QFS_PAGE_SECTORS)*QFS_SECTOR_SIZE as u64;
         let Some(pages)=end.checked_add(page_bytes-1).map(|n|n/page_bytes) else{return false;};
-        if pages>u16::MAX as u64{return false;}
+        let max_pages=if self.state.lock().superblock.version==QFS_SCALABLE_VERSION {u32::MAX as u64}else{u16::MAX as u64};
+        if pages>max_pages{return false;}
         let old_pages=if record.extent_count==0{0}else{u64::from(record.extents[0].page_count)};
         if old_pages>=pages{return true;}
         let state=self.state.lock();
@@ -1409,7 +1410,7 @@ impl QfsFileSystem {
         if at.checked_add(pages)?<=total{Some(at)}else{None}
     }
 
-    fn set_extent(record: &mut QfsInodeRecord, start: u64, pages: u16) {
+    fn set_extent(record: &mut QfsInodeRecord, start: u64, pages: u32) {
         let per = u64::from(QFS_BOOK_PAGES) - 1;
         record.extents[0] = QfsExtentRecord {
             logical_page: 0, book_id: (start / per + 1) as u32,
@@ -1451,7 +1452,9 @@ impl QfsFileSystem {
         let device = self.block_device.ok_or(FsError::NoSpace)?;
         let page_bytes = u64::from(QFS_PAGE_SECTORS) * QFS_SECTOR_SIZE as u64;
         let pages = end.checked_add(page_bytes - 1).ok_or(FsError::NoSpace)? / page_bytes;
-        let pages16 = u16::try_from(pages).map_err(|_| FsError::NoSpace)?;
+        let max_pages=if self.state.lock().superblock.version==QFS_SCALABLE_VERSION {u32::MAX as u64}else{u16::MAX as u64};
+        if pages>max_pages{return Err(FsError::NoSpace);}
+        let pages32=u32::try_from(pages).map_err(|_|FsError::NoSpace)?;
         let old_pages = if record.extent_count == 0 { 0 } else { u64::from(record.extents[0].page_count) };
         if old_pages >= pages { return Ok(()); }
         #[cfg(feature="qfs-performance")]
@@ -1492,7 +1495,7 @@ impl QfsFileSystem {
                 p+=run;
             }
         }
-        Self::set_extent(record, start, pages16);
+        Self::set_extent(record, start, pages32);
         Ok(())
     }
 
@@ -1615,7 +1618,7 @@ impl QfsFileSystem {
             record.extents = [QfsExtentRecord::empty();2];
         } else {
             let page_bytes = u64::from(QFS_PAGE_SECTORS) * QFS_SECTOR_SIZE as u64;
-            record.extents[0].page_count = ((size + page_bytes - 1) / page_bytes) as u16;
+            record.extents[0].page_count = u32::try_from(size.div_ceil(page_bytes)).map_err(|_|FsError::NoSpace)?;
         }
         if let Some(device) = self.block_device { device.flush().map_err(map_device_error)?; }
         let tx = self.begin_transaction()?;
