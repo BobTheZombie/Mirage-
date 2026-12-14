@@ -14,6 +14,7 @@ typedef void (*sighandler_t)(int);
 #define SIGQUIT 3
 #define SIGILL 4
 #define SIGABRT 6
+#define SIGBUS 7
 #define SIGFPE 8
 #define SIGKILL 9
 #define SIGUSR1 10
