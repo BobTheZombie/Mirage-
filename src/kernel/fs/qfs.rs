@@ -1154,12 +1154,25 @@ impl QfsFileSystem {
         let per=inode_records_per_sector(&superblock);
         let count = inode_table_sectors(&superblock);
         let mut sector = [0u8; QFS_SECTOR_SIZE];
-        for i in 0..count {
+        // Discover dirty sectors under one lock instead of acquiring the
+        // state lock for every empty inode slot on a large v6 volume.
+        let dirty = {
+            let state=self.state.lock();
+            let mut dirty=Vec::new();
+            dirty.try_reserve_exact(count.min(QFS_MAX_JOURNAL_RECORDS)).map_err(|_|FsError::NoSpace)?;
+            for (i,bits) in state.inode_dirty[..count*per].chunks(per).enumerate(){
+                if bits.iter().any(|v|*v){
+                    if dirty.len()==dirty.capacity(){return Err(FsError::JournalRequired);}
+                    dirty.push(i);
+                }
+            }
+            dirty
+        };
+        for i in dirty {
             let offset = i * per;
             {
                 let mut state = self.state.lock();
                 let end = offset + per;
-                if !state.inode_dirty[offset..end].iter().any(|dirty| *dirty) { continue; }
                 if superblock.flags & QFS_FULL_TABLE != 0 {
                     for slot in offset..end {
                         if state.inode_dirty[slot] {
@@ -1169,8 +1182,6 @@ impl QfsFileSystem {
                         }
                     }
                 }
-                // Serialize the complete cached sector, preserving its clean neighbour.
-                // No disk read is needed; the cache is authoritative under operation lock.
                 serialize_volume_inode_sector(&superblock,&state.inodes[offset..end], &mut sector)?;
             }
             self.journal_write(transaction_id, QfsJournalRecordKind::MetadataWrite, 0, inode_sector_at(&superblock,i).ok_or(FsError::CorruptFilesystem)?, &sector)?;
@@ -1182,11 +1193,22 @@ impl QfsFileSystem {
     fn persist_times(&self,tx:QfsTransactionId)->Result<(),FsError> {
         let sb=self.state.lock().superblock;
         if sb.flags&QFS_POSIX_TIMES==0{return Ok(());}
-        for i in 0..time_table_sectors(&sb) {
+        let dirty={
+            let state=self.state.lock();
+            let mut dirty=Vec::new();
+            dirty.try_reserve_exact(time_table_sectors(&sb).min(QFS_MAX_JOURNAL_RECORDS)).map_err(|_|FsError::NoSpace)?;
+            for (i,bit) in state.time_dirty[..time_table_sectors(&sb)].iter().enumerate(){
+                if *bit {
+                    if dirty.len()==dirty.capacity(){return Err(FsError::JournalRequired);}
+                    dirty.push(i);
+                }
+            }
+            dirty
+        };
+        for i in dirty {
             let mut sector=[0;QFS_SECTOR_SIZE];
             {
                 let state=self.state.lock();
-                if !state.time_dirty[i]{continue;}
                 let off=i*QFS_TIMES_PER_SECTOR;
                 serialize_time_sector(&state.times[off..off+QFS_TIMES_PER_SECTOR],&mut sector)?;
             }
@@ -1291,41 +1313,69 @@ impl QfsFileSystem {
         let state=self.state.lock();
         if state.superblock.flags & QFS_FULL_TABLE == 0 {return Ok(());}
         let root=state.inode_by_id(InodeId::ROOT).ok_or(FsError::CorruptFilesystem)?;
-        if decode_inode_kind(root.kind)!=InodeKind::Directory || root.parent_inode!=root.inode {return Err(FsError::CorruptFilesystem);}
+        if decode_inode_kind(root.kind)!=InodeKind::Directory || root.parent_inode!=root.inode || root.links==0 {return Err(FsError::CorruptFilesystem);}
         let total=Self::data_pages(&state.superblock);
         let page_bytes=u64::from(QFS_PAGE_SECTORS)*QFS_SECTOR_SIZE as u64;
-        for (i,record) in state.inodes.iter().enumerate() {
-            let Some(r)=record else{continue;};
-            if r.inode!=InodeId::ROOT.raw() && r.links!=0 {
-                if r.name_len==0 || r.name_len as usize>name_capacity(&state.superblock) || r.name().is_empty() || r.name().contains('/') || matches!(r.name(),"."|"..") {
+        // Sort live slots once. V5's nested scans were quadratic in the
+        // inode count, unsuitable for remounting large source trees.
+        let mut ids=Vec::new();
+        let live=count_options(&state.inodes);
+        ids.try_reserve_exact(live).map_err(|_|FsError::NoSpace)?;
+        for (slot,r) in state.inodes.iter().enumerate(){
+            if let Some(r)=r{ids.push((r.inode,slot));}
+        }
+        ids.sort_unstable();
+        let mut ranges=Vec::new();
+        ranges.try_reserve_exact(live).map_err(|_|FsError::NoSpace)?;
+        let mut names=Vec::new();
+        names.try_reserve_exact(live).map_err(|_|FsError::NoSpace)?;
+        let mut at=0;
+        while at<ids.len(){
+            let id=ids[at].0;
+            let end=at+ids[at..].partition_point(|entry|entry.0==id);
+            let first=state.inodes[ids[at].1].ok_or(FsError::CorruptFilesystem)?;
+            let start=Self::extent_start(first);
+            if first.extent_count!=0{
+                let s=start.ok_or(FsError::CorruptFilesystem)?;
+                let e=s+u64::from(first.extents[0].page_count);
+                if e>total || first.size>u64::from(first.extents[0].page_count)*page_bytes{return Err(FsError::CorruptFilesystem);}
+                ranges.push((s,e,id));
+            } else if first.size>QFS_INLINE_DATA_BYTES as u64 && decode_inode_kind(first.kind)==InodeKind::RegularFile {
+                return Err(FsError::CorruptFilesystem);
+            }
+            if first.links==0 {
+                if end-at!=1 || id==InodeId::ROOT.raw(){return Err(FsError::CorruptFilesystem);}
+            } else if end-at!=usize::from(first.links){return Err(FsError::CorruptFilesystem);}
+            for &(_,slot) in &ids[at..end]{
+                let r=state.inodes[slot].ok_or(FsError::CorruptFilesystem)?;
+                if r.links!=first.links||r.kind!=first.kind||r.extent_count!=first.extent_count||
+                   Self::extent_start(r)!=start||r.extents[0].page_count!=first.extents[0].page_count||r.size!=first.size {
                     return Err(FsError::CorruptFilesystem);
                 }
+                if id==InodeId::ROOT.raw()||r.links==0{continue;}
+                if r.name_len==0||r.name_len as usize>name_capacity(&state.superblock)||r.name().is_empty()||r.name().contains('/')||matches!(r.name(),"."|".."){
+                    return Err(FsError::CorruptFilesystem);
+                }
+                names.push((r.parent_inode,slot));
                 let mut parent=r.parent_inode;
                 let mut depth=0;
-                while parent!=InodeId::ROOT.raw() {
-                    let p=state.inode_by_id(InodeId::new(parent)).ok_or(FsError::CorruptFilesystem)?;
-                    if decode_inode_kind(p.kind)!=InodeKind::Directory || p.links==0 || depth>=state.inodes.len() {return Err(FsError::CorruptFilesystem);}
+                while parent!=InodeId::ROOT.raw(){
+                    let pidx=ids.binary_search_by_key(&parent,|v|v.0).map_err(|_|FsError::CorruptFilesystem)?;
+                    let p=state.inodes[ids[pidx].1].ok_or(FsError::CorruptFilesystem)?;
+                    if decode_inode_kind(p.kind)!=InodeKind::Directory||p.links==0||depth>=live{return Err(FsError::CorruptFilesystem);}
                     parent=p.parent_inode;depth+=1;
                 }
-                if state.inodes[..i].iter().flatten().any(|other| other.links!=0 && other.parent_inode==r.parent_inode && other.name()==r.name()) {return Err(FsError::CorruptFilesystem);}
-                if state.link_count(InodeId::new(r.inode))!=r.links {return Err(FsError::CorruptFilesystem);}
             }
-            if r.extent_count==0 {
-                if r.size>QFS_INLINE_DATA_BYTES as u64 && decode_inode_kind(r.kind)==InodeKind::RegularFile {return Err(FsError::CorruptFilesystem);}
-                continue;
-            }
-            let start=Self::extent_start(*r).ok_or(FsError::CorruptFilesystem)?;
-            let end=start+u64::from(r.extents[0].page_count);
-            if end>total || r.size>u64::from(r.extents[0].page_count)*page_bytes {return Err(FsError::CorruptFilesystem);}
-            for other in state.inodes[..i].iter().flatten() {
-                if let Some(s)=Self::extent_start(*other) {
-                    let e=s+u64::from(other.extents[0].page_count);
-                    if other.inode==r.inode {
-                        if start!=s || end!=e || r.size!=other.size {return Err(FsError::CorruptFilesystem);}
-                    } else if start<e && s<end {return Err(FsError::CorruptFilesystem);}
-                }
-            }
+            at=end;
         }
+        names.sort_unstable_by(|a,b|a.0.cmp(&b.0).then_with(||
+            state.inodes[a.1].as_ref().unwrap().name().cmp(state.inodes[b.1].as_ref().unwrap().name())));
+        if names.windows(2).any(|w|w[0].0==w[1].0&&
+            state.inodes[w[0].1].as_ref().unwrap().name()==state.inodes[w[1].1].as_ref().unwrap().name()){
+            return Err(FsError::CorruptFilesystem);
+        }
+        ranges.sort_unstable();
+        if ranges.windows(2).any(|w|w[0].1>w[1].0){return Err(FsError::CorruptFilesystem);}
         Ok(())
     }
 
@@ -1340,20 +1390,23 @@ impl QfsFileSystem {
     }
 
     fn find_free_run(state: &QfsState, pages: u64) -> Option<u64> {
-        let mut start = 0u64;
-        while start.checked_add(pages)? <= Self::data_pages(&state.superblock) {
-            let end = start + pages;
-            let mut next = start;
-            for r in state.inodes.iter().flatten() {
-                if let Some(other) = Self::extent_start(*r) {
-                    let other_end = other + u64::from(r.extents[0].page_count);
-                    if start < other_end && other < end { next = next.max(other_end); }
-                }
+        // First-fit across sorted occupied runs; duplicate hard-link records
+        // collapse naturally by advancing the high-water mark with max().
+        let mut ranges=Vec::new();
+        ranges.try_reserve_exact(count_options(&state.inodes)).ok()?;
+        for r in state.inodes.iter().flatten(){
+            if let Some(start)=Self::extent_start(*r){
+                ranges.push((start,start+u64::from(r.extents[0].page_count)));
             }
-            if next == start { return Some(start); }
-            start = next;
         }
-        None
+        ranges.sort_unstable();
+        let mut at=0u64;
+        let total=Self::data_pages(&state.superblock);
+        for (start,end) in ranges{
+            if at.checked_add(pages)?<=start{return Some(at);}
+            at=at.max(end);
+        }
+        if at.checked_add(pages)?<=total{Some(at)}else{None}
     }
 
     fn set_extent(record: &mut QfsInodeRecord, start: u64, pages: u16) {
