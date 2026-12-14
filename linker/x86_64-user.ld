@@ -28,6 +28,26 @@ SECTIONS
         *(.got .got.*)
         BYTE(0)
     } :data
+    /* Native C libraries also use constructor attributes for CPU dispatch.
+     * Explicitly map and retain arrays rather than rely on orphan sections. */
+    .preinit_array : ALIGN(8) {
+        __preinit_array_start = .;
+        KEEP(*(SORT_BY_INIT_PRIORITY(.preinit_array.*)))
+        KEEP(*(.preinit_array))
+        __preinit_array_end = .;
+    } :data
+    .init_array : ALIGN(8) {
+        __init_array_start = .;
+        KEEP(*(SORT_BY_INIT_PRIORITY(.init_array.*)))
+        KEEP(*(.init_array))
+        __init_array_end = .;
+    } :data
+    .fini_array : ALIGN(8) {
+        __fini_array_start = .;
+        KEEP(*(SORT_BY_INIT_PRIORITY(.fini_array.*)))
+        KEEP(*(.fini_array))
+        __fini_array_end = .;
+    } :data
     /* Variant II static TLS: align the template's beginning to a page,
      * and force at least 16-byte PT_TLS alignment. GCC/ld local-exec
      * offsets are relative to the rounded end of this image (FS base). */
