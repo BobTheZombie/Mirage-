@@ -61,6 +61,16 @@ int main(void){
     CHECK(!strcmp(setlocale(LC_ALL,"en_US-utf8"),"en_US.UTF-8"));
     CHECK(!strcmp(localeconv()->thousands_sep,",")&&!strcmp(localeconv()->currency_symbol,"$"));
     CHECK(strcoll("\xc3\xa9","z")<0);
+    CHECK(wcscoll(L"\u00e9",L"z")<0);
+    wchar_t ka[64],kb[64];
+    size_t klen=wcsxfrm(NULL,L"\u00e9",0);
+    CHECK(klen==wcsxfrm(ka,L"\u00e9",64)&&klen<64);
+    CHECK(wcsxfrm(kb,L"z",64)<64&&wcscmp(ka,kb)<0);
+    CHECK(wcscoll(L"a",L"A")>0);
+    CHECK(wcsxfrm(ka,L"a",64)<64&&wcsxfrm(kb,L"A",64)<64&&wcscmp(ka,kb)>0);
+    CHECK(setlocale(LC_COLLATE,"C")&&wcscoll(L"\u00e9",L"z")>0);
+    CHECK(wcsxfrm(ka,L"abc",64)==3&&!wcscmp(ka,L"abc"));
+    CHECK(setlocale(LC_COLLATE,"en_US.UTF-8"));
     char a[64],b[64];
     CHECK(strxfrm(a,"\xc3\xa9",sizeof a)<sizeof a&&strxfrm(b,"z",sizeof b)<sizeof b&&strcmp(a,b)<0);
     CHECK(setlocale(LC_NUMERIC,"C")&&!strcmp(localeconv()->thousands_sep,""));
