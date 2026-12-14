@@ -543,6 +543,19 @@ int sigaction(int sig,const struct sigaction *act,struct sigaction *old){
     return (int)C4(RT_SIGACTION,sig,act,old,__mirage_signal_restorer);
 }
 int sigprocmask(int how,const sigset_t *set,sigset_t *old){return (int)C3(RT_SIGPROCMASK,how,set,old);}
+/* POSIX sigwait returns an error number, not -1, and leaves errno intact.
+ * The kernel returns the selected signal directly, retaining no user pointer. */
+int sigwait(const sigset_t *set,int *sig){
+    if(!set||!sig)return EINVAL;
+    int saved=errno;
+    long result=C1(RT_SIGWAIT,*set);
+    int error=result<0?errno:0;
+    errno=saved;
+    if(error)return error;
+    if(result<=0||result>64)return EIO;
+    *sig=(int)result;
+    return 0;
+}
 int sigsuspend(const sigset_t *mask){if(!mask){errno=EFAULT;return -1;}return (int)C1(RT_SIGSUSPEND,mask);}
 int sigemptyset(sigset_t *set){if(!set){errno=EINVAL;return -1;}*set=0;return 0;}
 int sigfillset(sigset_t *set){if(!set){errno=EINVAL;return -1;}*set=~0UL;return 0;}
