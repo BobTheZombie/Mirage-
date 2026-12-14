@@ -362,3 +362,46 @@ size_t strxfrm(char *dst,const char *s,size_t n){
     if(len<n)dst[len]=0;
     return len;
 }
+
+/* LC_COLLATE also applies to already-decoded strings, independently of
+ * LC_CTYPE. Use the same bootstrap English primary weights as strcoll. */
+static unsigned wide_coll_next(const wchar_t **input){
+    while(**input){
+        unsigned cp=(unsigned)*(*input)++;
+        cp=case_map(cp,unicode_collation,sizeof unicode_collation/sizeof unicode_collation[0]);
+        if(cp)return cp;
+    }
+    return 0;
+}
+int wcscoll(const wchar_t *a,const wchar_t *b){
+    if(!__mirage_locale_is_us(LC_COLLATE))return wcscmp(a,b);
+    const wchar_t *p=a,*q=b;
+    for(;;){
+        unsigned x=wide_coll_next(&p),y=wide_coll_next(&q);
+        if(x!=y)return x<y?-1:1;
+        if(!x)return wcscmp(a,b);
+    }
+}
+static void wide_key(wchar_t *dst,size_t n,size_t *len,wchar_t value){
+    if(*len<n)dst[*len]=value;
+    ++*len;
+}
+size_t wcsxfrm(wchar_t *dst,const wchar_t *s,size_t n){
+    if(!__mirage_locale_is_us(LC_COLLATE)){
+        size_t len=wcslen(s);
+        if(n)wmemcpy(dst,s,len<n?len+1:n);
+        return len;
+    }
+    const wchar_t *p=s;size_t len=0;unsigned cp;
+    while((cp=wide_coll_next(&p))!=0){
+        /* Three positive units preserve all 32-bit primary weights.
+         * Reserve 0 for termination and 1 for the primary/tie separator. */
+        wide_key(dst,n,&len,(wchar_t)(2+(cp>>22)));
+        wide_key(dst,n,&len,(wchar_t)(2+((cp>>11)&2047)));
+        wide_key(dst,n,&len,(wchar_t)(2+(cp&2047)));
+    }
+    wide_key(dst,n,&len,1);
+    while(*s)wide_key(dst,n,&len,*s++);
+    if(len<n)dst[len]=0;
+    return len;
+}
