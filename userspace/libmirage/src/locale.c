@@ -289,7 +289,7 @@ char *nl_langinfo(nl_item item){
     if(item>=MON_1&&item<=MON_12)return (char *)months[item-MON_1];
     if(item>=ABMON_1&&item<=ABMON_12)return (char *)abmonths[item-ABMON_1];
     switch(item){
-        case CODESET:return loc(bits,LC_CTYPE)==LOC_C?"ISO-8859-1":"UTF-8";
+        case CODESET:return loc(bits,LC_CTYPE)==LOC_C?"ANSI_X3.4-1968":"UTF-8";
         case RADIXCHAR:return dot;
         case THOUSEP:return loc(bits,LC_NUMERIC)==LOC_US?comma:empty;
         case D_T_FMT:return us?"%a %d %b %Y %r":"%a %b %e %T %Y";
