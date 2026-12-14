@@ -7,6 +7,10 @@
 __BEGIN_DECLS
 typedef uint64_t rlim_t;
 #define RLIM_INFINITY ((rlim_t)-1)
+/* All finite limits are representable in the native 64-bit rlim_t ABI.
+ * Like Linux, the saved-limit sentinel values alias RLIM_INFINITY. */
+#define RLIM_SAVED_CUR RLIM_INFINITY
+#define RLIM_SAVED_MAX RLIM_INFINITY
 struct rlimit { rlim_t rlim_cur, rlim_max; };
 /* Native LP64 wait4 resource record. User CPU time is accounted;
  * system time and other resource counters are not yet metered. */
