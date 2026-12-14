@@ -650,13 +650,15 @@ GNU_OFFLINE ?= 0
 gnu-sources:
 	python3 tools/gnu-fetch.py --directory "$(abspath $(GNU_SOURCE_DIR))" --offline $(GNU_OFFLINE) hello coreutils
 gnu-sources-all:
-	python3 tools/gnu-fetch.py --directory "$(abspath $(GNU_SOURCE_DIR))" --offline $(GNU_OFFLINE) --extract hello coreutils grep sed bash python binutils gcc make zlib tar gzip
+	python3 tools/gnu-fetch.py --directory "$(abspath $(GNU_SOURCE_DIR))" --offline $(GNU_OFFLINE) --extract hello coreutils grep sed bash python binutils gcc make zlib tar gzip xz bzip2 diffutils patch
 gnu-port-source:
 	@test -n "$(strip $(GNU_PORT))" || { echo "error: GNU_PORT must name a package" >&2; exit 1; }
 	python3 tools/gnu-fetch.py --directory "$(abspath $(GNU_SOURCE_DIR))" --offline $(GNU_OFFLINE) --extract "$(GNU_PORT)"
 # Optional full upstream ports; failed configure/build/ELF validation aborts ISO creation.
 GNU_FULL_PORTS ?=
 GNU_ARCHIVE_TOOLS ?= 0
+# Opt-in extended source/archive development utilities.
+GNU_EXTENDED_TOOLS ?= 0
 # Optional native toolchain staging: binutils or gcc (which includes binutils).
 GNU_TOOLCHAIN ?=
 .PHONY: gnu-programs install-gnu-programs
@@ -668,6 +670,7 @@ install-gnu-programs: gnu-programs
 	install -m755 $(BUILD_DIR)/libmirage/gnu-smoke $(BUILD_DIR)/libmirage/locale $(BUILD_DIR)/libmirage/locale-smoke $(BUILD_DIR)/libmirage/glob-smoke $(BUILD_DIR)/libmirage/sigwait-wctype-smoke $(BUILD_DIR)/libmirage/posix-process $(BUILD_DIR)/libmirage/pthread-smoke $(BUILD_DIR)/libmirage/math-smoke $(BUILD_DIR)/libmirage/stdio-buffer-smoke $(BUILD_DIR)/libmirage/smp-scale-smoke $(BUILD_DIR)/libmirage/mtss-bench $(BUILD_DIR)/libmirage/kernel-restart $(BUILD_DIR)/gnu/bin/hello $(BUILD_DIR)/gnu/bin/true $(BUILD_DIR)/gnu/bin/false $(addprefix $(BUILD_DIR)/gnu/bin/,echo printenv basename dirname) $(BUILD_DIR)/rootfs/usr/bin/
 	+@set -e; $(foreach port,$(GNU_FULL_PORTS),echo "Installing GNU port: $(port)"; $(MAKE) gnu-port-install GNU_PORT="$(port)";) :
 	+@case "$(GNU_ARCHIVE_TOOLS)" in 0) ;; 1) $(MAKE) gnu-archive-tools ;; *) echo "invalid GNU_ARCHIVE_TOOLS" >&2; exit 1 ;; esac
+	+@case "$(GNU_EXTENDED_TOOLS)" in 0) ;; 1) $(MAKE) gnu-extended-tools ;; *) echo "invalid GNU_EXTENDED_TOOLS" >&2; exit 1 ;; esac
 	+@case "$(GNU_TOOLCHAIN)" in "" ) ;; binutils) $(MAKE) gnu-binutils ;; gcc) $(MAKE) gnu-gcc ;; *) echo "invalid GNU_TOOLCHAIN" >&2; exit 1 ;; esac
 
 # Experimental cross-configure probe for upstream packages (not an ISO dependency).
@@ -805,3 +808,22 @@ gnu-archive-tools: gnu-zlib
 	+$(MAKE) gnu-tar
 	+$(MAKE) gnu-gzip
 	install -Dm644 userspace/gnu/archive-smoke.sh $(BUILD_DIR)/rootfs/usr/share/mirage/archive-smoke.sh
+
+# Native static XZ and bzip2 SDKs plus source comparison/patching commands.
+.PHONY: gnu-xz gnu-bzip2 gnu-diffutils gnu-patch gnu-extended-tools
+gnu-xz:
+	+$(MAKE) gnu-port-build GNU_PORT=xz
+	python3 tools/native-compression.py xz "$(abspath $(GNU_SOURCE_DIR))" "$(abspath $(BUILD_DIR))"
+gnu-bzip2: gnu-sysroot-check
+	python3 tools/gnu-fetch.py --directory "$(abspath $(GNU_SOURCE_DIR))" --offline $(GNU_OFFLINE) --extract bzip2
+	python3 tools/native-compression.py bzip2 "$(abspath $(GNU_SOURCE_DIR))" "$(abspath $(BUILD_DIR))"
+gnu-diffutils:
+	+$(MAKE) gnu-port-install GNU_PORT=diffutils
+gnu-patch:
+	+$(MAKE) gnu-port-install GNU_PORT=patch
+gnu-extended-tools:
+	+$(MAKE) gnu-xz
+	+$(MAKE) gnu-bzip2
+	+$(MAKE) gnu-diffutils
+	+$(MAKE) gnu-patch
+	install -Dm644 userspace/gnu/extended-tools-smoke.sh $(BUILD_DIR)/rootfs/usr/share/mirage/extended-tools-smoke.sh
