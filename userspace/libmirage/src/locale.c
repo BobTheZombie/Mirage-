@@ -122,3 +122,38 @@ wint_t btowc(int c){
 int wctob(wint_t c){
     return c<=UCHAR_MAX?(int)c:-1;
 }
+
+/* Mirage's C/POSIX locale shares its byte classification with ctype.
+ * Reject WEOF and out-of-range wide characters before narrowing. */
+#include <ctype.h>
+#include <wctype.h>
+#define WCLASS(name) int isw##name(wint_t c){return c<=UCHAR_MAX && is##name((int)c);}
+WCLASS(alnum) WCLASS(alpha) WCLASS(blank) WCLASS(cntrl)
+WCLASS(digit) WCLASS(graph) WCLASS(lower) WCLASS(print)
+WCLASS(punct) WCLASS(space) WCLASS(upper) WCLASS(xdigit)
+#undef WCLASS
+wint_t towlower(wint_t c){return c<=UCHAR_MAX?(wint_t)tolower((int)c):c;}
+wint_t towupper(wint_t c){return c<=UCHAR_MAX?(wint_t)toupper((int)c):c;}
+static const struct {const char *name;int (*test)(wint_t);} wide_classes[]={
+    {"alnum",iswalnum},{"alpha",iswalpha},{"blank",iswblank},
+    {"cntrl",iswcntrl},{"digit",iswdigit},{"graph",iswgraph},
+    {"lower",iswlower},{"print",iswprint},{"punct",iswpunct},
+    {"space",iswspace},{"upper",iswupper},{"xdigit",iswxdigit}
+};
+#define WCLASS_COUNT (sizeof wide_classes/sizeof wide_classes[0])
+wctype_t wctype(const char *name){
+    if(name)for(size_t i=0;i<WCLASS_COUNT;i++)
+        if(!strcmp(name,wide_classes[i].name))return (wctype_t)(i+1);
+    return 0;
+}
+int iswctype(wint_t c,wctype_t desc){
+    return desc&&desc<=WCLASS_COUNT?wide_classes[desc-1].test(c):0;
+}
+wctrans_t wctrans(const char *name){
+    if(name&&!strcmp(name,"tolower"))return 1;
+    if(name&&!strcmp(name,"toupper"))return 2;
+    return 0;
+}
+wint_t towctrans(wint_t c,wctrans_t desc){
+    return desc==1?towlower(c):desc==2?towupper(c):c;
+}
