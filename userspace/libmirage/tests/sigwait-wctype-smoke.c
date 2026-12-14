@@ -29,6 +29,22 @@ int main(void){
     int status=0;
     CHECK(waitpid(child,&status,0)==child&&WIFEXITED(status)&&WEXITSTATUS(status)==0);
     CHECK(!sigprocmask(SIG_SETMASK,&old,0));
+    /* SIGBUS is a native signal number, not a SIGSEGV alias. Test
+       explicit delivery independently of hardware fault translation. */
+    CHECK(SIGBUS==7 && SIGBUS!=SIGSEGV);
+    CHECK(!sigemptyset(&mask)&&!sigaddset(&mask,SIGBUS));
+    CHECK(!sigprocmask(SIG_BLOCK,&mask,&old));
+    CHECK(!raise(SIGBUS));
+    CHECK(!sigwait(&mask,&sig)&&sig==SIGBUS);
+    CHECK(!sigprocmask(SIG_SETMASK,&old,0));
+    child=fork();
+    CHECK(child>=0);
+    if(child==0){
+        CHECK(signal(SIGBUS,SIG_DFL)!=SIG_ERR);
+        raise(SIGBUS);
+        _exit(99);
+    }
+    CHECK(waitpid(child,&status,0)==child&&WIFSIGNALED(status)&&WTERMSIG(status)==SIGBUS);
     puts("native sigwait and wctype smoke PASS");
     return 0;
 }
