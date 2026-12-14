@@ -192,3 +192,22 @@ char *getlogin(void){
     if(error){errno=error;return NULL;}
     return name;
 }
+
+/* Install supplementary groups using the guest database and kernel ABI.
+ * Never report success when the kernel rejects a credential change. */
+int initgroups(const char *user,gid_t primary){
+    if(!user){errno=EINVAL;return -1;}
+    int capacity=1,count=capacity;
+    gid_t *groups=malloc(sizeof *groups);
+    if(!groups){errno=ENOMEM;return -1;}
+    for(;;){
+        count=capacity;
+        if(getgrouplist(user,primary,groups,&count)>=0)break;
+        if(count<=capacity){int e=errno;free(groups);errno=e;return -1;}
+        gid_t *next=reallocarray(groups,(size_t)count,sizeof *groups);
+        if(!next){free(groups);errno=ENOMEM;return -1;}
+        groups=next;capacity=count;
+    }
+    int rc=setgroups((size_t)count,groups),saved=errno;
+    free(groups);errno=saved;return rc;
+}
