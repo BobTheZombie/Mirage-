@@ -15,7 +15,7 @@
 /usr/lib/mirage/libc.a
 
 *libgcc:
-/usr/lib/gcc/x86_64-unknown-elf/14.2.0/libgcc.a /usr/lib/mirage/libgcc_eh.a
+/usr/lib/gcc/x86_64-unknown-elf/14.2.0/libgcc.a@MIRAGE_LIBGCC_EH@
 
 *link:
 %{shared:%eMirage supports static executables only} %{pie:%eMirage supports non-PIE executables only} %{!r:-m elf_x86_64 -static -T /usr/lib/mirage/x86_64-cxx.ld --build-id=none -z noexecstack -L/usr/lib/mirage}

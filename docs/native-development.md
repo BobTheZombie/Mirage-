@@ -82,3 +82,16 @@ number, preserves errno, and rejects too-small buffers without copying;
 getlogin returns static storage or NULL with errno. The guest GNU smoke
 covers successful lookup and insufficient buffer handling. Rebuild the
 SDK and native Make; no kernel, GCC or Binutils changes are necessary.
+
+## Native C++ staging correction
+
+The native GCC 14.2.0 C/C++ front ends completed compilation, but staging
+required a separate libgcc_eh.a that the static target did not install.
+The staging code now mirrors the existing cross-runtime C++ wrapper:
+include that archive only if provided inside the target toolchain prefix.
+The installed C++ specs are generated from a template to match the staged
+archives. No dummy archive or claims of exception support are made.
+Run `make gnu-gcc-cxx-stage` after a successful compiler build to reuse its
+existing binaries and matching SDK/runtime without triggering configure
+fingerprint invalidation. Existing ELF/undefined-symbol/CRT checks still
+apply. The C++ payload remains isolated from the verified QFS v4 root.

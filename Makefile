@@ -775,9 +775,13 @@ gnu-python-probe: gnu-sysroot-check
 	python3 tools/native-dev.py python "$(abspath $(GNU_SOURCE_DIR))" "$(abspath $(BUILD_DIR))"
 
 # Build C++ separately; staging intentionally does not alter build/rootfs.
-.PHONY: gnu-gcc-cxx
+.PHONY: gnu-gcc-cxx gnu-gcc-cxx-stage
 gnu-gcc-cxx: gnu-sysroot-check gnu-toolchain-sources
 	python3 tools/gnu-toolchain.py gcc-cxx "$(abspath $(GNU_SOURCE_DIR))" "$(abspath $(BUILD_DIR))" --stage
+# Reuse an already successful native C++ compiler build after staging fixes.
+# No configure, SDK rebuild or source fetch; use its matching SDK/runtime.
+gnu-gcc-cxx-stage:
+	python3 tools/gnu-toolchain.py stage-gcc-cxx "$(abspath $(GNU_SOURCE_DIR))" "$(abspath $(BUILD_DIR))" --stage
 
 .PHONY: gnu-python-build
 gnu-python-build: gnu-sysroot-check

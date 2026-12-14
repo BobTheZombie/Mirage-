@@ -462,6 +462,12 @@ def native_gcc(sources, build, stage, cxx_frontend=False):
                          "--with-gmp="+str(deps), "--with-mpfr="+str(deps),
                          "--with-mpc="+str(deps), *native_flags], env, inputs+libs+headers)
     native_make(out, env, "all-gcc")
+    stage_native_gcc(build,out,prefix,stage,cxx_frontend)
+
+def stage_native_gcc(build,out,prefix,stage,cxx_frontend=False):
+    # Staging is independent of configure/build. For an already completed
+    # build, validate the existing target ELFs without resetting its tree.
+    cross=prefix/"bin"/(TRIPLE+"-gcc")
     internal = "usr/libexec/gcc/"+TRIPLE+"/"+VERSION+"/"
     files = {"usr/bin/gcc":out/"gcc/xgcc", internal+"cc1":out/"gcc/cc1",
              internal+"collect2":out/"gcc/collect2"}
@@ -498,13 +504,29 @@ def native_gcc(sources, build, stage, cxx_frontend=False):
                 raise SystemExit("Missing target C++ runtime component: "+name)
             return p
         libstd=runtime_file("libstdc++.a")
-        for name in ("crtbegin.o","crtend.o","libgcc_eh.a"):
+        for name in ("crtbegin.o","crtend.o"):
             data.append((runtime_file(name),"usr/lib/mirage/"+name))
+        # Static bare-metal GCC may incorporate unwinding into libgcc.a
+        # instead of installing a separate libgcc_eh.a. Match the actual
+        # cross-runtime wrapper; never invent an empty archive.
+        eh=Path(subprocess.check_output([str(cxx),"-print-file-name=libgcc_eh.a"],text=True).strip())
+        have_eh=eh.is_file() and eh.resolve().is_relative_to(prefix.resolve())
+        if eh.is_file() and not have_eh:
+            raise SystemExit("Non-target libgcc_eh.a: "+str(eh))
+        template=(ROOT/"userspace/gnu/mirage-cxx.specs").read_text()
+        token="@MIRAGE_LIBGCC_EH@"
+        if template.count(token)!=1:
+            raise SystemExit("Unexpected native C++ specs template")
+        cxx_specs=out/"mirage-cxx-stage.specs"
+        cxx_specs.write_text(template.replace(token," /usr/lib/mirage/libgcc_eh.a" if have_eh else ""))
+        if have_eh:
+            data.append((eh,"usr/lib/mirage/libgcc_eh.a"))
+        print("Separate libgcc_eh.a:", "present" if have_eh else "not provided by target",flush=True)
         data += [(libstd,"usr/lib/mirage/libstdc++.a"),
                  (sdk/"lib/libc.a","usr/lib/mirage/libm.a"),
                  (sdk/"lib/crt0-cxx.o","usr/lib/mirage/crt0-cxx.o"),
                  (ROOT/"linker/x86_64-cxx.ld","usr/lib/mirage/x86_64-cxx.ld"),
-                 (ROOT/"userspace/gnu/mirage-cxx.specs","usr/lib/mirage/cxx.specs"),
+                 (cxx_specs,"usr/lib/mirage/cxx.specs"),
                  (ROOT/"userspace/gnu/cxx-smoke.sh","usr/share/mirage/cxx-smoke.sh")]
         candidates=[prefix/TRIPLE/"include/c++"/VERSION,prefix/"include/c++"/VERSION]
         cpp=next((p for p in candidates if (p/"vector").is_file()),None)
@@ -518,13 +540,15 @@ def native_gcc(sources, build, stage, cxx_frontend=False):
         # The v4 root has only 256 records and cannot hold this complete SDK.
         # Do not touch the known-good C root or claim boot readiness.
         stage_files(build/"native-cxx-stage",files,data)
+        if not have_eh:
+            (build/"native-cxx-stage/rootfs/usr/lib/mirage/libgcc_eh.a").unlink(missing_ok=True)
         print("C++ payload staged separately in",build/"native-cxx-stage/rootfs")
     else:
         stage_files(build, files, data)
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("mode", choices=("binutils", "bootstrap", "math", "runtime", "gcc", "gcc-cxx"))
+    p.add_argument("mode", choices=("binutils", "bootstrap", "math", "runtime", "gcc", "gcc-cxx", "stage-gcc-cxx"))
     p.add_argument("sources", type=Path)
     p.add_argument("build", type=Path)
     p.add_argument("--stage", action="store_true")
@@ -539,6 +563,13 @@ def main():
             bootstrap(sources,build,runtime=a.mode=="runtime")
             if a.mode=="runtime":
                 install_cxx_wrapper(build)
+    elif a.mode=="stage-gcc-cxx":
+        if not a.stage:
+            p.error("stage-gcc-cxx requires --stage")
+        # Caller must supply an existing, successfully compiled C++ build
+        # and the corresponding cross-runtime SDK. No configure or make.
+        stage_native_gcc(build,build/"toolchain/native-gcc-cxx",
+                         build/"toolchain/cross-runtime",True,cxx_frontend=True)
     elif a.mode=="gcc-cxx":
         native_gcc(sources,build,a.stage,cxx_frontend=True)
     else:
