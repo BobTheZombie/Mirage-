@@ -15,6 +15,15 @@ LZMA_SMOKE = r"""
 #include <string.h>
 #include <stdint.h>
 int main(void) {
+    const uint8_t crc_input[] = "123456789";
+    puts("liblzma: CRC32");
+    fflush(stdout);
+    if (lzma_crc32(crc_input,9,0)!=UINT32_C(0xcbf43926)) return 3;
+    puts("liblzma: CRC64");
+    fflush(stdout);
+    if (lzma_crc64(crc_input,9,0)!=UINT64_C(0x995dc9bbdf1939fa)) return 4;
+    puts("liblzma: encode/decode");
+    fflush(stdout);
     const uint8_t input[] = "Mirage liblzma native round trip";
     uint8_t compressed[512], decoded[512];
     size_t clen=0, inpos=0, outpos=0;
