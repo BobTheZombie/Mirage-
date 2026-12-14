@@ -3,6 +3,7 @@
 #include <stddef.h>
 #include <features.h>
 typedef __WINT_TYPE__ wint_t;
+/* Packed UTF-8 accumulator and continuation state; zero is initial. */
 typedef struct { unsigned int state; } mbstate_t;
 #define WEOF ((wint_t)-1)
 #ifndef WCHAR_MIN
@@ -18,6 +19,8 @@ size_t wcrtomb(char *,wchar_t,mbstate_t *);
 int mbsinit(const mbstate_t *);
 size_t mbsrtowcs(wchar_t *,const char **,size_t,mbstate_t *);
 size_t wcsrtombs(char *,const wchar_t **,size_t,mbstate_t *);
+int wcwidth(wchar_t);
+int wcswidth(const wchar_t *,size_t);
 size_t wcslen(const wchar_t *);
 wint_t btowc(int);
 int wctob(wint_t);
