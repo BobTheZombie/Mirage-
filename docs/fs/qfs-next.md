@@ -145,3 +145,24 @@ Run cargo test --features qfs-std --lib qfs_next on Linux. Tests cover
 persistent modes, offsets beyond 4 GiB, stable handles across rename, append,
 search permissions and refusal to delete open files. No kernel/guest validation
 has been performed by the patch author.
+
+## Hosted root-tree import
+
+The hosted qfs-next CLI now supports `populate IMAGE DIRECTORY` for an empty
+v5 volume. It imports regular files and directories in one COW transaction,
+retains ordinary mode bits, sets guest ownership to 0:0 and rejects symlinks,
+special files and out-of-range paths rather than silently losing them. It
+copies hardlinked regular files independently, not as shared inodes. Only
+use a quiescent, trusted input directory and a disposable image. The import
+does not mount the kernel root or extend the legacy path ABI.
+
+Example with the separate native C++ staging tree:
+
+    cargo build --features qfs-std --bin qfs-next
+    target/debug/qfs-next mkfs build/qfs5-cxx-test.img 2147483648
+    target/debug/qfs-next populate build/qfs5-cxx-test.img build/native-cxx-stage/rootfs
+    target/debug/qfs-next check build/qfs5-cxx-test.img
+
+The CLI check validates mount/catalog structure, not file contents. Compare
+selected file bytes with the read command before attempting boot integration.
+The C++ payload alone is not a complete bootable root.
