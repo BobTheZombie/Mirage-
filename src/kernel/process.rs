@@ -630,6 +630,14 @@ impl PendingSignalQueue {
         }
     }
 
+    /// Remove exactly one matching pending signal, without invoking a handler.
+    pub fn take_matching(&mut self, mask: SignalMask) -> Option<u8> {
+        for slot in &mut self.signals {
+            if slot.is_some_and(|s| mask.contains(s)) { return slot.take(); }
+        }
+        None
+    }
+
     pub fn take_unmasked(&mut self, mask: SignalMask) -> Option<u8> {
         let mut idx = 0usize;
         while idx < MAX_PENDING_SIGNALS {
