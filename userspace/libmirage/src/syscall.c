@@ -2,6 +2,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <grp.h>
 #include <sys/stat.h>
 #include <sys/utsname.h>
 #include <sys/resource.h>
@@ -272,6 +273,10 @@ gid_t getegid(void){return getgid();}
 int getgroups(int n,gid_t groups[]){
     if(n<0||(!groups&&n)){errno=EINVAL;return -1;}
     return (int)C2(GETGROUPS,n,groups);
+}
+int setgroups(size_t n,const gid_t *groups){
+    if(n>INT_MAX||(!groups&&n)){errno=EINVAL;return -1;}
+    return (int)C2(SETGROUPS,n,groups);
 }
 int setuid(uid_t u){return (int)C1(SETUID,u);}
 int setgid(gid_t g){return (int)C1(SETGID,g);}
