@@ -3,6 +3,8 @@
 //! This is a boot-console mechanism only.  The supervised display stack still
 //! owns long-lived graphics policy once `displayd` and driver services exist.
 
+extern crate alloc;
+use alloc::vec::Vec;
 use core::fmt::{self, Write};
 
 use mirage_fb::{BootFramebuffer, FramebufferMode, PixelFormat, PixelMasks};
@@ -45,6 +47,8 @@ impl RgbColor {
 const CELL_WIDTH: usize = 8;
 const CELL_HEIGHT: usize = 8;
 const TAB_WIDTH: usize = 4;
+// Bound early heap consumption; allocation failure retains direct scanout.
+const MAX_SHADOW_BYTES: usize = 32 * 1024 * 1024;
 
 static CONSOLE: SpinLock<Option<FramebufferConsole>> = SpinLock::new(None);
 static BOOT_UI_CLEARED: AtomicBool = AtomicBool::new(false);
@@ -214,6 +218,7 @@ pub fn write_terminal(data: &[u8]) {
             set_render_mode(BootRenderMode::Terminal);
             console.clear(DEFAULT_BACKGROUND);
         }
+        console.batching = true;
         for &byte in data {
             match byte {
                 0x0c => console.clear(DEFAULT_BACKGROUND),
@@ -225,6 +230,8 @@ pub fn write_terminal(data: &[u8]) {
                 _ => {}
             }
         }
+        console.batching = false;
+        console.present();
     }
 }
 
@@ -375,6 +382,18 @@ struct FramebufferConsole {
     cursor_row: usize,
     foreground: (u8, u8, u8),
     background: (u8, u8, u8),
+    shadow: Option<Vec<u32>>,
+    dirty: Option<DirtyRect>,
+    batching: bool,
+}
+
+#[derive(Clone, Copy)]
+struct DirtyRect { x0: usize, y0: usize, x1: usize, y1: usize }
+impl DirtyRect {
+    fn union(self, b: Self) -> Self {
+        Self { x0:self.x0.min(b.x0), y0:self.y0.min(b.y0),
+               x1:self.x1.max(b.x1), y1:self.y1.max(b.y1) }
+    }
 }
 
 // The framebuffer console is protected by `CONSOLE`; its raw pointer refers to
@@ -394,6 +413,13 @@ impl FramebufferConsole {
             .mode()
             .map_err(FramebufferConsoleError::InvalidMode)?;
 
+        let shadow = mode.width().checked_mul(mode.height()).and_then(|pixels| {
+            if pixels > MAX_SHADOW_BYTES / core::mem::size_of::<u32>() { return None; }
+            let mut buffer = Vec::new();
+            buffer.try_reserve_exact(pixels).ok()?;
+            buffer.resize(pixels, 0);
+            Some(buffer)
+        });
         Ok(Self {
             base,
             mode,
@@ -401,15 +427,14 @@ impl FramebufferConsole {
             cursor_row: 0,
             foreground: DEFAULT_FOREGROUND,
             background: DEFAULT_BACKGROUND,
+            shadow,
+            dirty: None,
+            batching: false,
         })
     }
 
     fn clear(&mut self, color: (u8, u8, u8)) {
-        for y in 0..self.mode.height() {
-            for x in 0..self.mode.width() {
-                self.put_pixel(x, y, color);
-            }
-        }
+        self.fill_rect(0, 0, self.mode.width(), self.mode.height(), color);
         self.cursor_column = 0;
         self.cursor_row = 0;
     }
@@ -435,53 +460,108 @@ impl FramebufferConsole {
 
         let x = self.cursor_column * self.cell_width();
         let y = self.cursor_row * self.cell_height();
-        self.fill_rect(x, y, self.cell_width(), self.cell_height(), self.background);
         self.draw_glyph(x, y, byte);
         self.advance_cursor();
     }
 
     fn draw_glyph(&mut self, x: usize, y: usize, byte: u8) {
         let glyph = glyph_rows(byte);
-        let scale = self.scale();
-        for (row_index, bits) in glyph.iter().enumerate() {
-            for column_index in 0..CELL_WIDTH {
-                let mask = 0x80u8 >> column_index;
-                if bits & mask != 0 {
-                    self.fill_rect(x + column_index * scale, y + row_index * scale, scale, scale, self.foreground);
-                }
+        let fg = self.encode_pixel(self.foreground);
+        let bg = self.encode_pixel(self.background);
+        // Render each glyph row once, including the background. The native
+        // font is 8x8; no per-pixel format conversion or repeated clearing.
+        let was_batching = self.batching;
+        self.batching = true;
+        for (row, bits) in glyph.iter().enumerate() {
+            let mut pixels = [bg; CELL_WIDTH];
+            for (col, pixel) in pixels.iter_mut().enumerate() {
+                if bits & (0x80u8 >> col) != 0 { *pixel = fg; }
+            }
+            self.write_span(x, y + row, &pixels);
+        }
+        self.batching = was_batching;
+        if !was_batching { self.present(); }
+    }
+
+    fn encode_pixel(&self, color: (u8,u8,u8)) -> u32 {
+        let (red,green,blue) = color;
+        match self.mode.pixel_format() {
+            PixelFormat::Rgb => u32::from_le_bytes(encode_rgb(4,red,green,blue)),
+            PixelFormat::Bgr => u32::from_le_bytes(encode_bgr(4,red,green,blue)),
+            PixelFormat::Xrgb => u32::from_le_bytes([0,red,green,blue]),
+            PixelFormat::Masks(masks) => encode_masked(masks,red,green,blue),
+        }
+    }
+
+    fn mark_dirty(&mut self, rect: DirtyRect) {
+        self.dirty = Some(match self.dirty { Some(old) => old.union(rect), None => rect });
+    }
+
+    // Boot framebuffer mode is validated as 32bpp. Aligned scanout uses one
+    // volatile dword per pixel; retain a byte path for odd firmware pitches.
+    fn scanout_pixel(&self, offset: usize, pixel: u32) {
+        let ptr = unsafe { self.base.add(offset) };
+        if ptr.align_offset(core::mem::align_of::<u32>()) == 0 {
+            unsafe { ptr.cast::<u32>().write_volatile(pixel.to_le()); }
+        } else {
+            for (i,b) in pixel.to_le_bytes().iter().enumerate() {
+                unsafe { ptr.add(i).write_volatile(*b); }
+            }
+        }
+    }
+
+    fn write_span(&mut self, x: usize, y: usize, pixels: &[u32]) {
+        if y >= self.mode.height() || x >= self.mode.width() { return; }
+        let count = pixels.len().min(self.mode.width()-x);
+        if count == 0 { return; }
+        if let Some(shadow) = self.shadow.as_mut() {
+            let start = y*self.mode.width()+x;
+            shadow[start..start+count].copy_from_slice(&pixels[..count]);
+            self.mark_dirty(DirtyRect{x0:x,y0:y,x1:x+count,y1:y+1});
+            if !self.batching { self.present(); }
+        } else {
+            let start = y*self.mode.pitch()+x*4;
+            for (i,pixel) in pixels[..count].iter().enumerate() {
+                self.scanout_pixel(start+i*4,*pixel);
+            }
+        }
+    }
+
+    fn present(&mut self) {
+        let Some(rect) = self.dirty.take() else { return; };
+        let Some(shadow) = self.shadow.as_ref() else { return; };
+        let width = self.mode.width();
+        let pitch = self.mode.pitch();
+        for y in rect.y0..rect.y1 {
+            let source = &shadow[y*width+rect.x0..y*width+rect.x1];
+            let dest = y*pitch+rect.x0*4;
+            for (i,pixel) in source.iter().enumerate() {
+                self.scanout_pixel(dest+i*4,*pixel);
             }
         }
     }
 
     fn fill_rect(&mut self, x: usize, y: usize, width: usize, height: usize, color: (u8, u8, u8)) {
-        for row in y..y.saturating_add(height).min(self.mode.height()) {
-            for column in x..x.saturating_add(width).min(self.mode.width()) {
-                self.put_pixel(column, row, color);
+        let x1=x.saturating_add(width).min(self.mode.width());
+        let y1=y.saturating_add(height).min(self.mode.height());
+        if x>=x1 || y>=y1 { return; }
+        let pixel=self.encode_pixel(color);
+        if let Some(shadow)=self.shadow.as_mut() {
+            let stride=self.mode.width();
+            for row in y..y1 { shadow[row*stride+x..row*stride+x1].fill(pixel); }
+            self.mark_dirty(DirtyRect{x0:x,y0:y,x1,y1});
+            if !self.batching { self.present(); }
+        } else {
+            for row in y..y1 {
+                let start=row*self.mode.pitch();
+                for col in x..x1 { self.scanout_pixel(start+col*4,pixel); }
             }
         }
     }
 
     fn put_pixel(&mut self, x: usize, y: usize, color: (u8, u8, u8)) {
-        if let Ok(offset) = self.mode.pixel_offset(x, y) {
-            self.write_pixel_at_offset(offset, color);
-        }
-    }
-
-    fn write_pixel_at_offset(&mut self, offset: usize, color: (u8, u8, u8)) {
-        let (red, green, blue) = color;
-        let bytes = match self.mode.pixel_format() {
-            PixelFormat::Rgb => encode_rgb(self.mode.bytes_per_pixel(), red, green, blue),
-            PixelFormat::Bgr => encode_bgr(self.mode.bytes_per_pixel(), red, green, blue),
-            PixelFormat::Xrgb => [0, red, green, blue],
-            PixelFormat::Masks(masks) => encode_masked(masks, red, green, blue).to_le_bytes(),
-        };
-
-        let bytes_per_pixel = self.mode.bytes_per_pixel();
-        for (index, byte) in bytes.iter().take(bytes_per_pixel).enumerate() {
-            // MMIO framebuffer writes must be volatile so the compiler does not
-            // elide visible diagnostics during early boot.
-            unsafe { self.base.add(offset + index).write_volatile(*byte) };
-        }
+        let pixel=self.encode_pixel(color);
+        self.write_span(x,y,&[pixel]);
     }
 
     fn advance_cursor(&mut self) {
@@ -507,6 +587,20 @@ impl FramebufferConsole {
         let cell_height = self.cell_height();
         if height <= cell_height {
             self.clear(self.background);
+            return;
+        }
+
+        if let Some(shadow) = self.shadow.as_mut() {
+            let width=self.mode.width();
+            // Only ordinary RAM is read; the scanout aperture is write-only
+            // in this path. Coalesce repeated scrolls in the same terminal write.
+            shadow.copy_within(cell_height*width..,0);
+            let pixel = self.encode_pixel(self.background);
+            if let Some(shadow)=self.shadow.as_mut() {
+                shadow[(height-cell_height)*width..].fill(pixel);
+            }
+            self.mark_dirty(DirtyRect{x0:0,y0:0,x1:width,y1:height});
+            if !self.batching { self.present(); }
             return;
         }
 
@@ -544,9 +638,11 @@ impl FramebufferConsole {
 
 impl Write for FramebufferConsole {
     fn write_str(&mut self, text: &str) -> fmt::Result {
-        for byte in text.bytes() {
-            self.write_byte(byte);
-        }
+        let was_batching=self.batching;
+        self.batching=true;
+        for byte in text.bytes() { self.write_byte(byte); }
+        self.batching=was_batching;
+        if !was_batching { self.present(); }
         Ok(())
     }
 }
@@ -769,7 +865,7 @@ fn encode_channel(mask: u32, value: u8) -> u32 {
     } else {
         (1u32 << width) - 1
     };
-    let scaled = (u32::from(value) * max + 127) / 255;
+    let scaled = ((u64::from(value) * u64::from(max) + 127) / 255) as u32;
     (scaled << shift) & mask
 }
 
