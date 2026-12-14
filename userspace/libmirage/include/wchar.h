@@ -31,6 +31,8 @@ wchar_t *wcpncpy(wchar_t *,const wchar_t *,size_t);
 wchar_t *wcscat(wchar_t *,const wchar_t *);
 wchar_t *wcsncat(wchar_t *,const wchar_t *,size_t);
 int wcscmp(const wchar_t *,const wchar_t *);
+int wcscoll(const wchar_t *,const wchar_t *);
+size_t wcsxfrm(wchar_t *,const wchar_t *,size_t);
 int wcsncmp(const wchar_t *,const wchar_t *,size_t);
 int wcscasecmp(const wchar_t *,const wchar_t *);
 int wcsncasecmp(const wchar_t *,const wchar_t *,size_t);
