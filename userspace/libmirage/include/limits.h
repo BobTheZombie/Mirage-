@@ -25,8 +25,8 @@
 #define ULLONG_MAX (LLONG_MAX*2ULL+1ULL)
 #define SSIZE_MAX LONG_MAX
 #define HOST_NAME_MAX 64
-#define NAME_MAX 32
-#define PATH_MAX 129
+#define NAME_MAX 255
+#define PATH_MAX 4096
 #define MB_LEN_MAX 4
 /* POSIX character class name limit, excluding the terminating NUL. */
 #define _POSIX_CHARCLASS_NAME_MAX 14
