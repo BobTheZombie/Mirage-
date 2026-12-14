@@ -1,7 +1,7 @@
 //! Heap-free path validation and iteration helpers.
 
-pub const MAX_PATH_BYTES: usize = 128;
-pub const MAX_COMPONENT_BYTES: usize = 32;
+pub const MAX_PATH_BYTES: usize = 4095;
+pub const MAX_COMPONENT_BYTES: usize = 255;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PathError {
