@@ -640,8 +640,15 @@ pub fn mkfs_image<P: AsRef<std::path::Path>>(
     path: P,
     sector_count: u64,
 ) -> Result<QfsFormatReport, QfsToolError> {
+    mkfs_image_with_inodes(path, sector_count, false)
+}
+
+/// Format a fresh QFS image with an optional v5 metadata book.
+pub fn mkfs_image_with_inodes<P: AsRef<std::path::Path>>(
+    path: P, sector_count: u64, wide_inodes: bool,
+) -> Result<QfsFormatReport, QfsToolError> {
     use crate::kernel::device::BlockStorageDevice;
-    use crate::kernel::fs::qfs_format::initialize_image;
+    use crate::kernel::fs::qfs_format::initialize_image_with_inodes;
 
     let file = std::fs::OpenOptions::new()
         .create(true)
@@ -650,7 +657,7 @@ pub fn mkfs_image<P: AsRef<std::path::Path>>(
         .truncate(true)
         .open(path)?;
     let device = StdQfsBlockDevice::create_sized(file, QFS_SECTOR_SIZE, sector_count)?;
-    let superblock = initialize_image(&device, sector_count)?;
+    let superblock = initialize_image_with_inodes(&device, sector_count, wide_inodes)?;
     device.flush()?;
 
     Ok(QfsFormatReport {
