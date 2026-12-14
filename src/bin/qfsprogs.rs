@@ -2,7 +2,7 @@ use std::env;
 use std::process::ExitCode;
 
 use mirage::stdlib::qfs::{
-    dump_superblock, fsck_image, mkfs_image, populate_image, stat_image, QfsImageReport, QfsSuperblock,
+    dump_superblock, fsck_image, mkfs_image_with_inodes, populate_image, stat_image, QfsImageReport, QfsSuperblock,
     QFS_BOOK_PAGES, QFS_PAGE_SECTORS,
 };
 
@@ -24,8 +24,8 @@ fn run() -> Result<(), String> {
     match command.as_str() {
         "mkfs" => {
             let image = args.next().ok_or_else(usage)?;
-            let sectors = parse_optional_sectors(args)?;
-            let report = mkfs_image(&image, sectors).map_err(|error| error.to_string())?;
+            let (sectors, wide_inodes) = parse_format_options(args)?;
+            let report = mkfs_image_with_inodes(&image, sectors, wide_inodes).map_err(|error| error.to_string())?;
             println!(
                 "formatted {image}: sectors={} books={} free_sectors={}",
                 report.sector_count, report.total_books, report.free_sectors
@@ -90,22 +90,22 @@ fn single_image_arg(mut args: impl Iterator<Item = String>) -> Result<String, St
     Ok(image)
 }
 
-fn parse_optional_sectors(mut args: impl Iterator<Item = String>) -> Result<u64, String> {
-    let Some(flag) = args.next() else {
-        return Ok(DEFAULT_SECTORS);
-    };
-    if flag != "--sectors" {
-        return Err(usage());
+fn parse_format_options(mut args: impl Iterator<Item = String>) -> Result<(u64,bool), String> {
+    let mut sectors = DEFAULT_SECTORS;
+    let mut seen_sectors = false;
+    let mut wide = false;
+    while let Some(flag) = args.next() {
+        match flag.as_str() {
+            "--sectors" if !seen_sectors => {
+                sectors = args.next().ok_or_else(usage)?.parse::<u64>()
+                    .map_err(|_| "--sectors must be an unsigned integer".to_string())?;
+                seen_sectors = true;
+            }
+            "--large-inodes" if !wide => wide = true,
+            _ => return Err(usage()),
+        }
     }
-    let sectors = args
-        .next()
-        .ok_or_else(usage)?
-        .parse::<u64>()
-        .map_err(|_| "--sectors must be an unsigned integer".to_string())?;
-    if args.next().is_some() {
-        return Err(usage());
-    }
-    Ok(sectors)
+    Ok((sectors,wide))
 }
 
 fn print_image_report(image: &str, report: &QfsImageReport) {
@@ -150,5 +150,5 @@ fn print_superblock(superblock: &QfsSuperblock) {
 }
 
 fn usage() -> String {
-    "usage:\n  qfsprogs mkfs <image> [--sectors N]\n  qfsprogs populate <image> <directory>\n  qfsprogs fsck <image>\n  qfsprogs dump-super <image>\n  qfsprogs stat <image> [path]".to_string()
+    "usage:\n  qfsprogs mkfs <image> [--sectors N] [--large-inodes]\n  qfsprogs populate <image> <directory>\n  qfsprogs fsck <image>\n  qfsprogs dump-super <image>\n  qfsprogs stat <image> [path]".to_string()
 }
