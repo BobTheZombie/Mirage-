@@ -549,12 +549,17 @@ impl<const HEAP_SIZE: usize, const MAX_AREAS: usize> MemoryManager<HEAP_SIZE, MA
             return Some(offset);
         }
 
-        let aligned_offset = self.aligned_heap_offset(self.bump_offset, align)?;
+        let old_bump = self.bump_offset;
+        let aligned_offset = self.aligned_heap_offset(old_bump, align)?;
         let end = aligned_offset.checked_add(size)?;
         if end > self.capacity() {
             return None;
         }
         self.bump_offset = end;
+        // Retain alignment gaps for later small allocations.
+        if aligned_offset > old_bump {
+            self.insert_free_region(FreeRegion::new(old_bump, aligned_offset-old_bump));
+        }
         Some(aligned_offset)
     }
 
@@ -665,12 +670,14 @@ impl<const HEAP_SIZE: usize, const MAX_AREAS: usize> MemoryManager<HEAP_SIZE, MA
         let mut idx = 0;
         while idx < MAX_AREAS {
             if let Some(existing) = self.free_regions[idx] {
-                if existing.end() == merged.offset {
-                    merged = FreeRegion::new(existing.offset, existing.size + merged.size);
+                if existing.end() == merged.offset || merged.end() == existing.offset {
+                    let start = existing.offset.min(merged.offset);
+                    let end = existing.end().max(merged.end());
+                    merged = FreeRegion::new(start, end-start);
                     self.free_regions[idx] = None;
-                } else if merged.end() == existing.offset {
-                    merged = FreeRegion::new(merged.offset, merged.size + existing.size);
-                    self.free_regions[idx] = None;
+                    // A merge may expose a neighbour in an earlier slot.
+                    idx = 0;
+                    continue;
                 }
             }
             idx += 1;
@@ -1111,7 +1118,14 @@ pub fn clone_user_address_space(owner: ProcessId, parent_root: u64) -> Option<u6
     if parent_root == 0 {
         return create_user_address_space(owner);
     }
-    let child_root = create_user_address_space(owner)?;
+    let child_root = match create_user_address_space(owner) {
+        Some(root) => root,
+        None => {
+            #[cfg(all(target_os="none",not(test)))]
+            crate::kprintln!("[FORK-MEM] cannot allocate child root pid={} free_frames={}",owner.raw(),physical_stats().free_frame_count);
+            return None;
+        }
+    };
     let mut idx = 0usize;
     while idx < MAX_USER_MAPPINGS {
         let mapping = { ADDRESS_SPACES.lock().mappings[idx] };
@@ -1124,6 +1138,13 @@ pub fn clone_user_address_space(owner: ProcessId, parent_root: u64) -> Option<u6
                     mapping.length,
                     mapping.protection,
                 ) else {
+                    #[cfg(all(target_os="none",not(test)))]
+                    {
+                        let p=physical_stats();
+                        let h=heap_stats();
+                        let a=stats();
+                        crate::kprintln!("[FORK-MEM] pid={} mapping={:#x} bytes={} free_frames={} heap_committed={} heap_allocated={}",owner.raw(),mapping.user_start,mapping.length,p.free_frame_count,h.committed_bytes,a.allocated_bytes);
+                    }
                     destroy_user_address_space(child_root);
                     return None;
                 };
@@ -1704,6 +1725,18 @@ mod tests {
             }
         }
         assert!(manager.free(new_ptr));
+    }
+
+    #[test]
+    fn free_regions_coalesce_across_unsorted_slots() {
+        let mut manager=MemoryManager::<4096,8>::new();
+        manager.free_regions[0]=Some(FreeRegion::new(0,64));
+        manager.free_regions[1]=Some(FreeRegion::new(128,64));
+        manager.free_regions[2]=Some(FreeRegion::new(64,64));
+        manager.insert_free_region(FreeRegion::new(192,64));
+        assert_eq!(manager.free_regions.iter().flatten().count(),1);
+        let r=manager.free_regions.iter().flatten().next().unwrap();
+        assert_eq!((r.offset,r.size),(0,256));
     }
 
     #[test]
