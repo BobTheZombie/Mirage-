@@ -420,19 +420,23 @@ impl<const NPROC: usize, const MSG_DEPTH: usize> Kernel<NPROC, MSG_DEPTH> {
                 pcb.signal_actions = parent_pcb.signal_actions;
                 pcb.signal_restorers = parent_pcb.signal_restorers;
                 if pcb.address_space_root == 0 && parent_pcb.address_space_root != 0 {
-                    pcb.address_space_root =
-                        memory::clone_user_address_space(pid, parent_pcb.address_space_root)
-                            .ok_or(KernelError::AllocationFailed)?;
+                    let Some(root)=memory::clone_user_address_space(pid,parent_pcb.address_space_root) else {
+                        self.release_process_file_table(&mut pcb.files);
+                        return Err(KernelError::AllocationFailed);
+                    };
+                    pcb.address_space_root=root;
                 }
             }
         }
         if let Err(error) = self.ensure_process_console_descriptors(&mut pcb.files) {
             self.release_process_file_table(&mut pcb.files);
+            memory::destroy_user_address_space(pcb.address_space_root);
             return Err(error);
         }
 
         self.security.register_task(pid, creds).map_err(|err| {
             self.release_process_file_table(&mut pcb.files);
+            memory::destroy_user_address_space(pcb.address_space_root);
             KernelError::SecurityViolation(err)
         })?;
         if let Some(parent_pid) = parent {
@@ -441,6 +445,7 @@ impl<const NPROC: usize, const MSG_DEPTH: usize> Kernel<NPROC, MSG_DEPTH> {
                 .derive_inherited_child_capabilities(parent_pid, pid)
             {
                 self.release_process_file_table(&mut pcb.files);
+                memory::destroy_user_address_space(pcb.address_space_root);
                 self.security.revoke_task(pid);
                 return Err(KernelError::SecurityViolation(err));
             }
@@ -486,6 +491,7 @@ impl<const NPROC: usize, const MSG_DEPTH: usize> Kernel<NPROC, MSG_DEPTH> {
             self.rollback_thread_creation(thread_id);
             if let Some(mut failed) = self.process_table[slot].take() {
                 self.release_process_file_table(&mut failed.files);
+                memory::destroy_user_address_space(failed.address_space_root);
             }
             self.security.revoke_task(pid);
             return Err(error);
@@ -525,17 +531,20 @@ impl<const NPROC: usize, const MSG_DEPTH: usize> Kernel<NPROC, MSG_DEPTH> {
             pcb.signal_actions = parent_signal_actions;
             pcb.signal_restorers = parent_signal_restorers;
         }
-        if request.shares_address_space() {
-            pcb.address_space_root = memory::share_user_address_space(parent_address_space_root)
-                .ok_or(KernelError::AllocationFailed)?;
+        let root = if request.shares_address_space() {
+            memory::share_user_address_space(parent_address_space_root)
         } else if parent_address_space_root != 0 {
-            pcb.address_space_root =
-                memory::clone_user_address_space(pid, parent_address_space_root)
-                    .ok_or(KernelError::AllocationFailed)?;
-        }
+            memory::clone_user_address_space(pid, parent_address_space_root)
+        } else { Some(0) };
+        let Some(root)=root else {
+            self.release_process_file_table(&mut pcb.files);
+            return Err(KernelError::AllocationFailed);
+        };
+        pcb.address_space_root=root;
 
         self.security.register_task(pid, creds).map_err(|err| {
             self.release_process_file_table(&mut pcb.files);
+            memory::destroy_user_address_space(pcb.address_space_root);
             KernelError::SecurityViolation(err)
         })?;
         if let Err(err) = self
@@ -543,6 +552,7 @@ impl<const NPROC: usize, const MSG_DEPTH: usize> Kernel<NPROC, MSG_DEPTH> {
             .derive_inherited_child_capabilities(request.caller, pid)
         {
             self.release_process_file_table(&mut pcb.files);
+            memory::destroy_user_address_space(pcb.address_space_root);
             self.security.revoke_task(pid);
             return Err(KernelError::SecurityViolation(err));
         }
