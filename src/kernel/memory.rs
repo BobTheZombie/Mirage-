@@ -920,6 +920,7 @@ struct UserMappingRecord {
     length: usize,
     protection: MemoryProtection,
     dynamic: bool,
+    cow: bool,
 }
 
 impl UserMappingRecord {
@@ -950,6 +951,69 @@ impl AddressSpaceTable {
 }
 
 static ADDRESS_SPACES: SpinLock<AddressSpaceTable> = SpinLock::new(AddressSpaceTable::new());
+use core::sync::atomic::{AtomicU64,Ordering};
+static COW_FORKS:AtomicU64=AtomicU64::new(0);
+static COW_SHARED_BYTES:AtomicU64=AtomicU64::new(0);
+static COW_COPIES:AtomicU64=AtomicU64::new(0);
+static COW_COPY_BYTES:AtomicU64=AtomicU64::new(0);
+static COW_PROMOTIONS:AtomicU64=AtomicU64::new(0);
+
+pub fn cow_stats()->(u64,u64,u64,u64,u64){
+    (COW_FORKS.load(Ordering::Relaxed),COW_SHARED_BYTES.load(Ordering::Relaxed),
+     COW_COPIES.load(Ordering::Relaxed),COW_COPY_BYTES.load(Ordering::Relaxed),COW_PROMOTIONS.load(Ordering::Relaxed))
+}
+
+fn readonly(mut p:MemoryProtection)->MemoryProtection{p.write=false;p}
+
+/// The mapping table owns the backing allocation collectively. Its heap
+/// owner is the kernel, never an individual process which can exit first.
+fn release_backing_if_last(table:&AddressSpaceTable,record:UserMappingRecord){
+    if !table.mappings.iter().flatten().any(|m|m.kernel_start==record.kernel_start){
+        let p=NonNull::new(record.kernel_start as *mut u8).expect("mapping backing");
+        assert!(MEMORY_MANAGER.lock().munmap_ptr_for(KERNEL_PROCESS_ID,p,record.length));
+    }
+}
+
+fn privatize_mapping(table:&mut AddressSpaceTable,slot:usize)->Option<UserMappingRecord>{
+    let mut record=table.mappings[slot]?;
+    if !record.cow{return Some(record);}
+    if !record.protection.write{return None;}
+    let shared=table.mappings.iter().enumerate().any(|(i,m)|i!=slot&&m.is_some_and(|m|m.kernel_start==record.kernel_start));
+    if !shared{
+        paging::remap_user_range(record.root,record.user_start,record.kernel_start,record.length,record.protection)?;
+        record.cow=false;
+        table.mappings[slot]=Some(record);
+        COW_PROMOTIONS.fetch_add(1,Ordering::Relaxed);
+        return Some(record);
+    }
+    let new=mmap_for(KERNEL_PROCESS_ID,record.length,MemoryProtection::read_write())?;
+    unsafe{ptr::copy_nonoverlapping(record.kernel_start as *const u8,new.as_ptr(),record.length);}
+    if paging::remap_user_range(record.root,record.user_start,new.as_ptr() as usize,record.length,record.protection).is_none(){
+        let _=munmap(new);
+        return None;
+    }
+    record.kernel_start=new.as_ptr() as usize;
+    record.cow=false;
+    table.mappings[slot]=Some(record);
+    COW_COPIES.fetch_add(1,Ordering::Relaxed);
+    COW_COPY_BYTES.fetch_add(record.length as u64,Ordering::Relaxed);
+    Some(record)
+}
+
+/// Only present user write-protection faults are eligible. Never promote a
+/// genuinely read-only mapping. BSP handles faults after all slices join.
+pub fn resolve_cow_fault(root:u64,address:u64,error:u64)->bool{
+    if error&0x7f!=7{return false;}
+    let mut table=ADDRESS_SPACES.lock();
+    let Some(slot)=table.mappings.iter().position(|m|m.is_some_and(|m|m.contains(root,address,1,true)))else{return false;};
+    // Another thread in this same root may already have resolved the fault
+    // during completion of the same dispatch batch.
+    if !table.mappings[slot].is_some_and(|m|m.cow){
+        return paging::translate_user_page(root,address,true).is_some();
+    }
+    privatize_mapping(&mut table,slot).is_some()
+}
+
 
 pub fn initialize_from_boot_info(boot_info: &BootInfo) {
     match PHYSICAL_ALLOCATOR.lock().ingest_boot_info(boot_info) {
@@ -1133,101 +1197,71 @@ pub fn share_user_address_space(root: u64) -> Option<u64> {
 }
 
 pub fn clone_user_address_space(owner: ProcessId, parent_root: u64) -> Option<u64> {
-    if parent_root == 0 {
-        return create_user_address_space(owner);
-    }
-    let child_root = match create_user_address_space(owner) {
-        Some(root) => root,
-        None => {
-            #[cfg(all(target_os="none",not(test)))]
-            crate::kprintln!("[FORK-MEM] cannot allocate child root pid={} free_frames={}",owner.raw(),physical_stats().free_frame_count);
-            return None;
-        }
-    };
-    let mut idx = 0usize;
-    while idx < MAX_USER_MAPPINGS {
-        let mapping = { ADDRESS_SPACES.lock().mappings[idx] };
-        if let Some(mapping) = mapping {
-            if mapping.root == parent_root {
-                let Some(child) = mmap_user_fixed(
-                    owner,
-                    child_root,
-                    mapping.user_start,
-                    mapping.length,
-                    mapping.protection,
-                ) else {
-                    #[cfg(all(target_os="none",not(test)))]
-                    {
-                        let p=physical_stats();
-                        let h=heap_stats();
-                        let a=stats();
-                        crate::kprintln!("[FORK-MEM] pid={} mapping={:#x} bytes={} free_frames={} heap_committed={} heap_allocated={}",owner.raw(),mapping.user_start,mapping.length,p.free_frame_count,h.committed_bytes,a.allocated_bytes);
-                    }
-                    destroy_user_address_space(child_root);
-                    return None;
-                };
-                if mapping.dynamic {
-                    if let Some(record) = ADDRESS_SPACES.lock().mappings.iter_mut().flatten()
-                        .find(|r| r.root == child_root && r.user_start == mapping.user_start) {
-                        record.dynamic = true;
-                    }
-                }
-                unsafe {
-                    ptr::copy_nonoverlapping(
-                        mapping.kernel_start as *const u8,
-                        child.as_ptr(),
-                        mapping.length,
-                    );
-                }
+    if parent_root==0{return create_user_address_space(owner);}
+    let child_root=create_user_address_space(owner)?;
+    let result=(||{
+        let mut table=ADDRESS_SPACES.lock();
+        let mut bytes=0u64;
+        for i in 0..MAX_USER_MAPPINGS{
+            let Some(mut parent)=table.mappings[i]else{continue;};
+            if parent.root!=parent_root{continue;}
+            let slot=table.mappings.iter().position(Option::is_none)?;
+            // Publish the child's mapping record before installing PTEs so
+            // rollback owns all partially installed child mappings.
+            if parent.protection.write&&!parent.cow{
+                paging::remap_user_range(parent_root,parent.user_start,parent.kernel_start,parent.length,readonly(parent.protection))?;
+                parent.cow=true;
+                table.mappings[i]=Some(parent);
             }
+            let mut child=parent;
+            child.root=child_root;
+            child.owner=owner;
+            table.mappings[slot]=Some(child);
+            let prot=if child.cow{readonly(child.protection)}else{child.protection};
+            for off in (0..child.length).step_by(PAGE_SIZE){
+                let physical=paging::translate_kernel_address((child.kernel_start+off) as u64)?;
+                paging::map_user_page(child_root,child.user_start+off as u64,physical,prot)?;
+            }
+            bytes=bytes.saturating_add(child.length as u64);
         }
-        idx += 1;
+        Some(bytes)
+    })();
+    match result{
+        Some(bytes)=>{
+            COW_FORKS.fetch_add(1,Ordering::Relaxed);
+            COW_SHARED_BYTES.fetch_add(bytes,Ordering::Relaxed);
+            Some(child_root)
+        }
+        None=>{
+            // A failed fork may leave parent PTEs read-only with a COW bit.
+            // They are safely promoted on the next write, without copying.
+            destroy_user_address_space(child_root);
+            None
+        }
     }
-    Some(child_root)
 }
 
-pub fn destroy_user_address_space(root: u64) {
-    if root == 0 {
+pub fn destroy_user_address_space(root:u64){
+    if root==0{return;}
+    let mut table=ADDRESS_SPACES.lock();
+    let Some(slot)=table.spaces.iter().position(|s|s.is_some_and(|s|s.root==root))else{return;};
+    let mut space=table.spaces[slot].unwrap();
+    if space.references>1{
+        space.references-=1;
+        table.spaces[slot]=Some(space);
         return;
     }
-    let mut should_destroy = false;
-    {
-        let mut table = ADDRESS_SPACES.lock();
-        let mut idx = 0usize;
-        while idx < MAX_ADDRESS_SPACES {
-            if let Some(mut space) = table.spaces[idx] {
-                if space.root == root {
-                    if space.references > 1 {
-                        space.references -= 1;
-                        table.spaces[idx] = Some(space);
-                        return;
-                    }
-                    table.spaces[idx] = None;
-                    should_destroy = true;
-                    break;
-                }
-            }
-            idx += 1;
+    // All executors have joined and switched away from user CR3 before
+    // this BSP path. Destroy page tables before recycling their backing.
+    #[cfg(all(target_os="none",not(test)))]
+    if paging::current_address_space_root()==root{let _=paging::switch_address_space(0);}
+    paging::destroy_user_address_space(root);
+    table.spaces[slot]=None;
+    for i in 0..MAX_USER_MAPPINGS{
+        if table.mappings[i].is_some_and(|m|m.root==root){
+            let record=table.mappings[i].take().unwrap();
+            release_backing_if_last(&table,record);
         }
-        idx = 0;
-        while idx < MAX_USER_MAPPINGS {
-            if let Some(mapping) = table.mappings[idx] {
-                if mapping.root == root {
-                    table.mappings[idx] = None;
-                    if let Some(ptr) = NonNull::new(mapping.kernel_start as *mut u8) {
-                        let _ = MEMORY_MANAGER.lock().munmap_ptr_for(
-                            mapping.owner,
-                            ptr,
-                            mapping.length,
-                        );
-                    }
-                }
-            }
-            idx += 1;
-        }
-    }
-    if should_destroy {
-        paging::destroy_user_address_space(root);
     }
 }
 
@@ -1260,7 +1294,7 @@ pub fn mmap_user_fixed(
     }
     // The kernel alias is a writable, non-executable backing allocation.
     // The separate user PTE and mapping record enforce the requested access.
-    let mut region = mmap_for(owner, actual_size, MemoryProtection::read_write())?;
+    let mut region = mmap_for(KERNEL_PROCESS_ID, actual_size, MemoryProtection::read_write())?;
     region.protection = protection;
     let mut offset = 0usize;
     while offset < actual_size {
@@ -1301,6 +1335,7 @@ pub fn mmap_user_fixed(
                 length: actual_size,
                 protection,
                 dynamic: false,
+                cow: false,
             });
             return Some(region);
         }
@@ -1367,35 +1402,16 @@ pub fn unmap_user_anonymous(owner: ProcessId, root: u64, address: u64, length: u
     for offset in (0..rounded).step_by(PAGE_SIZE) {
         let _ = paging::unmap_user_page(root, address + offset as u64);
     }
-    drop(table);
-    NonNull::new(record.kernel_start as *mut u8)
-        .is_some_and(|p| MEMORY_MANAGER.lock().munmap_ptr_for(owner, p, rounded))
+    release_backing_if_last(&table,record);
+    true
 }
 
-pub fn find_user_mapping(
-    address_space_root: u64,
-    user_address: u64,
-    length: usize,
-    write: bool,
-) -> Option<MappedRegion> {
-    let table = ADDRESS_SPACES.lock();
-    let mut idx = 0usize;
-    while idx < MAX_USER_MAPPINGS {
-        if let Some(mapping) = table.mappings[idx] {
-            if mapping.contains(address_space_root, user_address, length, write) {
-                return Some(MappedRegion {
-                    owner: mapping.owner,
-                    ptr: NonNull::new(mapping.kernel_start as *mut u8)?,
-                    length: mapping.length,
-                    requested: mapping.length,
-                    protection: mapping.protection,
-                    kind: AllocationKind::Mapping,
-                });
-            }
-        }
-        idx += 1;
-    }
-    None
+pub fn find_user_mapping(root:u64,address:u64,length:usize,write:bool)->Option<MappedRegion>{
+    let mut table=ADDRESS_SPACES.lock();
+    let slot=table.mappings.iter().position(|m|m.is_some_and(|m|m.contains(root,address,length,write)))?;
+    let mapping=if write{privatize_mapping(&mut table,slot)?}else{table.mappings[slot]?};
+    Some(MappedRegion{owner:mapping.owner,ptr:NonNull::new(mapping.kernel_start as *mut u8)?,
+        length:mapping.length,requested:mapping.length,protection:mapping.protection,kind:AllocationKind::Mapping})
 }
 
 pub fn find_user_mapping_protection(
@@ -1452,34 +1468,23 @@ pub fn release_process(owner: ProcessId) {
     MEMORY_MANAGER.lock().release_process(owner);
 }
 
-pub fn active_translated_slice(
-    root: u64,
-    ptr: u64,
-    len: usize,
-    write: bool,
-) -> Option<NonNull<u8>> {
-    if len == 0 {
-        return NonNull::new(core::ptr::NonNull::<u8>::dangling().as_ptr());
-    }
-    let table = ADDRESS_SPACES.lock();
-    let mut idx = 0usize;
-    while idx < MAX_USER_MAPPINGS {
-        if let Some(mapping) = table.mappings[idx] {
-            if mapping.contains(root, ptr, len, write) {
-                let offset = ptr.saturating_sub(mapping.user_start) as usize;
-                return NonNull::new((mapping.kernel_start + offset) as *mut u8);
-            }
-        }
-        idx += 1;
-    }
-    None
+/// Process exit knows the exact root reference held by its PCB, including CLONE_VM.
+pub fn release_process_root(owner:ProcessId,root:u64){
+    destroy_user_address_space(root);
+    MEMORY_MANAGER.lock().release_process(owner);
 }
 
-pub fn validate_user_range(root: u64, ptr: u64, len: usize, write: bool) -> bool {
-    if len == 0 {
-        return true;
-    }
-    active_translated_slice(root, ptr, len, write).is_some()
+pub fn active_translated_slice(root:u64,ptr:u64,len:usize,write:bool)->Option<NonNull<u8>>{
+    if len==0{return Some(NonNull::dangling());}
+    let mut table=ADDRESS_SPACES.lock();
+    let slot=table.mappings.iter().position(|m|m.is_some_and(|m|m.contains(root,ptr,len,write)))?;
+    let mapping=if write{privatize_mapping(&mut table,slot)?}else{table.mappings[slot]?};
+    let offset=ptr.checked_sub(mapping.user_start)? as usize;
+    NonNull::new((mapping.kernel_start+offset) as *mut u8)
+}
+
+pub fn validate_user_range(root:u64,ptr:u64,len:usize,write:bool)->bool{
+    len==0||ADDRESS_SPACES.lock().mappings.iter().flatten().any(|m|m.contains(root,ptr,len,write))
 }
 
 pub fn copy_from_user(root: u64, ptr: u64, out: &mut [u8]) -> bool {
