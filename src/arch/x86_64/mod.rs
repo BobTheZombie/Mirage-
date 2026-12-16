@@ -350,6 +350,8 @@ pub(crate) fn diagnostic_storage_work(cpu:usize)->(u64,u64){smp_probe::diagnosti
 pub(crate) fn diagnostic_xstate_mask()->u64{__mirage_xstate_mask.load(Ordering::Acquire)}
 #[cfg(all(feature="hw-smp-next",target_os="none",not(feature="emergency-boot"),not(test)))]
 pub(crate) fn diagnostic_tlb()->(u64,u64){smp_probe::diagnostic_tlb()}
+#[cfg(all(feature="hw-smp-next",target_os="none",not(feature="emergency-boot"),not(test)))]
+pub(crate) fn reclaim_heap_at_boundary(){smp_probe::reclaim_heap_at_boundary();}
 
 // Hardware trap telemetry includes CPU-local fast returns, not just BSP
 // syscall service. Unknown numbers go in a separate overflow bucket.
