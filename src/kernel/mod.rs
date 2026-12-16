@@ -7121,6 +7121,8 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         self.service_storage_waiters();
         #[cfg(feature="nvme-msix")]
         x86_64::nvme::report_completion_irq();
+        #[cfg(all(feature="hw-smp-next",target_os="none",not(feature="emergency-boot"),not(test)))]
+        x86_64::reclaim_heap_at_boundary();
         self.mtss_batch_completion_ns=self.mtss_batch_completion_ns.saturating_add(
             KERNEL_TIME.now().as_nanos().saturating_sub(completion_start).min(u64::MAX as u128) as u64);
         true
