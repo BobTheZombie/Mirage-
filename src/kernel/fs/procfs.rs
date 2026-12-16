@@ -183,6 +183,10 @@ fn render<const P:usize,const M:usize>(kernel:&Kernel<P,M>,node:Node,out:&mut Sn
             writeln!(out,"HeapLargestFree:{:>12} kB",largest/1024)?;
             writeln!(out,"HeapRecords:    {} / {}",records,limit)?;
             writeln!(out,"FrameMetadata:  {:>12} kB",p.metadata_bytes/1024)?;
+            let (forks,shared,copies,copied,promotions)=memory::cow_stats();
+            writeln!(out,"CowForks:       {}\nCowSharedBytes: {}\nCowCopies:      {}\nCowCopiedBytes: {}\nCowPromotions:  {}",forks,shared,copies,copied,promotions)?;
+            let (reclaimed,passes)=memory::heap_reclaim_stats();
+            writeln!(out,"HeapReclaimed:  {:>12} kB\nHeapReclaimPasses: {}",reclaimed/1024,passes)?;
             let (total,free,misses)=memory::rt_pool::stats();
             writeln!(out,"RtPoolPages:    {} / {}",free,total)?;
             writeln!(out,"RtPoolMisses:   {}",misses)?;
