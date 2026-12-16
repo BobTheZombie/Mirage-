@@ -21,9 +21,12 @@ pub const DEFAULT_HEAP_BYTES: usize = 128 * 1024;
 // Reserve virtual address space only; physical pages are committed on demand.
 // User mappings (including pthread stacks and TLS) also use this backing heap.
 // 196 default 128 KiB worker stacks alone exceed the former 16 MiB reservation.
-pub const EARLY_HEAP_BYTES: usize = 16 * 1024 * 1024 * 1024;
+// Allow all of a 128 GiB machine to be backed without exhausting the
+// virtual window first. Only the committed portion consumes RAM.
+pub const EARLY_HEAP_BYTES: usize = 256 * 1024 * 1024 * 1024;
+pub const TARGET_RAM_BYTES: u64 = 128 * 1024 * 1024 * 1024;
 pub const MAX_ALLOCATION_RECORDS: usize = 8192;
-pub const MAX_PHYSICAL_REGIONS: usize = 128;
+pub const MAX_PHYSICAL_REGIONS: usize = 256;
 pub const MAX_ADDRESS_SPACES: usize = 64;
 pub const MAX_USER_MAPPINGS: usize = 16384;
 pub const EARLY_HEAP_BASE: usize = 0xffff_9000_0000_0000;
@@ -84,6 +87,7 @@ impl MemoryProtection {
 
 pub mod frame_allocator;
 pub mod heap;
+pub mod rt_pool;
 
 pub use frame_allocator::{
     MemoryError, PhysFrame, PhysicalFrameAllocator, PhysicalMemoryStats, PhysicalRegion,
@@ -978,11 +982,18 @@ pub fn initialize_from_boot_info(boot_info: &BootInfo) {
 
     match heap::initialize() {
         Ok(layout) => {
-            let mut manager=MEMORY_MANAGER.lock();
-            manager.promote_to_virtual_heap(layout.base,layout.reserved_bytes,
-                layout.committed_bytes,layout.frame_count);
+            let promoted={
+                let mut manager=MEMORY_MANAGER.lock();
+                manager.promote_to_virtual_heap(layout.base,layout.reserved_bytes,
+                    layout.committed_bytes,layout.frame_count);
+                matches!(manager.backing,BackingStore::Virtual{..})
+            };
+            if promoted {
+                #[cfg(all(not(test),not(feature="qfs-std"),target_os="none"))]
+                if !rt_pool::initialize() {crate::kprintln!("[MEM-RT] precommitted pool unavailable");}
+            }
             #[cfg(all(not(test), not(feature="qfs-std"), target_os="none", feature="hw-mtss-local-window"))]
-            if matches!(manager.backing,BackingStore::Virtual{..}) {cpu_alloc_cache::enable();}
+            if promoted {cpu_alloc_cache::enable();}
         },
         Err(error) => {
             crate::kprintln!("kernel heap initialization failed: {:?}", error);
@@ -1300,7 +1311,8 @@ pub fn mmap_user_fixed(
 // Serialized by the current single-core syscall dispatcher; SMP will need
 // an address-space mutation lock spanning reservation and page-table updates.
 const USER_DYNAMIC_BASE: u64 = 0x0000_0010_0000_0000;
-const USER_DYNAMIC_END: u64 = 0x0000_0011_0000_0000;
+// 256 GiB of virtual addresses; actual allocation is limited by free RAM.
+const USER_DYNAMIC_END: u64 = USER_DYNAMIC_BASE + 256 * 1024 * 1024 * 1024;
 pub fn map_user_anonymous(owner: ProcessId, root: u64, length: usize, protection: MemoryProtection) -> Option<u64> {
     if length == 0 || !protection.read || protection.execute { return None; }
     let rounded = length.checked_add(PAGE_SIZE - 1)? & !(PAGE_SIZE - 1);
@@ -1489,6 +1501,19 @@ pub fn heap_stats() -> HeapStats {
     MEMORY_MANAGER.lock().heap_statistics()
 }
 
+/// Report separately from physical free RAM: these bytes are already
+/// mapped and can be recycled without obtaining new frames.
+pub fn heap_reuse_stats()->(usize,usize,usize,usize){
+    let manager=MEMORY_MANAGER.lock();
+    let mut total=0usize;
+    let mut largest=0usize;
+    for r in manager.free_regions.iter().flatten(){
+        total=total.saturating_add(r.size);
+        largest=largest.max(r.size);
+    }
+    (total,largest,manager.allocations.iter().flatten().count(),MAX_ALLOCATION_RECORDS)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1515,7 +1540,7 @@ mod tests {
             (PAGE_SIZE * 2) as u64,
             PhysicalRegionKind::Usable,
         )));
-        let mut metadata = [0u8; 8];
+        let mut metadata = [0u8; 16];
         allocator
             .initialize_with_metadata(&mut metadata)
             .expect("metadata initializes");
