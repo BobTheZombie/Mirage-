@@ -1010,6 +1010,13 @@ pub fn allocate_frame() -> Result<PhysFrame, MemoryError> {
     PHYSICAL_ALLOCATOR.lock().allocate_frame()
 }
 
+/// Nonblocking physical-frame acquisition for callers that can tolerate
+/// contention or exhaustion. Does not map or zero the physical frame.
+pub fn try_allocate_frame()->Option<PhysFrame>{
+    PHYSICAL_ALLOCATOR.try_lock()?.allocate_frame().ok()
+}
+
+
 pub fn free_frame(frame: PhysFrame) -> Result<(), MemoryError> {
     PHYSICAL_ALLOCATOR.lock().free_frame(frame)
 }
