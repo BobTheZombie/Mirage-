@@ -2267,7 +2267,8 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                 pcb.address_space_root == x86_64::paging::current_address_space_root()) {
                 let _ = x86_64::paging::switch_address_space(0);
             }
-            memory::release_process(pid);
+            let root=self.process_table[index].as_ref().map(|p|p.address_space_root).unwrap_or(0);
+            memory::release_process_root(pid,root);
             self.security.revoke_task(pid);
             self.timers.release_process(pid);
             self.futexes.remove_owner(self.futex_owner_for_process(pid));
@@ -6743,7 +6744,17 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
     }
 
     fn finish_core_slice(&mut self, core_index:usize, scheduled:KernelThreadScheduleRecord,
-        thread_index:usize, process_index:usize, run_outcome:ThreadRunOutcome, batch:bool) {
+        thread_index:usize, process_index:usize, mut run_outcome:ThreadRunOutcome, batch:bool) {
+        if let ThreadRunOutcome::UserPageFault{address,error}=run_outcome{
+            let root=self.process_table[process_index].as_ref().map(|p|p.address_space_root).unwrap_or(0);
+            if memory::resolve_cow_fault(root,address,error){
+                if let Some(t)=self.thread_table[thread_index].as_mut(){t.context.clear_trap();}
+                run_outcome=ThreadRunOutcome::TimeSliceComplete;
+            }else{
+                crate::kprintln!("[VM-FAULT] pid={} address={:#x} error={:#x}",scheduled.process.raw(),address,error);
+                run_outcome=ThreadRunOutcome::UserEntryInvalid;
+            }
+        }
         if run_outcome == ThreadRunOutcome::UserEntryInvalid {
             crate::kprintln!("[dispatch] user entry rejected pid={} thread={} cpu={}", scheduled.process.raw(), scheduled.thread.raw(), core_index);
             if let Some(t) = self.thread_table[thread_index].as_ref() {
@@ -6855,7 +6866,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                 }
             }
             ThreadRunOutcome::TimerPreempted | ThreadRunOutcome::TimeSliceComplete => {}
-            ThreadRunOutcome::UserEntryInvalid => {
+            ThreadRunOutcome::UserEntryInvalid | ThreadRunOutcome::UserPageFault{..} => {
                 self.handle_isolation_fault(scheduled.process, IsolationError::PolicyViolation);
             }
         }
