@@ -1815,6 +1815,22 @@ mod tests {
     }
 
     #[test]
+    fn heap_reclaim_keeps_partial_live_page_and_trims_free_suffix(){
+        let mut manager=MemoryManager::<{PAGE_SIZE*8},16>::new();
+        manager.allocations[0]=Some(AllocationRecord::new(
+            KERNEL_PROCESS_ID,PAGE_SIZE,17,AllocationKind::Heap,MemoryProtection::read_write()));
+        manager.bump_offset=PAGE_SIZE*8;
+        manager.free_regions[0]=Some(FreeRegion::new(PAGE_SIZE+17,PAGE_SIZE*7-17));
+        assert_eq!(manager.live_page_end(),PAGE_SIZE*2);
+        manager.trim_free_metadata(PAGE_SIZE*4);
+        assert_eq!(manager.bump_offset,PAGE_SIZE*4);
+        let free=manager.free_regions[0].unwrap();
+        assert_eq!(free.end(),PAGE_SIZE*4);
+        assert_eq!(manager.live_page_end(),PAGE_SIZE*2);
+        assert!(manager.allocations[0].is_some());
+    }
+
+    #[test]
     fn free_regions_coalesce_across_unsorted_slots() {
         let mut manager=MemoryManager::<4096,8>::new();
         manager.free_regions[0]=Some(FreeRegion::new(0,64));
