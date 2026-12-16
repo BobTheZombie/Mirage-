@@ -1296,6 +1296,8 @@ pub(super) fn reclaim_heap_at_boundary(){
     assert_eq!(ACTIVE_COUNT.load(Ordering::Acquire),0);
     #[cfg(feature="qfs-async-writeback")]
     if qfs_background_inflight(){return;}
+    #[cfg(feature="qfs-mtss-workers")]
+    if owned_storage_active()!=0{return;}
     crate::kernel::memory::reclaim_heap_tail(||{
         finish_tlb_shootdown(begin_tlb_shootdown());
     });
