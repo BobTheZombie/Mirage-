@@ -130,6 +130,34 @@ pub fn grow_committed(
     Ok(layout)
 }
 
+/// Bound each reclamation pass to 4 MiB. Caller owns the heap manager
+/// lock and guarantees that no AP uses the retired aliases. The supplied
+/// synchronous shootdown fence must finish before frames enter the free pool.
+pub(super) const RECLAIM_MAX_PAGES:usize=1024;
+pub(super) fn shrink_committed(current:usize,target:usize,fence:impl FnOnce())->Option<KernelHeapLayout>{
+    let mut layout=layout()?;
+    if layout.committed_bytes!=current||target>=current||
+        target%PAGE_SIZE!=0||current%PAGE_SIZE!=0{return None;}
+    let count=(current-target)/PAGE_SIZE;
+    if count>RECLAIM_MAX_PAGES{return None;}
+    let mut frames=[0u64;RECLAIM_MAX_PAGES];
+    // Validate before editing, then remove exactly the checked mappings.
+    for (i,frame) in frames[..count].iter_mut().enumerate(){
+        *frame=paging::translate_kernel_address((layout.base+target+i*PAGE_SIZE) as u64)?;
+    }
+    for (i,&frame) in frames[..count].iter().enumerate(){
+        let removed=paging::unmap_page((layout.base+target+i*PAGE_SIZE) as u64)
+            .expect("validated retired heap PTE");
+        assert_eq!(removed,frame);
+    }
+    fence();
+    for &frame in &frames[..count]{deallocate_physical_frame(frame);}
+    layout.committed_bytes=target;
+    layout.frame_count=layout.frame_count.saturating_sub(count);
+    *HEAP_LAYOUT.lock()=Some(layout);
+    Some(layout)
+}
+
 pub fn layout() -> Option<KernelHeapLayout> {
     *HEAP_LAYOUT.lock()
 }
