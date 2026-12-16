@@ -751,3 +751,63 @@ fn ranges_overlap(a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> bool {
 
 // TODO(huge-pages): add 2 MiB/1 GiB frame ownership only after the 4 KiB
 // frame database is exercised by boot, allocation, free, and reservation paths.
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+
+    #[test]
+    fn frame_summary_crosses_byte_and_level_boundaries(){
+        let mut a=PhysicalFrameAllocator::<8>::new();
+        assert!(a.add_region(PhysicalRegion::new(0,513*PAGE_SIZE as u64,PhysicalRegionKind::Usable)));
+        let mut metadata=std::vec![0u8;1024];
+        a.initialize_with_metadata(&mut metadata).unwrap();
+        for i in 0..513{
+            assert_eq!(a.allocate_frame().unwrap().start_address(),i*PAGE_SIZE as u64);
+        }
+        assert_eq!(a.allocate_frame(),Err(MemoryError::OutOfMemory));
+        for i in [512u64,64,8,7,0]{
+            a.free_frame(PhysFrame::containing_address(i*PAGE_SIZE as u64)).unwrap();
+        }
+        for i in [0u64,7,8,64,512]{
+            assert_eq!(a.allocate_frame().unwrap().start_address(),i*PAGE_SIZE as u64);
+        }
+        assert_eq!(a.statistics().free_frame_count,0);
+    }
+
+    #[test]
+    fn frame_summary_128_gib_geometry(){
+        let mut a=PhysicalFrameAllocator::<8>::new();
+        a.frame_count=(128usize<<30)/PAGE_SIZE;
+        a.configure_summary().unwrap();
+        assert_eq!(a.summary_levels,9);
+        assert!(a.metadata_bytes<40*1024*1024);
+        // No 128 GiB physical allocation is needed to test index geometry.
+        assert_eq!(a.summary_lengths[a.summary_levels-1],1);
+    }
+
+    #[test]
+    fn frame_summary_excludes_high_mmio_and_live_reservations(){
+        let mut a=PhysicalFrameAllocator::<16>::new();
+        assert!(a.add_region(PhysicalRegion::new(0,128*PAGE_SIZE as u64,PhysicalRegionKind::Usable)));
+        assert!(a.add_region(PhysicalRegion::new(1u64<<44,1u64<<30,PhysicalRegionKind::Mmio)));
+        let mut metadata=[0;256];
+        a.initialize_with_metadata(&mut metadata).unwrap();
+        a.reserve_range(0,64*PAGE_SIZE as u64,PhysicalRegionKind::Reserved);
+        assert_eq!(a.statistics().free_frame_count,64);
+        assert_eq!(a.allocate_frame().unwrap().start_address(),64*PAGE_SIZE as u64);
+        assert_eq!(a.free_frame(PhysFrame::containing_address(0)),Err(MemoryError::InvalidFrame));
+    }
+
+    #[test]
+    fn frame_summary_allocates_above_four_gib(){
+        let mut a=PhysicalFrameAllocator::<8>::new();
+        let start=1u64<<32;
+        assert!(a.add_region(PhysicalRegion::new(start,2*PAGE_SIZE as u64,PhysicalRegionKind::Usable)));
+        let mut metadata=std::vec![0;2*1024*1024];
+        a.initialize_with_metadata(&mut metadata).unwrap();
+        assert_eq!(a.allocate_frame().unwrap().start_address(),start);
+        assert_eq!(a.allocate_frame().unwrap().start_address(),start+PAGE_SIZE as u64);
+        assert_eq!(a.allocate_frame(),Err(MemoryError::OutOfMemory));
+    }
+}
