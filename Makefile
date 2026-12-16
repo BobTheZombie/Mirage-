@@ -848,3 +848,16 @@ QFS_DEV_IMAGE ?= $(BUILD_DIR)/qfs-binutils-v6.img
 .PHONY: qfs-binutils-dev-image
 qfs-binutils-dev-image:
 	+$(MAKE) qfs-root-image GNU_FULL_PORTS="coreutils bash grep sed" GNU_ARCHIVE_TOOLS=1 GNU_EXTENDED_TOOLS=1 GNU_TOOLCHAIN=gcc GNU_BINUTILS_SOURCE=1 GNU_ROOTFS_SIZE=512M QFS_ROOT_SECTORS=$(QFS_DEV_SECTORS) QFS_ROOT_FORMAT_FLAGS="--inodes $(QFS_DEV_INODES)" QFS_ROOT_IMAGE="$(QFS_DEV_IMAGE)"
+
+# Stage the regression source in an existing stopped development image.
+# Use an exclusive pathname and validate a temporary copy before publication.
+.PHONY: qfs-stage-cow-smoke
+qfs-stage-cow-smoke:
+	test -f "$(QFS_ROOT_IMAGE)"
+	@set -eu; stage=$$(mktemp -d "$(BUILD_DIR)/cow-stage.XXXXXX"); image=$$(mktemp "$(QFS_ROOT_IMAGE).cow.XXXXXX"); \
+	trap 'rm -rf "$$stage"; rm -f "$$image"' EXIT; \
+	install -m644 userspace/libmirage/tests/cow-smoke.c "$$stage/cow-smoke.c"; \
+	cp --reflink=auto --sparse=always "$(QFS_ROOT_IMAGE)" "$$image"; \
+	$(CARGO) run --features qfs-std --bin qfsprogs -- populate "$$image" "$$stage"; \
+	$(CARGO) run --features qfs-std --bin qfsprogs -- fsck "$$image"; \
+	mv "$$image" "$(QFS_ROOT_IMAGE)"
