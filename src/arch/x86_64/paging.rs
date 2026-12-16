@@ -986,6 +986,32 @@ pub fn map_user_page(
     }
 }
 
+/// Replace existing user PTEs without allocating page tables. All destination
+/// PTEs and backing translations are validated before changing any entry.
+/// Caller is the BSP at a joined user-dispatch boundary.
+pub(crate) fn remap_user_range(root:u64,start:u64,kernel_start:usize,length:usize,protection:MemoryProtection)->Option<()>{
+    if root==0 || start%PAGE_SIZE!=0 || length==0 || length%(PAGE_SIZE as usize)!=0{return None;}
+    let end=start.checked_add(length as u64)?;
+    if end>0x0000_8000_0000_0000{return None;}
+    let _lease=write_user_root(root);
+    for off in (0..length).step_by(PAGE_SIZE as usize){
+        let va=start+off as u64;
+        let pt=user_leaf_table(root,va)?;
+        if unsafe{(*pt).entries[index(va,12)]}&(PRESENT|USER_ACCESSIBLE)!=(PRESENT|USER_ACCESSIBLE){return None;}
+        translate_kernel_address(kernel_start.checked_add(off)? as u64)?;
+    }
+    let flags=user_flags_from_protection(protection).0;
+    for off in (0..length).step_by(PAGE_SIZE as usize){
+        let va=start+off as u64;
+        let pt=user_leaf_table(root,va).expect("validated user leaf");
+        let physical=translate_kernel_address((kernel_start+off) as u64).expect("owned backing");
+        unsafe{(*pt).entries[index(va,12)]=(physical&ADDRESS_MASK)|flags;}
+        if current_address_space_root()==root{invalidate_page(va);}
+    }
+    note_private_mapping_change();
+    Some(())
+}
+
 pub fn unmap_user_page(root: u64, virtual_address: u64) -> Option<u64> {
     let _lease=write_user_root(root);
     note_private_mapping_change();
