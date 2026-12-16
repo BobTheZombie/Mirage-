@@ -238,18 +238,18 @@ impl<const MAX_REGIONS: usize> PhysicalFrameAllocator<MAX_REGIONS> {
             }
         }
 
-        self.reserve_boot_owned_ranges(boot_info, &translator);
+        self.reserve_boot_owned_ranges(boot_info, &translator)?;
         self.frame_count =
             frame_index(max_end).saturating_add(usize::from(max_end % PAGE_SIZE as u64 != 0));
         self.configure_summary()?;
         let metadata_physical = self
             .find_metadata_range(self.metadata_bytes as u64)
             .ok_or(MemoryError::MetadataUnavailable)?;
-        self.reserve_range(
+        self.try_reserve_range(
             metadata_physical,
             self.metadata_bytes as u64,
             PhysicalRegionKind::AllocatorMetadata,
-        );
+        )?;
 
         self.metadata_physical_start = metadata_physical;
         self.metadata = translator.virtual_for_physical(metadata_physical) as *mut FrameState;
@@ -408,45 +408,50 @@ impl<const MAX_REGIONS: usize> PhysicalFrameAllocator<MAX_REGIONS> {
         }
     }
 
-    pub fn reserve_range(&mut self, start: u64, length: u64, kind: PhysicalRegionKind) {
-        if length == 0 {
-            return;
-        }
-        let reserve_start = align_down_u64(start);
-        let reserve_end = align_up_u64(start.saturating_add(length));
-        let mut idx = 0;
-        while idx < MAX_REGIONS {
-            if let Some(region) = self.regions[idx] {
-                if ranges_overlap(region.start, region.end(), reserve_start, reserve_end) {
-                    self.regions[idx] = None;
-                    if region.start < reserve_start {
-                        self.add_region(PhysicalRegion::new(
-                            region.start,
-                            reserve_start.saturating_sub(region.start),
-                            region.kind,
-                        ));
-                    }
-                    if reserve_end < region.end() {
-                        self.add_region(PhysicalRegion::new(
-                            reserve_end,
-                            region.end().saturating_sub(reserve_end),
-                            region.kind,
-                        ));
-                    }
-                }
+    pub fn reserve_range(&mut self,start:u64,length:u64,kind:PhysicalRegionKind){
+        if self.try_reserve_range(start,length,kind).is_err(){
+            // Fail closed on a live database: never hand out a frame whose
+            // ownership was explicitly reserved, even if diagnostics cannot
+            // represent the additional region.
+            if self.initialized && !self.metadata.is_null() && kind!=PhysicalRegionKind::Usable{
+                self.mark_frame_range(align_down_u64(start),align_up_u64(start.saturating_add(length)),state_for_reserved_kind(kind));
+                self.refresh_stats();
             }
-            idx += 1;
+            crate::kprintln!("[MEM] physical reservation metadata exhausted");
         }
-        self.add_region(PhysicalRegion::new(
-            reserve_start,
-            reserve_end.saturating_sub(reserve_start),
-            kind,
-        ));
+    }
 
-        if self.initialized && !self.metadata.is_null() {
-            self.mark_frame_range(reserve_start, reserve_end, state_for_reserved_kind(kind));
+    fn try_reserve_range(&mut self,start:u64,length:u64,kind:PhysicalRegionKind)->Result<(),MemoryError>{
+        if length==0{return Ok(());}
+        let reserve_start=align_down_u64(start);
+        let reserve_end=align_up_u64(start.checked_add(length).ok_or(MemoryError::InvalidFrame)?);
+        if reserve_end<=reserve_start{return Err(MemoryError::InvalidFrame);}
+        // Build a replacement region table before publishing. The old
+        // in-place split could overwrite unvisited entries or drop a split
+        // when the region table was full.
+        let mut next=[None;MAX_REGIONS];
+        let mut count=0usize;
+        let mut push=|r:PhysicalRegion|->Result<(),MemoryError>{
+            let slot=next.get_mut(count).ok_or(MemoryError::MetadataTooSmall)?;
+            *slot=Some(r);count+=1;Ok(())
+        };
+        for region in self.regions.iter().flatten().copied(){
+            if ranges_overlap(region.start,region.end(),reserve_start,reserve_end){
+                if region.start<reserve_start{
+                    push(PhysicalRegion::new(region.start,reserve_start-region.start,region.kind))?;
+                }
+                if reserve_end<region.end(){
+                    push(PhysicalRegion::new(reserve_end,region.end()-reserve_end,region.kind))?;
+                }
+            }else{push(region)?;}
+        }
+        push(PhysicalRegion::new(reserve_start,reserve_end-reserve_start,kind))?;
+        self.regions=next;
+        if self.initialized&&!self.metadata.is_null(){
+            self.mark_frame_range(reserve_start,reserve_end,state_for_reserved_kind(kind));
             self.refresh_stats();
         }
+        Ok(())
     }
 
     pub fn initialized(&self) -> bool {
@@ -547,61 +552,62 @@ impl<const MAX_REGIONS: usize> PhysicalFrameAllocator<MAX_REGIONS> {
         &mut self,
         boot_info: &BootInfo,
         translator: &paging::AddressTranslator,
-    ) {
+    ) -> Result<(),MemoryError> {
         if let Some(load) = boot_info.kernel.load_range {
-            self.reserve_range(
+            self.try_reserve_range(
                 load.physical_start.0,
                 load.length,
                 PhysicalRegionKind::Kernel,
-            );
+            )?;
         } else {
             let sections = boot_info.kernel.sections;
-            self.reserve_range(
+            self.try_reserve_range(
                 translator.physical_for_virtual(sections.kernel.start.0),
                 sections.kernel.length(),
                 PhysicalRegionKind::Kernel,
-            );
+            )?;
         }
 
         let mut module_index = 0;
         while module_index < boot_info.modules.len() {
             if let Some(module) = boot_info.modules.module(module_index) {
-                self.reserve_range(
+                self.try_reserve_range(
                     translator.physical_for_virtual(module.base.0),
                     module.size,
                     PhysicalRegionKind::Module,
-                );
+                )?;
             }
             module_index += 1;
         }
 
         if let Some(framebuffer) = boot_info.framebuffer {
-            self.reserve_range(
+            self.try_reserve_range(
                 translator.physical_for_virtual(framebuffer.address.0),
                 framebuffer.pitch.saturating_mul(framebuffer.height),
                 PhysicalRegionKind::Mmio,
-            );
+            )?;
         }
 
         if let Some(rsdp) = boot_info.rsdp {
-            self.reserve_range(rsdp.0, PAGE_SIZE as u64, PhysicalRegionKind::Acpi);
+            self.try_reserve_range(rsdp.0, PAGE_SIZE as u64, PhysicalRegionKind::Acpi)?;
         }
 
         let (tables_start, tables_len) = paging::page_table_pool_range();
-        self.reserve_range(
+        self.try_reserve_range(
             translator.physical_for_virtual(tables_start as u64),
             tables_len as u64,
             PhysicalRegionKind::Kernel,
-        );
+        )?;
 
         let stack_probe = 0u8;
         let stack_virtual = core::ptr::addr_of!(stack_probe) as u64;
         let stack_physical = translator.physical_for_virtual(stack_virtual);
-        self.reserve_range(
+        self.try_reserve_range(
             stack_physical.saturating_sub(64 * 1024),
             64 * 1024,
             PhysicalRegionKind::Kernel,
-        );
+        )?;
+        Ok(())
     }
 
     fn find_metadata_range(&self, bytes: u64) -> Option<u64> {
