@@ -1287,6 +1287,20 @@ fn begin_tlb_shootdown()->Option<TlbTicket>{
     MTSS_TLB_ACK[0].store(generation,Ordering::Release);
     Some(TlbTicket{generation,epoch,mask})
 }
+/// Called only by the BSP after all user executors and scoped workers
+/// have joined. Unlike dispatch's asynchronous ticket, reclamation must
+/// wait for every admitted CPU before the freed frames can be reused.
+#[cfg(feature="hw-smp-next")]
+pub(super) fn reclaim_heap_at_boundary(){
+    if !crate::kernel::memory::heap_reclaim_pending(){return;}
+    assert_eq!(ACTIVE_COUNT.load(Ordering::Acquire),0);
+    #[cfg(feature="qfs-async-writeback")]
+    if qfs_background_inflight(){return;}
+    crate::kernel::memory::reclaim_heap_tail(||{
+        finish_tlb_shootdown(begin_tlb_shootdown());
+    });
+}
+
 #[cfg(feature="hw-smp-next")]
 fn flush_pending_tlb(cpu:usize){
     let generation=MTSS_TLB_REQUEST.load(Ordering::Acquire);
