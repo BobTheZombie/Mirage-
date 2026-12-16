@@ -487,9 +487,13 @@ fn dispatch_interrupt_with_context(vector: u64, error_code: u64, context: Option
         PAGE_FAULT_VECTOR => {
             let cr2 = read_cr2();
             LAST_PAGE_FAULT_ADDRESS.store(cr2, Ordering::SeqCst);
-            print_exception_diagnostics("page fault", vector, error_code, context, Some(cr2));
-            print_page_fault_decode(error_code);
-            print_page_walk(cr2);
+            // User write-protection faults may be ordinary COW events.
+            // The scheduler resolves them after all hardware slices join.
+            if !(error_code&0x7f==7 && context.is_some_and(|f|f.privilege_mode==PrivilegeMode::User)){
+                print_exception_diagnostics("page fault", vector, error_code, context, Some(cr2));
+                print_page_fault_decode(error_code);
+                print_page_walk(cr2);
+            }
             if context.is_none_or(|frame| frame.privilege_mode == PrivilegeMode::Kernel) {
                 crate::kprintln!("x86_64: kernel page fault is fatal; halting safely");
                 halt_safely();
@@ -616,7 +620,7 @@ fn halt_safely() -> ! {
     panic!("fatal x86_64 trap halted safely")
 }
 
-fn read_cr2() -> u64 {
+pub(super) fn read_cr2() -> u64 {
     #[cfg(not(any(test, feature = "qfs-std")))]
     unsafe {
         let value: u64;
