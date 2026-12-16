@@ -178,6 +178,14 @@ fn render<const P:usize,const M:usize>(kernel:&Kernel<P,M>,node:Node,out:&mut Sn
             writeln!(out,"HeapReserved:   {:>12} kB",h.reserved_bytes/1024)?;
             writeln!(out,"HeapAllocated:  {:>12} kB",a.allocated_bytes/1024)?;
             writeln!(out,"HeapPeak:       {:>12} kB",a.peak_allocated_bytes/1024)?;
+            let (reusable,largest,records,limit)=memory::heap_reuse_stats();
+            writeln!(out,"HeapReusable:   {:>12} kB",reusable/1024)?;
+            writeln!(out,"HeapLargestFree:{:>12} kB",largest/1024)?;
+            writeln!(out,"HeapRecords:    {} / {}",records,limit)?;
+            writeln!(out,"FrameMetadata:  {:>12} kB",p.metadata_bytes/1024)?;
+            let (total,free,misses)=memory::rt_pool::stats();
+            writeln!(out,"RtPoolPages:    {} / {}",free,total)?;
+            writeln!(out,"RtPoolMisses:   {}",misses)?;
             let (enabled,hits,misses,retained,bypass)=memory::cpu_alloc_cache_stats();
             writeln!(out,"CpuAllocCacheEnabled: {}\nCpuAllocCacheHits: {}\nCpuAllocCacheMisses: {}\nCpuAllocCacheRetainedBytes: {}\nCpuAllocCacheBypass: {}",enabled,hits,misses,retained,bypass)?;
             writeln!(out,"FramesFree:     {}",p.free_frame_count)?;
