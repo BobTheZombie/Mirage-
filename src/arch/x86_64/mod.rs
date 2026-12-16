@@ -89,8 +89,12 @@ pub enum ThreadRunOutcome {
     TimeSliceComplete,
     TimerPreempted,
     UserEntryInvalid,
+    UserPageFault { address:u64, error:u64 },
     Syscall(SyscallTrap),
 }
+
+// CR2 is CPU-local; never use the global last-fault diagnostic for SMP.
+static USER_FAULT_ADDRESS:[AtomicU64;MAX_CORES]=[const{AtomicU64::new(0)};MAX_CORES];
 
 /// Explicit kernel-to-architecture handoff for a single MTSS-selected slice.
 ///
@@ -430,7 +434,8 @@ fn run_local_thread_slice(mut run_context: ThreadSliceRunContext<'_>, fpu: &mut 
             record_syscall(run_context.core_index,run_context.process.raw(),frame.number,frame.args[2]);
             ThreadRunOutcome::Syscall(SyscallTrap{thread:run_context.thread,number:frame.number,args:frame.args})
         },
-        13 | 14 => ThreadRunOutcome::UserEntryInvalid,
+        14 => ThreadRunOutcome::UserPageFault { address:USER_FAULT_ADDRESS[run_context.core_index].load(Ordering::Acquire),error:run_context.context.error_code },
+        13 => ThreadRunOutcome::UserEntryInvalid,
         TIMER_INTERRUPT_VECTOR | 0xe2 => {
             #[cfg(all(target_os="none", not(test)))]
             if run_context.context.privilege_mode == crate::kernel::thread::PrivilegeMode::User {
@@ -541,6 +546,7 @@ pub extern "C" fn __mirage_arch_save_trap_frame(
     if !frame.is_null() && !context_ptr.is_null() && unsafe { (*frame).privilege_mode == crate::kernel::thread::PrivilegeMode::User } {
         unsafe {
             *context_ptr = *frame;
+            if (*frame).trap_vector==14 {USER_FAULT_ADDRESS[core_index].store(idt::read_cr2(),Ordering::Release);}
         }
     }
 
