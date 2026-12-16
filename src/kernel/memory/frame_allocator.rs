@@ -6,7 +6,7 @@
 //! bootloader-reclaimable ownership until a later supervisor policy explicitly
 //! reclaims them.
 
-use core::{cmp, mem, ptr};
+use core::{cmp, ptr};
 
 use crate::arch::x86_64::{
     boot::{BootInfo, MemoryRegionKind},
@@ -143,13 +143,19 @@ enum FrameState {
     BootloaderReclaimable = 4,
 }
 
+// Each level is a bitmap of nonempty bytes in the level below it.
+// 12 levels cover up to 2^36 frames (256 TiB at 4 KiB/page).
+const SUMMARY_LEVELS: usize = 12;
+
 pub struct PhysicalFrameAllocator<const MAX_REGIONS: usize> {
     regions: [Option<PhysicalRegion>; MAX_REGIONS],
     metadata: *mut FrameState,
     frame_count: usize,
     metadata_bytes: usize,
     metadata_physical_start: u64,
-    next_free: usize,
+    summary_offsets: [usize; SUMMARY_LEVELS],
+    summary_lengths: [usize; SUMMARY_LEVELS],
+    summary_levels: usize,
     free_frames: usize,
     used_frames: usize,
     stats: PhysicalMemoryStats,
@@ -166,7 +172,9 @@ impl<const MAX_REGIONS: usize> PhysicalFrameAllocator<MAX_REGIONS> {
             frame_count: 0,
             metadata_bytes: 0,
             metadata_physical_start: 0,
-            next_free: 0,
+            summary_offsets: [0; SUMMARY_LEVELS],
+            summary_lengths: [0; SUMMARY_LEVELS],
+            summary_levels: 0,
             free_frames: 0,
             used_frames: 0,
             stats: PhysicalMemoryStats {
@@ -217,13 +225,14 @@ impl<const MAX_REGIONS: usize> PhysicalFrameAllocator<MAX_REGIONS> {
                         (align_down_u64(raw_start), align_up_u64(raw_end))
                     };
                     if start < end {
-                        self.add_region(PhysicalRegion::new(
-                            start,
-                            end.saturating_sub(start),
-                            kind,
-                        ));
+                        if !self.add_region(PhysicalRegion::new(start,end-start,kind)) {
+                            return Err(MemoryError::MetadataTooSmall);
+                        }
                     }
-                    max_end = cmp::max(max_end, align_up_u64(raw_end));
+                    // MMIO apertures above RAM must not inflate the frame database.
+                    if matches!(kind,PhysicalRegionKind::Usable|PhysicalRegionKind::BootloaderReclaimable) {
+                        max_end = cmp::max(max_end, end);
+                    }
                 }
                 index += 1;
             }
@@ -232,9 +241,7 @@ impl<const MAX_REGIONS: usize> PhysicalFrameAllocator<MAX_REGIONS> {
         self.reserve_boot_owned_ranges(boot_info, &translator);
         self.frame_count =
             frame_index(max_end).saturating_add(usize::from(max_end % PAGE_SIZE as u64 != 0));
-        self.metadata_bytes = self
-            .frame_count
-            .saturating_mul(mem::size_of::<FrameState>());
+        self.configure_summary()?;
         let metadata_physical = self
             .find_metadata_range(self.metadata_bytes as u64)
             .ok_or(MemoryError::MetadataUnavailable)?;
@@ -266,15 +273,13 @@ impl<const MAX_REGIONS: usize> PhysicalFrameAllocator<MAX_REGIONS> {
         while idx < MAX_REGIONS {
             if let Some(region) = self.regions[idx] {
                 self.account_original_region(region.kind, region.length);
-                max_end = cmp::max(max_end, region.end());
+                if matches!(region.kind,PhysicalRegionKind::Usable|PhysicalRegionKind::BootloaderReclaimable) {max_end=cmp::max(max_end,region.end());}
             }
             idx += 1;
         }
         self.frame_count =
             frame_index(max_end).saturating_add(usize::from(max_end % PAGE_SIZE as u64 != 0));
-        self.metadata_bytes = self
-            .frame_count
-            .saturating_mul(mem::size_of::<FrameState>());
+        self.configure_summary()?;
         if metadata.len() < self.metadata_bytes {
             return Err(MemoryError::MetadataTooSmall);
         }
@@ -290,23 +295,89 @@ impl<const MAX_REGIONS: usize> PhysicalFrameAllocator<MAX_REGIONS> {
             return Err(MemoryError::NotInitialized);
         }
 
-        let mut index = self.next_free;
-        while index < self.frame_count {
-            if unsafe { *self.metadata.add(index) } == FrameState::Free {
-                unsafe { *self.metadata.add(index) = FrameState::Allocated };
-                self.free_frames = self.free_frames.saturating_sub(1);
-                self.used_frames = self.used_frames.saturating_add(1);
-                self.next_free=index+1;
-                self.publish_frame_counts();
-                return Ok(PhysFrame {
-                    start: (index as u64).saturating_mul(PAGE_SIZE as u64),
-                });
-            }
-            index += 1;
+        if self.free_frames==0 { return Err(MemoryError::OutOfMemory); }
+        let index=self.first_free_index().ok_or(MemoryError::OutOfMemory)?;
+        // Frame state remains authoritative for double-free/ownership checks.
+        if index>=self.frame_count || unsafe{*self.metadata.add(index)}!=FrameState::Free {
+            return Err(MemoryError::InvalidFrame);
         }
+        unsafe { *self.metadata.add(index)=FrameState::Allocated; }
+        self.set_free_bit(index,false);
+        self.free_frames-=1;
+        self.used_frames+=1;
+        self.publish_frame_counts();
+        Ok(PhysFrame{start:index as u64 * PAGE_SIZE as u64})
+    }
 
-        self.next_free=self.frame_count;
-        Err(MemoryError::OutOfMemory)
+    fn configure_summary(&mut self)->Result<(),MemoryError>{
+        self.summary_levels=0;
+        let mut n=self.frame_count;
+        let mut off=n; // one state byte per tracked frame
+        if n==0{return Err(MemoryError::MetadataUnavailable);}
+        loop{
+            let level=self.summary_levels;
+            if level==SUMMARY_LEVELS{return Err(MemoryError::MetadataTooSmall);}
+            n=n.div_ceil(8);
+            self.summary_offsets[level]=off;
+            self.summary_lengths[level]=n;
+            self.summary_levels+=1;
+            off=off.checked_add(n).ok_or(MemoryError::MetadataTooSmall)?;
+            if n==1{break;}
+        }
+        self.metadata_bytes=off;
+        Ok(())
+    }
+
+    #[inline]
+    fn summary_byte(&self,level:usize,byte:usize)->*mut u8{
+        debug_assert!(level<self.summary_levels&&byte<self.summary_lengths[level]);
+        unsafe{self.metadata.cast::<u8>().add(self.summary_offsets[level]+byte)}
+    }
+
+    fn first_free_index(&self)->Option<usize>{
+        let mut byte=0;
+        for level in (0..self.summary_levels).rev(){
+            let bits=unsafe{*self.summary_byte(level,byte)};
+            if bits==0{return None;}
+            byte=byte*8+bits.trailing_zeros() as usize;
+        }
+        (byte<self.frame_count).then_some(byte)
+    }
+
+    // Only propagate changes in whether a child byte is empty.
+    fn set_free_bit(&mut self,mut bit:usize,mut available:bool){
+        for level in 0..self.summary_levels{
+            let byte=bit/8;
+            let mask=1u8<<(bit%8);
+            let p=self.summary_byte(level,byte);
+            let old=unsafe{*p};
+            let new=if available{old|mask}else{old&!mask};
+            unsafe{*p=new;}
+            if (old==0)==(new==0){break;}
+            bit=byte;
+            available=new!=0;
+        }
+    }
+
+    // Rebuild only at boot or explicit physical range reservations, never
+    // on the normal frame allocate/free fast paths.
+    fn rebuild_summary(&mut self){
+        if self.summary_levels==0||self.metadata.is_null(){return;}
+        unsafe{ptr::write_bytes(self.metadata.cast::<u8>().add(self.frame_count),0,self.metadata_bytes-self.frame_count);}
+        for index in 0..self.frame_count{
+            if unsafe{*self.metadata.add(index)}==FrameState::Free{
+                let p=self.summary_byte(0,index/8);
+                unsafe{*p|=1u8<<(index%8);}
+            }
+        }
+        for level in 1..self.summary_levels{
+            for child in 0..self.summary_lengths[level-1]{
+                if unsafe{*self.summary_byte(level-1,child)}!=0{
+                    let p=self.summary_byte(level,child/8);
+                    unsafe{*p|=1u8<<(child%8);}
+                }
+            }
+        }
     }
 
     pub fn free_frame(&mut self, frame: PhysFrame) -> Result<(), MemoryError> {
@@ -326,7 +397,7 @@ impl<const MAX_REGIONS: usize> PhysicalFrameAllocator<MAX_REGIONS> {
                 unsafe { *self.metadata.add(index) = FrameState::Free };
                 self.free_frames = self.free_frames.saturating_add(1);
                 self.used_frames = self.used_frames.saturating_sub(1);
-                self.next_free=self.next_free.min(index);
+                self.set_free_bit(index,true);
                 self.publish_frame_counts();
                 Ok(())
             }
@@ -429,7 +500,9 @@ impl<const MAX_REGIONS: usize> PhysicalFrameAllocator<MAX_REGIONS> {
         self.frame_count = 0;
         self.metadata_bytes = 0;
         self.metadata_physical_start = 0;
-        self.next_free = 0;
+        self.summary_offsets=[0;SUMMARY_LEVELS];
+        self.summary_lengths=[0;SUMMARY_LEVELS];
+        self.summary_levels=0;
         self.free_frames = 0;
         self.used_frames = 0;
         self.stats = Self::new().stats;
@@ -603,8 +676,7 @@ impl<const MAX_REGIONS: usize> PhysicalFrameAllocator<MAX_REGIONS> {
         }
         self.free_frames = free;
         self.used_frames = used;
-        // Reservations and initialization can change the lowest free frame.
-        self.next_free = 0;
+        self.rebuild_summary();
         self.publish_frame_counts();
         self.stats.total_frame_count = self.frame_count;
         self.stats.frame_count = self.frame_count;
