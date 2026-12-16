@@ -37,9 +37,15 @@ On the host, keep the existing QFS development disk:
 
 The source of the guest smoke test is userspace/libmirage/tests/cow-smoke.c.
 It is included in newly built GNU root images as /usr/bin/cow-smoke.
-For an existing guest disk, compile that source natively or stage it
-offline using the existing image update workflow; do not replace the disk
-just to test the new kernel.
+For an existing guest disk, stop QEMU and stage the source once:
+
+    make qfs-stage-cow-smoke QFS_ROOT_IMAGE=build/qfs-binutils-v6.img
+
+The exclusive /cow-smoke.c path is added to a temporary disk copy, checked
+with fsck, then atomically published. If it already exists, the staging
+operation fails without replacing the disk. In the guest, compile it with
+`gcc -O2 /cow-smoke.c -o /tmp/cow-smoke` and run `/tmp/cow-smoke` instead
+of the prebuilt binary.
 
 In the guest:
 
