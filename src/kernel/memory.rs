@@ -379,6 +379,7 @@ impl<const HEAP_SIZE: usize, const MAX_AREAS: usize> MemoryManager<HEAP_SIZE, MA
                         if leftover != 0 {
                             self.insert_free_region(FreeRegion::new(record.offset + aligned_new, leftover));
                             self.update_stats_on_free(leftover);
+                            HEAP_RECLAIM_PENDING.store(true,Ordering::Release);
                         }
                         record.size = aligned_new;
                         self.allocations[idx] = Some(record);
@@ -491,6 +492,7 @@ impl<const HEAP_SIZE: usize, const MAX_AREAS: usize> MemoryManager<HEAP_SIZE, MA
     }
 
     pub fn release_process(&mut self, owner: ProcessId) {
+        HEAP_RECLAIM_PENDING.store(true,Ordering::Release);
         let mut idx = 0;
         while idx < MAX_AREAS {
             if let Some(record) = self.allocations[idx] {
@@ -524,6 +526,22 @@ impl<const HEAP_SIZE: usize, const MAX_AREAS: usize> MemoryManager<HEAP_SIZE, MA
             end: base.saturating_add(reserved),
             committed_bytes: committed,
             reserved_bytes: reserved,
+        }
+    }
+
+    /// Only the free suffix can be decommitted; keep every live allocation.
+    fn live_page_end(&self)->usize{
+        let end=self.allocations.iter().flatten().map(|r|r.offset+r.size).max().unwrap_or(0);
+        end.saturating_add(PAGE_SIZE-1)&!(PAGE_SIZE-1)
+    }
+
+    fn trim_free_metadata(&mut self,target:usize){
+        self.bump_offset=self.bump_offset.min(target);
+        for slot in &mut self.free_regions{
+            if let Some(r)=slot.as_mut(){
+                if r.offset>=target{*slot=None;}
+                else if r.end()>target{r.size=target-r.offset;}
+            }
         }
     }
 
@@ -616,6 +634,7 @@ impl<const HEAP_SIZE: usize, const MAX_AREAS: usize> MemoryManager<HEAP_SIZE, MA
         if let Some(record) = self.remove_allocation(owner, offset, expected_kind, minimum_length) {
             self.insert_free_region(FreeRegion::new(record.offset, record.size));
             self.update_stats_on_free(record.size);
+            HEAP_RECLAIM_PENDING.store(true,Ordering::Release);
             true
         } else {
             false
@@ -951,7 +970,10 @@ impl AddressSpaceTable {
 }
 
 static ADDRESS_SPACES: SpinLock<AddressSpaceTable> = SpinLock::new(AddressSpaceTable::new());
-use core::sync::atomic::{AtomicU64,Ordering};
+use core::sync::atomic::{AtomicBool,AtomicU64,Ordering};
+static HEAP_RECLAIM_PENDING:AtomicBool=AtomicBool::new(false);
+static HEAP_RECLAIMED:AtomicU64=AtomicU64::new(0);
+static HEAP_RECLAIM_PASSES:AtomicU64=AtomicU64::new(0);
 static COW_FORKS:AtomicU64=AtomicU64::new(0);
 static COW_SHARED_BYTES:AtomicU64=AtomicU64::new(0);
 static COW_COPIES:AtomicU64=AtomicU64::new(0);
@@ -1507,6 +1529,34 @@ pub fn copy_to_user(root: u64, ptr: u64, input: &[u8]) -> bool {
 
 pub fn stats() -> AllocationStats {
     MEMORY_MANAGER.lock().statistics()
+}
+
+pub(crate) fn heap_reclaim_pending()->bool{HEAP_RECLAIM_PENDING.load(Ordering::Acquire)}
+
+pub fn heap_reclaim_stats()->(u64,u64){
+    (HEAP_RECLAIMED.load(Ordering::Relaxed),HEAP_RECLAIM_PASSES.load(Ordering::Relaxed))
+}
+
+/// Called only at MTSS's joined BSP boundary, with a synchronous global
+/// TLB fence. Keep the manager locked until all old translations are gone.
+pub(crate) fn reclaim_heap_tail(fence:impl FnOnce()){
+    if !HEAP_RECLAIM_PENDING.swap(false,Ordering::AcqRel){return;}
+    let Some(mut manager)=MEMORY_MANAGER.try_lock()else{
+        HEAP_RECLAIM_PENDING.store(true,Ordering::Release);return;
+    };
+    let BackingStore::Virtual{base,capacity,committed,..}=manager.backing else{return;};
+    // Retain a small warm suffix to avoid remapping on every fork/exec.
+    const WARM_BYTES:usize=1024*1024;
+    let minimum=manager.live_page_end().saturating_add(WARM_BYTES);
+    if committed.saturating_sub(minimum)<WARM_BYTES{return;}
+    let target=minimum.max(committed.saturating_sub(heap::RECLAIM_MAX_PAGES*PAGE_SIZE));
+    if let Some(layout)=heap::shrink_committed(committed,target,fence){
+        manager.trim_free_metadata(target);
+        manager.backing=BackingStore::Virtual{base,capacity,committed:layout.committed_bytes,frames:layout.frame_count};
+        HEAP_RECLAIMED.fetch_add((committed-target) as u64,Ordering::Relaxed);
+        HEAP_RECLAIM_PASSES.fetch_add(1,Ordering::Relaxed);
+        if target.saturating_sub(minimum)>=WARM_BYTES{HEAP_RECLAIM_PENDING.store(true,Ordering::Release);}
+    }
 }
 
 pub fn heap_stats() -> HeapStats {
