@@ -335,7 +335,10 @@ impl<const HEAP_SIZE: usize, const MAX_AREAS: usize> MemoryManager<HEAP_SIZE, MA
                 }
                 let target = self.align_up(required, PAGE_SIZE)?;
                 let layout =
-                    heap::grow_committed(base, capacity, committed, target, protection).ok()?;
+                    match heap::grow_committed(base, capacity, committed, target, protection){
+                        Ok(layout)=>layout,
+                        Err(error)=>{crate::kprintln!("[HEAP-FAIL] commit current={} target={} error={:?}",committed,target,error);return None;}
+                    };
                 self.backing = BackingStore::Virtual {
                     base,
                     capacity,
@@ -1104,15 +1107,23 @@ fn privatize_mapping(table:&mut AddressSpaceTable,slot:usize)->Option<UserMappin
     if !record.protection.write{return None;}
     let shared=table.mappings.iter().enumerate().any(|(i,m)|i!=slot&&m.is_some_and(|m|m.kernel_start==record.kernel_start));
     if !shared{
-        paging::remap_user_range(record.root,record.user_start,record.kernel_start,record.length,record.protection)?;
+        if paging::remap_user_range(record.root,record.user_start,record.kernel_start,record.length,record.protection).is_none(){
+            crate::kprintln!("[COW-FAIL] sole-owner promotion root={:#x} va={:#x} backing={:#x} len={}",record.root,record.user_start,record.kernel_start,record.length);
+            return None;
+        }
         record.cow=false;
         table.mappings[slot]=Some(record);
         COW_PROMOTIONS.fetch_add(1,Ordering::Relaxed);
         return Some(record);
     }
-    let new=mmap_for(KERNEL_PROCESS_ID,record.length,MemoryProtection::read_write())?;
+    let Some(new)=mmap_for(KERNEL_PROCESS_ID,record.length,MemoryProtection::read_write())else{
+        let (reusable,largest,used,capacity)=heap_reuse_stats();
+        crate::kprintln!("[COW-FAIL] backing allocation root={:#x} va={:#x} bytes={} records={}/{} reusable={} largest={} free_frames={}",record.root,record.user_start,record.length,used,capacity,reusable,largest,physical_stats().free_frame_count);
+        return None;
+    };
     unsafe{ptr::copy_nonoverlapping(record.kernel_start as *const u8,new.as_ptr(),record.length);}
     if paging::remap_user_range(record.root,record.user_start,new.as_ptr() as usize,record.length,record.protection).is_none(){
+        crate::kprintln!("[COW-FAIL] private PTE replacement root={:#x} va={:#x} new_backing={:#x} len={}",record.root,record.user_start,new.as_ptr() as usize,record.length);
         let _=munmap(new);
         return None;
     }
@@ -1129,11 +1140,21 @@ fn privatize_mapping(table:&mut AddressSpaceTable,slot:usize)->Option<UserMappin
 pub fn resolve_cow_fault(root:u64,address:u64,error:u64)->bool{
     if error&0x7f!=7{return false;}
     let mut table=ADDRESS_SPACES.lock();
-    let Some(slot)=table.mappings.iter().position(|m|m.is_some_and(|m|m.contains(root,address,1,true)))else{return false;};
+    let Some(slot)=table.mappings.iter().position(|m|m.is_some_and(|m|m.contains(root,address,1,false)))else{
+        crate::kprintln!("[COW-FAIL] no mapping root={:#x} address={:#x} pte={:?}",root,address,paging::translate_user_page(root,address,false));
+        return false;
+    };
+    let record=table.mappings[slot].unwrap();
+    if !record.protection.write{
+        crate::kprintln!("[COW-FAIL] logically read-only root={:#x} address={:#x} mapping={:#x} len={}",root,address,record.user_start,record.length);
+        return false;
+    }
     // Another thread in this same root may already have resolved the fault
     // during completion of the same dispatch batch.
     if !table.mappings[slot].is_some_and(|m|m.cow){
-        return paging::translate_user_page(root,address,true).is_some();
+        let writable=paging::translate_user_page(root,address,true).is_some();
+        if !writable{crate::kprintln!("[COW-FAIL] writable record has protected PTE root={:#x} address={:#x} mapping={:#x} backing={:#x} len={} pte={:?}",root,address,record.user_start,record.kernel_start,record.length,paging::translate_user_page(root,address,false));}
+        return writable;
     }
     privatize_mapping(&mut table,slot).is_some()
 }
