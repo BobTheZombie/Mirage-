@@ -211,6 +211,9 @@ pub enum SyscallNumber {
     SetGid = 124,
     GetGroups = 125,
     SetGroups = 126,
+    GetEgid = 127,
+    SetEuid = 128,
+    SetEgid = 129,
 
     // Signal syscalls (140-159).
     RtSigaction = 140,
@@ -348,6 +351,9 @@ impl SyscallNumber {
             124 => Some(Self::SetGid),
             125 => Some(Self::GetGroups),
             126 => Some(Self::SetGroups),
+            127 => Some(Self::GetEgid),
+            128 => Some(Self::SetEuid),
+            129 => Some(Self::SetEgid),
             140 => Some(Self::RtSigaction),
             141 => Some(Self::RtSigprocmask),
             142 => Some(Self::Kill),
@@ -469,6 +475,9 @@ pub const MIRAGE_SYSCALL_GETUID: u64 = SyscallNumber::GetUid.raw();
 pub const MIRAGE_SYSCALL_GETEUID: u64 = SyscallNumber::GetEuid.raw();
 pub const MIRAGE_SYSCALL_SETUID: u64 = SyscallNumber::SetUid.raw();
 pub const MIRAGE_SYSCALL_GETGID: u64 = SyscallNumber::GetGid.raw();
+pub const MIRAGE_SYSCALL_GETEGID: u64 = SyscallNumber::GetEgid.raw();
+pub const MIRAGE_SYSCALL_SETEUID: u64 = SyscallNumber::SetEuid.raw();
+pub const MIRAGE_SYSCALL_SETEGID: u64 = SyscallNumber::SetEgid.raw();
 pub const MIRAGE_SYSCALL_SETGID: u64 = SyscallNumber::SetGid.raw();
 pub const MIRAGE_SYSCALL_GETGROUPS: u64 = SyscallNumber::GetGroups.raw();
 pub const MIRAGE_SYSCALL_SETGROUPS: u64 = SyscallNumber::SetGroups.raw();
