@@ -2602,6 +2602,9 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             SyscallNumber::GetEuid => self.syscall_geteuid(context),
             SyscallNumber::SetUid => self.syscall_setuid(context),
             SyscallNumber::GetGid => self.syscall_getgid(context),
+            SyscallNumber::GetEgid => self.syscall_getegid(context),
+            SyscallNumber::SetEuid => self.syscall_seteuid(context),
+            SyscallNumber::SetEgid => self.syscall_setegid(context),
             SyscallNumber::SetGid => self.syscall_setgid(context),
             SyscallNumber::GetGroups => self.syscall_getgroups(context),
             SyscallNumber::SetGroups => self.syscall_setgroups(context),
@@ -2981,6 +2984,34 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
 
     fn syscall_getgid(&self, context: SyscallContext) -> KernelResult<u64> {
         Ok(self.process_credentials(context.caller)?.gid as u64)
+    }
+
+    fn syscall_getegid(&self, context: SyscallContext) -> KernelResult<u64> {
+        Ok(self.process_credentials(context.caller)?.egid as u64)
+    }
+
+    // Mirage currently tracks real and effective IDs, not saved set-IDs.
+    // Permit resetting to the real ID or keeping the current effective ID.
+    // Arbitrary ID changes remain subject to the existing credential
+    // capability checks; do not invent saved-ID or privilege escalation.
+    fn syscall_seteuid(&mut self, context: SyscallContext) -> KernelResult<u64> {
+        let id=u16::try_from(context.arg(0)).map_err(|_|KernelError::InvalidArgument)?;
+        let creds=self.process_credentials_mut(context.caller)?;
+        if id!=creds.uid && id!=creds.euid {
+            return Err(KernelError::SecurityViolation(IsolationError::PolicyViolation));
+        }
+        creds.euid=id;
+        Ok(0)
+    }
+
+    fn syscall_setegid(&mut self, context: SyscallContext) -> KernelResult<u64> {
+        let id=u16::try_from(context.arg(0)).map_err(|_|KernelError::InvalidArgument)?;
+        let creds=self.process_credentials_mut(context.caller)?;
+        if id!=creds.gid && id!=creds.egid {
+            return Err(KernelError::SecurityViolation(IsolationError::PolicyViolation));
+        }
+        creds.egid=id;
+        Ok(0)
     }
 
     fn syscall_setuid(&mut self, context: SyscallContext) -> KernelResult<u64> {
