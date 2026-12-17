@@ -8884,6 +8884,27 @@ mod tests {
     }
 
     #[test]
+    fn effective_id_reset_preserves_real_ids_and_rejects_unrelated_ids(){
+        let mut kernel=boot_kernel();
+        let pid=kernel.spawn_initial_process(Credentials::system()).unwrap();
+        {
+            let creds=kernel.process_credentials_mut(pid).unwrap();
+            creds.uid=1000;creds.euid=0;
+            creds.gid=100;creds.egid=0;
+        }
+        let ctx=|id|SyscallContext::new(pid,None,[id,0,0,0,0,0]);
+        assert_eq!(kernel.syscall_getegid(ctx(0)).unwrap(),0);
+        assert!(kernel.syscall_seteuid(ctx(1234)).is_err());
+        assert!(kernel.syscall_setegid(ctx(1234)).is_err());
+        kernel.syscall_seteuid(ctx(1000)).unwrap();
+        kernel.syscall_setegid(ctx(100)).unwrap();
+        let creds=kernel.process_credentials(pid).unwrap();
+        assert_eq!((creds.uid,creds.euid,creds.gid,creds.egid),(1000,1000,100,100));
+        assert!(kernel.syscall_seteuid(ctx(0)).is_err());
+        assert!(kernel.syscall_setegid(ctx(0)).is_err());
+    }
+
+    #[test]
     fn default_sigchld_preserves_wait_registers_and_exit_status() {
         let mut kernel = boot_kernel();
         let parent = kernel.spawn_initial_process(Credentials::system()).unwrap();
