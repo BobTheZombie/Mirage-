@@ -861,3 +861,16 @@ qfs-stage-cow-smoke:
 	$(CARGO) run --features qfs-std --bin qfsprogs -- populate "$$image" "$$stage"; \
 	$(CARGO) run --features qfs-std --bin qfsprogs -- fsck "$$image"; \
 	mv "$$image" "$(QFS_ROOT_IMAGE)"
+
+# Update a stopped development image without deleting its extracted sources.
+.PHONY: qfs-stage-vm-tools
+qfs-stage-vm-tools: gnu-sysroot-check gnu-bash
+	test -f "$(QFS_ROOT_IMAGE)"
+	@set -eu; stage=$$(mktemp -d "$(BUILD_DIR)/vm-stage.XXXXXX"); image=$$(mktemp "$(QFS_ROOT_IMAGE).vm.XXXXXX"); \
+	trap 'rm -rf "$$stage"; rm -f "$$image"' EXIT; \
+	install -m755 "$(BUILD_DIR)/rootfs/bin/bash" "$$stage/bash-vm"; \
+	install -m755 "$(BUILD_DIR)/libmirage/alloc-slab-smoke" "$$stage/alloc-slab-smoke"; \
+	cp --reflink=auto --sparse=always "$(QFS_ROOT_IMAGE)" "$$image"; \
+	$(CARGO) run --features qfs-std --bin qfsprogs -- populate "$$image" "$$stage"; \
+	$(CARGO) run --features qfs-std --bin qfsprogs -- fsck "$$image"; \
+	mv "$$image" "$(QFS_ROOT_IMAGE)"
