@@ -52,6 +52,26 @@ Repeat with 8G, 16G, 32G and larger guests as host memory permits. A
 No claim of physical 128 GiB boot, allocator latency benchmark, or full
 self-hosted toolchain validation is made until those tests run.
 
-Remaining work: sparse frame metadata, scalable heap/mapping record
-indexes, physical heap decommit with shootdown completion, COW fork,
-demand paging, NUMA frame locality and latency measurements.
+Follow-up: user mapping metadata now grows fallibly in chunks, with
+fork reserving child slots before installing PTEs. Kernel heap allocation
+records and free-interval metadata keep the original inline reservation
+and expand using independent physical metadata pages. The latter cannot
+call the general heap allocator, which would recursively acquire its own
+lock. Extension pages are retained for the kernel lifetime. HeapRecords
+reports the current capacity, not the original 8192-slot reservation.
+
+Mapping-granular COW and fenced heap tail decommit are implemented;
+see cow-fork-reclamation.md. Remaining work includes sparse frame
+metadata, indexed allocation lookup, per-page COW, interior heap
+decommit, demand paging, NUMA frame locality and latency measurements.
+The expandable record tables are not yet runtime stress-validated.
+
+## Native configure troubleshooting
+
+If Autoconf invokes /bin/bash, a separately staged /bash-vm alone
+does not guarantee that nested scripts use the slab allocator. Test
+the staged Bash, then replace each installed Bash/sh copy via a
+temporary file and rename. Run config.sub directly with sun4 and the
+desired target triple before rerunning configure. A failed user-mode
+COW repair logs [COW-FAIL] with the failed backing or PTE operation;
+a failed heap page commit logs [HEAP-FAIL].
