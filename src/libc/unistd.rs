@@ -279,7 +279,7 @@ pub unsafe extern "C" fn getgid() -> isize {
 
 #[cfg_attr(not(test), no_mangle)]
 pub unsafe extern "C" fn getegid() -> isize {
-    posix_syscall(syscall::MIRAGE_SYSCALL_GETGID, [0; SYSCALL_MAX_ARGS])
+    posix_syscall(syscall::MIRAGE_SYSCALL_GETEGID, [0; SYSCALL_MAX_ARGS])
 }
 
 #[cfg_attr(not(test), no_mangle)]
@@ -290,6 +290,16 @@ pub unsafe extern "C" fn setuid(uid: u32) -> isize {
 #[cfg_attr(not(test), no_mangle)]
 pub unsafe extern "C" fn setgid(gid: u32) -> isize {
     posix_syscall(syscall::MIRAGE_SYSCALL_SETGID, [gid as u64, 0, 0, 0, 0, 0])
+}
+
+#[cfg_attr(not(test), no_mangle)]
+pub unsafe extern "C" fn seteuid(uid:u32)->isize {
+    posix_syscall(syscall::MIRAGE_SYSCALL_SETEUID,[uid as u64,0,0,0,0,0])
+}
+
+#[cfg_attr(not(test), no_mangle)]
+pub unsafe extern "C" fn setegid(gid:u32)->isize {
+    posix_syscall(syscall::MIRAGE_SYSCALL_SETEGID,[gid as u64,0,0,0,0,0])
 }
 
 #[cfg_attr(not(test), no_mangle)]
