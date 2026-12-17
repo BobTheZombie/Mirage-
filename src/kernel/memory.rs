@@ -1262,13 +1262,16 @@ pub fn clone_user_address_space(owner: ProcessId, parent_root: u64) -> Option<u6
             return None;
         }
         let mut bytes=0u64;
+        let mut free_cursor=0usize;
         for i in 0..table.mappings.len(){
             let Some(mut parent)=table.mappings[i]else{continue;};
             if parent.root!=parent_root{continue;}
-            let Some(slot)=table.mappings.iter().position(Option::is_none) else {
+            let Some(relative)=table.mappings[free_cursor..].iter().position(Option::is_none) else {
                 crate::kprintln!("[FORK-VM] pid={} reserved mapping slots unexpectedly exhausted",owner.raw());
                 return None;
             };
+            let slot=free_cursor+relative;
+            free_cursor=slot+1;
             // Publish the child's mapping record before installing PTEs so
             // rollback owns all partially installed child mappings.
             if parent.protection.write&&!parent.cow{
