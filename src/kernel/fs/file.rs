@@ -384,6 +384,8 @@ pub struct FileTable<const MAX: usize> {
 }
 
 impl<const MAX: usize> FileTable<MAX> {
+    pub(crate) fn occupied(&self)->usize{self.descriptions.iter().flatten().count()}
+
     pub const fn new() -> Self {
         Self {
             descriptions: [None; MAX],
