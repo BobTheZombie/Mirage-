@@ -13,6 +13,8 @@ import urllib.request
 GNU = "https://ftp.gnu.org/gnu/"
 GCC_INFRA = "https://gcc.gnu.org/pub/gcc/infrastructure/"
 PACKAGES = {
+    "gawk": ("gawk-5.3.1", ".tar.xz", GNU+"gawk/", "694db764812a6236423d4ff40ceb7b6c4c441301b72ad502bb5c27e00cd56f78"),
+    "m4": ("m4-1.4.19", ".tar.xz", GNU+"m4/", "63aede5c6d33b6d9b13511cd0be2cac046f2e70fd0a07aa9573a04a82783af96"),
     "hello": ("hello-2.10", ".tar.gz", GNU+"hello/", "31e066137a962676e89f69d1b65382de95a7ef7d914b8cb956f41ea72e0f516b"),
     "coreutils": ("coreutils-8.32", ".tar.xz", GNU+"coreutils/", "4458d8de7849df44ccab15e16b1548b285224dbba5f08fac070c1c0e0bcc4cfa"),
     "grep": ("grep-3.11", ".tar.xz", GNU+"grep/", "1db2aedde89d0dea42b16d9528f894c8d15dae4e190b59aecc78f5a951276eab"),
