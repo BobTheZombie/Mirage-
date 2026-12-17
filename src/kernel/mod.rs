@@ -2280,6 +2280,13 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             // a blocking wait for the same child.
             let _ = self.wake_parent_child_waiters(pid);
             let _ = self.queue_signal_to_parent(pid, SIGCHLD);
+            // Explicit SIG_IGN differs from the default SIGCHLD action:
+            // POSIX requires automatic reaping, not a persistent zombie.
+            let auto_reap=self.process_table[index].as_ref().and_then(|p|p.parent)
+                .and_then(|p|self.locate_process(p).ok())
+                .and_then(|i|self.process_table[i].as_ref())
+                .is_some_and(|p|p.signal_actions[SIGCHLD as usize].handler==1);
+            if auto_reap{self.reap_process_at(index);}
             return Some(ProcessExitReport { pid, status });
         }
         None
@@ -2683,8 +2690,25 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
     }
 
     fn syscall_fork(&mut self, context: SyscallContext) -> KernelResult<u64> {
-        self.fork_task(context.caller, context.thread)
-            .map(|pid| pid.raw())
+        match self.fork_task(context.caller,context.thread){
+            Ok(pid)=>Ok(pid.raw()),
+            Err(error)=>{
+                use core::sync::atomic::{AtomicU64,Ordering};
+                static FAILURES:AtomicU64=AtomicU64::new(0);
+                let n=FAILURES.fetch_add(1,Ordering::Relaxed)+1;
+                if n<=4||n.is_power_of_two(){
+                    let processes=self.process_table.iter().flatten().count();
+                    let zombies=self.process_table.iter().flatten().filter(|p|p.state==ProcessState::Zombie).count();
+                    let threads=self.thread_table.iter().flatten().count();
+                    let (roots,root_limit,mappings,map_limit)=memory::vm_record_usage();
+                    let (_,_,heap_records,heap_limit)=memory::heap_reuse_stats();
+                    crate::kprintln!("[FORK-FAIL] n={} parent={} error={:?} procs={}/{} zombies={} threads={}/{} roots={}/{} maps={}/{} fds={}/{} heap_records={}/{} free_frames={}",
+                        n,context.caller.raw(),error,processes,MAX_PROC,zombies,threads,Self::THREAD_CAPACITY,
+                        roots,root_limit,mappings,map_limit,self.open_files.occupied(),MAX_OPEN_FILES,heap_records,heap_limit,memory::physical_stats().free_frame_count);
+                }
+                Err(error)
+            }
+        }
     }
 
     fn syscall_execve(&mut self, context: SyscallContext) -> KernelResult<u64> {
@@ -8806,6 +8830,19 @@ mod tests {
         assert!(matches!(error, KernelError::InvalidPointer));
         assert_eq!(syscall_error_code(error), SyscallErrorCode::BadAddress);
         assert_eq!(process_state(&kernel, child), ProcessState::Zombie);
+    }
+
+    #[test]
+    fn explicit_sigchld_ignore_reaps_children_without_consuming_process_slots(){
+        let mut kernel=boot_kernel();
+        let parent=kernel.spawn_initial_process(Credentials::system()).unwrap();
+        let i=kernel.locate_process(parent).unwrap();
+        kernel.process_table[i].as_mut().unwrap().signal_actions[SIGCHLD as usize].handler=1;
+        for _ in 0..128 {
+            let child=kernel.spawn_child_process(parent,0,ProcessPriority::Normal,Credentials::system()).unwrap();
+            kernel.exit_process(child,ExitStatus::exited(0)).unwrap();
+            assert!(matches!(kernel.locate_process(child),Err(KernelError::UnknownProcess)));
+        }
     }
 
     #[test]
