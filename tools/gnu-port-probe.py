@@ -69,6 +69,8 @@ for p in (sdk / "lib/libc.a", sdk / "lib/crt0.o",
           root / "linker/x86_64-user.ld", pathlib.Path(__file__).resolve(),
           src / "configure", pathlib.Path(compiler_runtime)):
     hash_file(p, str(p))
+if package == "m4":
+    hash_file(src / "lib/spawni.c", "upstream-m4-spawni.c")
 if package == "coreutils":
     hash_file(root / "tools/mirage_coreutils.py", "coreutils-port-adapter")
     hash_file(src / "src/uptime.c", "upstream-uptime.c")
@@ -102,6 +104,24 @@ if package == "coreutils":
 if package == "bash":
     pristine_bash = src
     src = prepare_bash(src, out / ".mirage-source")
+if package == "m4":
+    # Gnulib's historical <= NSIG loop visits the invalid sentinel
+    # on systems where NSIG is one past the last real signal.
+    # Keep the verified upstream extraction untouched.
+    original = src
+    src = out / ".mirage-source"
+    if not src.exists():
+        shutil.copytree(original, src, symlinks=True)
+    spawni = src / "lib/spawni.c"
+    if spawni.is_symlink():
+        raise ValueError("refusing symlinked M4 spawni.c")
+    text = (original / "lib/spawni.c").read_text()
+    old = "sig <= NSIG"
+    if text.count(old) != 1:
+        raise ValueError("M4 signal-loop patch no longer matches pinned source")
+    patched = text.replace(old, "sig < NSIG")
+    if spawni.read_text() != patched:
+        spawni.write_text(patched)
 wrapper.write_text("#!/bin/sh\nset -eu\nfor arg in \"$@\"; do\ncase \"$arg\" in -c|-S|-E|-M|-MM|-fsyntax-only|--version|-dump*|-print*) exec "+shlex.join(cc+flags)+" \"$@\";; esac\ndone\nexec "+shlex.join(cc+flags+link)+" \"$@\" "+shlex.join(["-Wl,--start-group",str(sdk/"lib/libc.a"),compiler_runtime,"-Wl,--end-group"])+"\n")
 wrapper.chmod(0o755)
 env = dict(os.environ, CC=str(wrapper), CFLAGS="-O2", CPPFLAGS="", LDFLAGS="", LIBS="", CONFIG_SITE="/dev/null",
