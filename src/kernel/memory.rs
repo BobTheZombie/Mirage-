@@ -203,7 +203,7 @@ impl<T:Copy+'static,const N:usize> HeapSlots<T,N>{
     const fn new()->Self{Self{inline:[None;N],head:None,pages:0}}
     fn len(&self)->usize{N+self.pages*HEAP_META_SLOTS}
     fn iter(&self)->impl Iterator<Item=&Option<T>>{
-        self.inline.iter().chain(core::iter::successors(self.head.as_deref(),|p|p.next.as_deref())
+        self.inline.iter().chain(core::iter::successors(self.head.as_deref(),|&p|p.next.as_deref())
             .flat_map(|p|p.slots.iter()))
     }
     fn iter_mut(&mut self)->impl Iterator<Item=&mut Option<T>>{
@@ -243,12 +243,26 @@ impl<T:Copy+'static,const N:usize> HeapSlots<T,N>{
 impl<T:Copy+'static,const N:usize> core::ops::Index<usize> for HeapSlots<T,N>{
     type Output=Option<T>;
     fn index(&self,i:usize)->&Self::Output{
-        self.iter().nth(i).expect("heap metadata index")
+        if i<N{return &self.inline[i];}
+        let mut page=self.head.as_deref().expect("heap metadata page");
+        let mut offset=i-N;
+        while offset>=HEAP_META_SLOTS{
+            page=page.next.as_deref().expect("heap metadata page");
+            offset-=HEAP_META_SLOTS;
+        }
+        &page.slots[offset]
     }
 }
 impl<T:Copy+'static,const N:usize> core::ops::IndexMut<usize> for HeapSlots<T,N>{
     fn index_mut(&mut self,i:usize)->&mut Self::Output{
-        self.iter_mut().nth(i).expect("heap metadata index")
+        if i<N{return &mut self.inline[i];}
+        let mut page=self.head.as_deref_mut().expect("heap metadata page");
+        let mut offset=i-N;
+        while offset>=HEAP_META_SLOTS{
+            page=page.next.as_deref_mut().expect("heap metadata page");
+            offset-=HEAP_META_SLOTS;
+        }
+        &mut page.slots[offset]
     }
 }
 #[cfg(any(test,feature="qfs-std",not(target_os="none")))]
