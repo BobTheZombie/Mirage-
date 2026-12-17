@@ -1181,8 +1181,17 @@ pub fn mmap_for(
     MEMORY_MANAGER.lock().mmap_for(owner, length, protection)
 }
 
+pub fn vm_record_usage()->(usize,usize,usize,usize){
+    let table=ADDRESS_SPACES.lock();
+    (table.spaces.iter().flatten().count(),MAX_ADDRESS_SPACES,
+     table.mappings.iter().flatten().count(),MAX_USER_MAPPINGS)
+}
+
 pub fn create_user_address_space(owner: ProcessId) -> Option<u64> {
-    let root = paging::create_user_address_space()?;
+    let Some(root)=paging::create_user_address_space() else {
+        crate::kprintln!("[FORK-VM] pid={} root frame unavailable free_frames={}",owner.raw(),physical_stats().free_frame_count);
+        return None;
+    };
     let mut table = ADDRESS_SPACES.lock();
     let mut idx = 0usize;
     while idx < MAX_ADDRESS_SPACES {
@@ -1199,6 +1208,7 @@ pub fn create_user_address_space(owner: ProcessId) -> Option<u64> {
     }
     drop(table);
     paging::destroy_user_address_space(root);
+    crate::kprintln!("[FORK-VM] pid={} address-space slots exhausted ({})",owner.raw(),MAX_ADDRESS_SPACES);
     None
 }
 
@@ -1227,11 +1237,17 @@ pub fn clone_user_address_space(owner: ProcessId, parent_root: u64) -> Option<u6
         for i in 0..MAX_USER_MAPPINGS{
             let Some(mut parent)=table.mappings[i]else{continue;};
             if parent.root!=parent_root{continue;}
-            let slot=table.mappings.iter().position(Option::is_none)?;
+            let Some(slot)=table.mappings.iter().position(Option::is_none) else {
+                crate::kprintln!("[FORK-VM] pid={} mapping slots exhausted ({})",owner.raw(),MAX_USER_MAPPINGS);
+                return None;
+            };
             // Publish the child's mapping record before installing PTEs so
             // rollback owns all partially installed child mappings.
             if parent.protection.write&&!parent.cow{
-                paging::remap_user_range(parent_root,parent.user_start,parent.kernel_start,parent.length,readonly(parent.protection))?;
+                if paging::remap_user_range(parent_root,parent.user_start,parent.kernel_start,parent.length,readonly(parent.protection)).is_none(){
+                    crate::kprintln!("[FORK-VM] parent write protection failed root={:#x} va={:#x} len={}",parent_root,parent.user_start,parent.length);
+                    return None;
+                }
                 parent.cow=true;
                 table.mappings[i]=Some(parent);
             }
@@ -1241,8 +1257,14 @@ pub fn clone_user_address_space(owner: ProcessId, parent_root: u64) -> Option<u6
             table.mappings[slot]=Some(child);
             let prot=if child.cow{readonly(child.protection)}else{child.protection};
             for off in (0..child.length).step_by(PAGE_SIZE){
-                let physical=paging::translate_kernel_address((child.kernel_start+off) as u64)?;
-                paging::map_user_page(child_root,child.user_start+off as u64,physical,prot)?;
+                let Some(physical)=paging::translate_kernel_address((child.kernel_start+off) as u64) else {
+                    crate::kprintln!("[FORK-VM] missing kernel backing alias={:#x}",child.kernel_start+off);
+                    return None;
+                };
+                if paging::map_user_page(child_root,child.user_start+off as u64,physical,prot).is_none(){
+                    crate::kprintln!("[FORK-VM] child PTE installation failed pid={} va={:#x} free_frames={}",owner.raw(),child.user_start+off as u64,physical_stats().free_frame_count);
+                    return None;
+                }
             }
             bytes=bytes.saturating_add(child.length as u64);
         }
