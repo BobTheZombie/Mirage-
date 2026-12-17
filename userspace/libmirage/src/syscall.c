@@ -269,7 +269,7 @@ int sethostname(const char *name,size_t size){
 uid_t getuid(void){return (uid_t)C0(GETUID);}
 uid_t geteuid(void){return (uid_t)C0(GETEUID);}
 gid_t getgid(void){return (gid_t)C0(GETGID);}
-gid_t getegid(void){return getgid();}
+gid_t getegid(void){return (gid_t)C0(GETEGID);}
 int getgroups(int n,gid_t groups[]){
     if(n<0||(!groups&&n)){errno=EINVAL;return -1;}
     return (int)C2(GETGROUPS,n,groups);
@@ -280,6 +280,8 @@ int setgroups(size_t n,const gid_t *groups){
 }
 int setuid(uid_t u){return (int)C1(SETUID,u);}
 int setgid(gid_t g){return (int)C1(SETGID,g);}
+int seteuid(uid_t u){return (int)C1(SETEUID,u);}
+int setegid(gid_t g){return (int)C1(SETEGID,g);}
 int clock_gettime(clockid_t id,struct timespec *t){if(!t){errno=EFAULT;return -1;}if(id!=CLOCK_MONOTONIC&&id!=CLOCK_REALTIME){errno=EINVAL;return -1;}return (int)C2(CLOCK_GETTIME,id,t);}
 /* Timer-backed sleep: do not use wall time or spin. The underlying
  * sleep syscall still has incomplete signal interruption semantics. */
