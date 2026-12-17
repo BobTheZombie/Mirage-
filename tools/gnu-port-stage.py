@@ -10,7 +10,7 @@ from importlib.machinery import SourceFileLoader
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 check = SourceFileLoader("mirage_elf", str(ROOT / "tools/check-user-elf.py")).load_module()
 BOOTSTRAP = {"hello","true","false","echo","printenv","basename","dirname"}
-PACKAGES = ("coreutils","grep","sed","bash","tar","gzip","diffutils","patch")
+PACKAGES = ("gawk","m4","coreutils","grep","sed","bash","tar","gzip","diffutils","patch")
 
 def manifest(build, package):
     return build / "ports" / (package + ".installed.json")
@@ -82,7 +82,9 @@ def stage(package,build):
     if package == "coreutils":
         paths = coreutils_paths(port)
     else:
-        paths = {"grep":{"grep":port/"src/grep"},
+        paths = {"gawk":{"gawk":port/"gawk", "awk":port/"gawk"},
+                 "m4":{"m4":port/"src/m4"},
+                 "grep":{"grep":port/"src/grep"},
                  "sed":{"sed":port/"sed/sed"},
                  "bash":{"bash":port/"bash"},
                  "tar":{"tar":port/"src/tar"},
