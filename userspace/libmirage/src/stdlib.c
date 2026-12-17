@@ -66,12 +66,82 @@ static void *allocate_mapped(size_t n,size_t align){
     uintptr_t address=((uintptr_t)(b+1)+align-1)&~(uintptr_t)(align-1);
     *b=(struct mapped_block){mapped,(void*)address,len,n};mapped=b;return b->user;
 }
+/* Aggregate small allocations into size-class slabs. 64 objects share one
+ * anonymous mapping instead of each object consuming a page and VM record.
+ * All slab state is process-private, copied with normal fork COW, and
+ * protected by the same heap mutex as the legacy arena and large objects. */
+#define SLAB_SLOTS 64
+#define SLAB_MAX_CLASS 2048UL
+struct small_slab {
+    struct small_slab *next;
+    size_t stride, length, offset;
+    uint64_t used;
+    uint16_t requested[SLAB_SLOTS];
+};
+static struct small_slab *small_slabs;
+
+static void *allocate_slab(size_t n,size_t align){
+    size_t stride=16;
+    while(stride<n||stride<align)stride*=2;
+    if(stride>SLAB_MAX_CLASS)return 0;
+    struct small_slab *s=small_slabs;
+    while(s && (s->stride!=stride||s->used==UINT64_MAX))s=s->next;
+    if(!s){
+        size_t offset=(sizeof(*s)+stride-1)&~(stride-1);
+        size_t length=(offset+SLAB_SLOTS*stride+4095)&~(size_t)4095;
+        s=mmap(0,length,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+        if(s==MAP_FAILED)return 0;
+        s->stride=stride;s->length=length;s->offset=offset;s->used=0;
+        s->next=small_slabs;small_slabs=s;
+    }
+    unsigned slot=(unsigned)__builtin_ctzll(~s->used);
+    s->used|=UINT64_C(1)<<slot;
+    s->requested[slot]=(uint16_t)n;
+    return (unsigned char *)s+s->offset+slot*s->stride;
+}
+
+static struct small_slab **find_slab(void *p,unsigned *slot){
+    uintptr_t address=(uintptr_t)p;
+    for(struct small_slab **link=&small_slabs;*link;link=&(*link)->next){
+        struct small_slab *s=*link;
+        uintptr_t first=(uintptr_t)s+s->offset;
+        if(address<first||address-first>=SLAB_SLOTS*s->stride)continue;
+        size_t relative=address-first;
+        if(relative%s->stride)return 0;
+        unsigned i=(unsigned)(relative/s->stride);
+        if(!(s->used&(UINT64_C(1)<<i)))return 0;
+        *slot=i;
+        return link;
+    }
+    return 0;
+}
+static void release_slab(struct small_slab **link,unsigned slot){
+    struct small_slab *s=*link;
+    s->used&=~(UINT64_C(1)<<slot);
+    s->requested[slot]=0;
+    if(s->used)return;
+    /* Keep at most one empty slab per size class for reuse. */
+    for(struct small_slab *other=small_slabs;other;other=other->next){
+        if(other!=s&&other->stride==s->stride&&!other->used){
+            struct small_slab *next=s->next;
+            size_t length=s->length;
+            *link=next;
+            if(munmap(s,length)!=0){s->next=next;*link=s;}
+            return;
+        }
+    }
+}
+static void *allocate_fallback(size_t n,size_t align){
+    if(n<=SLAB_MAX_CLASS&&align<=SLAB_MAX_CLASS)return allocate_slab(n,align);
+    return allocate_mapped(n,align);
+}
+
 static void *allocate_unlocked(size_t n,size_t align) {
     if(!n)n=1;
     if(!align || (align&(align-1)) || align>4096){errno=EINVAL;return 0;}
     int slot=-1;
     for(int i=0;i<BLOCKS;i++)if(!blocks[i].used){slot=i;break;}
-    if(slot<0||n>HEAP_BYTES/2)return allocate_mapped(n,align);
+    if(slot<0||n>HEAP_BYTES/2)return allocate_fallback(n,align);
     size_t at=0;
     while(at<=HEAP_BYTES-n){
         at=(at+align-1)&~(align-1);
@@ -82,7 +152,7 @@ static void *allocate_unlocked(size_t n,size_t align) {
         }
         if(!collision){blocks[slot]=(struct allocation){at,n,1};return arena+at;}
     }
-    return allocate_mapped(n,align);
+    return allocate_fallback(n,align);
 }
 static pthread_mutex_t heap_lock=PTHREAD_MUTEX_INITIALIZER;
 static void lock_heap(void){if(pthread_mutex_lock(&heap_lock))abort();}
@@ -90,6 +160,8 @@ static void unlock_heap(void){if(pthread_mutex_unlock(&heap_lock))abort();}
 static void *allocate(size_t n,size_t align){lock_heap();void *p=allocate_unlocked(n,align);unlock_heap();return p;}
 void *malloc(size_t n){return allocate(n,16);}
 static void free_unlocked(void *p){if(!p)return;for(int i=0;i<BLOCKS;i++)if(blocks[i].used&&p==arena+blocks[i].offset){blocks[i].used=0;return;}
+    unsigned slot;struct small_slab **slab=find_slab(p,&slot);
+    if(slab){release_slab(slab,slot);return;}
     struct mapped_block **link=&mapped;
     while(*link){struct mapped_block *b=*link;if(b->user==p){struct mapped_block *next=b->next;size_t len=b->length;
         *link=next;
@@ -98,7 +170,34 @@ static void free_unlocked(void *p){if(!p)return;for(int i=0;i<BLOCKS;i++)if(bloc
 }
 void free(void *p){lock_heap();free_unlocked(p);unlock_heap();}
 void *calloc(size_t n,size_t s){if(s&&n>SIZE_MAX/s){errno=ENOMEM;return 0;}void *p=malloc(n*s);if(p)memset(p,0,n*s);return p;}
-static void *realloc_unlocked(void *p,size_t n){if(!p)return allocate_unlocked(n,16);if(!n){free_unlocked(p);return 0;}for(int i=0;i<BLOCKS;i++)if(blocks[i].used&&p==arena+blocks[i].offset){size_t old=blocks[i].size;if(n<=old){blocks[i].size=n;return p;}void *q=allocate_unlocked(n,16);if(q){memcpy(q,p,old);free_unlocked(p);}return q;}for(struct mapped_block *b=mapped;b;b=b->next)if(b->user==p){if(n<=b->size){b->size=n;return p;}void *q=allocate_unlocked(n,16);if(q){memcpy(q,p,b->size);free_unlocked(p);}return q;}errno=EINVAL;return 0;}
+static void *realloc_unlocked(void *p,size_t n){
+    if(!p)return allocate_unlocked(n,16);
+    if(!n){free_unlocked(p);return 0;}
+    for(int i=0;i<BLOCKS;i++)if(blocks[i].used&&p==arena+blocks[i].offset){
+        size_t old=blocks[i].size;
+        if(n<=old){blocks[i].size=n;return p;}
+        void *q=allocate_unlocked(n,16);
+        if(q){memcpy(q,p,old);free_unlocked(p);}
+        return q;
+    }
+    unsigned slot;
+    struct small_slab **link=find_slab(p,&slot);
+    if(link){
+        struct small_slab *s=*link;
+        size_t old=s->requested[slot];
+        if(n<=s->stride){s->requested[slot]=(uint16_t)n;return p;}
+        void *q=allocate_unlocked(n,16);
+        if(q){memcpy(q,p,old);free_unlocked(p);}
+        return q;
+    }
+    for(struct mapped_block *b=mapped;b;b=b->next)if(b->user==p){
+        if(n<=b->size){b->size=n;return p;}
+        void *q=allocate_unlocked(n,16);
+        if(q){memcpy(q,p,b->size);free_unlocked(p);}
+        return q;
+    }
+    errno=EINVAL;return 0;
+}
 void *realloc(void *p,size_t n){lock_heap();void *q=realloc_unlocked(p,n);unlock_heap();return q;}
 void *reallocarray(void *p,size_t n,size_t s){if(s&&n>SIZE_MAX/s){errno=ENOMEM;return 0;}return realloc(p,n*s);}
 void *memalign(size_t a,size_t n){return allocate(n,a);}
