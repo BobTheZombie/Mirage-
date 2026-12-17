@@ -110,6 +110,8 @@ int chown(const char *,uid_t,gid_t);
 int lchown(const char *,uid_t,gid_t);
 int setuid(uid_t);
 int setgid(gid_t);
+int seteuid(uid_t);
+int setegid(gid_t);
 void _exit(int) __MIRAGE_NORETURN;
 #define pread64 pread
 #define pwrite64 pwrite
