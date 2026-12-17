@@ -263,7 +263,9 @@ impl CapabilityRecord {
     }
 }
 
-pub const MAX_CAPABILITY_RECORDS: usize = 256;
+// A system task can hold eleven credential-derived grants. Accommodate
+// all 64 kernel process slots plus explicitly delegated capabilities.
+pub const MAX_CAPABILITY_RECORDS: usize = 2048;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CapabilitySet {
@@ -539,6 +541,10 @@ impl<const MAX: usize> SecurityKernel<MAX> {
         }
     }
 
+    pub fn capability_usage(&self)->(usize,usize){
+        (self.capabilities.iter().flatten().count(),self.capabilities.len())
+    }
+
     pub fn reset(&mut self) {
         let mut idx = 0;
         while idx < MAX {
@@ -679,7 +685,18 @@ impl<const MAX: usize> SecurityKernel<MAX> {
         let needed = |record: CapabilityRecord, table: &[Option<CapabilityRecord>]| {
             record.owner == parent && record.rights.contains(CapabilityRight::Transfer)
                 && !table.iter().flatten().any(|existing|
-                    existing.owner == child && existing.object == record.object
+                    existing.owner == child && (existing.object == record.object ||
+                        // The child's independently issued wildcard already
+                        // covers the parent's credential-issued self grant.
+                        // Do not carry ancestor self handles down every fork.
+                        // Explicit delegation provenance remains untouched.
+                        (record.parent.is_none() && existing.parent.is_none() &&
+                            match (record.object,existing.object) {
+                                (CapabilityObject::ProcessHandle(a),CapabilityObject::ProcessHandle(b)) |
+                                (CapabilityObject::IpcEndpoint(a),CapabilityObject::IpcEndpoint(b)) =>
+                                    a==parent && b.raw()==u64::MAX,
+                                _=>false,
+                            }))
                     && (existing.rights.raw() & record.rights.inherited_child().raw())
                         == record.rights.inherited_child().raw()
                     && (existing.parent.is_none() || existing.parent == Some(record.id)))
@@ -1300,6 +1317,26 @@ mod tests {
             security.revoke_capability(child_cap),
             Err(IsolationError::CapabilityMissing)
         );
+    }
+
+    #[test]
+    fn system_fork_chain_does_not_accumulate_ancestor_self_handles(){
+        let mut security: SecurityKernel<64>=SecurityKernel::new();
+        security.register_task(pid(1),Credentials::system()).unwrap();
+        let per_task=security.capability_usage().0;
+        for n in 2..=64{
+            security.register_task(pid(n),Credentials::system()).unwrap();
+            security.derive_inherited_child_capabilities(pid(n-1),pid(n)).unwrap();
+            assert_eq!(security.capability_usage().0,per_task*n as usize);
+        }
+        for n in 2..=64 {security.revoke_task(pid(n));}
+        assert_eq!(security.capability_usage().0,per_task);
+        for n in 65..=2048{
+            security.register_task(pid(n),Credentials::system()).unwrap();
+            security.derive_inherited_child_capabilities(pid(1),pid(n)).unwrap();
+            security.revoke_task(pid(n));
+        }
+        assert_eq!(security.capability_usage().0,per_task);
     }
 
     #[test]
