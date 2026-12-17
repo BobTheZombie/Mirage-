@@ -874,3 +874,22 @@ qfs-stage-vm-tools: gnu-sysroot-check gnu-bash
 	$(CARGO) run --features qfs-std --bin qfsprogs -- populate "$$image" "$$stage"; \
 	$(CARGO) run --features qfs-std --bin qfsprogs -- fsck "$$image"; \
 	mv "$$image" "$(QFS_ROOT_IMAGE)"
+
+.PHONY: gnu-gawk gnu-m4 qfs-stage-configure-tools
+gnu-gawk:
+	+$(MAKE) gnu-port-install GNU_PORT=gawk
+gnu-m4:
+	+$(MAKE) gnu-port-install GNU_PORT=m4
+
+# Run only against a stopped development image. Existing sources and
+# build directories are retained, and a failed population is not published.
+qfs-stage-configure-tools: gnu-gawk gnu-m4
+	test -f "$(QFS_ROOT_IMAGE)"
+	@set -eu; stage=$$(mktemp -d "$(BUILD_DIR)/cfg-stage.XXXXXX"); image=$$(mktemp "$(QFS_ROOT_IMAGE).cfg.XXXXXX"); \
+	trap 'rm -rf "$$stage"; rm -f "$$image"' EXIT; \
+	install -d "$$stage/usr/bin"; \
+	for tool in awk gawk m4; do install -m755 "$(BUILD_DIR)/rootfs/usr/bin/$$tool" "$$stage/usr/bin/$$tool"; done; \
+	cp --reflink=auto --sparse=always "$(QFS_ROOT_IMAGE)" "$$image"; \
+	$(CARGO) run --features qfs-std --bin qfsprogs -- populate "$$image" "$$stage"; \
+	$(CARGO) run --features qfs-std --bin qfsprogs -- fsck "$$image"; \
+	mv "$$image" "$(QFS_ROOT_IMAGE)"
