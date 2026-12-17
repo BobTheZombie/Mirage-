@@ -333,6 +333,13 @@ impl<const NPROC: usize, const MSG_DEPTH: usize> Kernel<NPROC, MSG_DEPTH> {
             })
             .and_then(|_| self.mtss_enqueue_thread(thread))
         {
+            if created_process {
+                let _=self.mtss_scheduler.terminate_task(Self::mtss_task_id(pid));
+                let _=self.mtss_scheduler.reap_task(Self::mtss_task_id(pid));
+            }else{
+                let _=self.mtss_scheduler.exit_thread(Self::mtss_thread_id(thread));
+                let _=self.mtss_scheduler.reap_thread(Self::mtss_thread_id(thread));
+            }
             self.rollback_thread_creation(thread);
             if created_process {
                 self.rollback_process_shell(pid);
@@ -488,6 +495,8 @@ impl<const NPROC: usize, const MSG_DEPTH: usize> Kernel<NPROC, MSG_DEPTH> {
             .and_then(|_| self.mtss_create_thread(pid, thread_id, priority))
             .and_then(|_| self.mtss_enqueue_thread(thread_id))
         {
+            let _=self.mtss_scheduler.terminate_task(Self::mtss_task_id(pid));
+            let _=self.mtss_scheduler.reap_task(Self::mtss_task_id(pid));
             self.rollback_thread_creation(thread_id);
             if let Some(mut failed) = self.process_table[slot].take() {
                 self.release_process_file_table(&mut failed.files);
