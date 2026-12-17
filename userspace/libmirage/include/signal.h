@@ -29,6 +29,8 @@ typedef void (*sighandler_t)(int);
 #define SIGTSTP 20
 #define SIGTTIN 21
 #define SIGTTOU 22
+/* One past the highest signal number representable in sigset_t. */
+#define NSIG 65
 #define SIG_BLOCK 0
 #define SIG_UNBLOCK 1
 #define SIG_SETMASK 2
