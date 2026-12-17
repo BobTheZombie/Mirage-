@@ -284,6 +284,9 @@ fn render<const P:usize,const M:usize>(kernel:&Kernel<P,M>,node:Node,out:&mut Sn
             writeln!(out,"online_cpus: {}",kernel.core_states.iter().filter(|s|s.online).count())?;
             writeln!(out,"executor_capacity: {}",cpu::MAX_CORES)?;
             writeln!(out,"processes: {}",kernel.process_table.iter().flatten().count())?;
+            writeln!(out,"process_capacity: {}\nzombie_processes: {}",kernel.process_table.len(),kernel.process_table.iter().flatten().filter(|p|p.state==crate::kernel::process::ProcessState::Zombie).count())?;
+            let (roots,root_limit,maps,map_limit)=memory::vm_record_usage();
+            writeln!(out,"address_spaces: {} / {}\nuser_mappings: {} / {}\nopen_descriptions: {}",roots,root_limit,maps,map_limit,kernel.open_files.occupied())?;
             writeln!(out,"threads: {}",kernel.thread_table.iter().flatten().count())?;
             writeln!(out,"work_steals: {}\nremote_work_steals: {}\nroot_write_waits: {}",kernel.mtss_scheduler.work_steals(),kernel.mtss_scheduler.remote_work_steals(),x86_64::paging::root_write_waits())?;
             writeln!(out,"queued_runnable: {}",kernel.mtss_scheduler.runnable_count())?;
