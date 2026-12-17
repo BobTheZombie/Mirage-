@@ -284,6 +284,8 @@ fn render<const P:usize,const M:usize>(kernel:&Kernel<P,M>,node:Node,out:&mut Sn
             writeln!(out,"online_cpus: {}",kernel.core_states.iter().filter(|s|s.online).count())?;
             writeln!(out,"executor_capacity: {}",cpu::MAX_CORES)?;
             writeln!(out,"processes: {}",kernel.process_table.iter().flatten().count())?;
+            let (caps,cap_limit)=kernel.security.capability_usage();
+            writeln!(out,"capability_records: {} / {}",caps,cap_limit)?;
             writeln!(out,"process_capacity: {}\nzombie_processes: {}",kernel.process_table.len(),kernel.process_table.iter().flatten().filter(|p|p.state==crate::kernel::process::ProcessState::Zombie).count())?;
             let (roots,root_limit,maps,map_limit)=memory::vm_record_usage();
             writeln!(out,"address_spaces: {} / {}\nuser_mappings: {} / {}\nopen_descriptions: {}",roots,root_limit,maps,map_limit,kernel.open_files.occupied())?;
