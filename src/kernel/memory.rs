@@ -28,7 +28,8 @@ pub const TARGET_RAM_BYTES: u64 = 128 * 1024 * 1024 * 1024;
 pub const MAX_ALLOCATION_RECORDS: usize = 8192;
 pub const MAX_PHYSICAL_REGIONS: usize = 256;
 pub const MAX_ADDRESS_SPACES: usize = 64;
-pub const MAX_USER_MAPPINGS: usize = 16384;
+// Initial growth quantum, not a fixed global limit.
+const USER_MAPPING_GROWTH: usize = 256;
 pub const EARLY_HEAP_BASE: usize = 0xffff_9000_0000_0000;
 pub const KERNEL_PROCESS_ID: ProcessId = ProcessId::new(0);
 
@@ -955,17 +956,39 @@ impl UserMappingRecord {
     }
 }
 
+extern crate alloc;
+use self::alloc::vec::Vec;
+
 struct AddressSpaceTable {
     spaces: [Option<AddressSpace>; MAX_ADDRESS_SPACES],
-    mappings: [Option<UserMappingRecord>; MAX_USER_MAPPINGS],
+    mappings: Vec<Option<UserMappingRecord>>,
 }
 
 impl AddressSpaceTable {
     const fn new() -> Self {
         Self {
             spaces: [None; MAX_ADDRESS_SPACES],
-            mappings: [None; MAX_USER_MAPPINGS],
+            mappings: Vec::new(),
         }
+    }
+
+    // Fallible growth via the kernel allocator; the address-space lock is
+    // always acquired before the heap lock. Never allocate while holding
+    // the heap manager itself.
+    fn reserve_mapping_slots(&mut self, count:usize)->Option<()>{
+        let free=self.mappings.iter().filter(|m|m.is_none()).count();
+        let missing=count.saturating_sub(free);
+        if missing!=0{
+            let grow=missing.max(USER_MAPPING_GROWTH);
+            self.mappings.try_reserve_exact(grow).ok()?;
+            self.mappings.resize(self.mappings.len()+grow,None);
+        }
+        Some(())
+    }
+
+    fn free_mapping_slot(&mut self)->Option<usize>{
+        self.reserve_mapping_slots(1)?;
+        self.mappings.iter().position(Option::is_none)
     }
 }
 
@@ -1184,7 +1207,7 @@ pub fn mmap_for(
 pub fn vm_record_usage()->(usize,usize,usize,usize){
     let table=ADDRESS_SPACES.lock();
     (table.spaces.iter().flatten().count(),MAX_ADDRESS_SPACES,
-     table.mappings.iter().flatten().count(),MAX_USER_MAPPINGS)
+     table.mappings.iter().flatten().count(),table.mappings.len())
 }
 
 pub fn create_user_address_space(owner: ProcessId) -> Option<u64> {
@@ -1233,12 +1256,17 @@ pub fn clone_user_address_space(owner: ProcessId, parent_root: u64) -> Option<u6
     let child_root=create_user_address_space(owner)?;
     let result=(||{
         let mut table=ADDRESS_SPACES.lock();
+        let count=table.mappings.iter().flatten().filter(|m|m.root==parent_root).count();
+        if table.reserve_mapping_slots(count).is_none(){
+            crate::kprintln!("[FORK-VM] pid={} cannot grow mapping metadata for {} inherited mappings",owner.raw(),count);
+            return None;
+        }
         let mut bytes=0u64;
-        for i in 0..MAX_USER_MAPPINGS{
+        for i in 0..table.mappings.len(){
             let Some(mut parent)=table.mappings[i]else{continue;};
             if parent.root!=parent_root{continue;}
             let Some(slot)=table.mappings.iter().position(Option::is_none) else {
-                crate::kprintln!("[FORK-VM] pid={} mapping slots exhausted ({})",owner.raw(),MAX_USER_MAPPINGS);
+                crate::kprintln!("[FORK-VM] pid={} reserved mapping slots unexpectedly exhausted",owner.raw());
                 return None;
             };
             // Publish the child's mapping record before installing PTEs so
@@ -1301,7 +1329,7 @@ pub fn destroy_user_address_space(root:u64){
     if paging::current_address_space_root()==root{let _=paging::switch_address_space(0);}
     paging::destroy_user_address_space(root);
     table.spaces[slot]=None;
-    for i in 0..MAX_USER_MAPPINGS{
+    for i in 0..table.mappings.len(){
         if table.mappings[i].is_some_and(|m|m.root==root){
             let record=table.mappings[i].take().unwrap();
             release_backing_if_last(&table,record);
@@ -1368,9 +1396,7 @@ pub fn mmap_user_fixed(
         offset += PAGE_SIZE;
     }
     let mut table = ADDRESS_SPACES.lock();
-    let mut idx = 0usize;
-    while idx < MAX_USER_MAPPINGS {
-        if table.mappings[idx].is_none() {
+    if let Some(idx)=table.free_mapping_slot(){
             table.mappings[idx] = Some(UserMappingRecord {
                 owner,
                 root: address_space_root,
@@ -1382,8 +1408,6 @@ pub fn mmap_user_fixed(
                 cow: false,
             });
             return Some(region);
-        }
-        idx += 1;
     }
     drop(table);
     for mapped_offset in (0..actual_size).step_by(PAGE_SIZE) {
@@ -1465,7 +1489,7 @@ pub fn find_user_mapping_protection(
 ) -> Option<MemoryProtection> {
     let table = ADDRESS_SPACES.lock();
     let mut idx = 0usize;
-    while idx < MAX_USER_MAPPINGS {
+    while idx < table.mappings.len() {
         if let Some(mapping) = table.mappings[idx] {
             if mapping.contains(address_space_root, user_address, length, false) {
                 return Some(mapping.protection);
@@ -1834,6 +1858,19 @@ mod tests {
             }
         }
         assert!(manager.free(new_ptr));
+    }
+
+    #[test]
+    fn mapping_metadata_grows_past_old_global_limit(){
+        let mut table=AddressSpaceTable::new();
+        table.reserve_mapping_slots(17000).unwrap();
+        let rec=UserMappingRecord{owner:ProcessId::new(1),root:1,user_start:4096,
+            kernel_start:4096,length:4096,protection:MemoryProtection::read_write(),dynamic:true,cow:false};
+        for slot in &mut table.mappings[..17000]{*slot=Some(rec);}
+        let next=table.free_mapping_slot().unwrap();
+        assert!(next>=17000);
+        table.mappings[12]=None;
+        assert_eq!(table.free_mapping_slot(),Some(12));
     }
 
     #[test]
