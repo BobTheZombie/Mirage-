@@ -2702,6 +2702,8 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                     let threads=self.thread_table.iter().flatten().count();
                     let (roots,root_limit,mappings,map_limit)=memory::vm_record_usage();
                     let (_,_,heap_records,heap_limit)=memory::heap_reuse_stats();
+                    let (caps,cap_limit)=self.security.capability_usage();
+                    crate::kprintln!("[FORK-L2] capabilities={}/{}",caps,cap_limit);
                     crate::kprintln!("[FORK-FAIL] n={} parent={} error={:?} procs={}/{} zombies={} threads={}/{} roots={}/{} maps={}/{} fds={}/{} heap_records={}/{} free_frames={}",
                         n,context.caller.raw(),error,processes,MAX_PROC,zombies,threads,Self::THREAD_CAPACITY,
                         roots,root_limit,mappings,map_limit,self.open_files.occupied(),MAX_OPEN_FILES,heap_records,heap_limit,memory::physical_stats().free_frame_count);
@@ -4409,7 +4411,12 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             let mask = self.process_files(context.caller)?.umask().bits() as u32;
             let mode = permissions_from_libc_mode(context.arg(3) as u32 & !mask,credentials.uid,credentials.gid);
             let file = self.root_fs.open_with_mode(path,raw_flags.without_descriptor_flags(),mode,credentials)
-                .map_err(KernelError::Filesystem)?;
+                .map_err(|error|{
+                    if matches!(error,VfsError::NoSpace|VfsError::JournalRequired){
+                        crate::kprintln!("[FS-OPEN-FAIL] pid={} path={} flags={:#x} error={:?}",context.caller.raw(),path.as_str(),context.arg(2),error);
+                    }
+                    KernelError::Filesystem(error)
+                })?;
             let inserted = if let Some(node) = fs::procfs::Node::from_inode(file.inode()).filter(|n| !n.is_dir()) {
                 let snapshot = fs::procfs::snapshot(self, node).map_err(KernelError::Filesystem)?;
                 self.open_files.insert_proc_snapshot(file, snapshot)
