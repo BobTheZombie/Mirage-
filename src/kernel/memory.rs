@@ -186,11 +186,88 @@ pub struct HeapStats {
     pub reserved_bytes: usize,
 }
 
+// Heap metadata cannot allocate from the heap it manages. Keep the early
+// inline slots and grow the live kernel's tables from dedicated, permanently
+// owned physical pages through the existing direct-map alias.
+const HEAP_META_SLOTS:usize=64;
+struct HeapMetaPage<T:Copy+'static>{
+    next:Option<&'static mut HeapMetaPage<T>>,
+    slots:[Option<T>;HEAP_META_SLOTS],
+}
+struct HeapSlots<T:Copy+'static,const N:usize>{
+    inline:[Option<T>;N],
+    head:Option<&'static mut HeapMetaPage<T>>,
+    pages:usize,
+}
+impl<T:Copy+'static,const N:usize> HeapSlots<T,N>{
+    const fn new()->Self{Self{inline:[None;N],head:None,pages:0}}
+    fn len(&self)->usize{N+self.pages*HEAP_META_SLOTS}
+    fn iter(&self)->impl Iterator<Item=&Option<T>>{
+        self.inline.iter().chain(core::iter::successors(self.head.as_deref(),|p|p.next.as_deref())
+            .flat_map(|p|p.slots.iter()))
+    }
+    fn iter_mut(&mut self)->impl Iterator<Item=&mut Option<T>>{
+        let mut next=self.head.as_deref_mut();
+        self.inline.iter_mut().chain(core::iter::from_fn(move ||{
+            let page=next.take()?;
+            next=page.next.as_deref_mut();
+            Some(page.slots.iter_mut())
+        }).flatten())
+    }
+    fn grow(&mut self)->Option<()>{
+        if core::mem::size_of::<HeapMetaPage<T>>()>PAGE_SIZE||
+            core::mem::align_of::<HeapMetaPage<T>>()>PAGE_SIZE{return None;}
+        #[cfg(all(target_os="none",not(test),not(feature="qfs-std")))]
+        let page= {
+            let frame=allocate_physical_frame()?;
+            let address=paging::active_translator().virtual_for_physical(frame);
+            // SAFETY: this frame is exclusively owned by this metadata table,
+            // direct-mapped like the physical user page-table frames.
+            unsafe{
+                let p=address as *mut HeapMetaPage<T>;
+                p.write(HeapMetaPage{next:None,slots:[None;HEAP_META_SLOTS]});
+                &mut *p
+            }
+        };
+        #[cfg(any(test,feature="qfs-std",not(target_os="none")))]
+        let page=alloc::boxed::Box::leak(alloc::boxed::Box::new(
+            HeapMetaPage{next:None,slots:[None;HEAP_META_SLOTS]}));
+        // Append rather than prepend so record indexes stay stable.
+        let mut tail=&mut self.head;
+        while let Some(p)=tail{tail=&mut p.next;}
+        *tail=Some(page);
+        self.pages+=1;
+        Some(())
+    }
+}
+impl<T:Copy+'static,const N:usize> core::ops::Index<usize> for HeapSlots<T,N>{
+    type Output=Option<T>;
+    fn index(&self,i:usize)->&Self::Output{
+        self.iter().nth(i).expect("heap metadata index")
+    }
+}
+impl<T:Copy+'static,const N:usize> core::ops::IndexMut<usize> for HeapSlots<T,N>{
+    fn index_mut(&mut self,i:usize)->&mut Self::Output{
+        self.iter_mut().nth(i).expect("heap metadata index")
+    }
+}
+#[cfg(any(test,feature="qfs-std",not(target_os="none")))]
+impl<T:Copy+'static,const N:usize> Drop for HeapSlots<T,N>{
+    fn drop(&mut self){
+        let mut next=self.head.take();
+        while let Some(page)=next{
+            next=page.next.take();
+            // SAFETY: hosted growth allocated each page with Box::leak.
+            unsafe{drop(alloc::boxed::Box::from_raw(page));}
+        }
+    }
+}
+
 pub struct MemoryManager<const HEAP_SIZE: usize, const MAX_AREAS: usize> {
     heap: [u8; HEAP_SIZE],
     bump_offset: usize,
-    allocations: [Option<AllocationRecord>; MAX_AREAS],
-    free_regions: [Option<FreeRegion>; MAX_AREAS],
+    allocations: HeapSlots<AllocationRecord,MAX_AREAS>,
+    free_regions: HeapSlots<FreeRegion,MAX_AREAS>,
     allocated_bytes: usize,
     peak_bytes: usize,
     backing: BackingStore,
@@ -201,8 +278,8 @@ impl<const HEAP_SIZE: usize, const MAX_AREAS: usize> MemoryManager<HEAP_SIZE, MA
         Self {
             heap: [0; HEAP_SIZE],
             bump_offset: 0,
-            allocations: [None; MAX_AREAS],
-            free_regions: [None; MAX_AREAS],
+            allocations: HeapSlots::new(),
+            free_regions: HeapSlots::new(),
             allocated_bytes: 0,
             peak_bytes: 0,
             backing: BackingStore::Static,
@@ -495,7 +572,7 @@ impl<const HEAP_SIZE: usize, const MAX_AREAS: usize> MemoryManager<HEAP_SIZE, MA
     pub fn release_process(&mut self, owner: ProcessId) {
         HEAP_RECLAIM_PENDING.store(true,Ordering::Release);
         let mut idx = 0;
-        while idx < MAX_AREAS {
+        while idx < self.allocations.len() {
             if let Some(record) = self.allocations[idx] {
                 if record.owner == owner {
                     self.allocations[idx] = None;
@@ -538,7 +615,7 @@ impl<const HEAP_SIZE: usize, const MAX_AREAS: usize> MemoryManager<HEAP_SIZE, MA
 
     fn trim_free_metadata(&mut self,target:usize){
         self.bump_offset=self.bump_offset.min(target);
-        for slot in &mut self.free_regions{
+        for slot in self.free_regions.iter_mut(){
             if let Some(r)=slot.as_mut(){
                 if r.offset>=target{*slot=None;}
                 else if r.end()>target{r.size=target-r.offset;}
@@ -568,6 +645,16 @@ impl<const HEAP_SIZE: usize, const MAX_AREAS: usize> MemoryManager<HEAP_SIZE, MA
     }
 
     fn reserve(&mut self, size: usize, align: usize) -> Option<usize> {
+        if matches!(self.backing,BackingStore::Virtual{..}){
+            if self.allocations.iter().all(Option::is_some){
+                self.allocations.grow()?;
+            }
+            // A collection of disjoint live extents has at most live+1 free
+            // intervals; leave extra slots for transient alignment splits.
+            while self.free_regions.len()<self.allocations.len().checked_add(2)?{
+                self.free_regions.grow()?;
+            }
+        }
         if let Some(offset) = self.reserve_from_free_list(size, align) {
             return Some(offset);
         }
@@ -588,7 +675,7 @@ impl<const HEAP_SIZE: usize, const MAX_AREAS: usize> MemoryManager<HEAP_SIZE, MA
 
     fn reserve_from_free_list(&mut self, size: usize, align: usize) -> Option<usize> {
         let mut idx = 0;
-        while idx < MAX_AREAS {
+        while idx < self.free_regions.len() {
             if let Some(region) = self.free_regions[idx] {
                 let aligned_start = self.aligned_heap_offset(region.offset, align)?;
                 let end = aligned_start.checked_add(size)?;
@@ -611,15 +698,9 @@ impl<const HEAP_SIZE: usize, const MAX_AREAS: usize> MemoryManager<HEAP_SIZE, MA
     }
 
     fn record_allocation(&mut self, record: AllocationRecord) -> Option<()> {
-        let mut idx = 0;
-        while idx < MAX_AREAS {
-            if self.allocations[idx].is_none() {
-                self.allocations[idx] = Some(record);
-                return Some(());
-            }
-            idx += 1;
-        }
-        None
+        let slot=self.allocations.iter_mut().find(|s|s.is_none())?;
+        *slot=Some(record);
+        Some(())
     }
 
     fn release(
@@ -644,7 +725,7 @@ impl<const HEAP_SIZE: usize, const MAX_AREAS: usize> MemoryManager<HEAP_SIZE, MA
 
     fn find_allocation_index(&self, owner: ProcessId, offset: usize) -> Option<usize> {
         let mut idx = 0;
-        while idx < MAX_AREAS {
+        while idx < self.allocations.len() {
             if let Some(record) = self.allocations[idx] {
                 if record.owner == owner && record.offset == offset {
                     return Some(idx);
@@ -663,7 +744,7 @@ impl<const HEAP_SIZE: usize, const MAX_AREAS: usize> MemoryManager<HEAP_SIZE, MA
         minimum_length: Option<usize>,
     ) -> Option<AllocationRecord> {
         let mut idx = 0;
-        while idx < MAX_AREAS {
+        while idx < self.allocations.len() {
             if let Some(record) = self.allocations[idx] {
                 if record.owner == owner && record.offset == offset {
                     if let Some(kind) = expected_kind {
@@ -692,7 +773,7 @@ impl<const HEAP_SIZE: usize, const MAX_AREAS: usize> MemoryManager<HEAP_SIZE, MA
 
         let mut merged = region;
         let mut idx = 0;
-        while idx < MAX_AREAS {
+        while idx < self.free_regions.len() {
             if let Some(existing) = self.free_regions[idx] {
                 if existing.end() == merged.offset || merged.end() == existing.offset {
                     let start = existing.offset.min(merged.offset);
@@ -707,15 +788,13 @@ impl<const HEAP_SIZE: usize, const MAX_AREAS: usize> MemoryManager<HEAP_SIZE, MA
             idx += 1;
         }
 
-        idx = 0;
-        while idx < MAX_AREAS {
-            if self.free_regions[idx].is_none() {
-                self.free_regions[idx] = Some(merged);
-                return;
-            }
-            idx += 1;
+        if let Some(slot)=self.free_regions.iter_mut().find(|s|s.is_none()){
+            *slot=Some(merged);
+            return;
         }
-        // If we run out of free slots we simply drop the region, effectively leaking it.
+        // Virtual heaps pre-reserve enough metadata before carving space.
+        // Never silently discard a free physical range in the live kernel.
+        assert!(!matches!(self.backing,BackingStore::Virtual{..}),"heap free metadata invariant");
     }
 
     fn aligned_heap_offset(&self, minimum_offset: usize, align: usize) -> Option<usize> {
@@ -1622,7 +1701,7 @@ pub fn heap_reuse_stats()->(usize,usize,usize,usize){
         total=total.saturating_add(r.size);
         largest=largest.max(r.size);
     }
-    (total,largest,manager.allocations.iter().flatten().count(),MAX_ALLOCATION_RECORDS)
+    (total,largest,manager.allocations.iter().flatten().count(),manager.allocations.len())
 }
 
 #[cfg(test)]
@@ -1861,6 +1940,23 @@ mod tests {
             }
         }
         assert!(manager.free(new_ptr));
+    }
+
+    #[test]
+    fn heap_metadata_pages_grow_without_invalidating_indexes(){
+        let mut slots=HeapSlots::<FreeRegion,2>::new();
+        slots[0]=Some(FreeRegion::new(32,64));
+        slots.grow().unwrap();
+        slots[65]=Some(FreeRegion::new(100,20));
+        slots.grow().unwrap();
+        slots[66]=Some(FreeRegion::new(200,30));
+        assert_eq!(slots.len(),130);
+        assert_eq!(slots[0],Some(FreeRegion::new(32,64)));
+        assert_eq!(slots[65],Some(FreeRegion::new(100,20)));
+        assert_eq!(slots[66],Some(FreeRegion::new(200,30)));
+        for r in slots.iter_mut().flatten(){r.size+=1;}
+        assert_eq!(slots.iter().flatten().count(),3);
+        assert_eq!(slots[65].unwrap().size,21);
     }
 
     #[test]
