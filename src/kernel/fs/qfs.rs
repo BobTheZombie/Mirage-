@@ -1109,15 +1109,18 @@ impl QfsFileSystem {
             .ok_or(VfsError::Unsupported)?;
         let slot_count = journal_slot_count(&state.superblock);
         if slot_count == 0 {
+            crate::kprintln!("[QFS-ENOSPC] no journal slots");
             return Err(VfsError::NoSpace);
         }
         let slot = state.next_journal_slot % slot_count;
         if state.superblock.flags & QFS_FULL_TABLE != 0 && (state.journal[slot].is_some() ||
             (record.kind() != Some(QfsJournalRecordKind::Commit) && state.journal[..slot_count].iter().filter(|r| r.is_some()).count() >= slot_count - 1)) {
+            crate::kprintln!("[QFS-ENOSPC] journal full tx={} slot={} occupied={} capacity={}",record.sequence,slot,state.journal[..slot_count].iter().flatten().count(),slot_count);
             return Err(FsError::NoSpace);
         }
         let record_sector = journal_start + slot as u64 * QFS_JOURNAL_SLOT_SECTORS;
         if record_sector + QFS_JOURNAL_PAYLOAD_SECTOR_OFFSET >= device.sector_count() {
+            crate::kprintln!("[QFS-ENOSPC] journal beyond device sector={} device_sectors={}",record_sector,device.sector_count());
             return Err(VfsError::NoSpace);
         }
         let mut sector = [0u8; QFS_SECTOR_SIZE];
@@ -1468,7 +1471,7 @@ impl QfsFileSystem {
                     !state.inodes.iter().flatten().any(|r| r.inode != record.inode &&
                         Self::extent_start(*r).is_some_and(|s| s < end && *start < s + u64::from(r.extents[0].page_count)))
             });
-            (state.superblock, extension.or_else(|| Self::find_free_run(&state, pages)).ok_or(FsError::NoSpace)?)
+            (state.superblock, extension.or_else(|| Self::find_free_run(&state, pages)).ok_or_else(||{crate::kprintln!("[QFS-ENOSPC] extent allocation pages={} free_sectors={} inode={}",pages,Self::free_data_sectors(&state),record.inode);FsError::NoSpace})?)
         };
         const PAGE_BYTES: usize = QFS_PAGE_SECTORS as usize * QFS_SECTOR_SIZE;
         let mut page = [0u8; PAGE_BYTES];
@@ -1639,7 +1642,7 @@ impl QfsFileSystem {
             }
             let component = core::str::from_utf8(&name[..name_len as usize]).map_err(|_| FsError::InvalidArgument)?;
             if state.child_by_name(parent,component).is_some() { return Err(FsError::AlreadyExists); }
-            (state.free_inode_slot().ok_or(FsError::NoSpace)?,state.next_inode_id())
+            (state.free_inode_slot().ok_or_else(||{crate::kprintln!("[QFS-ENOSPC] regular inode table exhausted capacity={}",inode_capacity(&state.superblock));FsError::NoSpace})?,state.next_inode_id())
         };
         let mut record = QfsInodeRecord {
             inode: inode.raw(), object_id: inode.raw(), parent_inode: parent.raw(),
@@ -1987,7 +1990,7 @@ impl QfsFileSystem {
             if let Some((_,count)) = state.open_refs.iter_mut().flatten().find(|(id,_)| *id == inode) {
                 *count = count.checked_add(1).ok_or(FsError::NoSpace)?;
             } else {
-                let slot = state.open_refs.iter_mut().find(|s| s.is_none()).ok_or(FsError::NoSpace)?;
+                let slot = state.open_refs.iter_mut().find(|s| s.is_none()).ok_or_else(||{crate::kprintln!("[QFS-ENOSPC] open inode reference table exhausted");FsError::NoSpace})?;
                 *slot = Some((inode,1));
             }
         }
