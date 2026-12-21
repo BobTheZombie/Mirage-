@@ -8,7 +8,21 @@
 #include <stdint.h>
 #include <sys/types.h>
 #include <time.h>
+#if defined(MIRAGE_STDINT_FIRST)
+#include <sys/select.h>
+#endif
 #include <sys/time.h>
+/* Check legacy sys/time.h-only callers before explicitly including select.h. */
+_Static_assert(sizeof(fd_set)>0,"sys/time.h exposes fd_set");
+_Static_assert(FD_SETSIZE>0,"sys/time.h exposes FD_SETSIZE");
+static inline int mirage_select_header_probe(void){
+    fd_set fds;
+    struct timeval timeout = {0,0};
+    FD_ZERO(&fds);
+    FD_SET(0,&fds);
+    FD_CLR(0,&fds);
+    return FD_ISSET(0,&fds) ? -1 : select(0,&fds,0,0,&timeout);
+}
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/resource.h>
