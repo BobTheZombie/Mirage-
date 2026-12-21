@@ -300,7 +300,7 @@ iso: config-generate qemu-kernel runtime-images $(ISO_ROOTFS_DEP) limine
 	./tools/verify-seed-rs-elf.sh $(KERNEL_ELF) $(ISO_ROOT)/boot/mirage-kernel
 	cp $(BUILD_DIR)/spider-rt.img $(ISO_ROOT)/spider-rt.img
 ifeq ($(MIRAGE_ROOT_MODE),qfs)
-	sed '/^[[:space:]]*module_path:.*\/rootfs\.img[[:space:]]*$/d; /^[[:space:]]*module_cmdline:[[:space:]]*mirage\.module=rootfs[[:space:]]*$/d' boot/limine/limine.conf > $(ISO_ROOT)/boot/limine/limine.conf
+	sed '/^[[:space:]]*module_path:.*\/rootfs\.img[[:space:]]*$$/d; /^[[:space:]]*module_cmdline:[[:space:]]*mirage\.module=rootfs[[:space:]]*$$/d' boot/limine/limine.conf > $(ISO_ROOT)/boot/limine/limine.conf
 else
 	cp boot/limine/limine.conf $(ISO_ROOT)/boot/limine/limine.conf
 	cp $(BUILD_DIR)/rootfs.img $(ISO_ROOT)/rootfs.img
