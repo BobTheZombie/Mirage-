@@ -88,18 +88,20 @@ install-spider-rs: spider-rs
 	chmod 0755 $(BUILD_DIR)/rootfs/usr/bin/m1-terminal $(BUILD_DIR)/rootfs/usr/bin/terminator-rs $(BUILD_DIR)/rootfs/usr/bin/smp-test
 	cp userspace/spider-rs/units/default.target userspace/spider-rs/units/basic.target userspace/spider-rs/units/m1-terminal.service userspace/spider-rs/units/terminator-rs.service $(BUILD_DIR)/rootfs/etc/spider/units/
 
-.PHONY: boot-rootfs-image
+.PHONY: rootfs-stage boot-rootfs-image
 FIRMWARE_DIR ?= /lib/firmware
 .PHONY: install-intel-firmware
 install-intel-firmware:
 	python3 tools/stage-intel-firmware.py "$(FIRMWARE_DIR)" "$(BUILD_DIR)/rootfs/usr/lib/firmware"
 
-boot-rootfs-image: install-spider-rs install-gnu-programs
+rootfs-stage: install-spider-rs install-gnu-programs
 	mkdir -p $(BUILD_DIR)/rootfs/etc $(BUILD_DIR)/rootfs/dev
 	@test -e $(BUILD_DIR)/rootfs/etc/passwd || printf '%s\n' 'root:x:0:0:root:/:/bin/sh' > $(BUILD_DIR)/rootfs/etc/passwd
 	@test -e $(BUILD_DIR)/rootfs/etc/group || printf '%s\n' 'root:x:0:' > $(BUILD_DIR)/rootfs/etc/group
 	@test -e $(BUILD_DIR)/rootfs/etc/hosts || printf '%s\n' '127.0.0.1 localhost' '::1 localhost' > $(BUILD_DIR)/rootfs/etc/hosts
 	@test -e $(BUILD_DIR)/rootfs/etc/services || printf '%s\n' 'ssh 22/tcp' 'domain 53/tcp' 'domain 53/udp' 'http 80/tcp' 'https 443/tcp' > $(BUILD_DIR)/rootfs/etc/services
+
+boot-rootfs-image: rootfs-stage
 	printf '%s\n' '# Mirage ISO: single read-only ext4 boot module' 'rootfs / ext4 ro 0 0' > $(BUILD_DIR)/rootfs/etc/mtab
 	rm -f $(BUILD_DIR)/rootfs.img
 	truncate -s $(GNU_ROOTFS_SIZE) $(BUILD_DIR)/rootfs.img
@@ -282,15 +284,28 @@ $(LIMINE_BIN):
 
 image: config-generate iso
 
-iso: config-generate qemu-kernel runtime-images boot-rootfs-image limine
+# Native QFS boots from the attached NVMe volume, not an ISO root module.
+MIRAGE_ROOT_MODE ?= $(if $(filter qfs-root-nvme,$(MIRAGE_FEATURES)),qfs,ext4)
+export MIRAGE_ROOT_MODE
+ifeq ($(MIRAGE_ROOT_MODE),qfs)
+ISO_ROOTFS_DEP :=
+else
+ISO_ROOTFS_DEP := boot-rootfs-image
+endif
+
+iso: config-generate qemu-kernel runtime-images $(ISO_ROOTFS_DEP) limine
 	rm -rf $(ISO_ROOT)
 	mkdir -p $(ISO_ROOT)/boot/limine $(ISO_ROOT)/EFI/BOOT
 	cp $(KERNEL_ELF) $(ISO_ROOT)/boot/mirage-kernel
 	./tools/verify-seed-rs-elf.sh $(KERNEL_ELF) $(ISO_ROOT)/boot/mirage-kernel
-	cp boot/limine/limine.conf $(ISO_ROOT)/boot/limine/limine.conf
 	cp $(BUILD_DIR)/spider-rt.img $(ISO_ROOT)/spider-rt.img
+ifeq ($(MIRAGE_ROOT_MODE),qfs)
+	sed '/^[[:space:]]*module_path:.*\/rootfs\.img[[:space:]]*$/d; /^[[:space:]]*module_cmdline:[[:space:]]*mirage\.module=rootfs[[:space:]]*$/d' boot/limine/limine.conf > $(ISO_ROOT)/boot/limine/limine.conf
+else
+	cp boot/limine/limine.conf $(ISO_ROOT)/boot/limine/limine.conf
 	cp $(BUILD_DIR)/rootfs.img $(ISO_ROOT)/rootfs.img
 	cp -a $(BUILD_DIR)/rootfs/. $(ISO_ROOT)/
+endif
 	cp $(LIMINE_DIR)/limine-bios.sys $(ISO_ROOT)/boot/limine/
 	cp $(LIMINE_DIR)/limine-bios-cd.bin $(ISO_ROOT)/boot/limine/
 	cp $(LIMINE_DIR)/limine-uefi-cd.bin $(ISO_ROOT)/boot/limine/
@@ -430,12 +445,12 @@ distclean: clean
 		echo "Preserved $(CONFIG_FILE) (use CONFIG_CLEAN=1 to remove it)"; \
 	fi
 
-# Build a NEW QFS root disk atomically; keep the ISO recovery module Ext4.
+# Build a NEW native QFS root disk atomically, directly from userspace staging.
 # The explicit qfs-root-nvme kernel feature selects only nvme0n1.
 QFS_ROOT_SECTORS ?= 262657
 QFS_ROOT_IMAGE := $(BUILD_DIR)/qfs-root.img
 .PHONY: qfs-root-image qemu-smp-qfs qemu-smp-qfs-reuse
-qfs-root-image: boot-rootfs-image
+qfs-root-image: rootfs-stage
 	rm -rf $(BUILD_DIR)/qfs-staging
 	mkdir -p $(BUILD_DIR)/qfs-staging
 	cp -a $(BUILD_DIR)/rootfs/. $(BUILD_DIR)/qfs-staging/
@@ -459,7 +474,7 @@ qemu-smp-qfs-bash:
 
 qemu-smp-qfs-reuse:
 	test -f $(QFS_ROOT_IMAGE)
-	MIRAGE_REUSE_IMAGE=0 MIRAGE_FEATURES="full-boot hw-framebuffer hw-ps2-keyboard bootdiag-serial hw-smp-next qfs-root-nvme $(if $(filter 1,$(SMP_AVX)),hw-smp-avx) $(if $(filter 1,$(SMP_CLOCK)),hw-mtss-clock) $(if $(filter 1,$(SMP_KTHREADS)),hw-mtss-kthreads) $(if $(filter 1,$(SMP_SYSRET)),hw-mtss-sysret) $(if $(filter 1,$(SMP_PMU)),hw-mtss-pmu) $(if $(filter 1,$(SMP_LOCAL_WINDOW)),hw-mtss-local-window) $(if $(filter 1,$(QFS_SMP_TRACE)),qfs-smp-trace) $(if $(filter 1,$(QFS_VERBOSE_TRACE)),qfs-verbose-trace) $(if $(filter 1,$(QFS_WRITEBACK)),qfs-writeback) $(if $(filter 1,$(QFS_MTSS_WORKERS)),qfs-mtss-workers) $(if $(filter 1,$(QFS_PERFORMANCE)),qfs-performance) $(if $(filter 1,$(NVME_PARALLEL_IO)),nvme-parallel-io) $(if $(filter 1,$(NVME_DEEP_QUEUES)),nvme-deep-queues) $(if $(filter 1,$(QFS_LARGE_STAGING)),qfs-large-staging) $(if $(filter 1,$(QFS_ASYNC_WRITEBACK)),qfs-async-writeback) $(if $(filter 1,$(NVME_MSIX)),nvme-msix) $(if $(filter 1,$(SMP_X2APIC)),hw-x2apic) $(if $(filter 1,$(SMP_NUMA)),hw-numa) $(if $(filter 1,$(NVME_MULTIQUEUE)),nvme-multiqueue)" MIRAGE_QEMU_EXTRA_ARGS="-smp $(SMP_CPUS) -drive file=$(QFS_ROOT_IMAGE),if=none,id=qfsroot,format=raw -device nvme,drive=qfsroot,serial=mirage-qfs-root" tools/run-qemu.sh
+	MIRAGE_ROOT_MODE=qfs MIRAGE_QFS_ROOT_IMAGE="$(abspath $(QFS_ROOT_IMAGE))" MIRAGE_REUSE_IMAGE=0 MIRAGE_FEATURES="full-boot hw-framebuffer hw-ps2-keyboard bootdiag-serial hw-smp-next qfs-root-nvme $(if $(filter 1,$(SMP_AVX)),hw-smp-avx) $(if $(filter 1,$(SMP_CLOCK)),hw-mtss-clock) $(if $(filter 1,$(SMP_KTHREADS)),hw-mtss-kthreads) $(if $(filter 1,$(SMP_SYSRET)),hw-mtss-sysret) $(if $(filter 1,$(SMP_PMU)),hw-mtss-pmu) $(if $(filter 1,$(SMP_LOCAL_WINDOW)),hw-mtss-local-window) $(if $(filter 1,$(QFS_SMP_TRACE)),qfs-smp-trace) $(if $(filter 1,$(QFS_VERBOSE_TRACE)),qfs-verbose-trace) $(if $(filter 1,$(QFS_WRITEBACK)),qfs-writeback) $(if $(filter 1,$(QFS_MTSS_WORKERS)),qfs-mtss-workers) $(if $(filter 1,$(QFS_PERFORMANCE)),qfs-performance) $(if $(filter 1,$(NVME_PARALLEL_IO)),nvme-parallel-io) $(if $(filter 1,$(NVME_DEEP_QUEUES)),nvme-deep-queues) $(if $(filter 1,$(QFS_LARGE_STAGING)),qfs-large-staging) $(if $(filter 1,$(QFS_ASYNC_WRITEBACK)),qfs-async-writeback) $(if $(filter 1,$(NVME_MSIX)),nvme-msix) $(if $(filter 1,$(SMP_X2APIC)),hw-x2apic) $(if $(filter 1,$(SMP_NUMA)),hw-numa) $(if $(filter 1,$(NVME_MULTIQUEUE)),nvme-multiqueue)" MIRAGE_QEMU_EXTRA_ARGS="-smp $(SMP_CPUS) -drive file=$(QFS_ROOT_IMAGE),if=none,id=qfsroot,format=raw -device nvme,drive=qfsroot,serial=mirage-qfs-root" tools/run-qemu.sh
 
 # Enable MTSS-serviced QFS writeback on an existing disposable root image.
 # Preserve guest data; the ordinary qemu-smp-qfs target creates a new image.
