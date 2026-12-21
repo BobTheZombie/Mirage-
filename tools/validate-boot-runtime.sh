@@ -10,6 +10,12 @@ runtime_image=${MIRAGE_BOOT_RUNTIME_IMAGE:-build/spider-rt.img}
 runtime_tree=${MIRAGE_BOOT_RUNTIME_TREE:-build/spider-rt}
 iso_root=${MIRAGE_ISO_ROOT:-build/iso_root}
 rootfs_staging=${MIRAGE_ROOTFS_STAGING:-build/rootfs}
+root_mode=${MIRAGE_ROOT_MODE:-ext4}
+qfs_image=${MIRAGE_QFS_ROOT_IMAGE:-build/qfs-root.img}
+case "$root_mode" in
+    ext4|qfs) ;;
+    *) printf 'error: invalid MIRAGE_ROOT_MODE: %s\n' "$root_mode" >&2; exit 1 ;;
+esac
 
 fail=0
 iso_file_list=
@@ -123,6 +129,40 @@ for path in \
  do
     require_list_path "$runtime_file_list" "runtime image '$runtime_image'" "$path"
  done
+
+# Native QFS has no rootfs module: inspect the actual attached disk, not a
+# duplicate ext4 image or potentially stale host staging tree.
+if [ "$root_mode" = qfs ]; then
+    require_host_file "$qfs_image" "native QFS root disk"
+    for path in \
+        /usr/bin/m1-terminal \
+        /usr/bin/terminator-rs \
+        /etc/spider/units/default.target \
+        /etc/spider/units/basic.target \
+        /etc/spider/units/m1-terminal.service \
+        /etc/spider/units/terminator-rs.service
+    do
+        if cargo run -q --features qfs-std --bin qfsprogs -- stat "$qfs_image" "$path" >/dev/null; then
+            printf 'found QFS root path: %s\n' "$path"
+        else
+            err "QFS root disk is missing or cannot read $path"
+        fi
+    done
+    require_host_file "$iso_root/spider-rt.img" "ISO runtime staging"
+    require_absent_host_path "$iso_root/rootfs.img" "native QFS ISO must not contain an ext4 root module"
+    require_host_file "$ISO" "ISO image"
+    build_iso_file_list
+    require_list_path "$iso_file_list" "ISO '$ISO'" /spider-rt.img
+    require_iso_absent /rootfs.img "native QFS ISO must not contain an ext4 root module"
+    require_iso_absent /usr/bin/m1-terminal "native QFS userspace belongs on the NVMe disk"
+    require_iso_absent /usr/bin/terminator-rs "native QFS userspace belongs on the NVMe disk"
+    require_iso_absent /spider-rt/sbin/m1-terminal "m1-terminal belongs on the native root"
+    require_iso_absent /spider-rt/sbin/terminator-rs "terminator-rs belongs on the native root"
+    require_absent_host_path "$runtime_tree/spider-rt/sbin/terminator-rs" "terminator-rs belongs on the native root"
+    [ "$fail" -eq 0 ] || exit 1
+    printf 'native QFS boot runtime validation passed\n'
+    exit 0
+fi
 
 # Stage 3: rootfs staging.
 for path in \
