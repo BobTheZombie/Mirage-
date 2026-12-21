@@ -68,7 +68,30 @@ _Static_assert(CHARCLASS_NAME_MAX >= 14,"POSIX character class name limit");
 static int test_vsprintf(char *out,const char *fmt,...){
     va_list ap;va_start(ap,fmt);int n=vsprintf(out,fmt,ap);va_end(ap);return n;
 }
+/* Exercise exact bounds, vector tails and overlap in both directions.
+ * Scalar expected values are independent of the libc functions under test. */
+static void memory_processing_smoke(void){
+    unsigned char src[176],dst[176],original[176];
+    for(size_t i=0;i<sizeof src;i++)src[i]=(unsigned char)(i*37+11);
+    for(size_t n=0;n<=128;n++)for(size_t off=0;off<16;off++){
+        for(size_t i=0;i<sizeof dst;i++)dst[i]=0x6d;
+        assert(memcpy(dst+off,src+15-off,n)==dst+off);
+        for(size_t i=0;i<sizeof dst;i++)
+            assert(dst[i]==(i>=off&&i-off<n?src[15-off+i-off]:0x6d));
+        assert(memset(dst+off,0x1a5,n)==dst+off);
+        for(size_t i=0;i<sizeof dst;i++)
+            assert(dst[i]==(i>=off&&i-off<n?0xa5:0x6d));
+        for(size_t direction=0;direction<2;direction++){
+            size_t from=direction?16+off:16,to=direction?16:16+off;
+            for(size_t i=0;i<sizeof dst;i++)dst[i]=original[i]=src[i];
+            assert(memmove(dst+to,dst+from,n)==dst+to);
+            for(size_t i=0;i<sizeof dst;i++)
+                assert(dst[i]==(i>=to&&i-to<n?original[from+i-to]:original[i]));
+        }
+    }
+}
 int main(int argc,char **argv) {
+    memory_processing_smoke();
     /* Exercise the retained anonymous mapping path before other allocations.
      * This size exceeds the arena threshold but fits the cache. */
     unsigned char *cache_first=malloc(80*1024);

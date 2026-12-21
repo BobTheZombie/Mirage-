@@ -28,6 +28,23 @@ $(OBJDIR)/%.o: src/%.c $(addprefix $(INC)/,$(patsubst include/%,%,$(HEADERS))) $
 # Floating-point and variadic stdio use the x87/SSE2 userspace ABI.
 # Kernel code and other bootstrap libc objects remain unchanged.
 FP_CFLAGS = $(filter-out -mgeneral-regs-only,$(CFLAGS)) -msse2 -mno-avx
+# Separate configuration stamp forces string.o and libc.a to rebuild on
+# either transition; keep the default general-register-only baseline.
+MIRAGE_HW_PROCESSING ?= 0
+ifeq ($(MIRAGE_HW_PROCESSING),1)
+STRING_CFLAGS := $(FP_CFLAGS) -fno-tree-vectorize -DMIRAGE_HW_PROCESSING=1
+else ifeq ($(MIRAGE_HW_PROCESSING),0)
+STRING_CFLAGS := $(CFLAGS)
+else
+$(error MIRAGE_HW_PROCESSING must be 0 or 1)
+endif
+$(OBJDIR)/.hw-processing-$(MIRAGE_HW_PROCESSING):
+	mkdir -p $(OBJDIR)
+	rm -f $(OBJDIR)/.hw-processing-0 $(OBJDIR)/.hw-processing-1
+	touch $@
+$(OBJDIR)/string.o: src/string.c $(addprefix $(INC)/,$(patsubst include/%,%,$(HEADERS))) $(INC)/mirage/abi-numbers.h $(OBJDIR)/.hw-processing-$(MIRAGE_HW_PROCESSING)
+	mkdir -p $(OBJDIR)
+	$(CC) $(STRING_CFLAGS) -c $< -o $@
 $(OBJDIR)/math.o: src/math.c $(addprefix $(INC)/,$(patsubst include/%,%,$(HEADERS))) $(INC)/mirage/abi-numbers.h
 	mkdir -p $(OBJDIR)
 	$(CC) $(FP_CFLAGS) -c $< -o $@

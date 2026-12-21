@@ -5,9 +5,64 @@
 #include <ctype.h>
 #include <errno.h>
 #include <stdint.h>
-void *memcpy(void *d,const void *s,size_t n){unsigned char *a=d;const unsigned char *b=s;for(size_t i=0;i<n;i++)a[i]=b[i];return d;}
-void *memmove(void *d,const void *s,size_t n){unsigned char *a=d;const unsigned char *b=s;if((uintptr_t)a<(uintptr_t)b)for(size_t i=0;i<n;i++)a[i]=b[i];else while(n){--n;a[n]=b[n];}return d;}
-void *memset(void *d,int c,size_t n){unsigned char *a=d;for(size_t i=0;i<n;i++)a[i]=(unsigned char)c;return d;}
+/* Opt-in userspace SSE2. The x86-64 MTSS FXSAVE/XSAVE path must
+ * preserve XMM across preemption. Never use AVX or change the direction flag.
+ * MOVDQU supports unaligned addresses; scalar tails never overread. */
+#ifdef MIRAGE_HW_PROCESSING
+typedef uint32_t mirage_fill128 __attribute__((vector_size(16)));
+static inline void copy16(unsigned char *d,const unsigned char *s){
+    __asm__ volatile("movdqu (%1),%%xmm0; movdqu %%xmm0,(%0)"
+                     ::"r"(d),"r"(s):"xmm0","memory");
+}
+#endif
+static void copy_forward(unsigned char *d,const unsigned char *s,size_t n){
+#ifdef MIRAGE_HW_PROCESSING
+    while(n>=64){
+        copy16(d,s);copy16(d+16,s+16);copy16(d+32,s+32);copy16(d+48,s+48);
+        d+=64;s+=64;n-=64;
+    }
+    while(n>=16){copy16(d,s);d+=16;s+=16;n-=16;}
+#endif
+    while(n--)*d++=*s++;
+}
+void *memcpy(void *d,const void *s,size_t n){
+    copy_forward(d,s,n);
+    return d;
+}
+void *memmove(void *d,const void *s,size_t n){
+    unsigned char *a=d;const unsigned char *b=s;
+    if(!n||a==b)return d;
+    if((uintptr_t)a<(uintptr_t)b||(uintptr_t)a-(uintptr_t)b>=n)
+        copy_forward(a,b,n);
+    else{
+#ifdef MIRAGE_HW_PROCESSING
+        while(n>=16){n-=16;copy16(a+n,b+n);}
+#endif
+        while(n){--n;a[n]=b[n];}
+    }
+    return d;
+}
+void *memset(void *d,int c,size_t n){
+    unsigned char *a=d;unsigned char byte=(unsigned char)c;
+#ifdef MIRAGE_HW_PROCESSING
+    if(n>=16){
+        uint32_t word=(uint32_t)byte*UINT32_C(0x01010101);
+        mirage_fill128 pattern={word,word,word,word};
+        while(n>=64){
+            __asm__ volatile("movdqu %1,(%0); movdqu %1,16(%0); "
+                             "movdqu %1,32(%0); movdqu %1,48(%0)"
+                             ::"r"(a),"x"(pattern):"memory");
+            a+=64;n-=64;
+        }
+        while(n>=16){
+            __asm__ volatile("movdqu %1,(%0)"::"r"(a),"x"(pattern):"memory");
+            a+=16;n-=16;
+        }
+    }
+#endif
+    while(n--)*a++=byte;
+    return d;
+}
 /* Isolated optimization: bounded unaligned integer loads; no REP state,
  * direction flag, SIMD, or reads beyond the supplied length. */
 int memcmp(const void *a,const void *b,size_t n){
