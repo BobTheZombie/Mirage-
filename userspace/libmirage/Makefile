@@ -103,3 +103,16 @@ check: all header-order-check $(OBJDIR)/accel-smoke $(OBJDIR)/kernel-restart $(O
 	test -z "$$($(NM) -u $(OBJDIR)/gnu-smoke)"
 	@echo "Mirage C SDK compile/link checks passed (not a runtime test)"
 
+
+# Run the actual accel source on the Linux build host using only its public
+# header, never mixing the Mirage SDK's other headers with host libc.
+HOSTCC ?= cc
+.PHONY: accel-host-check
+accel-host-check:
+	@set -eu; tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT HUP INT TERM; \
+	mkdir -p "$$tmp/mirage"; cp include/mirage/accel.h "$$tmp/mirage/"; \
+	for mode in native scalar; do \
+	    flags=; if [ "$$mode" = scalar ]; then flags=-DMIRAGE_ACCEL_TEST_MASK=0; fi; \
+	    $(HOSTCC) -std=gnu11 -O2 -Wall -Wextra -Werror -msse2 -mno-avx -fno-tree-vectorize -I"$$tmp" $$flags src/accel.c tests/accel-smoke.c -o "$$tmp/accel-smoke"; \
+	    "$$tmp/accel-smoke"; \
+	done
