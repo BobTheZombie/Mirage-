@@ -10,8 +10,9 @@ than silently using an unreviewed software cipher. Use an authenticated
 encryption library for actual secure applications.
 
 CPUID checks bound leaf access; AVX2 additionally requires OSXSAVE and XCR0
-XMM/YMM state. Dispatch assumes all admitted CPUs expose the same usable ISA;
-heterogeneous CPU feature intersection is not implemented. Hardware feature
+XMM/YMM state. MTSS SMP AP admission now rejects cores with different SSE2/AES/CRC32C/
+BMI1/BMI2/SHA and enabled AVX2 capabilities from the BSP. A heterogeneous
+feature intersection policy remains unimplemented. Hardware feature
 bits are not proof of cross-core context integrity. Keep AVX disabled until
 the MTSS XMM/YMM preemption tests pass. No AVX-512 instructions are enabled.
 
@@ -26,3 +27,15 @@ calibration and AP synchronization, and falls back to HPET/PIT if rejected.
 AMDGPU remains a hardware-gated skeleton, not an operational compute/SDMA
 driver. Do not program command registers or enable bus mastering solely
 because CPU acceleration is available.
+
+## AMDGPU packet bring-up
+
+The `mirage-amdgpu::offload_packets` module constructs SDMA v4 linear-copy
+and GFX9 direct-dispatch packets with checked ranges, lengths and grid bounds.
+These are offline encoders only: callers do not acquire a DMA capability or
+GPU VM mapping by constructing one. Before any hardware submission, implement
+ASIC IP detection, signed firmware, GPU VM/IOMMU pinning, queue ownership,
+fences, interrupts, timeout/reset, and supervisor authority checks. Do not
+accept arbitrary client command streams. The packet layouts follow the AMD
+Vega10 packet header and upstream SDMA v4/GFX9 driver hardware formats, with
+no Linux DRM dependency.
