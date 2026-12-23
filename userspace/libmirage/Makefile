@@ -13,7 +13,7 @@ ABI := $(ROOT)/crates/mirage-abi/src/syscall.rs
 HEADERS := $(shell find include -type f)
 TARGET_OS_FLAGS := -U__linux__ -U__linux -Ulinux -U__gnu_linux__ -D__MIRAGE__=1
 CFLAGS := $(TARGET_OS_FLAGS) -std=gnu11 -O2 -Wall -Wextra -Werror -m64 -mgeneral-regs-only -mno-red-zone -ffreestanding -fno-builtin -fno-pie -fno-stack-protector -fno-asynchronous-unwind-tables -nostdinc -I$(INC)
-OBJECTS := $(addprefix $(OBJDIR)/,syscall.o pthread.o setjmp.o locale.o time.o accounts.o netdb.o math.o string.o stdlib.o stdio.o dirent.o mntent.o getopt.o regex/regcomp.o regex/regexec.o regex/regerror.o regex/tre-mem.o)
+OBJECTS := $(addprefix $(OBJDIR)/,syscall.o pthread.o setjmp.o locale.o time.o accounts.o netdb.o math.o string.o accel.o stdlib.o stdio.o dirent.o mntent.o getopt.o regex/regcomp.o regex/regexec.o regex/regerror.o regex/tre-mem.o)
 .PHONY: all headers check header-order-check
 all: $(LIB)/libc.a $(LIB)/crt0.o
 headers: $(INC)/mirage/abi-numbers.h $(addprefix $(INC)/,$(patsubst include/%,%,$(HEADERS)))
@@ -45,6 +45,11 @@ $(OBJDIR)/.hw-processing-$(MIRAGE_HW_PROCESSING):
 $(OBJDIR)/string.o: src/string.c $(addprefix $(INC)/,$(patsubst include/%,%,$(HEADERS))) $(INC)/mirage/abi-numbers.h $(OBJDIR)/.hw-processing-$(MIRAGE_HW_PROCESSING)
 	mkdir -p $(OBJDIR)
 	$(CC) $(STRING_CFLAGS) -c $< -o $@
+$(OBJDIR)/accel.o: src/accel.c $(addprefix $(INC)/,$(patsubst include/%,%,$(HEADERS))) $(INC)/mirage/abi-numbers.h
+	mkdir -p $(OBJDIR)
+	$(CC) $(FP_CFLAGS) -fno-tree-vectorize -c $< -o $@
+$(OBJDIR)/accel-smoke: tests/accel-smoke.c $(LIB)/libc.a $(LIB)/crt0.o
+	$(CC) $(CFLAGS) -nostdlib -static -no-pie -Wl,-e,_start -Wl,-z,noexecstack -Wl,--build-id=none -Wl,-T,$(ROOT)/linker/x86_64-user.ld $(LIB)/crt0.o $< $(LIB)/libc.a -o $@
 $(OBJDIR)/math.o: src/math.c $(addprefix $(INC)/,$(patsubst include/%,%,$(HEADERS))) $(INC)/mirage/abi-numbers.h
 	mkdir -p $(OBJDIR)
 	$(CC) $(FP_CFLAGS) -c $< -o $@
@@ -87,7 +92,7 @@ header-order-check: headers
 	$(CC) -Itests/gnulib-headers $(CFLAGS) -fsyntax-only tests/header-order.c
 	$(CC) -Itests/gnulib-headers $(CFLAGS) -DMIRAGE_TIME_FIRST -fsyntax-only tests/header-order.c
 	$(CC) -Itests/gnulib-headers $(CFLAGS) -DMIRAGE_STDINT_FIRST -fsyntax-only tests/header-order.c
-check: all header-order-check $(OBJDIR)/kernel-restart $(OBJDIR)/gnu-smoke $(OBJDIR)/posix-process $(OBJDIR)/math-smoke $(OBJDIR)/pthread-smoke $(OBJDIR)/stdio-buffer-smoke $(OBJDIR)/smp-scale-smoke $(OBJDIR)/mtss-bench
+check: all header-order-check $(OBJDIR)/accel-smoke $(OBJDIR)/kernel-restart $(OBJDIR)/gnu-smoke $(OBJDIR)/posix-process $(OBJDIR)/math-smoke $(OBJDIR)/pthread-smoke $(OBJDIR)/stdio-buffer-smoke $(OBJDIR)/smp-scale-smoke $(OBJDIR)/mtss-bench
 	test -z "$($(NM) -u $(OBJDIR)/mtss-bench)"
 	test -z "$($(NM) -u $(OBJDIR)/smp-scale-smoke)"
 	test -z "$($(NM) -u $(OBJDIR)/stdio-buffer-smoke)"
