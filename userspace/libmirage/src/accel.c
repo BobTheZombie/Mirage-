@@ -33,6 +33,11 @@ uint32_t mirage_accel_features(void){
         cpuid(0x80000007u,0,&a,&b,&c,&d);
         if(d&(1u<<8))f|=MIRAGE_ACCEL_INVARIANT_TSC;
     }
+#if defined(MIRAGE_ACCEL_TEST_MASK) && !defined(__MIRAGE__)
+    // Host regression builds only: force missing capabilities without
+    // executing unsupported instructions or adding a production override.
+    f &= (uint32_t)MIRAGE_ACCEL_TEST_MASK;
+#endif
     return f;
 }
 static TARGET("bmi") unsigned tzcnt_hw(uint64_t v){
