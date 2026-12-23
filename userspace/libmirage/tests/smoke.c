@@ -4,6 +4,7 @@
 #include <setjmp.h>
 #include <locale.h>
 #include <wchar.h>
+#include <wctype.h>
 #include <sys/mman.h>
 #include <ctype.h>
 #include <dirent.h>
@@ -407,6 +408,20 @@ int main(int argc,char **argv) {
     const wchar_t badwide[]={65,(wchar_t)-1,0};
     wcsrc=badwide;errno=0;
     assert(wcsrtombs(mb_roundtrip,&wcsrc,4,&state)==(size_t)-1 && errno==EILSEQ && wcsrc==badwide+1);
+    assert(iswalpha(L'A')&&iswalnum(L'7')&&iswspace(L'\t'));
+    assert(!iswalpha(WEOF)&&!iswprint(0x100u)&&!iswalpha(255u));
+    assert(towlower(L'Z')==L'z'&&towupper(L'z')==L'Z'&&towupper(WEOF)==WEOF);
+    assert(wctype("alpha")&&iswctype(L'a',wctype("alpha")));
+    assert(!wctype("invalid")&&!iswctype(L'a',0));
+    assert(towctrans(L'a',wctrans("toupper"))==L'A'&&!wctrans("invalid"));
+    wchar_t widebuf[16];
+    assert(wcscpy(widebuf,L"abc")==widebuf);
+    assert(wcscat(widebuf,L"def")==widebuf&&!wcscmp(widebuf,L"abcdef"));
+    assert(wcsstr(widebuf,L"cd")==widebuf+2&&wcsrchr(widebuf,L'f')==widebuf+5);
+    assert(wmemmove(widebuf+1,widebuf,6)==widebuf+1&&!wmemcmp(widebuf+1,L"abcdef",6));
+    assert(wmemmove(widebuf,widebuf+1,6)==widebuf&&!wmemcmp(widebuf,L"abcdef",6));
+    assert(wmemset(widebuf,L'x',3)==widebuf&&wmemchr(widebuf,L'x',3)==widebuf);
+    assert(wcwidth(L'A')==1&&wcwidth(0)==0&&wcwidth(L'\n')==-1&&wcswidth(L"abc",2)==2);
     assert(!strcmp(localeconv()->decimal_point,"."));
     char words[]="a:b::c";char *save=0;
     assert(!strcmp(strtok_r(words,":",&save),"a"));

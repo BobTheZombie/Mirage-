@@ -4,6 +4,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
+#include <wctype.h>
+#include <ctype.h>
+#include <stdint.h>
 static char c_locale[]="C",empty[]="",dot[]=".";
 char *setlocale(int category,const char *name){
     if(category<LC_CTYPE || category>LC_ALL)return 0;
@@ -121,4 +124,91 @@ wint_t btowc(int c){
 }
 int wctob(wint_t c){
     return c<=UCHAR_MAX?(int)c:-1;
+}
+
+/* Match the existing C/POSIX byte-classification tables. WEOF and wide
+ * values outside ASCII are never passed to the narrow ctype functions. */
+#define WC_CLASS(name) int isw##name(wint_t c){return c<=127u?is##name((int)c):0;}
+WC_CLASS(alnum)
+WC_CLASS(alpha)
+WC_CLASS(blank)
+WC_CLASS(cntrl)
+WC_CLASS(digit)
+WC_CLASS(graph)
+WC_CLASS(lower)
+WC_CLASS(print)
+WC_CLASS(punct)
+WC_CLASS(space)
+WC_CLASS(upper)
+WC_CLASS(xdigit)
+#undef WC_CLASS
+wint_t towlower(wint_t c){return c<=127u?(wint_t)tolower((int)c):c;}
+wint_t towupper(wint_t c){return c<=127u?(wint_t)toupper((int)c):c;}
+static const struct {const char *name;int (*test)(wint_t);} wide_classes[]={
+    {"alnum",iswalnum},{"alpha",iswalpha},{"blank",iswblank},
+    {"cntrl",iswcntrl},{"digit",iswdigit},{"graph",iswgraph},
+    {"lower",iswlower},{"print",iswprint},{"punct",iswpunct},
+    {"space",iswspace},{"upper",iswupper},{"xdigit",iswxdigit}
+};
+wctype_t wctype(const char *name){
+    for(size_t i=0;i<sizeof wide_classes/sizeof wide_classes[0];i++)
+        if(!strcmp(name,wide_classes[i].name))return i+1;
+    return 0;
+}
+int iswctype(wint_t c,wctype_t type){
+    return type&&type<=sizeof wide_classes/sizeof wide_classes[0]?wide_classes[type-1].test(c):0;
+}
+wctrans_t wctrans(const char *name){
+    if(!strcmp(name,"tolower"))return 1;
+    if(!strcmp(name,"toupper"))return 2;
+    return 0;
+}
+wint_t towctrans(wint_t c,wctrans_t type){return type==1?towlower(c):type==2?towupper(c):c;}
+
+size_t wcsnlen(const wchar_t *s,size_t n){size_t i=0;while(i<n&&s[i])i++;return i;}
+wchar_t *wmemcpy(wchar_t *d,const wchar_t *s,size_t n){for(size_t i=0;i<n;i++)d[i]=s[i];return d;}
+wchar_t *wmemmove(wchar_t *d,const wchar_t *s,size_t n){
+    if((uintptr_t)d<=(uintptr_t)s){for(size_t i=0;i<n;i++)d[i]=s[i];}
+    else while(n){--n;d[n]=s[n];}
+    return d;
+}
+wchar_t *wmemset(wchar_t *d,wchar_t c,size_t n){for(size_t i=0;i<n;i++)d[i]=c;return d;}
+wchar_t *wmemchr(const wchar_t *s,wchar_t c,size_t n){for(size_t i=0;i<n;i++)if(s[i]==c)return (wchar_t *)(s+i);return NULL;}
+int wmemcmp(const wchar_t *a,const wchar_t *b,size_t n){
+    for(size_t i=0;i<n;i++)if(a[i]!=b[i])return a[i]<b[i]?-1:1;
+    return 0;
+}
+wchar_t *wcscpy(wchar_t *d,const wchar_t *s){return wmemcpy(d,s,wcslen(s)+1);}
+wchar_t *wcsncpy(wchar_t *d,const wchar_t *s,size_t n){
+    size_t i=wcsnlen(s,n);wmemcpy(d,s,i);wmemset(d+i,0,n-i);return d;
+}
+wchar_t *wcscat(wchar_t *d,const wchar_t *s){wcscpy(d+wcslen(d),s);return d;}
+wchar_t *wcsncat(wchar_t *d,const wchar_t *s,size_t n){
+    size_t k=wcslen(d),i=wcsnlen(s,n);wmemcpy(d+k,s,i);d[k+i]=0;return d;
+}
+int wcsncmp(const wchar_t *a,const wchar_t *b,size_t n){
+    while(n--){if(*a!=*b)return *a<*b?-1:1;if(!*a)return 0;a++;b++;}
+    return 0;
+}
+int wcscmp(const wchar_t *a,const wchar_t *b){
+    while(*a&&*a==*b){a++;b++;}return *a<*b?-1:*a>*b?1:0;
+}
+wchar_t *wcschr(const wchar_t *s,wchar_t c){do{if(*s==c)return (wchar_t *)s;}while(*s++);return NULL;}
+wchar_t *wcsrchr(const wchar_t *s,wchar_t c){const wchar_t *last=NULL;do{if(*s==c)last=s;}while(*s++);return (wchar_t *)last;}
+wchar_t *wcsstr(const wchar_t *s,const wchar_t *needle){
+    size_t n=wcslen(needle);if(!n)return (wchar_t *)s;
+    for(;*s;s++)if(!wcsncmp(s,needle,n))return (wchar_t *)s;
+    return NULL;
+}
+int wcscoll(const wchar_t *a,const wchar_t *b){return wcscmp(a,b);}
+size_t wcsxfrm(wchar_t *d,const wchar_t *s,size_t n){
+    size_t len=wcslen(s);if(n)wmemcpy(d,s,len<n?len+1:n);return len;
+}
+int wcwidth(wchar_t c){return !c?0:iswprint((wint_t)c)?1:-1;}
+int wcswidth(const wchar_t *s,size_t n){
+    int total=0;
+    for(size_t i=0;i<n&&s[i];i++){
+        int width=wcwidth(s[i]);if(width<0||total>INT_MAX-width)return -1;total+=width;
+    }
+    return total;
 }
