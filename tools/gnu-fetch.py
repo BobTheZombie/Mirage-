@@ -16,6 +16,7 @@ PACKAGES = {
     "coreutils": ("coreutils-8.32", ".tar.xz", GNU+"coreutils/", "4458d8de7849df44ccab15e16b1548b285224dbba5f08fac070c1c0e0bcc4cfa"),
     "grep": ("grep-3.11", ".tar.xz", GNU+"grep/", "1db2aedde89d0dea42b16d9528f894c8d15dae4e190b59aecc78f5a951276eab"),
     "sed": ("sed-4.9", ".tar.xz", GNU+"sed/", "6e226b732e1cd739464ad6862bd1a1aba42d7982922da7a53519631d24975181"),
+    "gawk": ("gawk-5.3.1", ".tar.xz", GNU+"gawk/", "694db764812a6236423d4ff40ceb7b6c4c441301b72ad502bb5c27e00cd56f78"),
     "bash": ("bash-5.2", ".tar.gz", GNU+"bash/", "a139c166df7ff4471c5e0733051642ee5556c1cc8a4a78f145583c5c81ab32fb"),
     "binutils": ("binutils-2.41", ".tar.xz", GNU+"binutils/", "ae9a5789e23459e59606e6714723f2d3ffc31c03174191ef0d015bdf06007450"),
     "gcc": ("gcc-14.2.0", ".tar.xz", GNU+"gcc/gcc-14.2.0/", "a7b39bc69cbf9e25826c5a60ab26477001f7c08d85cec04bc0e29cabed6f3cc9"),

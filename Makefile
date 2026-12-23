@@ -663,7 +663,7 @@ GNU_OFFLINE ?= 0
 gnu-sources:
 	python3 tools/gnu-fetch.py --directory "$(abspath $(GNU_SOURCE_DIR))" --offline $(GNU_OFFLINE) hello coreutils
 gnu-sources-all:
-	python3 tools/gnu-fetch.py --directory "$(abspath $(GNU_SOURCE_DIR))" --offline $(GNU_OFFLINE) --extract hello coreutils grep sed bash python binutils gcc
+	python3 tools/gnu-fetch.py --directory "$(abspath $(GNU_SOURCE_DIR))" --offline $(GNU_OFFLINE) --extract hello coreutils grep sed bash gawk python binutils gcc
 gnu-port-source:
 	@test -n "$(strip $(GNU_PORT))" || { echo "error: GNU_PORT must name a package" >&2; exit 1; }
 	python3 tools/gnu-fetch.py --directory "$(abspath $(GNU_SOURCE_DIR))" --offline $(GNU_OFFLINE) --extract "$(GNU_PORT)"
@@ -696,6 +696,8 @@ gnu-port-probe: gnu-sysroot gnu-port-source
 gnu-port-build: gnu-port-probe
 ifeq ($(GNU_PORT),coreutils)
 	$(MAKE) -C "$(BUILD_DIR)/ports/coreutils" all SUBDIRS="po ."
+else ifeq ($(GNU_PORT),gawk)
+	$(MAKE) -C "$(BUILD_DIR)/ports/gawk" gawk
 else
 	$(MAKE) -C "$(BUILD_DIR)/ports/$(GNU_PORT)" all
 endif

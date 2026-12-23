@@ -10,7 +10,7 @@ from importlib.machinery import SourceFileLoader
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 check = SourceFileLoader("mirage_elf", str(ROOT / "tools/check-user-elf.py")).load_module()
 BOOTSTRAP = {"hello","true","false","echo","printenv","basename","dirname"}
-PACKAGES = ("coreutils","grep","sed","bash")
+PACKAGES = ("coreutils","grep","sed","bash","gawk")
 
 def manifest(build, package):
     return build / "ports" / (package + ".installed.json")
@@ -84,7 +84,8 @@ def stage(package,build):
     else:
         paths = {"grep":{"grep":port/"src/grep"},
                  "sed":{"sed":port/"sed/sed"},
-                 "bash":{"bash":port/"bash"}}[package]
+                 "bash":{"bash":port/"bash"},
+                 "gawk":{"gawk":port/"gawk","awk":port/"gawk"}}[package]
     files = {"usr/bin/"+name:path for name,path in paths.items()}
     if package == "bash":
         # Copies, not symlinks, while guest symlink traversal remains under test.

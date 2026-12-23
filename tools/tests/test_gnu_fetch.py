@@ -8,6 +8,10 @@ spec=importlib.util.spec_from_file_location("fetch",pathlib.Path(__file__).resol
 fetch=importlib.util.module_from_spec(spec)
 spec.loader.exec_module(fetch)
 class FetchTest(unittest.TestCase):
+    def test_gawk_release_pin(self):
+        name,suffix,base,expected=fetch.PACKAGES["gawk"]
+        self.assertEqual((name,suffix,base),("gawk-5.3.1",".tar.xz",fetch.GNU+"gawk/"))
+        self.assertEqual(expected,"694db764812a6236423d4ff40ceb7b6c4c441301b72ad502bb5c27e00cd56f78")
     def test_offline_missing(self):
         with tempfile.TemporaryDirectory() as d:
             with self.assertRaises(SystemExit):fetch.fetch(pathlib.Path(d),"hello",True,False)

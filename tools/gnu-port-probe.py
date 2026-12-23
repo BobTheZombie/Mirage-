@@ -2,6 +2,7 @@
 import hashlib
 from mirage_coreutils import prepare_coreutils
 from mirage_bash import prepare_bash
+from mirage_gawk import prepare_gawk
 import os
 import pathlib
 import shlex
@@ -11,9 +12,9 @@ import sys
 package, sources, build = sys.argv[1:]
 sources, build = pathlib.Path(sources).resolve(), pathlib.Path(build).resolve()
 # Pinned source trees prepared by gnu-port-source; never execute host-built target binaries.
-allowed = {"coreutils":"coreutils-8.32", "grep":"grep-3.11", "sed":"sed-4.9", "bash":"bash-5.2", "python":"Python-3.12.10"}
+allowed = {"coreutils":"coreutils-8.32", "grep":"grep-3.11", "sed":"sed-4.9", "bash":"bash-5.2", "gawk":"gawk-5.3.1", "python":"Python-3.12.10"}
 if package not in allowed:
-    raise SystemExit("choose coreutils, grep, sed, bash or python")
+    raise SystemExit("choose " + ", ".join(allowed))
 src = sources / allowed[package]
 if not (src / "configure").is_file():
     raise SystemExit(f"Run make gnu-port-source GNU_PORT={package} first")
@@ -78,6 +79,9 @@ if package == "bash":
                  "lib/sh/input_avail.c", "lib/sh/netopen.c", "lib/sh/tmpfile.c",
                  "lib/sh/Makefile.in", "lib/sh/strtoimax.c"):
         hash_file(src / name, "upstream-bash-" + name)
+if package == "gawk":
+    hash_file(root / "tools/mirage_gawk.py", "gawk-port-adapter")
+    hash_file(src / "io.c", "upstream-gawk-io.c")
 parallel_gnu = os.environ.get("MIRAGE_GNU_THREADS", "0")
 if parallel_gnu not in ("0", "1"):
     raise SystemExit("MIRAGE_GNU_THREADS must be 0 or 1")
@@ -98,6 +102,8 @@ if package == "coreutils":
 if package == "bash":
     pristine_bash = src
     src = prepare_bash(src, out / ".mirage-source")
+if package == "gawk":
+    src = prepare_gawk(src, out / ".mirage-source")
 wrapper.write_text("#!/bin/sh\nset -eu\nfor arg in \"$@\"; do\ncase \"$arg\" in -c|-S|-E|-M|-MM|-fsyntax-only|--version|-dump*|-print*) exec "+shlex.join(cc+flags)+" \"$@\";; esac\ndone\nexec "+shlex.join(cc+flags+link)+" \"$@\" "+shlex.join(["-Wl,--start-group",str(sdk/"lib/libc.a"),compiler_runtime,"-Wl,--end-group"])+"\n")
 wrapper.chmod(0o755)
 env = dict(os.environ, CC=str(wrapper), CFLAGS="-O2", CPPFLAGS="", LDFLAGS="", LIBS="", CONFIG_SITE="/dev/null",
@@ -125,7 +131,7 @@ if guess is None: raise SystemExit("no config.guess")
 host_build = subprocess.check_output(["sh",str(guess)],text=True).strip()
 # Generic freestanding canonical host until Mirage upstream config.sub support.
 args = [str(src/"configure"),"--build="+host_build,"--host=x86_64-unknown-none","--prefix=/usr"]
-if package in ("coreutils","grep","sed","bash"): args += ["--disable-nls"]
+if package in ("coreutils","grep","sed","bash","gawk"): args += ["--disable-nls"]
 if package == "coreutils":
     # Opt-in Gnulib POSIX threading while the native lifecycle/TLS
     # implementation is under guest acceptance. Default remains serial.
@@ -187,6 +193,9 @@ if package == "bash":
     args += ["--without-bash-malloc","--disable-readline","--disable-job-control",
              "--disable-nls","--disable-progcomp","--disable-multibyte",
              "--disable-process-substitution","--disable-net-redirections"]
+if package == "gawk":
+    # No dynamic loader or persistent allocator in the native bootstrap ABI.
+    args += ["--disable-extensions","--disable-pma","--without-mpfr","--without-readline"]
 if package == "python":
     args += ["--disable-shared","--without-ensurepip","--with-build-python="+sys.executable]
 print("EXPERIMENTAL configure probe:", shlex.join(args),flush=True)
