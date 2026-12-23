@@ -1,4 +1,5 @@
 #include <stdio.h>
+#include <wchar.h>
 #include <ctype.h>
 #include <stdio_ext.h>
 #include <stdlib.h>
@@ -860,3 +861,16 @@ int fscanf(FILE *f,const char *fmt,...){
 int scanf(const char *fmt,...){
     va_list a;va_start(a,fmt);int r=vscanf(fmt,a);va_end(a);return r;
 }
+
+/* The current native locale is stateless and maps one unsigned byte per
+ * character. This does not implement general multibyte stream orientation. */
+wint_t fputwc(wchar_t wc,FILE *f){
+    char byte;
+    if(wctomb(&byte,wc)<0){f->error=1;return WEOF;}
+    return fputc((unsigned char)byte,f)==EOF?WEOF:(wint_t)wc;
+}
+wint_t putwc(wchar_t wc,FILE *f){return fputwc(wc,f);}
+wint_t putwchar(wchar_t wc){return fputwc(wc,stdout);}
+wint_t fgetwc(FILE *f){int c=fgetc(f);return c==EOF?WEOF:(wint_t)(unsigned char)c;}
+wint_t getwc(FILE *f){return fgetwc(f);}
+wint_t getwchar(void){return fgetwc(stdin);}

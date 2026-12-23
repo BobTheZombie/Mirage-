@@ -14,6 +14,13 @@ int main(void){
     assert(ldexp(0.75,4)==12.0);
     assert(frexp(x,&e)==-0.9375&&e==2);
     assert(fmod(x,y)==-1.75&&remainder(x,y)==0.25);
+    assert(fabs(log(2.0)-M_LN2)<1e-14);
+    assert(fabs(exp(1.0)-M_E)<1e-14);
+    assert(pow(2.0,10.0)==1024.0&&pow(-2.0,3.0)==-8.0&&pow(4.0,0.5)==2.0);
+    errno=0;assert(isinf(log(0.0))&&log(0.0)<0&&errno==ERANGE);
+    errno=0;assert(isnan(pow(-2.0,0.5))&&errno==EDOM);
+    assert(fabs(sin(M_PI_2)-1.0)<1e-14&&fabs(cos(M_PI)+1.0)<1e-14);
+    assert(fabs(atan2(1.0,-1.0)-3.0*M_PI/4.0)<1e-14);
     double ip;assert(modf(x,&ip)==-0.75&&ip==-3.0);
     assert(isnan(NAN)&&isinf(INFINITY)&&isfinite(x));
     assert(fpclassify(0x1p-1074)==FP_SUBNORMAL);

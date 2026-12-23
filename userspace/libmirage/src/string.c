@@ -142,3 +142,6 @@ char *strtok(char *s,const char *sep){
 }
 int strcoll(const char *a,const char *b){return strcmp(a,b);}
 size_t strxfrm(char *d,const char *s,size_t n){size_t len=strlen(s);if(n){size_t k=len<n?len+1:n;memcpy(d,s,k);}return len;}
+
+int isascii(int c){return (unsigned)c<=127u;}
+int toascii(int c){return c&127;}

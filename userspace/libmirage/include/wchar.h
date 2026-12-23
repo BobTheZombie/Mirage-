@@ -1,6 +1,7 @@
 #ifndef _MIRAGE_WCHAR_H
 #define _MIRAGE_WCHAR_H
 #include <stddef.h>
+#include <stdio.h>
 #include <features.h>
 typedef __WINT_TYPE__ wint_t;
 typedef struct { unsigned int state; } mbstate_t;
@@ -38,6 +39,13 @@ int wcscoll(const wchar_t *,const wchar_t *);
 size_t wcsxfrm(wchar_t *,const wchar_t *,size_t);
 int wcwidth(wchar_t);
 int wcswidth(const wchar_t *,size_t);
+/* Bootstrap single-byte stream operations; full stream orientation is pending. */
+wint_t fputwc(wchar_t,FILE *);
+wint_t putwc(wchar_t,FILE *);
+wint_t putwchar(wchar_t);
+wint_t fgetwc(FILE *);
+wint_t getwc(FILE *);
+wint_t getwchar(void);
 wint_t btowc(int);
 int wctob(wint_t);
 __END_DECLS

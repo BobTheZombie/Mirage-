@@ -10,6 +10,8 @@
 #include <pthread.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
+#include <signal.h>
 #include <time.h>
 /* Bounded, process-private arena: never expose the kernel's backing pointers.
  * Serialize both arena and mapped-block metadata with a process-private mutex. */
@@ -241,4 +243,37 @@ void qsort(void *base,size_t n,size_t width,int (*cmp)(const void *,const void *
     unsigned char *p=base;
     for(size_t i=n/2;i>0;--i)sort_sift(p,i-1,n,width,cmp);
     for(size_t i=n-1;i>0;--i){sort_swap(p,p+i*width,width);sort_sift(p,0,i,width,cmp);}
+}
+
+/* Native shell execution. The current fork ABI limits this to supported
+ * process configurations; no thread cancellation semantics are promised. */
+int system(const char *command){
+    if(!command)return access("/bin/sh",X_OK)==0;
+    struct sigaction ignore={SIG_IGN,0,0},oldint,oldquit;
+    sigset_t block,oldmask;
+    if(sigemptyset(&block)||sigaddset(&block,SIGCHLD))return -1;
+    if(sigaction(SIGINT,&ignore,&oldint)<0)return -1;
+    if(sigaction(SIGQUIT,&ignore,&oldquit)<0){
+        int saved=errno;sigaction(SIGINT,&oldint,NULL);errno=saved;return -1;
+    }
+    int status=-1,saved;
+    if(sigprocmask(SIG_BLOCK,&block,&oldmask)<0){saved=errno;goto restore_actions;}
+    pid_t pid=fork();
+    if(pid==0){
+        if(sigaction(SIGINT,&oldint,NULL)<0||sigaction(SIGQUIT,&oldquit,NULL)<0||
+           sigprocmask(SIG_SETMASK,&oldmask,NULL)<0)_exit(127);
+        execl("/bin/sh","sh","-c",command,(char *)NULL);
+        _exit(127);
+    }
+    if(pid>0){
+        pid_t waited;
+        do{waited=waitpid(pid,&status,0);}while(waited<0&&errno==EINTR);
+        if(waited<0)status=-1;
+    }
+    saved=errno;
+    if(sigprocmask(SIG_SETMASK,&oldmask,NULL)<0&&status!=-1){status=-1;saved=errno;}
+restore_actions:
+    if(sigaction(SIGQUIT,&oldquit,NULL)<0&&status!=-1){status=-1;saved=errno;}
+    if(sigaction(SIGINT,&oldint,NULL)<0&&status!=-1){status=-1;saved=errno;}
+    errno=saved;return status;
 }

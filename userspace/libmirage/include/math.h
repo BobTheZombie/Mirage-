@@ -82,5 +82,15 @@ long double frexpl(long double,int *);
 float modff(float,float *);
 double modf(double,double *);
 long double modfl(long double,long double *);
+double log(double);
+double log2(double);
+double log10(double);
+double exp(double);
+double pow(double,double);
+double sin(double);
+double cos(double);
+double tan(double);
+double atan(double);
+double atan2(double,double);
 __END_DECLS
 #endif

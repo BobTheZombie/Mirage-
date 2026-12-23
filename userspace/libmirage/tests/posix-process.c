@@ -202,5 +202,9 @@ int main(int argc,char **argv){
     if(!child){close(ready[0]);assert(write(ready[1],"r",1)==1);for(;;)__asm__ volatile("pause" ::: "memory");}
     close(ready[1]);assert(read(ready[0],&b,1)==1 && b=='r');close(ready[0]);
     assert(kill(child,SIGKILL)==0 && waitpid(child,&status,0)==child && WIFSIGNALED(status)&&WTERMSIG(status)==SIGKILL);
+    if(system(NULL)){
+        status=system("exit 29");
+        assert(status!=-1&&WIFEXITED(status)&&WEXITSTATUS(status)==29);
+    }
     puts("Mirage POSIX process smoke passed");return 0;
 }

@@ -236,3 +236,85 @@ STRTOFP(strtod,double)
 STRTOFP(strtof,float)
 #undef STRTOFP
 double atof(const char *s){return strtod(s,NULL);}
+
+/* Bootstrap double-precision transcendental functions. x87 instructions
+ * operate on extended intermediates, not host libm. These are not a
+ * correctly-rounded libm; large-angle reduction is explicitly approximate. */
+static long double log2_core(long double x){
+    long double r,y=1.0L;
+    __asm__("fyl2x":"=t"(r):"0"(x),"u"(y):"st(1)");
+    return r;
+}
+static double log_scaled(double x,long double scale){
+    if(isnan(x))return x;
+    if(x==0){errno=ERANGE;return -HUGE_VAL;}
+    if(x<0){errno=EDOM;return NAN;}
+    if(isinf(x))return x;
+    return (double)(log2_core(x)*scale);
+}
+double log(double x){return log_scaled(x,0.693147180559945309417232121458176568L);}
+double log2(double x){return log_scaled(x,1.0L);}
+double log10(double x){return log_scaled(x,0.301029995663981195213738894724493027L);}
+static double exp2_result(long double x,int negative){
+    if(x>1024.0L){errno=ERANGE;return negative?-HUGE_VAL:HUGE_VAL;}
+    if(x<-1075.0L){errno=ERANGE;return negative?-0.0:0.0;}
+    long double integral_part=floorl(x),fraction=x-integral_part;
+    __asm__("f2xm1":"=t"(fraction):"0"(fraction));
+    double result=(double)scalbnl(1.0L+fraction,(int)integral_part);
+    if(!isfinite(result)||result==0||fpclassify(result)==FP_SUBNORMAL)errno=ERANGE;
+    return negative?-result:result;
+}
+double exp(double x){
+    if(isnan(x))return x;
+    if(isinf(x))return x>0?HUGE_VAL:0.0;
+    return exp2_result((long double)x*1.44269504088896340735992468100189214L,0);
+}
+double pow(double x,double y){
+    if(y==0||x==1)return 1;
+    if(isnan(x)||isnan(y))return x+y;
+    double a=fabs(x);
+    if(isinf(y)){
+        if(a==1)return 1;
+        return (a>1)==(y>0)?HUGE_VAL:0.0;
+    }
+    int integer=trunc(y)==y;
+    int odd=integer&&fmod(fabs(y),2.0)==1.0;
+    int neg=signbit(x)&&odd;
+    if(a==0){
+        if(y<0){errno=ERANGE;return neg?-HUGE_VAL:HUGE_VAL;}
+        return neg?-0.0:0.0;
+    }
+    if(isinf(a))return y<0?(neg?-0.0:0.0):(neg?-HUGE_VAL:HUGE_VAL);
+    if(x<0&&!integer){errno=EDOM;return NAN;}
+    if(a==1)return neg?-1.0:1.0;
+    if(integer&&fabs(y)<=1024){
+        unsigned n=(unsigned)fabs(y);long double v=y<0?1.0L/a:a,r=1;
+        while(n){if(n&1)r*=v;n>>=1;if(n)v*=v;}
+        double result=(double)r;
+        if(!isfinite(result)||result==0||fpclassify(result)==FP_SUBNORMAL)errno=ERANGE;
+        return neg?-result:result;
+    }
+    return exp2_result((long double)y*log2_core(a),neg);
+}
+static long double trig_arg(double x){
+    /* Bound the hardware operand and avoid its C2 out-of-range result.
+     * Constant-based reduction loses accuracy for very large arguments. */
+    return remainderl(x,6.28318530717958647692528676655900577L);
+}
+double sin(double x){
+    if(isnan(x))return x;
+    if(isinf(x)){errno=EDOM;return NAN;}
+    long double r=trig_arg(x);__asm__("fsin":"=t"(r):"0"(r));return (double)r;
+}
+double cos(double x){
+    if(isnan(x))return x;
+    if(isinf(x)){errno=EDOM;return NAN;}
+    long double r=trig_arg(x);__asm__("fcos":"=t"(r):"0"(r));return (double)r;
+}
+double tan(double x){return sin(x)/cos(x);}
+double atan2(double y,double x){
+    if(isnan(x)||isnan(y))return x+y;
+    long double a=x,b=y,r;
+    __asm__("fpatan":"=t"(r):"0"(a),"u"(b):"st(1)");return (double)r;
+}
+double atan(double x){return atan2(x,1.0);}
