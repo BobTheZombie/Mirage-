@@ -1268,3 +1268,6 @@ mod tests {
         assert_eq!(framebuffer.memory().len(), 1024 * 768 * 4);
     }
 }
+
+// Offline packet encoders; no hardware queue is initialized by this module.
+pub mod offload_packets;
