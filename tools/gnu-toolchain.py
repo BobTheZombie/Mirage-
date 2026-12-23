@@ -59,6 +59,7 @@ def configure(src, out, args, env, inputs=()):
     # Reconfigure on SDK/options changes, without touching upstream source.
     h = hashlib.sha256(repr((str(src), args, sorted((k, env.get(k)) for k in
         ("CC", "CXX", "CFLAGS", "CXXFLAGS", "CC_FOR_BUILD", "CXX_FOR_BUILD", "PATH",
+         "ac_cv_func_wait4", "ac_cv_func_wait3", "ac_cv_func_getrusage",
          *NATIVE_BUILD_TOOLS, *(v+"_FOR_BUILD" for v in NATIVE_BUILD_TOOLS))))).encode())
     for p in (Path(__file__), src/"configure", *inputs):
         h.update(str(p).encode())
@@ -124,6 +125,12 @@ def native_cc(build, env):
         +shlex.join(cc+flags)+" \"$@\";; esac\ndone\nexec "
         +shlex.join(cc+flags+link)+" \"$@\" "+shlex.join(libs)+"\n")
     wrapper.chmod(0o755)
+    # Native wait4 links but rejects non-NULL rusage with ENOSYS. GNU
+    # libiberty's HAVE_WAIT4 branch requires real resource accounting;
+    # select its ordinary waitpid backend instead. Do not advertise
+    # unsupported wait3/getrusage or override build-host bootstrap probes.
+    env.update(ac_cv_func_wait4="no", ac_cv_func_wait3="no",
+               ac_cv_func_getrusage="no")
     env.update(CC=str(wrapper), CC_FOR_BUILD=shlex.join(cc),
                CXX_FOR_BUILD=os.environ.get("CXX_FOR_BUILD", "g++"),
                CFLAGS="-O2", PKG_CONFIG_LIBDIR=str(sdk/"lib/pkgconfig"))
