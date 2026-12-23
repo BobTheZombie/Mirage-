@@ -697,6 +697,8 @@ gnu-port-build: gnu-port-probe
 ifeq ($(GNU_PORT),coreutils)
 	$(MAKE) -C "$(BUILD_DIR)/ports/coreutils" all SUBDIRS="po ."
 else ifeq ($(GNU_PORT),gawk)
+	# Build the recursive Automake prerequisite before linking the native executable.
+	$(MAKE) -C "$(BUILD_DIR)/ports/gawk/support" libsupport.a
 	$(MAKE) -C "$(BUILD_DIR)/ports/gawk" gawk
 else
 	$(MAKE) -C "$(BUILD_DIR)/ports/$(GNU_PORT)" all
