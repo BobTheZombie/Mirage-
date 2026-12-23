@@ -169,6 +169,30 @@ fn disable_avx_xstate(){
         }
     }
 }
+// User dispatch checks CPUID on the running core. Enforce a uniform
+// acceleration ISA across admitted MTSS cores so migration cannot turn a
+// previously checked instruction into #UD. Extra capabilities are also
+// rejected: a thread could have selected them before migrating to the BSP.
+#[cfg(all(feature="hw-smp-next",target_os="none",not(test)))]
+static BSP_ACCEL_ISA:AtomicU64=AtomicU64::new(0);
+#[cfg(all(feature="hw-smp-next",target_os="none",not(test)))]
+fn accel_isa_signature()->u64 {
+    use core::arch::x86_64::{__cpuid,__cpuid_count};
+    let max=unsafe{__cpuid(0)}.eax;
+    if max<1{return 0;}
+    let a=unsafe{__cpuid(1)};
+    // SSE2, AES, CRC32C, and AVX OS state. AVX2 only when YMM enabled.
+    let ymm=__mirage_xstate_mask.load(Ordering::Acquire)==7;
+    let mut bits=((a.edx>>26)&1) as u64;
+    bits|=((a.ecx&((1<<20)|(1<<25))) as u64)<<1;
+    if max>=7 {
+        let b=unsafe{__cpuid_count(7,0)}.ebx;
+        let mut mask=(1<<3)|(1<<8)|(1<<29);
+        if ymm{mask|=1<<5;}
+        bits|=((b&mask) as u64)<<32;
+    }
+    bits
+}
 #[cfg(all(feature="hw-smp-next",target_os="none",not(test)))]
 fn init_bsp_xstate(){
     interrupts::without_interrupts(||{
@@ -178,12 +202,14 @@ fn init_bsp_xstate(){
         #[cfg(not(feature="hw-smp-avx"))]
         disable_avx_xstate();
     });
+    BSP_ACCEL_ISA.store(accel_isa_signature(),Ordering::Release);
     crate::kprintln!("[MTSS-XSTATE] mask={:#x} (0=FXSAVE, 7=XSAVE AVX)",__mirage_xstate_mask.load(Ordering::Acquire));
 }
 #[cfg(all(feature="hw-smp-next",target_os="none",not(test)))]
 fn init_ap_xstate()->bool {
-    if __mirage_xstate_mask.load(Ordering::Acquire)==0{disable_avx_xstate();true}
-    else{configure_avx_xstate()}
+    let ok=if __mirage_xstate_mask.load(Ordering::Acquire)==0{disable_avx_xstate();true}
+        else{configure_avx_xstate()};
+    ok && accel_isa_signature()==BSP_ACCEL_ISA.load(Ordering::Acquire)
 }
 static INITIALISED: AtomicBool = AtomicBool::new(false);
 
