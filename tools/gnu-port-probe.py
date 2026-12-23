@@ -117,7 +117,8 @@ env["PKG_CONFIG_LIBDIR"]=str(sdk/"lib/pkgconfig")
 # are known target facts, not optimistic guesses about missing functions.
 # Supply explicitly, overriding any inherited build-host locale cache values.
 for locale_cache in ("gt_cv_locale_fr", "gt_cv_locale_fr_utf8",
-                     "gt_cv_locale_ja", "gt_cv_locale_zh_CN"):
+                     "gt_cv_locale_ja", "gt_cv_locale_zh_CN",
+                     "gt_cv_locale_tr_utf8"):
     env[locale_cache] = "none"
 # Gnulib 2020's fflush probe assumes read-ahead buffering and cannot
 # distinguish an unbuffered implementation. Native fflush now restores
