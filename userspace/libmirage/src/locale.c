@@ -1,4 +1,5 @@
 #include <locale.h>
+#include <langinfo.h>
 #include <errno.h>
 #include <limits.h>
 #include <stdlib.h>
@@ -211,4 +212,34 @@ int wcswidth(const wchar_t *s,size_t n){
         int width=wcwidth(s[i]);if(width<0||total>INT_MAX-width)return -1;total+=width;
     }
     return total;
+}
+
+/* C/POSIX locale metadata. The existing bootstrap conversion routines
+ * preserve high bytes as individual code units; no UTF-8 locale exists. */
+char *nl_langinfo(nl_item item){
+    static const char *const days[]={"Sunday","Monday","Tuesday","Wednesday","Thursday","Friday","Saturday"};
+    static const char *const abdays[]={"Sun","Mon","Tue","Wed","Thu","Fri","Sat"};
+    static const char *const months[]={"January","February","March","April","May","June","July","August","September","October","November","December"};
+    static const char *const abmonths[]={"Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"};
+    if(item>=DAY_1&&item<=DAY_7)return (char *)days[item-DAY_1];
+    if(item>=ABDAY_1&&item<=ABDAY_7)return (char *)abdays[item-ABDAY_1];
+    if(item>=MON_1&&item<=MON_12)return (char *)months[item-MON_1];
+    if(item>=ABMON_1&&item<=ABMON_12)return (char *)abmonths[item-ABMON_1];
+    switch(item){
+    case CODESET:return "ANSI_X3.4-1968";
+    case D_T_FMT:return "%a %b %e %T %Y";
+    case D_FMT:return "%m/%d/%y";
+    case T_FMT:return "%H:%M:%S";
+    case T_FMT_AMPM:return "%I:%M:%S %p";
+    case AM_STR:return "AM";
+    case PM_STR:return "PM";
+    case RADIXCHAR:return localeconv()->decimal_point;
+    case THOUSEP:return localeconv()->thousands_sep;
+    case YESEXPR:return "^[yY]";
+    case NOEXPR:return "^[nN]";
+    case YESSTR:return "yes";
+    case NOSTR:return "no";
+    case ERA:case ERA_D_FMT:case ERA_D_T_FMT:case ERA_T_FMT:
+    case ALT_DIGITS:case CRNCYSTR:default:return empty;
+    }
 }

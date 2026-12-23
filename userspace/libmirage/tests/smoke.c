@@ -3,6 +3,7 @@
 #include <regex.h>
 #include <setjmp.h>
 #include <locale.h>
+#include <langinfo.h>
 #include <wchar.h>
 #include <wctype.h>
 #include <sys/mman.h>
@@ -423,6 +424,14 @@ int main(int argc,char **argv) {
     assert(wmemset(widebuf,L'x',3)==widebuf&&wmemchr(widebuf,L'x',3)==widebuf);
     assert(wcwidth(L'A')==1&&wcwidth(0)==0&&wcwidth(L'\n')==-1&&wcswidth(L"abc",2)==2);
     assert(!strcmp(localeconv()->decimal_point,"."));
+    assert(!strcmp(nl_langinfo(CODESET),"ANSI_X3.4-1968"));
+    assert(!strcmp(nl_langinfo(RADIXCHAR),localeconv()->decimal_point));
+    assert(!strcmp(nl_langinfo(THOUSEP),localeconv()->thousands_sep));
+    assert(!strcmp(nl_langinfo(DAY_1),"Sunday")&&!strcmp(nl_langinfo(DAY_7),"Saturday"));
+    assert(!strcmp(nl_langinfo(ABDAY_3),"Tue")&&!strcmp(nl_langinfo(MON_12),"December"));
+    assert(!strcmp(nl_langinfo(ABMON_2),"Feb")&&!strcmp(nl_langinfo(T_FMT),"%H:%M:%S"));
+    assert(!strcmp(nl_langinfo(YESEXPR),"^[yY]")&&!strcmp(nl_langinfo(NOEXPR),"^[nN]"));
+    assert(!*nl_langinfo(ERA)&&!*nl_langinfo(-1)&&!*nl_langinfo(INT_MAX));
     char words[]="a:b::c";char *save=0;
     assert(!strcmp(strtok_r(words,":",&save),"a"));
     assert(!strcmp(strtok_r(0,":",&save),"b"));
