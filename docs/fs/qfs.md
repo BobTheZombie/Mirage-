@@ -62,8 +62,8 @@ Stop the guest first. Keep the original image; the upgrade command creates a
 separate copy, checks it and changes the format on the copy only.
 
 ```sh
-cargo run --features qfs-std --bin qfsprogs -- upgrade-copy build/rootfs.img build/rootfs-v5.img
-cargo run --features qfs-std --bin qfsprogs -- fsck build/rootfs-v5.img
+cargo run --features qfs-std --bin qfsprogs -- upgrade-copy build/qfs-root.img build/qfs-root-v5.img
+cargo run --features qfs-std --bin qfsprogs -- fsck build/qfs-root-v5.img
 ```
 
 Use the actual QFS image path for your build. Test the upgraded copy before
