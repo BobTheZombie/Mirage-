@@ -1,7 +1,7 @@
 #![cfg_attr(all(not(test), not(feature = "qfs-std"), target_os = "none"), no_std)]
 #![cfg_attr(
     all(not(test), not(feature = "qfs-std"), target_os = "none"),
-    feature(alloc_error_handler)
+    feature(alloc_error_handler, allocator_api)
 )]
 
 //! Mirage is a conceptual 64-bit, Rust-based GNU/Mirage kernel organized around a

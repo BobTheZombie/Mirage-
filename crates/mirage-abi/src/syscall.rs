@@ -83,7 +83,7 @@ impl SyscallErrorCode {
 
     pub const fn linux_errno(self) -> i32 {
         match self {
-            Self::ProcessTableFull | Self::SchedulerFull | Self::ThreadTableFull => MIRAGE_ENOMEM,
+            Self::ProcessTableFull | Self::SchedulerFull | Self::ThreadTableFull => MIRAGE_EAGAIN,
             Self::NoSuchProcess | Self::NoSuchThread => MIRAGE_ESRCH,
             Self::QueueFull => MIRAGE_ENOBUFS,
             Self::QueueEmpty => MIRAGE_EAGAIN,
@@ -537,6 +537,14 @@ pub const MIRAGE_SYSCALL_WAIT: u64 = MIRAGE_SYSCALL_WAIT4;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exhausted_task_slots_are_retryable_not_memory_errors() {
+        assert_eq!(SyscallErrorCode::ProcessTableFull.linux_errno(), MIRAGE_EAGAIN);
+        assert_eq!(SyscallErrorCode::ThreadTableFull.linux_errno(), MIRAGE_EAGAIN);
+        assert_eq!(SyscallErrorCode::SchedulerFull.linux_errno(), MIRAGE_EAGAIN);
+        assert_eq!(SyscallErrorCode::OutOfMemory.linux_errno(), MIRAGE_ENOMEM);
+    }
 
     #[test]
     fn userspace_aliases_match_kernel_abi_constants() {

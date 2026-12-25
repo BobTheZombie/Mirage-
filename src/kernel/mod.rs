@@ -1575,6 +1575,21 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         &mut self,
         modules: BootModules,
     ) -> KernelResult<RootMountSource> {
+        // Removable root images are opt-in and never fall back to an internal disk.
+        if cfg!(feature="qfs-root-usb") {
+            let mut descriptors=[EMPTY_DEVICE_DESCRIPTOR;MAX_DEVICES];
+            let count=self.devices.enumerate(&mut descriptors);
+            for descriptor in &descriptors[..count] {
+                if descriptor.kind==DeviceKind::BlockStorage && descriptor.name=="usb0p2" {
+                    let device=self.devices.block_storage_static(descriptor.id).map_err(|_|KernelError::Filesystem(VfsError::NoDevice))?;
+                    self.root_fs.mount_qfs(false,device,descriptor.id.raw()).map_err(KernelError::Filesystem)?;
+                    crate::kprintln!("[QFS] writable native root mounted on usb0p2");
+                    return Ok(RootMountSource::DiscoveredBlockQfs);
+                }
+            }
+            crate::kprintln!("[QFS] USB root partition missing; no internal disk fallback");
+            return Err(KernelError::Filesystem(VfsError::NoDevice));
+        }
         // Explicit QFS root build selects a named hardware namespace before
         // the ISO's read-only recovery module. Never silently fall back.
         if cfg!(feature="qfs-root-nvme") {
@@ -7338,6 +7353,10 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
     fn rollback_thread_creation(&mut self, thread: ThreadId) {
         if let Ok(index) = self.locate_thread(thread) {
             if let Some(tcb) = self.thread_table[index] {
+                let mtss_thread = Self::mtss_thread_id(thread);
+                if self.mtss_scheduler.exit_thread(mtss_thread).is_ok() {
+                    let _ = self.mtss_scheduler.reap_thread(mtss_thread);
+                }
                 self.futexes.remove_thread(thread);
                 self.thread_table[index] = None;
                 self.update_process_thread_count(tcb.process, false);
@@ -9705,6 +9724,23 @@ mod tests {
             ),
             Err(KernelError::InvalidArgument)
         ));
+    }
+
+    #[test]
+    fn failed_process_clone_does_not_leak_inherited_descriptions() {
+        let mut kernel=boot_kernel();
+        let parent=kernel.spawn_initial_process(Credentials::system()).unwrap();
+        let index=kernel.locate_process(parent).unwrap();
+        assert_eq!(kernel.process_table[index].unwrap().address_space_root,0);
+        let description=kernel.fd_description(parent,1).unwrap();
+        let baseline=kernel.open_files.ref_count(description).unwrap();
+        // Non-thread CLONE_VM requires a real shared address space; the
+        // host-test process has none. Every failed admission must unwind.
+        for _ in 0..128 {
+            let request=exec::CloneTaskRequest::new(parent,None,0x400000,ProcessPriority::Normal,None,None,exec::CLONE_VM);
+            assert!(matches!(kernel.clone_thread(request),Err(KernelError::AllocationFailed)));
+            assert_eq!(kernel.open_files.ref_count(description).unwrap(),baseline);
+        }
     }
 
     #[test]

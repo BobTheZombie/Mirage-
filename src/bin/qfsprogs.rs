@@ -2,8 +2,8 @@ use std::env;
 use std::process::ExitCode;
 
 use mirage::stdlib::qfs::{
-    dump_superblock, fsck_image, mkfs_image, populate_image, stat_image, QfsImageReport, QfsSuperblock,
-    QFS_BOOK_PAGES, QFS_PAGE_SECTORS,
+    dump_superblock, fsck_image, mkfs_image, populate_image, stat_image, upgrade_v4_copy, QfsImageReport, QfsSuperblock,
+    inode_table_sectors, QFS_BOOK_PAGES, QFS_INODES_PER_SECTOR, QFS_PAGE_SECTORS,
 };
 
 const DEFAULT_SECTORS: u64 = 1 + 256 * QFS_BOOK_PAGES as u64 * QFS_PAGE_SECTORS as u64;
@@ -37,6 +37,14 @@ fn run() -> Result<(), String> {
             if args.next().is_some(){return Err(usage());}
             let report=populate_image(&image,&source).map_err(|e|e.to_string())?;
             print_image_report(&image,&report);
+        }
+        "upgrade-copy" => {
+            let source=args.next().ok_or_else(usage)?;
+            let destination=args.next().ok_or_else(usage)?;
+            if args.next().is_some() {return Err(usage());}
+            let report=upgrade_v4_copy(&source,&destination).map_err(|e|e.to_string())?;
+            print_image_report(&destination,&report);
+            println!("upgrade-copy: validated new image; original unchanged");
         }
         "fsck" => {
             let image = single_image_arg(args)?;
@@ -132,6 +140,8 @@ fn print_superblock(superblock: &QfsSuperblock) {
     println!("book_pages: {}", superblock.book_pages);
     println!("total_books: {}", superblock.total_books);
     println!("root_inode: {}", superblock.root_inode);
+    println!("additional_inode_groups: {}", superblock.inode_groups);
+    println!("inode_capacity: {}", inode_table_sectors(superblock) * QFS_INODES_PER_SECTOR);
     println!(
         "inode_table: book={} page={}",
         superblock.inode_table.book_id, superblock.inode_table.page
@@ -150,5 +160,5 @@ fn print_superblock(superblock: &QfsSuperblock) {
 }
 
 fn usage() -> String {
-    "usage:\n  qfsprogs mkfs <image> [--sectors N]\n  qfsprogs populate <image> <directory>\n  qfsprogs fsck <image>\n  qfsprogs dump-super <image>\n  qfsprogs stat <image> [path]".to_string()
+    "usage:\n  qfsprogs mkfs <image> [--sectors N]\n  qfsprogs populate <image> <directory>\n  qfsprogs fsck <image>\n  qfsprogs upgrade-copy <v4-image> <new-v5-image>\n  qfsprogs dump-super <image>\n  qfsprogs stat <image> [path]".to_string()
 }

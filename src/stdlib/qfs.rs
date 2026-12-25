@@ -15,7 +15,8 @@ use mirage_block::{BlockDevice, BlockDeviceInfo, BlockError, BlockRange, Lba, Se
 use mirage_storage::{StorageCapability, StorageDeviceHandle, StorageError, StorageService};
 
 pub use crate::kernel::fs::qfs_format::{
-    QfsSuperblock, QFS_BOOK_PAGES, QFS_PAGE_SECTORS, QFS_SECTOR_SIZE,
+    inode_table_sectors, QfsSuperblock, QFS_BOOK_PAGES, QFS_INODES_PER_SECTOR, QFS_PAGE_SECTORS,
+    QFS_SECTOR_SIZE,
 };
 
 /// QFS sector adapter over Mirage's backend-independent [`mirage_block::BlockDevice`] trait.
@@ -718,7 +719,7 @@ pub fn populate_image<P: AsRef<std::path::Path>, Q: AsRef<std::path::Path>>(
         Ok(())
     }
     let fs=open_userspace_qfs(image,false)?;
-    if fs.usage().is_none(){return Err(QfsToolError::InvalidArgument("populate requires QFS v3"));}
+    if fs.usage().is_none(){return Err(QfsToolError::InvalidArgument("populate requires QFS v3 or newer"));}
     if !source.as_ref().is_dir(){return Err(QfsToolError::InvalidArgument("source must be a directory"));}
     import(&fs,source.as_ref(),"/")?;
     image_report(&fs)
@@ -737,6 +738,39 @@ pub fn dump_superblock<P: AsRef<std::path::Path>>(path: P) -> Result<QfsSuperblo
     let file = std::fs::OpenOptions::new().read(true).open(path)?;
     let device = StdQfsBlockDevice::new(file)?;
     Ok(crate::kernel::fs::qfs_format::read_superblock(&device)?)
+}
+
+/// Upgrade an offline V4 image into a new V5 image. The base tables and
+/// journal share their sector layout. Never reinterpret the source in place:
+/// replay/validation and the format change happen only on the new copy.
+pub fn upgrade_v4_copy<P: AsRef<std::path::Path>, Q: AsRef<std::path::Path>>(
+    source: P, destination: Q,
+) -> Result<QfsImageReport, QfsToolError> {
+    use crate::kernel::fs::qfs_format::{write_superblock,QFS_POSIX_VERSION,QFS_DYNAMIC_VERSION};
+    let source=source.as_ref();
+    let destination=destination.as_ref();
+    let mut input=File::open(source)?;
+    if !input.metadata()?.is_file() || dump_superblock(source)?.version!=QFS_POSIX_VERSION {
+        return Err(QfsToolError::InvalidArgument("upgrade-copy requires an offline QFS v4 regular image"));
+    }
+    let mut output=std::fs::OpenOptions::new().write(true).read(true).create_new(true).open(destination)?;
+    let result=(|| {
+        std::io::copy(&mut input,&mut output)?;
+        output.sync_all()?;
+        let mut report=fsck_image(destination)?;
+        if report.superblock.version!=QFS_POSIX_VERSION {
+            return Err(QfsToolError::InvalidArgument("source changed during upgrade-copy"));
+        }
+        report.superblock.version=QFS_DYNAMIC_VERSION;
+        report.superblock.inode_groups=0;
+        let device=StdQfsBlockDevice::new(output.try_clone()?)?;
+        write_superblock(&device,&report.superblock)?;
+        device.flush()?;
+        fsck_image(destination)
+    })();
+    drop(output);
+    if result.is_err() { let _=std::fs::remove_file(destination); }
+    result
 }
 
 /// Returns mounted QFS metadata plus a stat lookup for `path` inside the image.

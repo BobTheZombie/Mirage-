@@ -11,6 +11,7 @@ pub enum BlockDeviceKind {
     SataDisk,
     AtapiOptical,
     NvmeNamespace,
+    UsbDisk,
     RamDisk,
     BuiltInQfs,
     Partition,

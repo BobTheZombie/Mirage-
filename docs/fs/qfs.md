@@ -1,6 +1,6 @@
 # Native QFS bring-up
 
-QFS is the writable native filesystem; the PID1 baseline recognizes formats v2, v3 and v4 (POSIX timestamps). Ext4 remains the read-only ISO
+QFS is the writable native filesystem; the driver recognizes formats v2, v3, v4 (POSIX timestamps), and v5 (expandable inode groups). Ext4 remains the read-only ISO
 recovery filesystem. QFS consumes Mirage block devices rather than Linux
 filesystem APIs. Legacy v2 images have a two-record persistent table and
 must be exported/reformatted, not relabelled as v3.
@@ -19,13 +19,13 @@ tree through the QFS driver, checks it, and attaches it as NVMe. The explicit
 `qfs-root-nvme` kernel feature mounts only `nvme0n1` as writable QFS before
 considering ISO modules. A missing or invalid QFS disk is a boot failure,
 not a silent Ext4 fallback. Preserve the disk across subsequent runs with
-`make qemu-smp-qfs-reuse GNU_FULL_PORTS="coreutils bash"`. Reuse does not repopulate the disk. Later QFS v5 disks are not supported by this baseline; preserve them separately.
+`make qemu-smp-qfs-reuse GNU_FULL_PORTS="coreutils bash"`. Reuse does not repopulate the disk. Existing v4 disks remain readable and writable with their original fixed inode capacity; use the offline copy upgrade below to enable v5 growth.
 The ordinary `qemu-smp-next` target still uses the Ext4 recovery module.
 **Do not use the QFS root feature with a physical disk containing unrelated data.**
 
 ## Disk format
 
-The POSIX-format initializer writes QFS version 4. The extended metadata layout uses 256 inode/dentry records, 160 journal slots,
+The initializer writes QFS version 5. The initial metadata layout uses 256 inode/dentry records, 160 journal slots,
 512-byte sectors, 4 KiB pages and 64 pages per book. Book zero is reserved
 for metadata/journal; page zero of every later book is reserved for its
 header/index. One contiguous run in the logical data-page space can cross
@@ -42,8 +42,7 @@ Read-only mounts refuse a pending committed v3 journal rather than writing.
 
 ## Limits and validation
 
-This is bounded bring-up, not a production filesystem. The 256 records are
-a fixed ceiling, not a dynamic metadata tree. A single file's extent has at
+This is bounded bring-up, not a production filesystem. Version 5 grows its inode table in journaled groups of 64 records, allocating metadata from the tail of the volume as needed, with a 16 MiB metadata budget. The older formats retain their fixed ceiling. The v5 table is not an unbounded, demand-paged metadata tree. A single file's extent has at
 most 65,535 pages, and allocation can fail because a contiguous run is
 unavailable. No online resize, multi-extent fragmentation handling, full
 fsck repair, complete symlink traversal, sticky bit, or general mount
@@ -55,8 +54,81 @@ behavior before using real data.
 
 The NVMe root build enables bounded NVM Write and Flush commands through the
 existing pinned DMA bounce buffer and serialized I/O queue. Other NVMe builds
-remain read-only. SATA/AHCI writes are still disabled; the QFS boot target is
-NVMe-only until the ATA write transport is separately validated.
+remain read-only. SATA/AHCI writes are still disabled. The opt-in USB root target below adds a separate, bounded USB mass-storage partition; it does not enable arbitrary writes to internal disks.
+
+## Offline v4 to v5 upgrade
+
+Stop the guest first. Keep the original image; the upgrade command creates a
+separate copy, checks it and changes the format on the copy only.
+
+```sh
+cargo run --features qfs-std --bin qfsprogs -- upgrade-copy build/rootfs.img build/rootfs-v5.img
+cargo run --features qfs-std --bin qfsprogs -- fsck build/rootfs-v5.img
+```
+
+Use the actual QFS image path for your build. Test the upgraded copy before
+replacing an active root; never upgrade a mounted image. The v5 driver and
+host tools must be used together.
+
+## Bootable QFS USB (experimental, UEFI)
+
+The QEMU QFS ISO is not itself the root disk: the VM attaches a separate
+NVMe QFS volume. For real hardware, build a complete disk image with a GPT,
+FAT32 EFI system partition, and dedicated writable QFS root partition.
+The experimental `qfs-root-usb` kernel selects only `usb0p2` and does not
+fall back to an internal NVMe disk if mounting fails.
+
+On a Linux build host, install the normal Mirage build dependencies plus
+`dosfstools`, `mtools` and `xorriso`. Identify a disposable USB stick (8 GB
+or larger for the default root size); unmount all of its partitions.
+
+```sh
+lsblk -o NAME,SIZE,MODEL,TRAN,RM,MOUNTPOINTS
+# Substitute the whole USB disk, not a partition or system disk.
+USB=/dev/sdX
+make usb-qfs-image GNU_FULL_PORTS="coreutils bash" USB_DISK_BYTES="$(sudo blockdev --getsize64 "$USB")"
+make qfsflash
+sudo build/qfsflash --image build/mirage-usb.img --device "$USB" --verify
+```
+
+The last command **erases the chosen USB stick** only after validating the
+image, disk geometry, removable USB identity, and an exact-path confirmation.
+The writer flushes the device and compares the written bytes. Do not flash
+the intermediate `mirage-usb-boot.iso`. Boot the stick in UEFI mode.
+Use a directly attached USB 2.0 bulk-only mass-storage device with 512-byte
+logical sectors. USB hubs, USB-only SuperSpeed devices and UAS are not yet
+supported by this experimental driver. Secure Boot may need to be disabled
+for unsigned development builds. The USB transport is compiled and
+host-tested, but real-hardware boot and durability still require validation.
+
+```sh
+make usb-qfs-check
+cargo test --features qfs-std,qfs-root-usb --lib qfs
+```
+
+## Fork and memory regression checks
+
+The scheduler retains its bounded process/address-space tables. A full table
+now reports EAGAIN rather than ENOMEM; failed process admission rolls back
+address-space roots, inherited descriptors, and scheduler records. The
+kernel heap reuses page-alignment padding and coalesces freed runs. This
+does not yet implement copy-on-write fork or an unbounded process table.
+
+In Mirage, use shell builtins rather than spawning a `seq` subprocess per
+worker when reproducing the stress case:
+
+```bash
+for ((cpu=0; cpu<6; cpu++)); do
+    ( for ((i=0; i<100; i++)); do accel-smoke || exit 1; done ) &
+    jobs[$cpu]=$!
+done
+failed=0
+for pid in "${jobs[@]}"; do wait "$pid" || failed=1; done
+echo "stress result: $failed"
+cat /proc/mtss
+cat /proc/qfs
+df -i
+```
 
 ## MTSS-serviced writeback (opt-in)
 

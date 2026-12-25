@@ -285,7 +285,7 @@ $(LIMINE_BIN):
 image: config-generate iso
 
 # Native QFS boots from the attached NVMe volume, not an ISO root module.
-MIRAGE_ROOT_MODE ?= $(if $(filter qfs-root-nvme,$(MIRAGE_FEATURES)),qfs,ext4)
+MIRAGE_ROOT_MODE ?= $(if $(filter qfs-root-nvme qfs-root-usb,$(MIRAGE_FEATURES)),qfs,ext4)
 export MIRAGE_ROOT_MODE
 ifeq ($(MIRAGE_ROOT_MODE),qfs)
 ISO_ROOTFS_DEP :=
@@ -317,7 +317,7 @@ endif
 		-efi-boot-part --efi-boot-image --protective-msdos-label \
 		-o $(ISO_IMAGE) $(ISO_ROOT)
 	$(LIMINE_BIN) bios-install $(ISO_IMAGE)
-	tools/validate-boot-runtime.sh
+	MIRAGE_ISO_IMAGE="$(ISO_IMAGE)" MIRAGE_ISO_ROOT="$(ISO_ROOT)" tools/validate-boot-runtime.sh
 
 qemu-seed-image: seed-rs-kernel limine
 	rm -rf $(ISO_ROOT)
@@ -448,7 +448,8 @@ distclean: clean
 # Build a NEW native QFS root disk atomically, directly from userspace staging.
 # The explicit qfs-root-nvme kernel feature selects only nvme0n1.
 QFS_ROOT_SECTORS ?= 262657
-QFS_ROOT_IMAGE := $(BUILD_DIR)/qfs-root.img
+QFS_ROOT_IMAGE ?= $(BUILD_DIR)/qfs-root.img
+QFS_ROOT_DEVICE ?= nvme0n1
 .PHONY: qfs-root-image qemu-smp-qfs qemu-smp-qfs-reuse
 qfs-root-image: rootfs-stage
 	rm -rf $(BUILD_DIR)/qfs-staging
@@ -456,12 +457,42 @@ qfs-root-image: rootfs-stage
 	cp -a $(BUILD_DIR)/rootfs/. $(BUILD_DIR)/qfs-staging/
 	mkdir -p $(BUILD_DIR)/qfs-staging/tmp
 	chmod 0777 $(BUILD_DIR)/qfs-staging/tmp
-	printf '%s\n' '# Mirage native QFS root' 'nvme0n1 / qfs rw 0 0' > $(BUILD_DIR)/qfs-staging/etc/mtab
+	printf '%s\n' '# Mirage native QFS root' '$(QFS_ROOT_DEVICE) / qfs rw 0 0' > $(BUILD_DIR)/qfs-staging/etc/mtab
 	rm -f $(QFS_ROOT_IMAGE).new
 	+$(CARGO) run --features qfs-std --bin qfsprogs -- mkfs $(QFS_ROOT_IMAGE).new --sectors $(QFS_ROOT_SECTORS)
 	+$(CARGO) run --features qfs-std --bin qfsprogs -- populate $(QFS_ROOT_IMAGE).new $(BUILD_DIR)/qfs-staging
 	+$(CARGO) run --features qfs-std --bin qfsprogs -- fsck $(QFS_ROOT_IMAGE).new
 	mv $(QFS_ROOT_IMAGE).new $(QFS_ROOT_IMAGE)
+
+# Native removable-disk image. The existing runtime and QFS validators are
+# run by the ISO recipe before the *same* staged files are copied to FAT32.
+# Rebuild to the exact target byte capacity so the backup GPT is at its end.
+USB_ROOT_SECTORS ?= 8388097
+USB_DISK_BYTES ?=
+USB_IMAGE ?= $(BUILD_DIR)/mirage-usb.img
+USB_QFS_ROOT := $(BUILD_DIR)/qfs-usb-root.img
+USB_ISO_ROOT := $(BUILD_DIR)/usb-iso_root
+USB_BOOT_ISO := $(BUILD_DIR)/mirage-usb-boot.iso
+USB_FEATURES ?= full-boot hw-framebuffer hw-ps2-keyboard bootdiag-serial hw-smp-next qfs-root-usb
+HOST_CC ?= cc
+.PHONY: usb-qfs-image qfsflash usb-qfs-check
+usb-qfs-image:
+	command -v mkfs.fat
+	command -v mcopy
+	+$(MAKE) qfs-root-image QFS_ROOT_IMAGE="$(USB_QFS_ROOT)" QFS_ROOT_SECTORS=$(USB_ROOT_SECTORS) QFS_ROOT_DEVICE=usb0p2
+	+MIRAGE_ROOT_MODE=qfs MIRAGE_QFS_ROOT_IMAGE="$(abspath $(USB_QFS_ROOT))" MIRAGE_FEATURES="$(USB_FEATURES)" $(MAKE) iso ISO_ROOT="$(USB_ISO_ROOT)" ISO_IMAGE="$(USB_BOOT_ISO)"
+	rm -f $(BUILD_DIR)/usb-esp.img
+	truncate -s 256M $(BUILD_DIR)/usb-esp.img
+	mkfs.fat -F 32 -n MIRAGEEFI $(BUILD_DIR)/usb-esp.img
+	mcopy -s -i $(BUILD_DIR)/usb-esp.img $(USB_ISO_ROOT)/EFI $(USB_ISO_ROOT)/boot $(USB_ISO_ROOT)/spider-rt.img ::/
+	python3 tools/build-qfs-usb.py --esp $(BUILD_DIR)/usb-esp.img --root "$(USB_QFS_ROOT)" --output "$(USB_IMAGE)" $(if $(strip $(USB_DISK_BYTES)),--disk-bytes $(USB_DISK_BYTES))
+
+qfsflash: $(BUILD_DIR)/qfsflash
+$(BUILD_DIR)/qfsflash: tools/qfsflash.c
+	mkdir -p $(BUILD_DIR)
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror $< -o $@
+usb-qfs-check: qfsflash
+	python3 -m unittest discover -s tools/tests -p test_qfs_usb.py
 
 qemu-smp-qfs: qfs-root-image
 	+$(MAKE) qemu-smp-qfs-reuse

@@ -30,7 +30,7 @@ QFS on NVMe is selected explicitly by the native-root QEMU profile. The recovery
 
 - Native x86-64 ELF boot and ring-3 process execution, static Rust and C userspace targets.
 - MTSS hardware timer preemption, CPU-local execution queues, affinity and selected local syscall returns. The BSP owns shared kernel mutations and joins execution batches before unsafe shared operations.
-- Native QFS with bounded metadata tables, journaled metadata, caching and experimental asynchronous writeback; NVMe multiqueue/MSI-X and deep queues. This baseline supports QFS formats v2–v4, not the later v5.
+- Native QFS with bounded metadata tables, journaled metadata, caching and experimental asynchronous writeback; NVMe multiqueue/MSI-X and deep queues. Supports QFS formats v2–v5; new roots use expandable v5 inode groups. See [QFS USB and migration instructions](docs/fs/qfs.md).
 - POSIX-oriented process, signal, terminal, descriptor and pthread functionality, with ongoing runtime conformance testing.
 - Verified-source GNU package fetching, a native C SDK, full upstream Coreutils and Bash build targets, and experimental additional ports/toolchain staging.
 - Experimental same-image runtime restart: preserves initialized hardware and mounted QFS, but restarts userspace. It does not load a replacement kernel.

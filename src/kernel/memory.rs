@@ -84,6 +84,7 @@ impl MemoryProtection {
 
 pub mod frame_allocator;
 pub mod heap;
+pub(crate) mod page_cache;
 
 pub use frame_allocator::{
     MemoryError, PhysFrame, PhysicalFrameAllocator, PhysicalMemoryStats, PhysicalRegion,
@@ -545,6 +546,9 @@ impl<const HEAP_SIZE: usize, const MAX_AREAS: usize> MemoryManager<HEAP_SIZE, MA
     }
 
     fn reserve(&mut self, size: usize, align: usize) -> Option<usize> {
+        // Reserve a record before touching free-space metadata. With no record
+        // slot, no allocation can succeed, even if the heap has unused bytes.
+        if self.allocations.iter().all(Option::is_some) { return None; }
         if let Some(offset) = self.reserve_from_free_list(size, align) {
             return Some(offset);
         }
@@ -554,7 +558,16 @@ impl<const HEAP_SIZE: usize, const MAX_AREAS: usize> MemoryManager<HEAP_SIZE, MA
         if end > self.capacity() {
             return None;
         }
+        let previous = self.bump_offset;
+        if aligned_offset > previous && self.free_regions.iter().all(Option::is_some) {
+            return None;
+        }
         self.bump_offset = end;
+        // Padding between a small allocation and a page-aligned mapping is
+        // real free space, not permanently lost bytes.
+        if aligned_offset > previous {
+            self.insert_free_region(FreeRegion::new(previous, aligned_offset - previous));
+        }
         Some(aligned_offset)
     }
 
@@ -565,6 +578,12 @@ impl<const HEAP_SIZE: usize, const MAX_AREAS: usize> MemoryManager<HEAP_SIZE, MA
                 let aligned_start = self.aligned_heap_offset(region.offset, align)?;
                 let end = aligned_start.checked_add(size)?;
                 if end <= region.end() {
+                    if aligned_start > region.offset && end < region.end()
+                        && self.free_regions.iter().all(Option::is_some) {
+                        // Splitting into two fragments requires another slot.
+                        idx += 1;
+                        continue;
+                    }
                     self.free_regions[idx] = None;
                     if aligned_start > region.offset {
                         let before = FreeRegion::new(region.offset, aligned_start - region.offset);
@@ -662,21 +681,22 @@ impl<const HEAP_SIZE: usize, const MAX_AREAS: usize> MemoryManager<HEAP_SIZE, MA
         }
 
         let mut merged = region;
-        let mut idx = 0;
-        while idx < MAX_AREAS {
-            if let Some(existing) = self.free_regions[idx] {
-                if existing.end() == merged.offset {
-                    merged = FreeRegion::new(existing.offset, existing.size + merged.size);
-                    self.free_regions[idx] = None;
-                } else if merged.end() == existing.offset {
-                    merged = FreeRegion::new(merged.offset, merged.size + existing.size);
-                    self.free_regions[idx] = None;
-                }
-            }
-            idx += 1;
+        // Restart after each merge: a later neighbor may bridge an earlier
+        // array entry. The list is intentionally not sorted.
+        loop {
+            let adjacent = self.free_regions.iter().position(|entry| entry.is_some_and(|existing|
+                existing.end() == merged.offset || merged.end() == existing.offset));
+            let Some(idx) = adjacent else { break; };
+            let existing = self.free_regions[idx].take().expect("adjacent free region");
+            merged = FreeRegion::new(cmp::min(existing.offset, merged.offset), existing.size + merged.size);
         }
-
-        idx = 0;
+        // The high-water mark can move backwards when the last allocation is
+        // freed. Already committed heap pages remain reusable, not unmapped.
+        if merged.end() == self.bump_offset {
+            self.bump_offset = merged.offset;
+            return;
+        }
+        let mut idx = 0;
         while idx < MAX_AREAS {
             if self.free_regions[idx].is_none() {
                 self.free_regions[idx] = Some(merged);
@@ -684,7 +704,9 @@ impl<const HEAP_SIZE: usize, const MAX_AREAS: usize> MemoryManager<HEAP_SIZE, MA
             }
             idx += 1;
         }
-        // If we run out of free slots we simply drop the region, effectively leaking it.
+        // With the frontier folded, each gap precedes a live/reserved allocation.
+        // A metadata overflow therefore indicates an allocator invariant failure.
+        debug_assert!(false, "free-region metadata exhausted");
     }
 
     fn aligned_heap_offset(&self, minimum_offset: usize, align: usize) -> Option<usize> {
@@ -1554,16 +1576,18 @@ mod tests {
         let first = manager.malloc(8).expect("first allocation succeeds");
         let _second = manager.malloc(8).expect("second allocation succeeds");
         let stats_before = manager.statistics();
+        let frontier = manager.bump_offset;
+        let first_offset = offset_of(&manager, first);
 
         assert!(manager.malloc(8).is_none());
         assert_eq!(manager.statistics(), stats_before);
-        let rolled_back = manager.free_regions[0].expect("failed reservation was freed");
+        assert_eq!(manager.bump_offset, frontier);
 
         assert!(manager.free(first));
         let reused = manager
             .malloc(8)
             .expect("rolled-back reservation can be reused");
-        assert_eq!(offset_of(&manager, reused), rolled_back.offset);
+        assert_eq!(offset_of(&manager, reused), first_offset);
     }
 
     #[test]
@@ -1576,16 +1600,18 @@ mod tests {
             .malloc_aligned(8, 16)
             .expect("second aligned allocation succeeds");
         let stats_before = manager.statistics();
+        let frontier = manager.bump_offset;
+        let first_offset = offset_of(&manager, first);
 
         assert!(manager.malloc_aligned(8, 16).is_none());
         assert_eq!(manager.statistics(), stats_before);
-        let rolled_back = manager.free_regions[0].expect("failed reservation was freed");
+        assert_eq!(manager.bump_offset, frontier);
 
         assert!(manager.free(first));
         let reused = manager
             .malloc_aligned(8, 16)
             .expect("rolled-back aligned reservation can be reused");
-        assert_eq!(offset_of(&manager, reused), rolled_back.offset);
+        assert_eq!(offset_of(&manager, reused), first_offset);
     }
 
     #[test]
@@ -1598,16 +1624,44 @@ mod tests {
             .mmap(1, MemoryProtection::read_write())
             .expect("second mapping succeeds");
         let stats_before = manager.statistics();
+        let frontier = manager.bump_offset;
+        let first_offset = offset_of(&manager, first.ptr);
 
         assert!(manager.mmap(1, MemoryProtection::read_exec()).is_none());
         assert_eq!(manager.statistics(), stats_before);
-        let rolled_back = manager.free_regions[0].expect("failed reservation was freed");
+        assert_eq!(manager.bump_offset, frontier);
 
         assert!(manager.munmap(first));
         let reused = manager
             .mmap(1, MemoryProtection::read_exec())
             .expect("rolled-back mapping reservation can be reused");
-        assert_eq!(offset_of(&manager, reused.ptr), rolled_back.offset);
+        assert_eq!(offset_of(&manager, reused.ptr), first_offset);
+    }
+
+    #[test]
+    fn free_regions_merge_transitively_and_reclaim_frontier() {
+        let mut manager: MemoryManager<4096, 16> = MemoryManager::new();
+        manager.bump_offset = 128;
+        manager.free_regions[0] = Some(FreeRegion::new(0, 16));
+        manager.free_regions[1] = Some(FreeRegion::new(16, 16));
+        manager.insert_free_region(FreeRegion::new(32, 96));
+        assert_eq!(manager.bump_offset, 0);
+        assert!(manager.free_regions.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn repeated_aligned_allocations_reuse_padding_and_frontier() {
+        let mut manager: MemoryManager<{ PAGE_SIZE * 4 }, 16> = MemoryManager::new();
+        for _ in 0..1000 {
+            let a = manager.malloc(24).unwrap();
+            let b = manager.mmap(1, MemoryProtection::read_write()).unwrap();
+            let c = manager.malloc(32).unwrap();
+            assert!(manager.free(a));
+            assert!(manager.free(c));
+            assert!(manager.munmap(b));
+            assert_eq!(manager.bump_offset, 0);
+            assert_eq!(manager.statistics().allocated_bytes, 0);
+        }
     }
 
     #[test]

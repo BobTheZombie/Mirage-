@@ -16,6 +16,8 @@ pub struct PartitionInfo {
     pub first_lba: u64,
     pub block_count: u64,
     pub type_code: u8,
+    /// GPT type GUID in on-disk byte order; zero for MBR entries.
+    pub type_guid: [u8; 16],
     pub bootable: bool,
     pub name: [u8; 36],
 }
@@ -100,6 +102,7 @@ pub fn parse_mbr_sector(
             first_lba,
             block_count,
             type_code,
+            type_guid: [0; 16],
             bootable: sector[off] == 0x80,
             name: [0; 36],
         });
@@ -143,6 +146,9 @@ pub fn parse_gpt_header_and_entries(
     }
     let first_usable = le_u64(header, 40);
     let last_usable = le_u64(header, 48);
+    if first_usable > last_usable || last_usable >= device.info().block_count {
+        return Err(BlockError::OutOfBounds);
+    }
     let entries_lba = le_u64(header, 72);
     let entry_count = le_u32(header, 80) as usize;
     let entry_size = le_u32(header, 84) as usize;
@@ -181,6 +187,7 @@ pub fn parse_gpt_header_and_entries(
             first_lba,
             block_count: last_lba - first_lba + 1,
             type_code: 0xee,
+            type_guid: entries[off..off + 16].try_into().map_err(|_| BlockError::InvalidSignature)?,
             bootable: false,
             name,
         });

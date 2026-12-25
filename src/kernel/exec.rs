@@ -191,7 +191,11 @@ impl<const NPROC: usize, const MSG_DEPTH: usize> Kernel<NPROC, MSG_DEPTH> {
         )?;
         if let Some(child_thread) = self.first_thread_for_process(child) {
             if let Some(mask)=source_thread.and_then(|t|self.mtss_scheduler.thread_affinity(Self::mtss_thread_id(t)).ok()){
-                self.mtss_scheduler.set_thread_affinity(Self::mtss_thread_id(child_thread),mask).map_err(super::map_mtss_error)?;
+                if let Err(error) = self.mtss_scheduler.set_thread_affinity(Self::mtss_thread_id(child_thread),mask) {
+                    self.rollback_thread_creation(child_thread);
+                    self.rollback_process_shell(child);
+                    return Err(super::map_mtss_error(error));
+                }
             }
             self.write_thread_syscall_result(child_thread, 0);
             if let (Some(src), Ok(i)) = (source, self.locate_thread(child_thread)) {
@@ -420,18 +424,22 @@ impl<const NPROC: usize, const MSG_DEPTH: usize> Kernel<NPROC, MSG_DEPTH> {
                 pcb.signal_actions = parent_pcb.signal_actions;
                 pcb.signal_restorers = parent_pcb.signal_restorers;
                 if pcb.address_space_root == 0 && parent_pcb.address_space_root != 0 {
-                    pcb.address_space_root =
-                        memory::clone_user_address_space(pid, parent_pcb.address_space_root)
-                            .ok_or(KernelError::AllocationFailed)?;
+                    let Some(root) = memory::clone_user_address_space(pid, parent_pcb.address_space_root) else {
+                        self.release_process_file_table(&mut pcb.files);
+                        return Err(KernelError::AllocationFailed);
+                    };
+                    pcb.address_space_root = root;
                 }
             }
         }
         if let Err(error) = self.ensure_process_console_descriptors(&mut pcb.files) {
+            if address_space_root == 0 { memory::destroy_user_address_space(pcb.address_space_root); }
             self.release_process_file_table(&mut pcb.files);
             return Err(error);
         }
 
         self.security.register_task(pid, creds).map_err(|err| {
+            if address_space_root == 0 { memory::destroy_user_address_space(pcb.address_space_root); }
             self.release_process_file_table(&mut pcb.files);
             KernelError::SecurityViolation(err)
         })?;
@@ -440,6 +448,7 @@ impl<const NPROC: usize, const MSG_DEPTH: usize> Kernel<NPROC, MSG_DEPTH> {
                 .security
                 .derive_inherited_child_capabilities(parent_pid, pid)
             {
+                if address_space_root == 0 { memory::destroy_user_address_space(pcb.address_space_root); }
                 self.release_process_file_table(&mut pcb.files);
                 self.security.revoke_task(pid);
                 return Err(KernelError::SecurityViolation(err));
@@ -484,10 +493,7 @@ impl<const NPROC: usize, const MSG_DEPTH: usize> Kernel<NPROC, MSG_DEPTH> {
             .and_then(|_| self.mtss_enqueue_thread(thread_id))
         {
             self.rollback_thread_creation(thread_id);
-            if let Some(mut failed) = self.process_table[slot].take() {
-                self.release_process_file_table(&mut failed.files);
-            }
-            self.security.revoke_task(pid);
+            self.rollback_process_shell(pid);
             return Err(error);
         }
 
@@ -525,16 +531,21 @@ impl<const NPROC: usize, const MSG_DEPTH: usize> Kernel<NPROC, MSG_DEPTH> {
             pcb.signal_actions = parent_signal_actions;
             pcb.signal_restorers = parent_signal_restorers;
         }
-        if request.shares_address_space() {
-            pcb.address_space_root = memory::share_user_address_space(parent_address_space_root)
-                .ok_or(KernelError::AllocationFailed)?;
+        let root = if request.shares_address_space() {
+            memory::share_user_address_space(parent_address_space_root)
         } else if parent_address_space_root != 0 {
-            pcb.address_space_root =
-                memory::clone_user_address_space(pid, parent_address_space_root)
-                    .ok_or(KernelError::AllocationFailed)?;
-        }
+            memory::clone_user_address_space(pid, parent_address_space_root)
+        } else {
+            Some(0)
+        };
+        let Some(root) = root else {
+            self.release_process_file_table(&mut pcb.files);
+            return Err(KernelError::AllocationFailed);
+        };
+        pcb.address_space_root = root;
 
         self.security.register_task(pid, creds).map_err(|err| {
+            memory::destroy_user_address_space(root);
             self.release_process_file_table(&mut pcb.files);
             KernelError::SecurityViolation(err)
         })?;
@@ -542,6 +553,7 @@ impl<const NPROC: usize, const MSG_DEPTH: usize> Kernel<NPROC, MSG_DEPTH> {
             .security
             .derive_inherited_child_capabilities(request.caller, pid)
         {
+            memory::destroy_user_address_space(root);
             self.release_process_file_table(&mut pcb.files);
             self.security.revoke_task(pid);
             return Err(KernelError::SecurityViolation(err));
@@ -551,6 +563,11 @@ impl<const NPROC: usize, const MSG_DEPTH: usize> Kernel<NPROC, MSG_DEPTH> {
     }
 
     fn rollback_process_shell(&mut self, pid: ProcessId) {
+        // Admission may already have created a scheduler task. It must be
+        // removed before releasing the address space that it references.
+        if self.mtss_scheduler.terminate_task(Self::mtss_task_id(pid)).is_ok() {
+            let _ = self.mtss_scheduler.reap_task(Self::mtss_task_id(pid));
+        }
         if let Ok(index) = self.locate_process(pid) {
             if let Some(mut failed) = self.process_table[index].take() {
                 if failed.address_space_root != 0 {

@@ -44,6 +44,10 @@ pub fn register_real_drivers<const MAX: usize>(
     #[cfg(feature = "hw-usb-hid")]
     if super::xhci_keyboard::usb_storage_ready() {
         manager.register_driver(&super::xhci_keyboard::USB_BOT_DRIVER)?;
+        #[cfg(feature="qfs-root-usb")]
+        if super::xhci_keyboard::configure_qfs_root() {
+            manager.register_driver(&super::xhci_keyboard::USB_QFS_ROOT_DRIVER)?;
+        }
     }
     #[cfg(feature = "hw-nvme")]
     if super::nvme::namespace().is_some() {

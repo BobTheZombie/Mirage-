@@ -7,6 +7,8 @@
 
 mod usb_bot;
 pub use usb_bot::{usb_storage_ready, USB_BOT_DRIVER};
+#[cfg(feature="qfs-root-usb")]
+pub use usb_bot::{configure_qfs_root, USB_QFS_ROOT_DRIVER};
 use crate::kernel::device::{DeviceDriver, DeviceError, DeviceKind};
 use crate::kernel::input::{
     copy_mirage_events, mark_source_online, publish_keyboard_event, InputRawSource, KeyCode,

@@ -45,8 +45,8 @@ pub(super) fn libc_errno(error: KernelError) -> i32 {
     match error {
         KernelError::ProcessTableFull
         | KernelError::SchedulerFull
-        | KernelError::ThreadTableFull
-        | KernelError::AllocationFailed
+        | KernelError::ThreadTableFull => MIRAGE_EAGAIN,
+        KernelError::AllocationFailed
         | KernelError::FileTableFull => MIRAGE_ENOMEM,
         KernelError::UnknownProcess | KernelError::UnknownThread => MIRAGE_ESRCH,
         KernelError::MessageQueueFull => MIRAGE_ENOBUFS,

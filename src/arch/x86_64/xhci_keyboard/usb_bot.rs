@@ -1,5 +1,6 @@
 //! Minimal real xHCI Bulk-Only Transport. One direct-attached USB 2 high-speed
-//! SCSI-transparent disk, LUN 0, READ CAPACITY(10) and READ(10). Read-only.
+//! SCSI-transparent disk, LUN 0. Writes and SYNCHRONIZE CACHE are only
+//! enabled by the experimental qfs-root-usb boot profile.
 //! DMA is identity-mapped and permanently pinned; no hotplug/reset recovery.
 use super::*;
 use crate::kernel::device::BlockStorageDevice;
@@ -18,12 +19,12 @@ struct Disk {
 
 fn error() -> UsbKbdError { UsbKbdError::InvalidMmio("USB BOT transfer/protocol failure") }
 fn dci(endpoint: u8) -> u8 { (endpoint & 15) * 2 + u8::from(endpoint & 0x80 != 0) }
-fn cbw(tag: u32, len: u32, cdb: &[u8]) -> [u8; 31] {
+fn cbw(tag: u32, len: u32, input: bool, cdb: &[u8]) -> [u8; 31] {
     let mut b = [0; 31];
     b[..4].copy_from_slice(&0x43425355u32.to_le_bytes());
     b[4..8].copy_from_slice(&tag.to_le_bytes());
     b[8..12].copy_from_slice(&len.to_le_bytes());
-    b[12] = 0x80;
+    b[12] = if input { 0x80 } else { 0 };
     b[14] = cdb.len() as u8;
     b[15..15+cdb.len()].copy_from_slice(cdb);
     b
@@ -35,6 +36,10 @@ fn valid_csw(b: &[u8; 13], tag: u32) -> bool {
 fn read_cdb(lba: u32) -> [u8; 10] {
     let mut cdb = [0; 10]; cdb[0] = 0x28;
     cdb[2..6].copy_from_slice(&lba.to_be_bytes()); cdb[8] = 1; cdb
+}
+#[cfg(feature="qfs-root-usb")]
+fn write_cdb(lba: u32) -> [u8; 10] {
+    let mut cdb = read_cdb(lba); cdb[0] = 0x2a; cdb
 }
 
 unsafe fn transfer(c: &mut XhciController, hids: &mut [Option<HidDeviceRecord>], disk: &mut Disk,
@@ -90,11 +95,16 @@ unsafe fn transfer(c: &mut XhciController, hids: &mut [Option<HidDeviceRecord>],
 
 unsafe fn command(c: &mut XhciController, hids: &mut [Option<HidDeviceRecord>], disk: &mut Disk,
                   cdb: &[u8], data: &mut [u8]) -> Result<(), UsbKbdError> {
+    transaction(c,hids,disk,cdb,data,true)
+}
+
+unsafe fn transaction(c: &mut XhciController, hids: &mut [Option<HidDeviceRecord>], disk: &mut Disk,
+                      cdb: &[u8], data: &mut [u8], input: bool) -> Result<(), UsbKbdError> {
     disk.tag = disk.tag.wrapping_add(1);
     let tag = disk.tag;
-    let mut request = cbw(tag, data.len() as u32, cdb);
+    let mut request = cbw(tag, data.len() as u32, input, cdb);
     transfer(c,hids,disk,false,&mut request)?;
-    transfer(c,hids,disk,true,data)?;
+    if !data.is_empty() { transfer(c,hids,disk,input,data)?; }
     let mut status = [0; 13];
     transfer(c,hids,disk,true,&mut status)?;
     if !valid_csw(&status,tag) { return Err(error()); }
@@ -200,6 +210,8 @@ impl BlockStorageDevice for UsbBotDriver {
         }
         stack.xhci=Some(c); Ok(buffer.len())
     }
+    // The whole-disk interface remains read-only: only the explicitly
+    // identified QFS partition below can issue WRITE or flush commands.
     fn write_sectors(&self,_:u64,_:&[u8])->Result<usize,DeviceError> { Err(DeviceError::Unsupported) }
     fn flush(&self)->Result<(),DeviceError> { Ok(()) }
     fn discard(&self,_:u64,_:u64)->Result<(),DeviceError> { Err(DeviceError::Unsupported) }
@@ -209,8 +221,111 @@ mod tests {
     use super::*;
     #[test] fn bot_wire_layout() {
         let c=read_cdb(0x12345678); assert_eq!(&c[2..6],&[0x12,0x34,0x56,0x78]); assert_eq!(c[8],1);
-        let b=cbw(7,512,&c); assert_eq!(&b[..4],b"USBC"); assert_eq!(b[12],0x80); assert_eq!(b[14],10);
+        let b=cbw(7,512,true,&c); assert_eq!(&b[..4],b"USBC"); assert_eq!(b[12],0x80); assert_eq!(b[14],10);
+        let write=cbw(8,512,false,&[0x2a,0,0,0,0,1,0,0,1,0]);
+        assert_eq!(write[12],0); assert_eq!(write[15],0x2a);
+        let flush=cbw(9,0,false,&[0x35,0,0,0,0,0,0,0,0,0]);
+        assert_eq!(&flush[8..13],&[0;5]); assert_eq!(flush[15],0x35);
         let mut s=[0;13]; s[..4].copy_from_slice(b"USBS"); s[4]=7;
         assert!(valid_csw(&s,7)); s[8]=1; assert!(!valid_csw(&s,7));
     }
 }
+
+#[cfg(feature="qfs-root-usb")]
+mod qfs_root {
+    use super::*;
+    use crate::kernel::block::{BlockDevice, BlockDeviceInfo, BlockDeviceKind, BlockError, validate_transfer};
+    use crate::kernel::partition::parse_gpt;
+    // 4d495251-4653-4d52-8952-4f4f54000001, same as the image builder.
+    const QFS_TYPE: [u8;16] = [0x51,0x52,0x49,0x4d,0x53,0x46,0x52,0x4d,0x89,0x52,0x4f,0x4f,0x54,0,0,1];
+    const QFS_NAME: &[u8] = b"Mirage QFS root";
+    static PARTITION: crate::kernel::sync::SpinLock<Option<(u64,u64)>> = crate::kernel::sync::SpinLock::new(None);
+    pub struct UsbRootPartition;
+    pub static USB_QFS_ROOT_DRIVER: UsbRootPartition = UsbRootPartition;
+
+    // Adapter for the existing CRC-checked GPT parser. The raw disk is read-only.
+    impl BlockDevice for UsbBotDriver {
+        fn info(&self) -> BlockDeviceInfo {
+            BlockDeviceInfo { id:0,name:"usb0",kind:BlockDeviceKind::UsbDisk,
+                block_size:self.sector_size() as u32,block_count:self.sector_count(),readonly:true }
+        }
+        fn read_blocks(&self,lba:u64,count:u32,buf:&mut [u8])->Result<(),BlockError> {
+            validate_transfer(self.info(),lba,count,buf.len())?;
+            if self.read_sectors(lba,buf).map_err(|_|BlockError::Io)? != buf.len() {return Err(BlockError::Io);}
+            Ok(())
+        }
+        fn write_blocks(&self,_:u64,_:u32,_:&[u8])->Result<(),BlockError>{Err(BlockError::ReadOnly)}
+        fn flush(&self)->Result<(),BlockError>{Ok(())}
+    }
+
+    pub fn configure_qfs_root() -> bool {
+        if USB_BOT_DRIVER.sector_size()!=512 {return false;}
+        let Ok(table)=parse_gpt(&USB_BOT_DRIVER) else {return false;};
+        let mut candidates=table.partitions.iter().flatten().filter(|p|
+            p.index==2 && p.type_guid==QFS_TYPE && p.name.starts_with(QFS_NAME) && p.name[QFS_NAME.len()..].iter().all(|&b|b==0));
+        let Some(p)=candidates.next() else {return false;};
+        let Some(end)=p.first_lba.checked_add(p.block_count) else {return false;};
+        if candidates.next().is_some() || end>USB_BOT_DRIVER.sector_count() || table.partitions.iter().flatten().any(|other|
+            other.index!=p.index && other.first_lba<end && p.first_lba<other.first_lba.saturating_add(other.block_count)) {return false;}
+        let mut sector=[0;512];
+        if USB_BOT_DRIVER.read_sectors(p.first_lba,&mut sector).ok()!=Some(512) {return false;}
+        let Ok(sb)=crate::kernel::fs::qfs_format::QfsSuperblock::parse_sector(&sector) else {return false;};
+        if sb.total_sectors==0 || sb.total_sectors>p.block_count {return false;}
+        // Require a real cache synchronization before exposing a writable root.
+        if sync_cache().is_err() {return false;}
+        *PARTITION.lock()=Some((p.first_lba,p.block_count));
+        true
+    }
+
+    fn translated(first:u64,bytes:usize)->Result<u64,DeviceError>{
+        let (base,count)=(*PARTITION.lock()).ok_or(DeviceError::NotFound)?;
+        if bytes==0 || bytes%512!=0 {return Err(DeviceError::BufferTooSmall);}
+        if first.checked_add((bytes/512) as u64).is_none_or(|end|end>count) {return Err(DeviceError::Unsupported);}
+        base.checked_add(first).ok_or(DeviceError::Unsupported)
+    }
+    fn sync_cache()->Result<(),DeviceError>{
+        let mut stack=USB_DRIVER_STACK.lock();
+        let mut state=DISK.lock();
+        let disk=state.as_mut().filter(|d|!d.failed).ok_or(DeviceError::NotFound)?;
+        let mut c=stack.xhci.ok_or(DeviceError::NotFound)?;
+        let result=unsafe {transaction(&mut c,&mut stack.hids,disk,&[0x35,0,0,0,0,0,0,0,0,0],&mut [],false)};
+        stack.xhci=Some(c);
+        if result.is_err(){disk.failed=true;return Err(DeviceError::Unsupported);}
+        Ok(())
+    }
+    impl DeviceDriver for UsbRootPartition {
+        fn kind(&self)->DeviceKind{DeviceKind::BlockStorage}
+        fn name(&self)->&'static str{"usb0p2"}
+        fn security(&self)->DeviceSecurity{DeviceSecurity::new(SecurityClass::Confidential,true)}
+        fn as_block_storage(&self)->Option<&dyn BlockStorageDevice>{Some(self)}
+    }
+    impl BlockStorageDevice for UsbRootPartition {
+        fn sector_size(&self)->usize{512}
+        fn sector_count(&self)->u64{(*PARTITION.lock()).map(|(_,count)|count).unwrap_or(0)}
+        fn read_sectors(&self,first:u64,buf:&mut[u8])->Result<usize,DeviceError>{USB_BOT_DRIVER.read_sectors(translated(first,buf.len())?,buf)}
+        fn write_sectors(&self,first:u64,buf:&[u8])->Result<usize,DeviceError>{
+            let start=translated(first,buf.len())?;
+            let mut stack=USB_DRIVER_STACK.lock();
+            let mut state=DISK.lock();
+            let disk=state.as_mut().filter(|d|!d.failed && d.size==512).ok_or(DeviceError::NotFound)?;
+            let mut c=stack.xhci.ok_or(DeviceError::NotFound)?;
+            for (i,chunk) in buf.chunks_exact(512).enumerate(){
+                let mut bytes=[0;512];bytes.copy_from_slice(chunk);
+                if unsafe{transaction(&mut c,&mut stack.hids,disk,&write_cdb((start+i as u64) as u32),&mut bytes,false)}.is_err(){
+                    stack.xhci=Some(c);disk.failed=true;return Err(DeviceError::Unsupported);
+                }
+            }
+            stack.xhci=Some(c);Ok(buf.len())
+        }
+        fn flush(&self)->Result<(),DeviceError>{sync_cache()}
+        fn discard(&self,_:u64,_:u64)->Result<(),DeviceError>{Err(DeviceError::Unsupported)}
+        fn write_zeroes(&self,first:u64,count:u64)->Result<(),DeviceError>{
+            let bytes=usize::try_from(count.checked_mul(512).ok_or(DeviceError::Unsupported)?).map_err(|_|DeviceError::Unsupported)?;
+            translated(first,bytes)?;
+            for i in 0..count {self.write_sectors(first+i,&[0;512])?;}
+            Ok(())
+        }
+    }
+}
+#[cfg(feature="qfs-root-usb")]
+pub use qfs_root::{configure_qfs_root, USB_QFS_ROOT_DRIVER};

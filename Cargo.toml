@@ -71,6 +71,8 @@ nvme-multiqueue = ["hw-nvme"]
 # Experimental NVMe MSI-X notification; CQ ownership remains with the driver.
 nvme-msix = ["hw-nvme", "hw-smp-next"]
 qfs-root-nvme = ["hw-nvme"]
+# Experimental writable USB BOT root, selected only by a dedicated boot image.
+qfs-root-usb = ["hw-usb-hid"]
 # Optional concise QFS diagnostics; per-operation tracing is separate.
 qfs-smp-trace = []
 qfs-verbose-trace = ["qfs-smp-trace"]
