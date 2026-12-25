@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <limits.h>
 #include <stdlib.h>
+#include <time.h>
 long double fabsl(long double x){return __builtin_fabsl(x);}
 double fabs(double x){return __builtin_fabs(x);}
 float fabsf(float x){return __builtin_fabsf(x);}
@@ -237,84 +238,157 @@ STRTOFP(strtof,float)
 #undef STRTOFP
 double atof(const char *s){return strtod(s,NULL);}
 
-/* Bootstrap double-precision transcendental functions. x87 instructions
- * operate on extended intermediates, not host libm. These are not a
- * correctly-rounded libm; large-angle reduction is explicitly approximate. */
-static long double log2_core(long double x){
-    long double r,y=1.0L;
-    __asm__("fyl2x":"=t"(r):"0"(x),"u"(y):"st(1)");
+/* Bootstrap transcendental libm for the GCC runtime. x87 extended precision,
+ * with bounded argument reduction. Not a correctly-rounded libm; very large
+ * trigonometric arguments need a future multiword Payne-Hanek reduction. */
+static const long double pi_l=3.141592653589793238462643383279502884L;
+static const long double ln2_l=0.693147180559945309417232121458176568L;
+static long double math_domain(void){errno=EDOM;return __builtin_nanl("");}
+static long double math_range(long double x){errno=ERANGE;return x;}
+static long double trig_reduce(long double x){
+    if(fabsl(x)>0x1p20L)return remainderl(x,2*pi_l);
+    return x;
+}
+long double sinl(long double x){
+    if(isnan(x)||x==0)return x;
+    if(isinf(x))return math_domain();
+    x=trig_reduce(x);__asm__("fsin":"=t"(x):"0"(x));return x;
+}
+long double cosl(long double x){
+    if(isnan(x))return x;
+    if(isinf(x))return math_domain();
+    x=trig_reduce(x);__asm__("fcos":"=t"(x):"0"(x));return x;
+}
+long double tanl(long double x){return sinl(x)/cosl(x);}
+long double atan2l(long double y,long double x){
+    long double r;
+    if(isnan(x)||isnan(y))return x+y;
+    __asm__("fpatan":"=t"(r):"0"(x),"u"(y):"st(1)");
     return r;
 }
-static double log_scaled(double x,long double scale){
+long double atanl(long double x){return atan2l(x,1);}
+long double asinl(long double x){
+    if(fabsl(x)>1)return math_domain();
+    return atan2l(x,sqrtl((1-x)*(1+x)));
+}
+long double acosl(long double x){
+    if(fabsl(x)>1)return math_domain();
+    return atan2l(sqrtl((1-x)*(1+x)),x);
+}
+long double log2l(long double x){
     if(isnan(x))return x;
-    if(x==0){errno=ERANGE;return -HUGE_VAL;}
-    if(x<0){errno=EDOM;return NAN;}
+    if(x==0)return math_range(-HUGE_VALL);
+    if(x<0)return math_domain();
     if(isinf(x))return x;
-    return (double)(log2_core(x)*scale);
+    long double r;
+    __asm__("fyl2x":"=t"(r):"0"(x),"u"(1.0L):"st(1)");
+    return r;
 }
-double log(double x){return log_scaled(x,0.693147180559945309417232121458176568L);}
-double log2(double x){return log_scaled(x,1.0L);}
-double log10(double x){return log_scaled(x,0.301029995663981195213738894724493027L);}
-static double exp2_result(long double x,int negative){
-    if(x>1024.0L){errno=ERANGE;return negative?-HUGE_VAL:HUGE_VAL;}
-    if(x<-1075.0L){errno=ERANGE;return negative?-0.0:0.0;}
-    long double integral_part=floorl(x),fraction=x-integral_part;
-    __asm__("f2xm1":"=t"(fraction):"0"(fraction));
-    double result=(double)scalbnl(1.0L+fraction,(int)integral_part);
-    if(!isfinite(result)||result==0||fpclassify(result)==FP_SUBNORMAL)errno=ERANGE;
-    return negative?-result:result;
-}
-double exp(double x){
+long double logl(long double x){return log2l(x)*ln2_l;}
+long double log10l(long double x){return log2l(x)*0.301029995663981195213738894724493027L;}
+long double exp2l(long double x){
     if(isnan(x))return x;
-    if(isinf(x))return x>0?HUGE_VAL:0.0;
-    return exp2_result((long double)x*1.44269504088896340735992468100189214L,0);
+    if(isinf(x))return x<0?0:x;
+    if(x>=16384)return math_range(HUGE_VALL);
+    if(x<-16446)return math_range(0);
+    long double n=integral(x,0),f=x-n;
+    __asm__("f2xm1":"=t"(f):"0"(f));
+    return scalbnl(1+f,(int)n);
 }
-double pow(double x,double y){
+long double expl(long double x){return exp2l(x/ln2_l);}
+long double expm1l(long double x){
+    if(fabsl(x)<=ln2_l){
+        x/=ln2_l;__asm__("f2xm1":"=t"(x):"0"(x));return x;
+    }
+    return expl(x)-1;
+}
+long double log1pl(long double x){
+    if(x==-1)return math_range(-HUGE_VALL);
+    if(x<-1)return math_domain();
+    if(fabsl(x)<0.25L){
+        long double r;
+        __asm__("fyl2xp1":"=t"(r):"0"(x),"u"(ln2_l):"st(1)");
+        return r;
+    }
+    return logl(1+x);
+}
+long double powl(long double x,long double y){
     if(y==0||x==1)return 1;
     if(isnan(x)||isnan(y))return x+y;
-    double a=fabs(x);
+    long double a=fabsl(x);
     if(isinf(y)){
         if(a==1)return 1;
-        return (a>1)==(y>0)?HUGE_VAL:0.0;
+        return ((a>1)==(y>0))?HUGE_VALL:0;
     }
-    int integer=trunc(y)==y;
-    int odd=integer&&fmod(fabs(y),2.0)==1.0;
-    int neg=signbit(x)&&odd;
+    int integer=truncl(y)==y;
+    int odd=integer&&fmodl(fabsl(y),2)==1;
+    int negative=signbit(x)&&odd;
     if(a==0){
-        if(y<0){errno=ERANGE;return neg?-HUGE_VAL:HUGE_VAL;}
-        return neg?-0.0:0.0;
+        long double v=y<0?math_range(HUGE_VALL):0;
+        return negative?-v:v;
     }
-    if(isinf(a))return y<0?(neg?-0.0:0.0):(neg?-HUGE_VAL:HUGE_VAL);
-    if(x<0&&!integer){errno=EDOM;return NAN;}
-    if(a==1)return neg?-1.0:1.0;
-    if(integer&&fabs(y)<=1024){
-        unsigned n=(unsigned)fabs(y);long double v=y<0?1.0L/a:a,r=1;
-        while(n){if(n&1)r*=v;n>>=1;if(n)v*=v;}
-        double result=(double)r;
-        if(!isfinite(result)||result==0||fpclassify(result)==FP_SUBNORMAL)errno=ERANGE;
-        return neg?-result:result;
+    if(isinf(a)){
+        long double v=y<0?0:HUGE_VALL;
+        return negative?-v:v;
     }
-    return exp2_result((long double)y*log2_core(a),neg);
+    if(x<0&&!integer)return math_domain();
+    long double v;
+    if(integer&&fabsl(y)<=64){
+        unsigned n=(unsigned)fabsl(y);long double factor=y<0?1/a:a;v=1;
+        while(n){if(n&1)v*=factor;n>>=1;if(n)factor*=factor;}
+        if(!isfinite(v)||v==0)errno=ERANGE;
+    }else v=exp2l(y*log2l(a));
+    return negative?-v:v;
 }
-static long double trig_arg(double x){
-    /* Bound the hardware operand and avoid its C2 out-of-range result.
-     * Constant-based reduction loses accuracy for very large arguments. */
-    return remainderl(x,6.28318530717958647692528676655900577L);
+long double sinhl(long double x){
+    if(isnan(x)||isinf(x)||x==0)return x;
+    long double a=fabsl(x),r;
+    if(a<0.5L){long double t=expm1l(a);r=(t+t/(1+t))*0.5L;}
+    else if(a>20)r=expl(a-ln2_l);
+    else {long double e=expl(a);r=(e-1/e)*0.5L;}
+    return copysignl(r,x);
 }
-double sin(double x){
-    if(isnan(x))return x;
-    if(isinf(x)){errno=EDOM;return NAN;}
-    long double r=trig_arg(x);__asm__("fsin":"=t"(r):"0"(r));return (double)r;
+long double coshl(long double x){
+    long double a=fabsl(x);
+    if(a>20)return expl(a-ln2_l);
+    long double e=expl(a);return (e+1/e)*0.5L;
 }
-double cos(double x){
-    if(isnan(x))return x;
-    if(isinf(x)){errno=EDOM;return NAN;}
-    long double r=trig_arg(x);__asm__("fcos":"=t"(r):"0"(r));return (double)r;
+long double tanhl(long double x){
+    if(isnan(x)||x==0)return x;
+    long double a=fabsl(x);
+    if(a>40)return copysignl(1,x);
+    long double t=expm1l(2*a);return copysignl(t/(t+2),x);
 }
-double tan(double x){return sin(x)/cos(x);}
-double atan2(double y,double x){
-    if(isnan(x)||isnan(y))return x+y;
-    long double a=x,b=y,r;
-    __asm__("fpatan":"=t"(r):"0"(a),"u"(b):"st(1)");return (double)r;
-}
-double atan(double x){return atan2(x,1.0);}
+#define TRANSCENDENTAL(name) \
+    double name(double x){long double r=name##l(x);double v=(double)r; \
+        if(isfinite(r)&&r!=0&&(!isfinite(v)||v==0)){errno=ERANGE;}return v;} \
+    float name##f(float x){long double r=name##l(x);float v=(float)r; \
+        if(isfinite(r)&&r!=0&&(!isfinite(v)||v==0)){errno=ERANGE;}return v;}
+TRANSCENDENTAL(acos)
+TRANSCENDENTAL(asin)
+TRANSCENDENTAL(atan)
+TRANSCENDENTAL(cos)
+TRANSCENDENTAL(cosh)
+TRANSCENDENTAL(exp)
+TRANSCENDENTAL(log)
+TRANSCENDENTAL(log10)
+TRANSCENDENTAL(log2)
+TRANSCENDENTAL(sin)
+TRANSCENDENTAL(sinh)
+TRANSCENDENTAL(tan)
+TRANSCENDENTAL(tanh)
+TRANSCENDENTAL(exp2)
+TRANSCENDENTAL(expm1)
+TRANSCENDENTAL(log1p)
+#undef TRANSCENDENTAL
+#define BINARY(name) \
+    double name(double x,double y){long double r=name##l(x,y);double v=(double)r; \
+        if(isfinite(r)&&r!=0&&(!isfinite(v)||v==0)){errno=ERANGE;}return v;} \
+    float name##f(float x,float y){long double r=name##l(x,y);float v=(float)r; \
+        if(isfinite(r)&&r!=0&&(!isfinite(v)||v==0)){errno=ERANGE;}return v;}
+BINARY(atan2)
+BINARY(pow)
+#undef BINARY
+/* Cast before subtraction to avoid signed time_t overflow. This lives in
+ * the floating-point translation unit, not the general-regs-only time.c. */
+double difftime(time_t end,time_t start){return (double)((long double)end-(long double)start);}

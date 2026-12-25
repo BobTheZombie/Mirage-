@@ -1,0 +1,22 @@
+# Mirage static C compiler defaults for x86_64-unknown-elf.
+*cpp:
++ -D__MIRAGE__=1 -isystem /usr/include
+
+*cc1:
++ -mno-red-zone -mno-avx -fno-pie -fno-stack-protector
+
+*startfile:
+ /usr/lib/mirage/crt0.o
+
+*endfile:
+%{!r:}
+
+*lib:
+ /usr/lib/mirage/libc.a
+
+*libgcc:
+ /usr/lib/gcc/x86_64-unknown-elf/14.2.0/libgcc.a
+
+*link:
+ %{shared:%eMirage supports static executables only} %{pie:%eMirage supports non-PIE executables only} %{!r:-m elf_x86_64 -static -T /usr/lib/mirage/x86_64-user.ld --build-id=none -z noexecstack}
+

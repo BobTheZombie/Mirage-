@@ -115,6 +115,21 @@ int main(int argc,char **argv) {
             cmp_b[off+j]=old;
         }
     }
+    div_t d_result=div(-17,5);assert(d_result.quot==-3&&d_result.rem==-2);
+    ldiv_t ld_result=ldiv(17,-5);assert(ld_result.quot==-3&&ld_result.rem==2);
+    lldiv_t lld_result=lldiv(17LL,5LL);assert(lld_result.quot==3&&lld_result.rem==2);
+    assert(llabs(-123LL)==123&&atoll("-123456789012")==-123456789012LL);
+    FILE *position_stream=fopen("/usr/bin/true","r");assert(position_stream);
+    fpos_t position;assert(fgetpos(position_stream,&position)==0);
+    int first_byte=getc(position_stream);assert(first_byte!=EOF);
+    assert(fsetpos(position_stream,&position)==0&&getc(position_stream)==first_byte);
+    assert(fclose(position_stream)==0);
+    struct statvfs compiler_test_fs;
+    if(statvfs("/",&compiler_test_fs)==0&&!(compiler_test_fs.f_flag&ST_RDONLY)){
+        FILE *temporary=tmpfile();assert(temporary);
+        assert(putc('G',temporary)=='G');rewind(temporary);assert(getc(temporary)=='G');
+        assert(fclose(temporary)==0);
+    }
     srand(123);int first_random=rand(),second_random=rand();
     srand(123);assert(rand()==first_random&&rand()==second_random);
     assert(first_random>=0&&second_random>=0);
@@ -492,6 +507,23 @@ int main(int argc,char **argv) {
     assert(setenv("MIRAGE_SMOKE","wrong",0)==0);
     assert(!strcmp(getenv("MIRAGE_SMOKE"),"MiXeD"));
     assert(unsetenv("MIRAGE_SMOKE")==0 && !getenv("MIRAGE_SMOKE"));
+    char env_entry[]="MIRAGE_PUTENV=one";
+    assert(setenv("MIRAGE_PUTENV","owned",1)==0);
+    assert(putenv(env_entry)==0);
+    assert(getenv("MIRAGE_PUTENV")==strchr(env_entry,'=')+1);
+    memcpy(strchr(env_entry,'=')+1,"two",4);
+    assert(!strcmp(getenv("MIRAGE_PUTENV"),"two"));
+    assert(setenv("MIRAGE_PUTENV","ignored",0)==0);
+    assert(!strcmp(getenv("MIRAGE_PUTENV"),"two"));
+    assert(setenv("MIRAGE_PUTENV","copied",1)==0);
+    assert(!strcmp(getenv("MIRAGE_PUTENV"),"copied"));
+    assert(!strcmp(env_entry,"MIRAGE_PUTENV=two"));
+    char env_empty[]="MIRAGE_PUTENV=";
+    assert(putenv(env_empty)==0 && getenv("MIRAGE_PUTENV")==strchr(env_empty,'=')+1);
+    char env_remove[]="MIRAGE_PUTENV";
+    assert(putenv(env_remove)==0 && !getenv("MIRAGE_PUTENV"));
+    char env_invalid[]="=bad";
+    errno=0;assert(putenv(env_invalid)==-1&&errno==EINVAL);
     char *args[]={"test","-ab","--output=file","rest",0};
     const struct option options[]={{"output",required_argument,0,'o'},{0,0,0,0}};
     optind=0;opterr=0;

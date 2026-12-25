@@ -26,6 +26,10 @@ const PF_R: u32 = 0x4;
 const PIE_LOAD_BASE: u64 = 0x0000_5555_5555_0000;
 const USER_STACK_BASE: u64 = 0x0000_7fff_fff0_0000;
 const USER_STACK_SIZE: usize = 64 * 1024;
+// argv/envp are data, not VFS paths. Bound each NUL-terminated string
+// independently and leave at least half of the initial stack for execution.
+const MAX_EXEC_STRING_BYTES: usize = 16 * 1024;
+const EXEC_STACK_RESERVE: usize = 32 * 1024;
 const USER_CANONICAL_LIMIT: u64 = 0x0000_8000_0000_0000;
 
 #[derive(Clone, Copy, Debug)]
@@ -306,28 +310,53 @@ impl InitialStackBuilder {
         vector: ExecVectorMetadata,
     ) -> KernelResult<[u64; crate::kernel::process::MAX_EXEC_ARGS]> {
         let mut copied = [0u64; crate::kernel::process::MAX_EXEC_ARGS];
-        let mut idx = 0usize;
-        while idx < vector.count {
-            let string_ptr = super::read_user_value::<u64>(vector.base + (idx * 8) as u64)?;
-            let bytes = super::user_cstr(string_ptr)?;
-            let total = bytes
-                .len()
-                .checked_add(1)
-                .ok_or(KernelError::InvalidArgument)?;
-            self.sp = self
-                .sp
-                .checked_sub(total as u64)
-                .ok_or(KernelError::InvalidArgument)?;
-            self.ensure_in_stack(self.sp, total)?;
-            let offset = (self.sp - self.user_base) as usize;
-            unsafe {
-                core::ptr::copy_nonoverlapping(bytes.as_ptr(), self.base.add(offset), bytes.len());
-                *self.base.add(offset + bytes.len()) = 0;
-            }
-            copied[idx] = self.sp;
-            idx += 1;
+        if vector.truncated || vector.count > copied.len() {
+            return Err(KernelError::InvalidArgument);
+        }
+        for idx in 0..vector.count {
+            let slot = vector.base.checked_add((idx * 8) as u64)
+                .ok_or(KernelError::InvalidPointer)?;
+            super::validate_user_range(slot, 8)?;
+            let string_ptr = super::read_user_value::<u64>(slot)?;
+            copied[idx] = self.copy_exec_string(string_ptr)?;
         }
         Ok(copied)
+    }
+
+    fn copy_exec_string(&mut self, ptr: u64) -> KernelResult<u64> {
+        // Stop at the first NUL without requiring the next page to be mapped.
+        // A bounded byte scan also works for the non-paged loader tests.
+        let mut total = 0usize;
+        loop {
+            if total == MAX_EXEC_STRING_BYTES {
+                return Err(KernelError::InvalidArgument);
+            }
+            let address = ptr.checked_add(total as u64)
+                .ok_or(KernelError::InvalidPointer)?;
+            let byte = super::user_slice(address, 1)?[0];
+            total += 1;
+            if byte == 0 { break; }
+        }
+        let next = self.sp.checked_sub(total as u64)
+            .ok_or(KernelError::InvalidArgument)?;
+        self.ensure_in_stack(next, total)?;
+        let offset = (next - self.user_base) as usize;
+
+        // Do not assume a long user string occupies contiguous physical pages.
+        let mut done = 0usize;
+        while done < total {
+            let address = ptr.checked_add(done as u64)
+                .ok_or(KernelError::InvalidPointer)?;
+            let page_left = PAGE_SIZE - (address as usize & (PAGE_SIZE - 1));
+            let count = core::cmp::min(page_left, total - done);
+            let bytes = super::user_slice(address, count)?;
+            unsafe {
+                core::ptr::copy_nonoverlapping(bytes.as_ptr(), self.base.add(offset + done), count);
+            }
+            done += count;
+        }
+        self.sp = next;
+        Ok(next)
     }
 
     fn finish(
@@ -373,7 +402,7 @@ impl InitialStackBuilder {
     }
 
     fn ensure_in_stack(&self, user_address: u64, len: usize) -> KernelResult<()> {
-        if user_address < self.user_base
+        if user_address < self.user_base + EXEC_STACK_RESERVE as u64
             || user_address
                 .checked_add(len as u64)
                 .filter(|end| *end <= self.user_base + self.len as u64)

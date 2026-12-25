@@ -6,6 +6,12 @@
 #include <features.h>
 __BEGIN_DECLS
 typedef struct __mirage_FILE FILE;
+/* Legacy GNU libraries detect a declared FILE through this macro. */
+#ifndef _STDIO_H
+#define _STDIO_H 1
+#endif
+/* Only the single-byte C locale is supported. */
+typedef off_t fpos_t;
 extern FILE *stdin, *stdout, *stderr;
 #define EOF (-1)
 #define BUFSIZ 1024
@@ -29,8 +35,10 @@ void clearerr(FILE *);
 size_t fread(void *,size_t,size_t,FILE *);
 size_t fwrite(const void *,size_t,size_t,FILE *);
 int fgetc(FILE *);
+int getc(FILE *);
 int ungetc(int,FILE *);
 int fputc(int,FILE *);
+int putc(int,FILE *);
 int getchar(void);
 int putchar(int);
 char *fgets(char *,int,FILE *);
@@ -40,6 +48,9 @@ int fputs(const char *,FILE *);
 int puts(const char *);
 int fseek(FILE *,long,int);
 long ftell(FILE *);
+int fgetpos(FILE *,fpos_t *);
+int fsetpos(FILE *,const fpos_t *);
+FILE *tmpfile(void);
 int fseeko(FILE *,off_t,int);
 off_t ftello(FILE *);
 #define fseeko64 fseeko

@@ -11,6 +11,7 @@ import urllib.request
 
 # SHA256 from GNU release announcements / distribution source manifests.
 GNU = "https://ftp.gnu.org/gnu/"
+GCC_INFRA = "https://gcc.gnu.org/pub/gcc/infrastructure/"
 PACKAGES = {
     "hello": ("hello-2.10", ".tar.gz", GNU+"hello/", "31e066137a962676e89f69d1b65382de95a7ef7d914b8cb956f41ea72e0f516b"),
     "coreutils": ("coreutils-8.32", ".tar.xz", GNU+"coreutils/", "4458d8de7849df44ccab15e16b1548b285224dbba5f08fac070c1c0e0bcc4cfa"),
@@ -20,20 +21,26 @@ PACKAGES = {
     "bash": ("bash-5.2", ".tar.gz", GNU+"bash/", "a139c166df7ff4471c5e0733051642ee5556c1cc8a4a78f145583c5c81ab32fb"),
     "binutils": ("binutils-2.41", ".tar.xz", GNU+"binutils/", "ae9a5789e23459e59606e6714723f2d3ffc31c03174191ef0d015bdf06007450"),
     "gcc": ("gcc-14.2.0", ".tar.xz", GNU+"gcc/gcc-14.2.0/", "a7b39bc69cbf9e25826c5a60ab26477001f7c08d85cec04bc0e29cabed6f3cc9"),
+    # Exact GCC 14.2 contrib/download_prerequisites releases; SHA512
+    # published at https://gcc.gnu.org/pub/gcc/infrastructure/sha512.sum.
+    "gmp": ("gmp-6.2.1", ".tar.bz2", GCC_INFRA, "8904334a3bcc5c896ececabc75cda9dec642e401fb5397c4992c4fabea5e962c9ce8bd44e8e4233c34e55c8010cc28db0545f5f750cbdbb5f00af538dc763be9"),
+    "mpfr": ("mpfr-4.1.0", ".tar.bz2", GCC_INFRA, "410208ee0d48474c1c10d3d4a59decd2dfa187064183b09358ec4c4666e34d74383128436b404123b831e585d81a9176b24c7ced9d913967c5fce35d4040a0b4"),
+    "mpc": ("mpc-1.2.1", ".tar.gz", GCC_INFRA, "3279f813ab37f47fdcc800e4ac5f306417d07f539593ca715876e43e04896e1d5bceccfb288ef2908a3f24b760747d0dbd0392a24b9b341bc3e12082e5c836ee"),
     "python": ("Python-3.12.10", ".tar.xz", "https://www.python.org/ftp/python/3.12.10/", "07ab697474595e06f06647417d3c7fa97ded07afc1a7e4454c5639919b46eaea"),
 }
-def digest(path):
+def digest(path, algorithm="sha256"):
     with path.open("rb") as f:
-        h=hashlib.sha256()
+        h=hashlib.new(algorithm)
         for chunk in iter(lambda:f.read(1024*1024),b""): h.update(chunk)
     return h.hexdigest()
 
 def fetch(directory, package, offline, extract):
     name, suffix, base, expected = PACKAGES[package]
+    algorithm = {64:"sha256",128:"sha512"}[len(expected)]
     archive = directory / (name + suffix)
     with (directory / ("."+name+".lock")).open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        if archive.exists() and digest(archive)!=expected:
+        if archive.exists() and digest(archive, algorithm)!=expected:
             raise SystemExit(f"Checksum mismatch: {archive}; remove it and retry")
         if not archive.exists():
             if offline: raise SystemExit(f"Offline: missing {archive}")
@@ -43,7 +50,7 @@ def fetch(directory, package, offline, extract):
                 with os.fdopen(fd,"wb") as out, urllib.request.urlopen(base+archive.name, timeout=60) as response:
                     if not response.geturl().startswith("https://"): raise ValueError("insecure redirect")
                     shutil.copyfileobj(response,out)
-                if digest(Path(tmp))!=expected: raise ValueError("SHA256 mismatch")
+                if digest(Path(tmp), algorithm)!=expected: raise ValueError(algorithm.upper()+" mismatch")
                 os.replace(tmp,archive)
             finally:
                 Path(tmp).unlink(missing_ok=True)

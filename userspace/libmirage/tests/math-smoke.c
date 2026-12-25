@@ -4,7 +4,38 @@
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
+#include <ctype.h>
+#include <time.h>
 int main(void){
+    assert(!isascii(-1)&&!isascii(-128)&&!isascii(256));
+    for(int c=0;c<256;c++){
+        assert(!!isascii(c)==(c<128));
+        unsigned mask=(unsigned char)_ctype_[c+1];
+        assert(!!(mask&_U)==!!isupper(c));
+        assert(!!(mask&_L)==!!islower(c));
+        assert(!!(mask&_N)==!!isdigit(c));
+        assert(!!(mask&_S)==!!isspace(c));
+        assert(!!(mask&_P)==!!ispunct(c));
+        assert(!!(mask&_C)==!!iscntrl(c));
+        assert(!!(mask&(_X|_N))==!!isxdigit(c));
+        assert(!!(mask&(_U|_L|_N|_P|_B))==!!isprint(c));
+    }
+    volatile double angle=0.5,one=1.0,two=2.0;
+    assert(fabs(sin(angle)-0.479425538604203)<1e-14);
+    assert(fabs(cos(angle)-0.877582561890373)<1e-14);
+    assert(fabs(tan(angle)-0.546302489843790)<1e-14);
+    assert(fabs(asin(sin(angle))-angle)<1e-14);
+    assert(fabs(acos(cos(angle))-angle)<1e-14);
+    assert(fabs(atan2(one,-one)-2.356194490192345)<1e-14);
+    assert(fabs(log(exp(two))-two)<1e-14);
+    assert(fabs(log10(100.0)-two)<1e-14);
+    assert(pow(-two,3.0)==-8.0&&pow(two,-3.0)==0.125);
+    assert(fabs(sinh(one)-1.175201193643801)<1e-14);
+    assert(fabs(cosh(one)-1.543080634815244)<1e-14);
+    assert(fabs(tanh(one)-0.761594155955765)<1e-14);
+    assert(difftime((time_t)5,(time_t)8)==-3.0);
+    errno=0;assert(isnan(acos(two))&&errno==EDOM);
+    errno=0;assert(isinf(log(0.0))&&errno==ERANGE);
     volatile double x=-3.75,y=2.0;
     int e;
     assert(floor(x)==-4.0&&ceil(x)==-3.0&&trunc(x)==-3.0);

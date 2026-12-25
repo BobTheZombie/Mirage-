@@ -18,6 +18,7 @@ struct tm {
     const char *tm_zone;
 };
 time_t time(time_t *);
+double difftime(time_t,time_t);
 struct tm *gmtime(const time_t *);
 struct tm *gmtime_r(const time_t *,struct tm *);
 struct tm *localtime(const time_t *);

@@ -10,9 +10,9 @@
 #include <pthread.h>
 #include <fcntl.h>
 #include <sys/stat.h>
-#include <sys/wait.h>
-#include <signal.h>
 #include <time.h>
+#include <signal.h>
+#include <sys/wait.h>
 /* Bounded, process-private arena: never expose the kernel's backing pointers.
  * Serialize both arena and mapped-block metadata with a process-private mutex. */
 #define HEAP_BYTES (128UL*1024)
@@ -190,10 +190,76 @@ int atoi(const char *s){return (int)strtol(s,0,10);}
 long atol(const char *s){return strtol(s,0,10);}
 int abs(int n){return n<0?-n:n;}
 long labs(long n){return n<0?-n:n;}
-static void (*exit_handlers[32])(void);
+long long llabs(long long n){return n<0?-n:n;}
+long long atoll(const char *s){return strtoll(s,0,10);}
+div_t div(int n,int d){return (div_t){n/d,n%d};}
+ldiv_t ldiv(long n,long d){return (ldiv_t){n/d,n%d};}
+lldiv_t lldiv(long long n,long long d){return (lldiv_t){n/d,n%d};}
+void *bsearch(const void *key,const void *base,size_t n,size_t width,
+              int (*compare)(const void *,const void *)){
+    if(!width||n>SIZE_MAX/width)return 0;
+    const unsigned char *p=base;
+    size_t lo=0,hi=n;
+    while(lo<hi){
+        size_t mid=lo+(hi-lo)/2;
+        const unsigned char *item=p+mid*width;
+        int order=compare(key,item);
+        if(!order)return (void *)item;
+        if(order<0)hi=mid;else lo=mid+1;
+    }
+    return 0;
+}
+void _Exit(int n){_exit(n);}
+
+/* Single-threaded process creation is the existing native fork contract.
+ * Preserve signal state in parent and child; return a real wait status. */
+
+/* One LIFO registry for C and Itanium C++ ABI callbacks. Never call a
+ * destructor while holding the registry lock; it may register another. */
+#define EXIT_HANDLERS 256
+struct exit_handler {
+    void (*c)(void);
+    void (*cxx)(void *);
+    void *arg,*dso;
+};
+static struct exit_handler exit_handlers[EXIT_HANDLERS];
 static size_t exit_count;
-int atexit(void (*fn)(void)){if(!fn||exit_count==32){errno=ENOMEM;return -1;}exit_handlers[exit_count++]=fn;return 0;}
-void exit(int n){while(exit_count)exit_handlers[--exit_count]();(void)fflush(0);_exit(n);}
+static pthread_mutex_t exit_lock=PTHREAD_MUTEX_INITIALIZER;
+static void exit_lock_acquire(void){if(pthread_mutex_lock(&exit_lock))abort();}
+static void exit_lock_release(void){if(pthread_mutex_unlock(&exit_lock))abort();}
+static int register_exit(struct exit_handler h){
+    exit_lock_acquire();
+    while(exit_count&&!exit_handlers[exit_count-1].c&&!exit_handlers[exit_count-1].cxx)--exit_count;
+    if(exit_count==EXIT_HANDLERS){exit_lock_release();errno=ENOMEM;return -1;}
+    exit_handlers[exit_count++]=h;
+    exit_lock_release();return 0;
+}
+int atexit(void (*fn)(void)){
+    if(!fn){errno=EINVAL;return -1;}
+    return register_exit((struct exit_handler){fn,0,0,0});
+}
+int __cxa_atexit(void (*fn)(void *),void *arg,void *dso){
+    if(!fn){errno=EINVAL;return -1;}
+    return register_exit((struct exit_handler){0,fn,arg,dso});
+}
+static void finalize_exit(void *dso,int all){
+    for(;;){
+        struct exit_handler h={0,0,0,0};
+        exit_lock_acquire();
+        for(size_t i=exit_count;i!=0;){
+            --i;struct exit_handler *entry=&exit_handlers[i];
+            if((all&&(entry->c||entry->cxx))||
+               (!all&&entry->cxx&&(!dso||entry->dso==dso))){
+                h=*entry;*entry=(struct exit_handler){0,0,0,0};break;
+            }
+        }
+        while(exit_count&&!exit_handlers[exit_count-1].c&&!exit_handlers[exit_count-1].cxx)--exit_count;
+        exit_lock_release();
+        if(h.c)h.c();else if(h.cxx)h.cxx(h.arg);else return;
+    }
+}
+void __cxa_finalize(void *dso){finalize_exit(dso,0);}
+void exit(int n){finalize_exit(0,1);(void)fflush(0);_exit(n);}
 void abort(void){_exit(134);}
 void __mirage_assert_fail(const char *e,const char *f,int line){fprintf(stderr,"%s:%d: assertion failed: %s\n",f,line,e);abort();}
 
@@ -229,6 +295,22 @@ __attribute__((weak)) int unsetenv(const char *key){
         size_t j=i;while(env_vector[j+1]){env_vector[j]=env_vector[j+1];env_owned[j]=env_owned[j+1];++j;}
         env_vector[j]=0;env_owned[j]=0;
     }return 0;
+}
+
+/* POSIX putenv installs the caller's actual string. Unlike setenv it
+ * must neither copy the string nor free it on replacement/removal.
+ * A name without '=' uses the traditional GNU removal extension. */
+__attribute__((weak)) int putenv(char *entry){
+    if(!entry||!*entry||*entry=='='){errno=EINVAL;return -1;}
+    char *equal=strchr(entry,'=');
+    if(!equal)return unsetenv(entry);
+    if(env_prepare())return -1;
+    size_t k=(size_t)(equal-entry),i=0;
+    while(env_vector[i]&&(strncmp(env_vector[i],entry,k)||env_vector[i][k]!='='))++i;
+    if(i==64){errno=ENOMEM;return -1;}
+    if(env_owned[i]&&env_vector[i]!=entry)free(env_vector[i]);
+    env_vector[i]=entry;env_owned[i]=0;
+    return 0;
 }
 
 /* In-place heapsort: no auxiliary memory or recursion. */
