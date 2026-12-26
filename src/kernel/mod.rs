@@ -1582,11 +1582,20 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             for descriptor in &descriptors[..count] {
                 if descriptor.kind==DeviceKind::BlockStorage && descriptor.name=="usb0p2" {
                     let device=self.devices.block_storage_static(descriptor.id).map_err(|_|KernelError::Filesystem(VfsError::NoDevice))?;
-                    self.root_fs.mount_qfs(false,device,descriptor.id.raw()).map_err(KernelError::Filesystem)?;
+                    crate::boot_trace_substep!("[usb qfs 05]", "mount native QFS root");
+                    if let Err(error)=self.root_fs.mount_qfs(false,device,descriptor.id.raw()) {
+                        crate::kernel::boot_diagnostics::log(crate::kernel::boot_diagnostics::BootLogLevel::Error,
+                            "USB QFS", "partition admitted but filesystem mount failed");
+                        crate::kprintln!("[QFS] USB mount failed: {:?}",error);
+                        return Err(KernelError::Filesystem(error));
+                    }
+                    crate::boot_trace_substep!("[usb qfs 06]", "native QFS root mounted");
                     crate::kprintln!("[QFS] writable native root mounted on usb0p2");
                     return Ok(RootMountSource::DiscoveredBlockQfs);
                 }
             }
+            crate::kernel::boot_diagnostics::log(crate::kernel::boot_diagnostics::BootLogLevel::Error,
+                "USB QFS", "usb0p2 unavailable; see BOT/GPT diagnostics");
             crate::kprintln!("[QFS] USB root partition missing; no internal disk fallback");
             return Err(KernelError::Filesystem(VfsError::NoDevice));
         }

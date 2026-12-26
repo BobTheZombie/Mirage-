@@ -214,8 +214,10 @@ struct UsbDeviceRecord {
     storage_interface_number: u8,
     bulk_in_endpoint: u8,
     bulk_in_max_packet_size: u16,
+    bulk_in_max_burst: Option<u8>,
     bulk_out_endpoint: u8,
     bulk_out_max_packet_size: u16,
+    bulk_out_max_burst: Option<u8>,
     is_mass_storage_bot_candidate: bool,
 }
 
@@ -599,33 +601,27 @@ impl DriverModule for UsbCoreModule {
         let mut connected = 0usize;
         let mut reset = 0usize;
         let mut enumerated = 0usize;
+        // Never recycle the DMA context of a failed-but-still-enabled slot.
+        let mut attempted = 0usize;
         let mut saw_address_failure = false;
         let mut saw_descriptor_failure = false;
         let mut port = 0u8;
-        while port < controller.max_ports && enumerated < MAX_USB_DEVICES {
+        while port < controller.max_ports && attempted < MAX_USB_DEVICES {
             match unsafe { port_connected(controller, port) } {
                 Ok(true) => {
                     connected += 1;
                     crate::kprintln!("[usb] connected port {}", port + 1);
                     if let Err(error) = unsafe { reset_connected_port(controller, port) } {
-                        USB_DRIVER_STACK
-                            .lock()
-                            .registry
-                            .set_status(USB_CORE_MODULE, DriverStatus::Failed);
-                        crate::kprintln!(
-                            "[usb] port {} reset failed: {}",
-                            port + 1,
-                            error.message()
-                        );
-                        return Err(match error {
-                            UsbKbdError::DmaAllocationFailed => DriverError::DmaAllocationFailed,
-                            UsbKbdError::InvalidMmio(stage) => DriverError::InvalidMmio(stage),
-                            UsbKbdError::Timeout(_) => DriverError::PortResetTimeout,
-                        });
+                        crate::boot_trace_substep!("[usb scan]", "port reset failed; continue to other ports");
+                        crate::kprintln!("[usb] port {} reset failed: {}", port + 1, error.message());
+                        saw_address_failure = true;
+                        port += 1;
+                        continue;
                     }
                     reset += 1;
                     crate::kprintln!("[usb] port {} reset complete", port + 1);
-                    let device_id = (enumerated + 1) as u8;
+                    attempted += 1;
+                    let device_id = attempted as u8;
                     match unsafe { enumerate_usb_device(&mut controller, device_id, port) } {
                         Ok(record) => {
                             crate::kprintln!(
@@ -637,6 +633,7 @@ impl DriverModule for UsbCoreModule {
                             }
                         }
                         Err(UsbEnumerationError::AddressDeviceFailed) => {
+                            crate::boot_trace_substep!("[usb scan]", "address device failed");
                             saw_address_failure = true;
                             crate::kprintln!(
                                 "USB DEVICE {} [FAILED: address-device failure]",
@@ -644,6 +641,7 @@ impl DriverModule for UsbCoreModule {
                             );
                         }
                         Err(UsbEnumerationError::DescriptorReadFailed) => {
+                            crate::boot_trace_substep!("[usb scan]", "descriptor read failed");
                             saw_descriptor_failure = true;
                             crate::kprintln!(
                                 "USB DEVICE {} [FAILED: descriptor read failure]",
@@ -651,6 +649,7 @@ impl DriverModule for UsbCoreModule {
                             );
                         }
                         Err(UsbEnumerationError::EndpointSetupFailed) => {
+                            crate::boot_trace_substep!("[usb scan]", "device endpoint setup failed");
                             saw_descriptor_failure = true;
                             crate::kprintln!(
                                 "USB DEVICE {} [FAILED: endpoint setup failed before descriptor completion]",
@@ -907,8 +906,15 @@ impl DriverModule for UsbKeyboardModule {
         let mut index = 0usize;
         while index < hids.len() {
             if let Some(mut hid) = hids[index] {
-                unsafe { configure_hid_boot_keyboard_endpoint(&mut controller, &mut hid) }
-                    .map_err(|_| DriverError::EndpointSetupFailed)?;
+                if let Err(error) = unsafe { configure_hid_boot_keyboard_endpoint(&mut controller, &mut hid) } {
+                    // Setup may consume events before failing; preserve the
+                    // controller cursor rather than restoring a stale copy.
+                    let mut stack = USB_DRIVER_STACK.lock();
+                    stack.xhci = Some(controller);
+                    stack.hids = hids;
+                    crate::kprintln!("[usbkbd] endpoint setup error: {}", error.message());
+                    return Err(DriverError::EndpointSetupFailed);
+                }
                 hid.polling_live = true;
                 hids[index] = Some(hid);
                 configured = true;
@@ -1015,7 +1021,17 @@ pub fn initialize_usb_driver_stack(hhdm_offset: Option<u64>) -> UsbStackBootStat
     crate::boot_trace_substep!("[xhci 11]", "probe USB mass storage");
     usb_bot::probe();
     crate::boot_trace_substep!("[xhci 12]", "USB mass storage probe returned");
-    run_dependency_gated_module(&USB_KEYBOARD_MODULE_INSTANCE, USB_KBD_MODULE);
+    if cfg!(feature="qfs-root-usb") && usb_bot::usb_storage_ready() {
+        // The early USB transport shares one event ring. An optional HID
+        // endpoint setup must not disrupt the admitted root disk.
+        USB_DRIVER_STACK.lock().registry.set_status(USB_KBD_MODULE, DriverStatus::Skipped);
+        crate::kernel::boot_phase::boot_phase_skipped(
+            crate::kernel::boot_phase::BootPhase::UsbKeyboard,
+            "USB root transport prioritized; HID endpoint setup deferred");
+        crate::boot_trace_substep!("[usb root]", "optional keyboard endpoint setup deferred");
+    } else {
+        run_dependency_gated_module(&USB_KEYBOARD_MODULE_INSTANCE, USB_KBD_MODULE);
+    }
 
     let stack = USB_DRIVER_STACK.lock();
     let keyboard = match stack.registry.status(USB_KBD_MODULE) {
@@ -2121,6 +2137,7 @@ unsafe fn enumerate_usb_device(
             .bulk_in
             .map(|endpoint| endpoint.max_packet_size)
             .unwrap_or(0),
+        bulk_in_max_burst: config.bulk_in.and_then(|endpoint| endpoint.max_burst),
         bulk_out_endpoint: config
             .bulk_out
             .map(|endpoint| endpoint.address)
@@ -2129,6 +2146,7 @@ unsafe fn enumerate_usb_device(
             .bulk_out
             .map(|endpoint| endpoint.max_packet_size)
             .unwrap_or(0),
+        bulk_out_max_burst: config.bulk_out.and_then(|endpoint| endpoint.max_burst),
         is_mass_storage_bot_candidate: config.mass_storage_bot.is_some()
             && config.bulk_in.is_some()
             && config.bulk_out.is_some(),
@@ -2316,7 +2334,7 @@ unsafe fn prepare_device_contexts(
     XHCI_EP0_TRANSFER_RINGS[index].0[63] = ((6u64) << 42) | (1u64 << 33) | (1u64 << 32);
 
     let ep0_type_control = 4u32 << 3;
-    let ep0_packet = match port_speed { 3 => 64, 4 => 512, _ => 8 };
+    let ep0_packet = match port_speed { 3 => 64, 4 | 5 => 512, _ => 8 };
     write_context_u32(
         controller,
         &mut XHCI_INPUT_CONTEXTS[index],
@@ -2730,13 +2748,16 @@ unsafe fn read_port_speed(controller: XhciController, port: u8) -> u8 {
 
 unsafe fn reset_port(registers: XhciRegisters, port: u8) -> Result<(), UsbKbdError> {
     let offset = portsc_offset(port);
-    let mut portsc = mmio_read32(registers.op, offset);
+    let portsc = mmio_read32(registers.op, offset);
     if portsc & PORTSC_CCS == 0 {
         return Err(UsbKbdError::InvalidMmio("port reset target disconnected"));
     }
 
-    portsc |= PORTSC_PP | PORTSC_PR;
-    mmio_write32(registers.op, offset, portsc);
+    // SuperSpeed ports can be enabled automatically. Never echo the
+    // PED or change-status W1C bits back into PORTSC.
+    let speed = ((portsc >> 10) & 15) as u8;
+    if matches!(speed, 4 | 5) && portsc & PORTSC_PED != 0 { return Ok(()); }
+    mmio_write32(registers.op, offset, PORTSC_PP | PORTSC_PR);
     wait_port_bit(
         registers.op,
         offset,
@@ -2915,6 +2936,8 @@ pub struct UsbEndpointDescriptor {
     pub attributes: u8,
     pub max_packet_size: u16,
     pub interval: u8,
+    /// SuperSpeed Endpoint Companion descriptor bMaxBurst, if present.
+    pub max_burst: Option<u8>,
 }
 
 impl UsbEndpointDescriptor {
@@ -2976,6 +2999,7 @@ pub fn scan_configuration_descriptor(bytes: &[u8]) -> Result<UsbConfigurationSca
     };
     let mut offset = 0usize;
     let mut interface_kind = 0u8;
+    let mut last_bulk = None;
     while offset < total_length as usize {
         let remaining = total_length as usize - offset;
         if remaining < 2 {
@@ -2986,6 +3010,7 @@ pub fn scan_configuration_descriptor(bytes: &[u8]) -> Result<UsbConfigurationSca
         if length < 2 || length > remaining {
             return Err(DriverError::DescriptorMalformed);
         }
+        if descriptor_type != 0x30 { last_bulk = None; }
         match descriptor_type {
             4 if length >= 9 => {
                 interface_kind = 0;
@@ -3016,15 +3041,27 @@ pub fn scan_configuration_descriptor(bytes: &[u8]) -> Result<UsbConfigurationSca
                     attributes: bytes[offset + 3],
                     max_packet_size: u16::from_le_bytes([bytes[offset + 4], bytes[offset + 5]]),
                     interval: bytes[offset + 6],
+                    max_burst: None,
                 };
                 if interface_kind == 1 && endpoint.is_interrupt_in() && endpoint.max_packet_size >= 8 {
                     scan.interrupt_in = Some(endpoint);
                 }
                 if interface_kind == 2 && endpoint.is_bulk_in() {
                     scan.bulk_in = Some(endpoint);
+                    last_bulk = Some(true);
                 }
                 if interface_kind == 2 && endpoint.is_bulk_out() {
                     scan.bulk_out = Some(endpoint);
+                    last_bulk = Some(false);
+                }
+            }
+            0x30 if interface_kind == 2 => {
+                if let Some(input) = last_bulk.take() {
+                    if length < 6 || bytes[offset + 2] > 15 {
+                        return Err(DriverError::DescriptorMalformed);
+                    }
+                    let endpoint = if input { &mut scan.bulk_in } else { &mut scan.bulk_out };
+                    if let Some(endpoint) = endpoint { endpoint.max_burst = Some(bytes[offset+2]); }
                 }
             }
             _ => {}
@@ -3109,6 +3146,22 @@ mod tests {
         assert!(scan.mass_storage_bot.is_some());
         assert!(scan.bulk_in.unwrap().is_bulk_in());
         assert!(scan.bulk_out.unwrap().is_bulk_out());
+    }
+
+    #[test]
+    fn descriptor_parser_reads_superspeed_bot_companions() {
+        let mut config = [
+            9, 2, 44, 0, 1, 1, 0, 0x80, 50,
+            9, 4, 0, 0, 2, 0x08, 0x06, 0x50, 0,
+            7, 5, 0x81, 0x02, 0, 4, 0, 6, 0x30, 3, 0, 0, 0,
+            7, 5, 0x02, 0x02, 0, 4, 0, 6, 0x30, 7, 0, 0, 0,
+        ];
+        let scan=scan_configuration_descriptor(&config).unwrap();
+        assert_eq!(scan.bulk_in.unwrap().max_packet_size,1024);
+        assert_eq!(scan.bulk_in.unwrap().max_burst,Some(3));
+        assert_eq!(scan.bulk_out.unwrap().max_burst,Some(7));
+        config[27]=16;
+        assert_eq!(scan_configuration_descriptor(&config),Err(DriverError::DescriptorMalformed));
     }
 
     #[test]

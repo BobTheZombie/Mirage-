@@ -122,11 +122,25 @@ Do not use this path when the userspace/QFS root contents or format need to
 change; use a new complete image instead. Unmount both partitions first.
 Physical USB throughput depends on the stick; fast-mode tests use disposable
 regular files, not a real USB drive.
-Use a directly attached USB 2.0 bulk-only mass-storage device with 512-byte
-logical sectors. USB hubs, USB-only SuperSpeed devices and UAS are not yet
-supported by this experimental driver. Secure Boot may need to be disabled
-for unsigned development builds. The USB transport is compiled and
-host-tested, but real-hardware boot and durability still require validation.
+Use a directly attached USB 2.0 high-speed or USB 3.x SuperSpeed BOT
+(bulk-only transport) mass-storage device with 512-byte logical sectors.
+The USB 3.x path supports standard speed IDs 4/5 with 1024-byte bulk
+packets and validated SuperSpeed endpoint companion burst sizes. USB hubs,
+UAS-only devices, nonstandard speed IDs, hotplug and multiple-controller
+selection are not yet supported. If no storage is found, try a USB 2.0
+stick or another direct port/controller. In the experimental USB-root
+profile, optional USB keyboard endpoint activation is deferred when BOT
+storage is admitted; PS/2 and serial remain available. This avoids
+compromising early shared event-ring state. Secure Boot may need to be
+disabled for unsigned development builds. The transport is compiled and
+host-tested, but real-hardware USB 3.x boot and durability still require
+validation.
+
+The boot diagnostics distinguish enumeration ([usb scan]), BOT endpoint
+setup and SCSI readiness/capacity/read ([usb bot 01]–06), GPT/QFS
+signature and cache synchronization ([usb qfs 01]–04), and actual
+native root mount ([usb qfs 05]–06). No fallback to an internal disk
+is allowed. If boot fails, capture the last such line and the error.
 
 ```sh
 make usb-qfs-check
