@@ -10,6 +10,7 @@ pub use usb_bot::{usb_storage_ready, USB_BOT_DRIVER};
 #[cfg(feature="qfs-root-usb")]
 pub use usb_bot::{configure_qfs_root, USB_QFS_ROOT_DRIVER};
 use crate::kernel::device::{DeviceDriver, DeviceError, DeviceKind};
+use crate::kernel::mmio::{map_mmio, MmioFlags, PhysAddr};
 use crate::kernel::input::{
     copy_mirage_events, mark_source_online, publish_keyboard_event, InputRawSource, KeyCode,
     KeyModifiers, KeyState, KeyboardEvent,
@@ -37,6 +38,8 @@ const PORTSC_PP: u32 = 1 << 9;
 const PORT_REGISTER_STRIDE: usize = 0x10;
 const PORT_REGISTER_BASE: usize = 0x400;
 const WAIT_LIMIT: usize = 1_000_000;
+// Bound the early device mapping; typical PCI xHCI BARs are 16–64 KiB.
+const MAX_XHCI_BAR_BYTES: u64 = 16 * 1024 * 1024;
 const EVENT_POLL_LIMIT: usize = 250_000;
 const MAX_USB_DEVICES: usize = 8;
 const MAX_HID_DEVICES: usize = 4;
@@ -416,7 +419,7 @@ impl DriverModule for XhciHostModule {
             .lock()
             .registry
             .set_status(XHCI_MODULE, DriverStatus::Matched);
-        enable_pci_command(function);
+        crate::boot_trace_substep!("[xhci 01]", "PCI function selected; validate BAR0");
         let Some(bar0) = selected_xhci_mmio_bar().or_else(|| pci_mmio_bar_base(function, 0x10))
         else {
             USB_DRIVER_STACK
@@ -425,16 +428,22 @@ impl DriverModule for XhciHostModule {
                 .set_status(XHCI_MODULE, DriverStatus::Failed);
             return Err(DriverError::InvalidMmio("MMIO BAR discovery failed"));
         };
-        let mmio = current_hhdm_offset()
-            .map(|offset| (offset + bar0) as usize)
-            .unwrap_or(bar0 as usize);
-        crate::kprintln!("[xhci] probe attempted: mmio base {:#x}", bar0);
+        // BARs are not RAM. Limine's HHDM need not cover PCI MMIO on
+        // physical hardware; explicitly install supervisor-only UC mappings.
+        let bar_len = probe_xhci_bar_extent(function, bar0)?;
+        crate::boot_trace_substep!("[xhci 02]", "BAR0 extent validated; map device MMIO");
+        let region = map_mmio(PhysAddr(bar0), bar_len, MmioFlags::DEVICE)
+            .map_err(|_| DriverError::InvalidMmio("xHCI BAR0 mapping failed"))?;
+        let mmio = region.virt.0 as usize;
+        crate::boot_trace_substep!("[xhci 03]", "MMIO mapped; enable PCI decoding");
+        enable_pci_command(function);
+        crate::kprintln!("[xhci] probe attempted: mmio base {:#x}, len {:#x}, virtual {:#x}", bar0, bar_len, mmio);
         USB_DRIVER_STACK
             .lock()
             .registry
             .set_status(XHCI_MODULE, DriverStatus::ProbeAttempted);
 
-        let controller = unsafe { bring_up_xhci(mmio as *mut u8, function, bar0 as usize) }
+        let controller = unsafe { bring_up_xhci(mmio as *mut u8, function, bar0 as usize, bar_len) }
             .map_err(|error| match error {
                 UsbKbdError::DmaAllocationFailed => {
                     crate::kprintln!("AMD XHCI RINGS [FAILED: DMA allocation failed]");
@@ -469,6 +478,7 @@ impl DriverModule for XhciHostModule {
             return Err(DriverError::NoController);
         };
         drop(stack);
+        crate::boot_trace_substep!("[xhci 09]", "test command/event ring with No-Op");
         unsafe { submit_noop_command_and_wait(&mut controller) }.map_err(|error| match error {
             UsbKbdError::DmaAllocationFailed => DriverError::DmaAllocationFailed,
             UsbKbdError::InvalidMmio(stage) => DriverError::InvalidMmio(stage),
@@ -584,6 +594,7 @@ impl DriverModule for UsbCoreModule {
         };
         drop(stack);
 
+        crate::boot_trace_substep!("[xhci 10]", "scan root ports");
         crate::kprintln!("[usb] port scan: {} ports", controller.max_ports);
         let mut connected = 0usize;
         let mut reset = 0usize;
@@ -1001,7 +1012,9 @@ pub fn initialize_usb_driver_stack(hhdm_offset: Option<u64>) -> UsbStackBootStat
     run_dependency_gated_module(&XHCI_HOST_MODULE_INSTANCE, XHCI_MODULE);
     run_dependency_gated_module(&USB_CORE_MODULE_INSTANCE, USB_CORE_MODULE);
     run_dependency_gated_module(&USB_HID_MODULE_INSTANCE, USB_HID_MODULE);
+    crate::boot_trace_substep!("[xhci 11]", "probe USB mass storage");
     usb_bot::probe();
+    crate::boot_trace_substep!("[xhci 12]", "USB mass storage probe returned");
     run_dependency_gated_module(&USB_KEYBOARD_MODULE_INSTANCE, USB_KBD_MODULE);
 
     let stack = USB_DRIVER_STACK.lock();
@@ -1642,9 +1655,60 @@ fn pci_write_u32(function: PciFunction, offset: u8, value: u32) {
     }
 }
 
+fn probe_xhci_bar_extent(function: PciFunction, base: u64) -> Result<usize, DriverError> {
+    let invalid = DriverError::InvalidMmio("invalid xHCI BAR0 extent");
+    if pci_mmio_bar_base(function, 0x10) != Some(base) {
+        return Err(invalid);
+    }
+    let low = pci_read_u32(function, 0x10);
+    let is_64 = (low >> 1) & 3 == 2;
+    let high = if is_64 { pci_read_u32(function, 0x14) } else { 0 };
+    // Preserve the firmware BAR; PCI status bits are W1C, so only write the
+    // command half of the command/status register. Disable decode and DMA
+    // during sizing, as the NVMe driver does.
+    let command = pci_read_u32(function, 0x04) & 0xffff;
+    pci_write_u32(function, 0x04, command & !6);
+    pci_write_u32(function, 0x10, u32::MAX);
+    if is_64 { pci_write_u32(function, 0x14, u32::MAX); }
+    let mask = pci_read_u32(function, 0x10) & !15;
+    let mask_hi = if is_64 { pci_read_u32(function, 0x14) } else { 0 };
+    pci_write_u32(function, 0x10, low);
+    if is_64 { pci_write_u32(function, 0x14, high); }
+    pci_write_u32(function, 0x04, command);
+    xhci_bar_extent(base, mask, mask_hi, is_64).ok_or(invalid)
+}
+
+fn xhci_bar_extent(base: u64, mask: u32, mask_hi: u32, is_64: bool) -> Option<usize> {
+    let bytes = if is_64 {
+        (!(((mask_hi as u64) << 32) | mask as u64)).wrapping_add(1)
+    } else {
+        (!mask).wrapping_add(1) as u64
+    };
+    if base == 0 || !(4096..=MAX_XHCI_BAR_BYTES).contains(&bytes)
+        || !bytes.is_power_of_two() || base & (bytes - 1) != 0
+        || base.checked_add(bytes).is_none()
+    {
+        return None;
+    }
+    Some(bytes as usize)
+}
+
 fn enable_pci_command(function: PciFunction) {
-    let value = pci_read_u32(function, 0x04) | 0x0006;
+    // Polling owns the event ring, not the interrupt controller.
+    let value = (pci_read_u32(function, 0x04) & 0xffff) | 0x0006 | (1 << 10);
     pci_write_u32(function, 0x04, value);
+}
+
+fn valid_xhci_register_layout(
+    len: usize, cap: usize, doorbell: usize, runtime: usize, ports: usize, slots: usize,
+) -> bool {
+    (0x20..=0xfc).contains(&cap) && cap % 4 == 0
+        && ports != 0 && slots != 0
+        && doorbell != 0 && runtime != 0
+        && cap.checked_add(PORT_REGISTER_BASE + ports * PORT_REGISTER_STRIDE)
+            .is_some_and(|end| end <= len)
+        && doorbell.checked_add((slots + 1) * 4).is_some_and(|end| end <= len)
+        && runtime.checked_add(0x40).is_some_and(|end| end <= len)
 }
 
 unsafe fn mmio_read32(base: *mut u8, offset: usize) -> u32 {
@@ -1659,46 +1723,47 @@ unsafe fn bring_up_xhci(
     base: *mut u8,
     function: PciFunction,
     mmio_base: usize,
+    bar_len: usize,
 ) -> Result<XhciController, UsbKbdError> {
     if base.is_null() {
         return Err(UsbKbdError::InvalidMmio("invalid MMIO base"));
     }
+    crate::boot_trace_substep!("[xhci 04]", "read controller capabilities");
     let cap_length = core::ptr::read_volatile(base as *const u8) as usize;
     if cap_length < 0x20 || cap_length > 0x100 {
         return Err(UsbKbdError::InvalidMmio("invalid xHCI capability length"));
     }
-    let op = base.add(cap_length);
     let hcsparams1 = mmio_read32(base, 0x04);
     let hccparams1 = mmio_read32(base, 0x10);
     let hcsparams2 = mmio_read32(base, 0x08);
     let dboff = (mmio_read32(base, 0x14) & !0x3) as usize;
     let rtsoff = (mmio_read32(base, 0x18) & !0x1f) as usize;
-    if dboff == 0 || rtsoff == 0 {
-        return Err(UsbKbdError::InvalidMmio(
-            "invalid xHCI runtime/doorbell offsets",
-        ));
+    let max_slots = (hcsparams1 & 0xff).min(32) as u8;
+    let max_ports = ((hcsparams1 >> 24) & 0xff).min(32) as u8;
+    if !valid_xhci_register_layout(bar_len, cap_length, dboff, rtsoff, max_ports as usize, max_slots as usize) {
+        return Err(UsbKbdError::InvalidMmio("xHCI register ranges exceed BAR0"));
     }
+    let op = base.add(cap_length);
 
+    crate::boot_trace_substep!("[xhci 05]", "halt controller");
     let mut cmd = mmio_read32(op, 0x00);
     cmd &= !USBCMD_RUN;
     mmio_write32(op, 0x00, cmd);
     wait_status(op, USBSTS_HCH, true, "timeout waiting for controller halt")?;
 
+    crate::boot_trace_substep!("[xhci 06]", "reset controller");
     mmio_write32(op, 0x00, cmd | USBCMD_RESET);
     wait_command_clear(op, USBCMD_RESET, "timeout waiting for controller reset")?;
     wait_status(op, 1 << 11, false, "xHCI Controller Not Ready timeout")?;
 
-    let max_slots = (hcsparams1 & 0xff).min(32) as u8;
-    let max_ports = ((hcsparams1 >> 24) & 0xff).min(32) as u8;
-    if max_ports == 0 {
-        return Err(UsbKbdError::InvalidMmio("xHCI reports zero root ports"));
-    }
+    crate::boot_trace_substep!("[xhci 07]", "configure DMA command and event rings");
     let context_size = if hccparams1 & (1 << 2) != 0 { 64 } else { 32 };
     let max_scratchpads = decode_max_scratchpad_buffers(hcsparams2);
     configure_static_xhci_rings(op, base.add(rtsoff), max_scratchpads)?;
     mmio_write32(op, 0x38, max_slots as u32);
 
     // The early transport polls the event ring; do not enable an unowned IRQ.
+    crate::boot_trace_substep!("[xhci 08]", "start controller");
     cmd = (mmio_read32(op, 0x00) | USBCMD_RUN) & !USBCMD_INTE;
     mmio_write32(op, 0x00, cmd);
     wait_status(op, USBSTS_HCH, false, "timeout waiting for controller run")?;
@@ -2978,6 +3043,25 @@ pub fn mark_usb_keyboard_online_for_enumeration() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn xhci_bar_extent_checks_size_and_alignment() {
+        assert_eq!(xhci_bar_extent(0xfeb0_0000, 0xffff_0000, 0, false), Some(65536));
+        assert_eq!(xhci_bar_extent(0x1_0000_0000, 0xffff_c000, u32::MAX, true), Some(16384));
+        assert_eq!(xhci_bar_extent(0xfeb0_1000, 0xffff_0000, 0, false), None);
+        assert_eq!(xhci_bar_extent(0xfeb0_0000, 0, 0, false), None);
+        assert_eq!(xhci_bar_extent(0x1_0000_0000, 0, 0, true), None);
+    }
+
+    #[test]
+    fn xhci_register_layout_cannot_escape_mapped_bar() {
+        assert!(valid_xhci_register_layout(0x4000, 0x40, 0x1000, 0x2000, 8, 32));
+        assert!(!valid_xhci_register_layout(0x4000, 0x40, 0x3ffc, 0x2000, 8, 32));
+        assert!(!valid_xhci_register_layout(0x4000, 0x40, 0x1000, 0x3fe0, 8, 32));
+        assert!(!valid_xhci_register_layout(0x400, 0x40, 0x100, 0x200, 8, 32));
+        assert!(!valid_xhci_register_layout(0x4000, 0x21, 0x1000, 0x2000, 8, 32));
+        assert!(!valid_xhci_register_layout(0x4000, 0x40, 0x1000, 0x2000, 8, 0));
+    }
 
     #[test]
     fn hid_report_diff_generates_press_and_release() {
