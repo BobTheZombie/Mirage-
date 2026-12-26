@@ -88,13 +88,40 @@ lsblk -o NAME,SIZE,MODEL,TRAN,RM,MOUNTPOINTS
 USB=/dev/sdX
 make usb-qfs-image GNU_FULL_PORTS="coreutils bash" USB_DISK_BYTES="$(sudo blockdev --getsize64 "$USB")"
 make qfsflash
-sudo build/qfsflash --image build/mirage-usb.img --device "$USB" --verify
+sudo build/qfsflash --image build/mirage-usb.img --device "$USB" --fast --verify
 ```
 
-The last command **erases the chosen USB stick** only after validating the
-image, disk geometry, removable USB identity, and an exact-path confirmation.
-The writer flushes the device and compares the written bytes. Do not flash
-the intermediate `mirage-usb-boot.iso`. Boot the stick in UEFI mode.
+The last command **replaces the chosen USB stick's existing partitions**
+only after validating the image, disk geometry, removable USB identity, and
+an exact-path confirmation. Fast mode processes both GPT copies and the
+complete EFI and QFS partitions, including zero-filled sectors inside them.
+It skips writes to matching blocks, flushes the device, and compares every
+byte of the selected regions. Unpartitioned space is not erased or verified;
+omit `--fast` to write and verify the entire disk byte-for-byte (not a
+hardware secure erase). Do not flash the intermediate
+`mirage-usb-boot.iso`. Boot the stick in UEFI mode.
+
+### Rapid kernel-only hardware testing
+
+After a successful initial USB installation, keep the QFS root on the stick.
+If only the kernel, bootloader or boot runtime changed, rebuild the existing
+256 MiB boot partition and flash it independently:
+
+```sh
+make usb-qfs-esp GNU_FULL_PORTS="coreutils bash"
+make qfsflash
+sudo build/qfsflash --esp build/usb-esp.img --device "$USB" --verify
+```
+
+This requires the original local `build/qfs-usb-root.img` for the normal
+build validation, but does not regenerate or write it to the USB. The
+writer verifies the existing Mirage GPT, QFS superblock and ESP size before
+touching the drive, preserves GPT and every QFS byte, skips unchanged EFI
+blocks, and independently verifies the entire EFI partition after flushing.
+Do not use this path when the userspace/QFS root contents or format need to
+change; use a new complete image instead. Unmount both partitions first.
+Physical USB throughput depends on the stick; fast-mode tests use disposable
+regular files, not a real USB drive.
 Use a directly attached USB 2.0 bulk-only mass-storage device with 512-byte
 logical sectors. USB hubs, USB-only SuperSpeed devices and UAS are not yet
 supported by this experimental driver. Secure Boot may need to be disabled

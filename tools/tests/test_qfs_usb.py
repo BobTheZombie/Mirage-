@@ -78,6 +78,65 @@ class QfsUsb(unittest.TestCase):
         self.flash('--test-file',target,ok=False)
         self.assertEqual(target.read_bytes(),b'\xcc'*target.stat().st_size)
 
+    def test_fast_writer_only_updates_gpt_and_partitions(self):
+        builder.build(self.esp,self.root,self.image,8*1024*1024)
+        original=self.image.read_bytes()
+        target=self.path/'target.img'
+        target.write_bytes(b'\xcc'*len(original))
+        result=self.flash('--fast','--test-file',target)
+        self.assertIn('unpartitioned space untouched',result.stdout)
+        actual=target.read_bytes()
+        es,ee=struct.unpack_from('<QQ',original,1024+32)
+        rs,re=struct.unpack_from('<QQ',original,1024+160)
+        ranges=[(0,34*512),(es*512,(ee+1)*512),(rs*512,(re+1)*512),
+                (len(original)-33*512,len(original))]
+        expected=bytearray(b'\xcc'*len(original))
+        for start,end in ranges:
+            expected[start:end]=original[start:end]
+        self.assertEqual(actual,expected)
+        result=self.flash('--fast','--test-file',target)
+        self.assertIn('wrote 0 bytes',result.stderr)
+        self.assertEqual(target.read_bytes(),expected)
+
+    def flash_esp(self, target, ok=True):
+        result=subprocess.run([str(REPO/'build/qfsflash'),'--esp',str(self.esp),
+                               '--test-file',str(target),'--verify'],
+                              capture_output=True,text=True)
+        self.assertEqual(result.returncode==0,ok,result.stdout+result.stderr)
+        return result
+
+    def test_esp_update_preserves_gpt_root_and_unpartitioned_bytes(self):
+        builder.build(self.esp,self.root,self.image,8*1024*1024)
+        target=self.path/'target.img'
+        target.write_bytes(b'\xcd'*self.image.stat().st_size)
+        self.flash('--fast','--test-file',target)
+        before=bytearray(target.read_bytes())
+        es,ee=struct.unpack_from('<QQ',before,1024+32)
+        rs=struct.unpack_from('<Q',before,1024+160)[0]
+        # Simulate user data changed since the original root image was built.
+        before[rs*512+700:rs*512+710]=b'guest-data'
+        target.write_bytes(before)
+        with self.esp.open('r+b') as f:
+            f.seek(550);f.write(b'new!!')
+        result=self.flash_esp(target)
+        self.assertIn('QFS and GPT preserved',result.stdout)
+        before[es*512:(ee+1)*512]=self.esp.read_bytes()
+        self.assertEqual(target.read_bytes(),before)
+        self.assertIn('wrote 0 bytes',self.flash_esp(target).stderr)
+
+    def test_esp_update_rejects_wrong_size_and_unrecognized_target(self):
+        builder.build(self.esp,self.root,self.image)
+        target=self.path/'target.img'
+        target.write_bytes(self.image.read_bytes())
+        before=target.read_bytes()
+        with self.esp.open('ab') as f:f.write(b'\0'*512)
+        self.flash_esp(target,ok=False)
+        self.assertEqual(target.read_bytes(),before)
+        self.esp.write_bytes(self.esp.read_bytes()[:-512])
+        target.write_bytes(b'\xcc'*len(before))
+        self.flash_esp(target,ok=False)
+        self.assertEqual(target.read_bytes(),b'\xcc'*len(before))
+
     def test_builder_rejects_bad_qfs_and_too_small_disk(self):
         with self.assertRaises(ValueError):
             builder.build(self.esp,self.root,self.image,512)

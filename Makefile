@@ -475,17 +475,24 @@ USB_ISO_ROOT := $(BUILD_DIR)/usb-iso_root
 USB_BOOT_ISO := $(BUILD_DIR)/mirage-usb-boot.iso
 USB_FEATURES ?= full-boot hw-framebuffer hw-ps2-keyboard bootdiag-serial hw-smp-next qfs-root-usb
 HOST_CC ?= cc
-.PHONY: usb-qfs-image qfsflash usb-qfs-check
+.PHONY: usb-qfs-image usb-qfs-esp qfsflash usb-qfs-check
 usb-qfs-image:
+	+$(MAKE) qfs-root-image QFS_ROOT_IMAGE="$(USB_QFS_ROOT)" QFS_ROOT_SECTORS=$(USB_ROOT_SECTORS) QFS_ROOT_DEVICE=usb0p2
+	+$(MAKE) usb-qfs-esp
+	python3 tools/build-qfs-usb.py --esp $(BUILD_DIR)/usb-esp.img --root "$(USB_QFS_ROOT)" --output "$(USB_IMAGE)" $(if $(strip $(USB_DISK_BYTES)),--disk-bytes $(USB_DISK_BYTES))
+
+# Rebuild only the boot partition for kernel/runtime iterations. The existing
+# offline QFS image must still exist for the normal ISO/runtime validators.
+usb-qfs-esp:
 	command -v mkfs.fat
 	command -v mcopy
-	+$(MAKE) qfs-root-image QFS_ROOT_IMAGE="$(USB_QFS_ROOT)" QFS_ROOT_SECTORS=$(USB_ROOT_SECTORS) QFS_ROOT_DEVICE=usb0p2
+	test -f "$(USB_QFS_ROOT)"
 	+MIRAGE_ROOT_MODE=qfs MIRAGE_QFS_ROOT_IMAGE="$(abspath $(USB_QFS_ROOT))" MIRAGE_FEATURES="$(USB_FEATURES)" $(MAKE) iso ISO_ROOT="$(USB_ISO_ROOT)" ISO_IMAGE="$(USB_BOOT_ISO)"
-	rm -f $(BUILD_DIR)/usb-esp.img
-	truncate -s 256M $(BUILD_DIR)/usb-esp.img
-	mkfs.fat -F 32 -n MIRAGEEFI $(BUILD_DIR)/usb-esp.img
-	mcopy -s -i $(BUILD_DIR)/usb-esp.img $(USB_ISO_ROOT)/EFI $(USB_ISO_ROOT)/boot $(USB_ISO_ROOT)/spider-rt.img ::/
-	python3 tools/build-qfs-usb.py --esp $(BUILD_DIR)/usb-esp.img --root "$(USB_QFS_ROOT)" --output "$(USB_IMAGE)" $(if $(strip $(USB_DISK_BYTES)),--disk-bytes $(USB_DISK_BYTES))
+	rm -f $(BUILD_DIR)/usb-esp.img.new
+	truncate -s 256M $(BUILD_DIR)/usb-esp.img.new
+	mkfs.fat -F 32 -n MIRAGEEFI $(BUILD_DIR)/usb-esp.img.new
+	mcopy -s -i $(BUILD_DIR)/usb-esp.img.new $(USB_ISO_ROOT)/EFI $(USB_ISO_ROOT)/boot $(USB_ISO_ROOT)/spider-rt.img ::/
+	mv $(BUILD_DIR)/usb-esp.img.new $(BUILD_DIR)/usb-esp.img
 
 qfsflash: $(BUILD_DIR)/qfsflash
 $(BUILD_DIR)/qfsflash: tools/qfsflash.c
