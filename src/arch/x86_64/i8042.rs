@@ -138,10 +138,12 @@ impl I8042Controller {
         config &= !CONFIG_FIRST_CLOCK_DISABLED;
         if prefer_set2 {
             config &= !CONFIG_TRANSLATION;
+        } else {
+            config |= CONFIG_TRANSLATION;
         }
-        if !second_port_present {
-            config |= CONFIG_SECOND_CLOCK_DISABLED;
-        }
+        // No auxiliary mouse driver is active; prevent its bytes from
+        // sharing and filling the keyboard output buffer.
+        config |= CONFIG_SECOND_CLOCK_DISABLED;
         if irq_mode {
             config |= CONFIG_IRQ1;
         }
@@ -149,10 +151,16 @@ impl I8042Controller {
         self.write_command(CMD_ENABLE_FIRST)?;
         crate::kprintln!("[i8042 04] keyboard port enabled");
         self.flush_output();
+        // Some firmware/EC controllers ignore the translation request.
+        // Decode the mode actually read back rather than the requested bit.
+        let actual=self.read_config()?;
+        if actual&CONFIG_FIRST_CLOCK_DISABLED!=0 {
+            return Err(I8042Error::ControllerTimeout);
+        }
 
         Ok(I8042InitResult {
-            config,
-            translated: config & CONFIG_TRANSLATION != 0,
+            config:actual,
+            translated: actual & CONFIG_TRANSLATION != 0,
             second_port_present,
         })
     }
@@ -189,18 +197,18 @@ impl I8042Controller {
     /// This is the only data read helper used by IRQ context; it performs no
     /// waits and therefore cannot stall boot or an interrupt return path.
     pub fn read_data_nonblocking(&self) -> Result<Option<u8>, I8042Error> {
-        let status = self.parsed_status();
-        if !status.output_full {
-            return Ok(None);
-        }
-        if status.timeout_error {
-            return Err(I8042Error::ControllerTimeout);
-        }
-        if status.parity_error {
-            return Err(I8042Error::ControllerParity);
-        }
-        // SAFETY: the output-buffer-full bit was observed, and the i8042 data port is owned by this driver.
-        Ok(Some(unsafe { inb(DATA_PORT) }))
+        self.read_data_with_status_nonblocking().map(|v|v.map(|(_,byte)|byte))
+    }
+
+    pub fn read_data_with_status_nonblocking(&self) -> Result<Option<(I8042Status,u8)>, I8042Error> {
+        let status=self.parsed_status();
+        if !status.output_full {return Ok(None);}
+        // Consume the byte even on parity/timeout error. Leaving OBF set
+        // would make every future poll see the very same invalid byte.
+        let byte=unsafe{inb(DATA_PORT)};
+        if status.timeout_error {return Err(I8042Error::ControllerTimeout);}
+        if status.parity_error {return Err(I8042Error::ControllerParity);}
+        Ok(Some((status,byte)))
     }
 
     pub fn write_data(&self, value: u8) -> Result<(), I8042Error> {

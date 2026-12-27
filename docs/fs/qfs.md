@@ -152,8 +152,25 @@ This remains an early, polling transport: directly connected devices only,
 up to 32 root ports and slots per controller, SCSI LUN 0, 512-byte sectors
 and READ/WRITE(10) capacity below 2 TiB. USB hubs, UAS-only devices, hotplug,
 and programming non-identity IOMMU DMA mappings are not yet supported.
-The experimental USB-root profile defers USB HID endpoint activation to keep
-the storage event ring exclusive; PS/2 and serial remain available. Secure Boot
+The USB-root profile activates directly attached boot-protocol keyboards on
+the selected storage controller only after root identity and cache negotiation.
+A single shared event consumer routes port changes, HID interrupt completions
+and synchronous BOT transfer completions by slot and endpoint. A failed optional
+keyboard endpoint does not disable the root disk. Plug the keyboard in before
+boot; hubs, hotplug, composite BOT/HID storage, separate-controller USB keyboard
+support and non-boot report protocols are not yet supported. PS/2 initialization
+runs after xHCI firmware handoff, uses the read-back translation mode and drains
+raw bytes without stopping on prefixes or bad bytes. The serial fallback
+probes COM1's scratch register and filters floating/error line status so a
+machine without a UART cannot flood terminal input with phantom bytes. A
+real serial console remains available.
+
+The early framebuffer uses a bounded optional RAM shadow and last-presented
+pixel buffer (up to 4K, approximately 16 MiB total at 1080p). Glyphs use packed
+32-bit pixels, scrolling moves RAM rather than reading VRAM, and the boot
+milestone display and each terminal write are presented as batches with
+unchanged pixels skipped. Allocation failure falls back to direct aligned
+pixel access; no PAT/MTRR changes are required. Secure Boot
 may need to be disabled for unsigned development builds. The transport is
 compiled and host-tested, but real-hardware USB 2/3 boot and durability still
 require validation.

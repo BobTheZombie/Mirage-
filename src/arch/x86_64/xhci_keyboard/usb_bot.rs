@@ -142,7 +142,6 @@ unsafe fn transfer(c: &mut XhciController, hids: &mut [Option<HidDeviceRecord>],
         if control & 1 != u32::from(c.event_cycle) { core::hint::spin_loop(); continue; }
         fence(Ordering::SeqCst);
         let typ = (control >> 10) & 63;
-        if typ == 34 { acknowledge_event(c)?; continue; }
         let slot = (control >> 24) as u8;
         let ep = ((control >> 16) & 31) as u8;
         if typ == 32 && slot == disk.slot && ep == endpoint {
@@ -162,15 +161,7 @@ unsafe fn transfer(c: &mut XhciController, hids: &mut [Option<HidDeviceRecord>],
             if input { core::ptr::copy_nonoverlapping(data, bytes.as_mut_ptr(), transferred);bytes[transferred..].fill(0); }
             return Ok(transferred);
         }
-        if typ == 32 {
-            if let Some(hid) = hids.iter_mut().flatten().find(|h| h.polling_live && h.slot_id == slot && dci(h.interrupt_in_endpoint) == ep) {
-                poll_hid_keyboard_once(c, hid)?;
-                continue;
-            }
-            // Failed enumeration may leave a completion for another slot.
-            // Its DMA context is never reused during this boot.
-            if slot != disk.slot { acknowledge_event(c)?; continue; }
-        }
+        if service_async_event(c,hids,Some((disk.slot,endpoint)))? {continue;}
         return Err(error());
     }
     Err(UsbKbdError::Timeout("USB BOT transfer"))

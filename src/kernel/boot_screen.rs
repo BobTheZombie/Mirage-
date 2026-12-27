@@ -61,6 +61,7 @@ fn render_framebuffer(manager: &BootPhaseManager) {
         return;
     }
 
+    let _batch=framebuffer_console::begin_boot_ui_batch();
     framebuffer_console::prepare_boot_ui_frame();
     framebuffer_console::clear_boot_ui_region(BOOT_UI_OWNED_ROWS);
     framebuffer_console::write_colored(TITLE, RgbColor::CYAN);

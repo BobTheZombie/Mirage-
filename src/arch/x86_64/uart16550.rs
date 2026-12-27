@@ -15,6 +15,8 @@ const FIFO_CONTROL: u16 = 2;
 const LINE_CONTROL: u16 = 3;
 const MODEM_CONTROL: u16 = 4;
 const LINE_STATUS: u16 = 5;
+const SCRATCH: u16 = 7;
+const LSR_RX_ERRORS:u8=0x1e;
 const DLAB: u8 = 0x80;
 const LCR_8N1: u8 = 0x03;
 const LSR_DATA_READY: u8 = 0x01;
@@ -29,6 +31,27 @@ pub struct EarlyCom1;
 
 static EARLY_COM1_LOCK: SpinLock<()> = SpinLock::new(());
 static EARLY_COM1_INITIALISED: AtomicBool = AtomicBool::new(false);
+static EARLY_COM1_PRESENT:AtomicBool=AtomicBool::new(false);
+
+// Empty legacy PC I/O space commonly reads ff (and sometimes zero).
+// Check a real scratch register before interpreting LSR as live UART data.
+// Preserve its old contents and never run an unbounded probe.
+fn probe_com1(mut read:impl FnMut(u16)->u8,mut write:impl FnMut(u16,u8))->bool {
+    if read(LINE_STATUS)==0xff {return false;}
+    let old=read(SCRATCH);
+    write(SCRATCH,0x5a);
+    let first=read(SCRATCH)==0x5a;
+    write(SCRATCH,0xa5);
+    let second=read(SCRATCH)==0xa5;
+    write(SCRATCH,old);
+    first&&second
+}
+
+fn valid_rx_status(status:u8)->bool {
+    status!=0xff && status&LSR_DATA_READY!=0 && status&LSR_RX_ERRORS==0
+}
+
+fn serial_present()->bool {EARLY_COM1_PRESENT.load(Ordering::Acquire)}
 
 /// Initialise the legacy COM1 port for polling-based early output.
 ///
@@ -40,7 +63,10 @@ pub fn init_early_serial() {
     }
 
     unsafe {
-        initialise_com1();
+        if probe_com1(|reg|inb(COM1+reg),|reg,b|outb(COM1+reg,b)){
+            initialise_com1();
+            EARLY_COM1_PRESENT.store(true,Ordering::Release);
+        }
     }
 }
 
@@ -50,7 +76,7 @@ pub fn init_early_serial() {
 pub fn early_print(args: fmt::Arguments<'_>) {
     if let Some(_guard) = EARLY_COM1_LOCK.try_lock() {
         init_early_serial();
-        let _ = EarlyCom1.write_fmt(args);
+        if serial_present(){let _ = EarlyCom1.write_fmt(args);}
     } else {
         // Boot diagnostics can run after interrupts are enabled. If an
         // interrupt/NMI path emits serial output while the current CPU already
@@ -59,7 +85,7 @@ pub fn early_print(args: fmt::Arguments<'_>) {
         // best-effort unlocked output rather than blocking the startup
         // orchestrator or device-manager continuation edge.
         init_early_serial();
-        let _ = EarlyCom1.write_fmt(args);
+        if serial_present(){let _ = EarlyCom1.write_fmt(args);}
     }
 }
 
@@ -72,10 +98,10 @@ pub fn early_print(args: fmt::Arguments<'_>) {
 pub fn panic_print(args: fmt::Arguments<'_>) {
     if let Some(_guard) = EARLY_COM1_LOCK.try_lock() {
         init_early_serial();
-        let _ = EarlyCom1.write_fmt(args);
+        if serial_present(){let _ = EarlyCom1.write_fmt(args);}
     } else {
         init_early_serial();
-        let _ = EarlyCom1.write_fmt(args);
+        if serial_present(){let _ = EarlyCom1.write_fmt(args);}
     }
 }
 
@@ -88,12 +114,7 @@ impl EarlyCom1 {
 
         #[cfg(not(any(test, feature = "qfs-std")))]
         {
-            let mut spins = 0usize;
-            while unsafe { inb(COM1 + LINE_STATUS) } & LSR_TRANSMIT_EMPTY == 0 && spins < 100_000 {
-                core::hint::spin_loop();
-                spins += 1;
-            }
-            unsafe { outb(COM1 + DATA, byte) };
+            let _=try_transmit(byte);
         }
     }
 }
@@ -108,6 +129,31 @@ impl fmt::Write for EarlyCom1 {
         }
         Ok(())
     }
+}
+
+// Keep serial diagnostic writes bounded and do not write to a floating
+// bus or full FIFO after the deadline.
+fn try_transmit(byte:u8)->bool{
+    if !serial_present(){return false;}
+    for _ in 0..100_000 {
+        let status=unsafe{inb(COM1+LINE_STATUS)};
+        if status==0xff{return false;}
+        if status&LSR_TRANSMIT_EMPTY!=0{
+            unsafe{outb(COM1+DATA,byte);}
+            return true;
+        }
+        core::hint::spin_loop();
+    }
+    false
+}
+
+fn receive_byte()->Option<u8>{
+    if !serial_present(){return None;}
+    let status=unsafe{inb(COM1+LINE_STATUS)};
+    if status==0xff || status&LSR_DATA_READY==0{return None;}
+    // Drain a corrupt byte without ever delivering it as terminal input.
+    let byte=unsafe{inb(COM1+DATA)};
+    valid_rx_status(status).then_some(byte)
 }
 
 unsafe fn initialise_com1() {
@@ -145,9 +191,6 @@ impl Uart16550Driver {
         state.initialised = true;
     }
 
-    fn line_status(&self) -> u8 {
-        unsafe { inb(COM1 + LINE_STATUS) }
-    }
 }
 
 impl DeviceDriver for Uart16550Driver {
@@ -163,27 +206,28 @@ impl DeviceDriver for Uart16550Driver {
         DeviceSecurity::new(SecurityClass::Internal, false)
     }
 
-    fn read(&self, buffer: &mut [u8]) -> Result<usize, DeviceError> {
+    fn read(&self,buffer:&mut[u8])->Result<usize,DeviceError>{
         self.ensure_initialised();
-        let mut count = 0usize;
-        while count < buffer.len() && self.line_status() & LSR_DATA_READY != 0 {
-            buffer[count] = unsafe { inb(COM1 + DATA) };
-            count += 1;
+        let _guard=EARLY_COM1_LOCK.lock();
+        if !serial_present(){return Err(DeviceError::NotFound);}
+        let mut count=0;
+        while count<buffer.len(){
+            let Some(byte)=receive_byte() else{break;};
+            buffer[count]=byte;count+=1;
         }
         Ok(count)
     }
 
-    fn write(&self, data: &[u8]) -> Result<usize, DeviceError> {
+    fn write(&self,data:&[u8])->Result<usize,DeviceError>{
         self.ensure_initialised();
-        for &byte in data {
-            let mut spins = 0usize;
-            while self.line_status() & LSR_TRANSMIT_EMPTY == 0 && spins < 100_000 {
-                core::hint::spin_loop();
-                spins += 1;
-            }
-            unsafe { outb(COM1 + DATA, byte) };
+        let _guard=EARLY_COM1_LOCK.lock();
+        if !serial_present(){return Err(DeviceError::NotFound);}
+        let mut count=0;
+        for &byte in data{
+            if !try_transmit(byte){break;}
+            count+=1;
         }
-        Ok(data.len())
+        Ok(count)
     }
 }
 
@@ -193,7 +237,26 @@ pub static UART16550_COM1_DRIVER: Uart16550Driver = Uart16550Driver::new();
 pub fn try_read_console_byte() -> Option<u8> {
     let _guard = EARLY_COM1_LOCK.try_lock()?;
     init_early_serial();
-    if unsafe { inb(COM1 + LINE_STATUS) } & LSR_DATA_READY != 0 {
-        Some(unsafe { inb(COM1 + DATA) })
-    } else { None }
+    receive_byte()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn floating_bus_and_empty_port_cannot_report_keyboard_bytes(){
+        assert!(!probe_com1(|_|0xff,|_,_|{}));
+        assert!(!probe_com1(|_|0,|_,_|{}));
+        assert!(!valid_rx_status(0xff));
+        assert!(!valid_rx_status(0x60));
+        assert!(!valid_rx_status(0x65)); // parity error
+        assert!(valid_rx_status(0x61));
+    }
+    #[test]
+    fn real_scratch_register_probe_restores_original_value(){
+        let scratch=core::cell::Cell::new(0x37);
+        assert!(probe_com1(|reg|if reg==SCRATCH{scratch.get()}else{0x60},
+            |reg,value|{assert_eq!(reg,SCRATCH);scratch.set(value);}));
+        assert_eq!(scratch.get(),0x37);
+    }
 }

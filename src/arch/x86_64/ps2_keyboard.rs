@@ -105,154 +105,100 @@ impl Ps2KeyboardDriver {
 
     pub fn initialize(&self, irq_mode: bool) -> Result<(), I8042Error> {
         crate::kprintln!("I8042             [ DETECTED ]");
-        let init = self.controller.initialize(irq_mode, true)?;
+        // Most laptop ECs expose a translated set-1 stream. Request that
+        // mode and trust the controller's readback, not the request.
+        let init=self.controller.initialize(irq_mode,false)?;
         crate::kprintln!("I8042             [ STARTED ]");
+        let scan_set=if init.translated {Ps2ScanSet::Set1Translated}else{Ps2ScanSet::Set2};
 
-        let mut scan_set = if init.translated {
-            Ps2ScanSet::Set1Translated
-        } else {
-            Ps2ScanSet::Set2
-        };
-
-        // The PS/2 command path is best-effort during early boot.  Controller
-        // failure is reported by returning Err above, but keyboard command
-        // timeouts are not allowed to block or abort the post-kernel boot path:
-        // QEMU, VirtualBox, firmware, and real laptops differ in when BAT and
-        // identify bytes are delivered.  If scan bytes arrive later, the
-        // polling/IRQ paths will decode them in degraded mode.
-        if let Err(error) = self.controller.send_device_command(0xf5) {
-            crate::kprintln!(
-                "PS/2 KEYBOARD     [ DEGRADED: disable scanning {:?} ]",
-                error
-            );
-        }
-        if let Err(error) = self.controller.send_device_command(0xff) {
-            crate::kprintln!("PS/2 KEYBOARD     [ DEGRADED: reset {:?} ]", error);
-        } else if let Err(error) = self.controller.wait_for_bat() {
-            crate::kprintln!("PS/2 KEYBOARD     [ DEGRADED: BAT {:?} ]", error);
-        }
-        if let Err(error) = self.controller.send_device_command(0xf2) {
-            crate::kprintln!("PS/2 KEYBOARD     [ DEGRADED: identify {:?} ]", error);
-        }
+        // Do not reset a working firmware keyboard or issue IDENTIFY and
+        // leave its trailing ID bytes in front of the next command ACK.
+        // Reset/BAT also takes much longer on real laptop ECs than QEMU.
         if !init.translated {
-            match self.controller.send_device_command_with_arg(0xf0, 0x02) {
-                Ok(()) => scan_set = Ps2ScanSet::Set2,
-                Err(error) => {
-                    crate::kprintln!("PS/2 KEYBOARD     [ DEGRADED: set scancode {:?} ]", error);
-                    scan_set = Ps2ScanSet::Set2;
+            if let Err(error)=self.controller.send_device_command_with_arg(0xf0,0x02){
+                crate::kprintln!("[kbd] set-2 request failed: {:?}",error);
+            }
+        }
+        self.controller.flush_output();
+        let enabled=self.controller.send_device_command(0xf4).or_else(|_|{
+            self.controller.flush_output();
+            self.controller.send_device_command(0xf4)
+        });
+        {
+            let mut state=self.state.lock();
+            state.initialized=true;
+            state.online=enabled.is_ok();
+            state.irq_mode=irq_mode;
+            state.controller_state=I8042ControllerState::Ready;
+            state.scan_set=scan_set;
+            state.decoder=Ps2Decoder::new(scan_set);
+        } // release the decoder lock BEFORE draining hardware
+        crate::kprintln!("[kbd] PS/2 scan set={:?} mode={}",scan_set,if irq_mode{"irq"}else{"polling"});
+        if enabled.is_ok(){mark_source_online(InputRawSource::Ps2);}
+        else{crate::kprintln!("[kbd] enable scanning not acknowledged; continue polling");}
+        let _=self.drain_keyboard_events(START_DRAIN_BYTES);
+        enabled
+    }
+
+    // Consume one raw controller byte with the decoder lock held. Prefixes,
+    // releases, auxiliary and erroneous bytes are not "empty" polls.
+    fn poll_locked(&self,state:&mut DriverState,irq:bool)->(bool,Option<KeyboardEvent>){
+        if !state.initialized {return (false,None);}
+        let (status,scancode)=match self.controller.read_data_with_status_nonblocking(){
+            Ok(Some(v))=>v,
+            Ok(None)=>return (false,None),
+            Err(_)=>{
+                state.decode_errors=state.decode_errors.saturating_add(1);
+                return (true,None);
+            }
+        };
+        if status.aux_data {return (true,None);}
+        state.bytes_received=state.bytes_received.saturating_add(1);
+        let mut first=None;
+        for event in state.decoder.feed(scancode).into_iter().flatten(){
+            if first.is_none(){first=Some(event);}
+            let published=if irq{try_publish_keyboard_event(event)}else{publish_keyboard_event(event);true};
+            if !published{state.irq_drops=state.irq_drops.saturating_add(1);}
+            state.push(event.to_mirage_input_event());
+            state.events_received=state.events_received.saturating_add(1);
+            state.last_event=Some(event);
+            if !state.first_event_logged{
+                state.first_event_logged=true;state.online=true;
+                if !irq {
+                    mark_source_online(InputRawSource::Ps2);
+                    crate::kprintln!("[kbd 06] first key event received");
                 }
             }
         }
-        if let Err(error) = self.controller.send_device_command(0xf4) {
-            crate::kprintln!(
-                "PS/2 KEYBOARD     [ DEGRADED: enable scanning {:?} ]",
-                error
-            );
-        }
-
-        let mut state = self.state.lock();
-        state.initialized = true;
-        state.irq_mode = irq_mode;
-        state.controller_state = I8042ControllerState::Ready;
-        state.scan_set = scan_set;
-        state.decoder = Ps2Decoder::new(scan_set);
-        crate::kprintln!(
-            "PS/2 KEYBOARD     [ STARTED: {} mode ]",
-            if irq_mode { "irq" } else { "polling" }
-        );
-        // Drain at most a few pending controller bytes left by reset/identify.
-        // This is not a wait for user input; it is a bounded cleanup pass so
-        // stale ACK/BAT/ID bytes cannot poison the first normal poll.
-        let _ = self.drain_keyboard_events(START_DRAIN_BYTES);
-        crate::kprintln!("PS/2 KEYBOARD     [ OK ]");
-        Ok(())
+        (true,first)
     }
 
-    pub fn poll_keyboard_once(&self) -> Result<Option<KeyboardEvent>, I8042Error> {
-        let status = self.controller.status();
-        if status & 0x01 == 0 {
-            return Ok(None);
-        }
-        let Some(scancode) = self.controller.read_data_nonblocking()? else {
-            return Ok(None);
-        };
-        if I8042Controller::status_aux_data(status) {
-            return Ok(None);
-        }
-
-        let mut state = self.state.lock();
-        state.bytes_received = state.bytes_received.saturating_add(1);
-        let events = state.decoder.feed(scancode);
-        let mut first_event = None;
-        for event in events.into_iter().flatten() {
-            if first_event.is_none() {
-                first_event = Some(event);
-            }
-            let abi = event.to_mirage_input_event();
-            publish_keyboard_event(event);
-            state.push(abi);
-            state.events_received = state.events_received.saturating_add(1);
-            state.last_event = Some(event);
-            if !state.first_event_logged {
-                state.first_event_logged = true;
-                state.online = true;
-                mark_source_online(InputRawSource::Ps2);
-                crate::kprintln!("[kbd 06] first key event received");
-            }
-        }
-        Ok(first_event)
+    pub fn poll_keyboard_once(&self)->Result<Option<KeyboardEvent>,I8042Error>{
+        let mut state=self.state.lock();
+        Ok(self.poll_locked(&mut state,false).1)
     }
 
-    pub fn drain_keyboard_events(&self, max_events: usize) -> Result<usize, I8042Error> {
-        let limit = min(max_events, MAX_POLL_BYTES);
-        let mut drained = 0usize;
-        while drained < limit {
-            if self.poll_keyboard_once()?.is_none() {
-                break;
-            }
-            drained += 1;
+    pub fn drain_keyboard_events(&self,max_bytes:usize)->Result<usize,I8042Error>{
+        let mut state=self.state.lock();
+        let mut drained=0;
+        while drained<min(max_bytes,MAX_POLL_BYTES){
+            if !self.poll_locked(&mut state,false).0{break;}
+            drained+=1;
         }
+        let online=state.online && state.irq_mode;
+        drop(state);
+        if online {mark_source_online(InputRawSource::Ps2);}
         Ok(drained)
     }
 
-    pub fn poll_hardware(&self) {
-        let _ = self.drain_keyboard_events(MAX_POLL_BYTES);
-    }
-    pub fn handle_irq1(&self) {
-        let mut drained = 0usize;
-        while drained < MAX_POLL_BYTES {
-            let status = self.controller.status();
-            if status & 0x01 == 0 {
-                break;
-            }
-            let Ok(Some(scancode)) = self.controller.read_data_nonblocking() else {
-                break;
-            };
-            if !I8042Controller::status_aux_data(status) {
-                let Some(mut state) = self.state.try_lock() else {
-                    // Do not spin in IRQ context.  Dropping one raw byte is
-                    // safer than deadlocking the boot CPU while a normal path
-                    // owns the decoder state.
-                    break;
-                };
-                state.bytes_received = state.bytes_received.saturating_add(1);
-                let events = state.decoder.feed(scancode);
-                for event in events.into_iter().flatten() {
-                    let abi = event.to_mirage_input_event();
-                    if !try_publish_keyboard_event(event) {
-                        state.irq_drops = state.irq_drops.saturating_add(1);
-                    }
-                    state.push(abi);
-                    state.events_received = state.events_received.saturating_add(1);
-                    state.last_event = Some(event);
-                    if !state.first_event_logged {
-                        state.first_event_logged = true;
-                        state.online = true;
-                        mark_source_online(InputRawSource::Ps2);
-                    }
-                }
-            }
-            drained += 1;
+    pub fn poll_hardware(&self){let _=self.drain_keyboard_events(MAX_POLL_BYTES);}
+
+    pub fn handle_irq1(&self){
+        // Do not read a byte then drop it because the decoder is locked.
+        // The next polling pass will consume it if IRQ delivery races.
+        let Some(mut state)=self.state.try_lock() else{return;};
+        for _ in 0..MAX_POLL_BYTES{
+            if !self.poll_locked(&mut state,true).0{break;}
         }
     }
 

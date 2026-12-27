@@ -4,6 +4,10 @@
 //! owns long-lived graphics policy once `displayd` and driver services exist.
 
 use core::fmt::{self, Write};
+#[cfg(all(not(test),not(feature="qfs-std"),target_os="none"))]
+use alloc::vec::Vec;
+#[cfg(any(test,feature="qfs-std",not(target_os="none")))]
+use std::vec::Vec;
 
 use mirage_fb::{BootFramebuffer, FramebufferMode, PixelFormat, PixelMasks};
 
@@ -45,6 +49,10 @@ impl RgbColor {
 const CELL_WIDTH: usize = 8;
 const CELL_HEIGHT: usize = 8;
 const TAB_WIDTH: usize = 4;
+// Bound allocation even if firmware advertises a huge mode. Two packed
+// 32-bit buffers at 1080p cost ~16 MiB; no allocation is required for the
+// direct-render fallback. The heap is ready before console initialization.
+const MAX_SHADOW_PIXELS: usize = 3840 * 2160;
 
 static CONSOLE: SpinLock<Option<FramebufferConsole>> = SpinLock::new(None);
 static BOOT_UI_CLEARED: AtomicBool = AtomicBool::new(false);
@@ -125,6 +133,7 @@ pub fn init_from_boot_info(
     if framebuffer_log_overlay_enabled() {
         let _ = console.write_str("GNU/Mirage framebuffer console ready\n");
     }
+    console.present();
     *CONSOLE.lock() = Some(console);
     Ok(Some(framebuffer))
 }
@@ -136,6 +145,7 @@ pub fn init_from_boot_info(
 pub fn early_print(args: fmt::Arguments<'_>) {
     if let Some(console) = CONSOLE.lock().as_mut() {
         let _ = console.write_fmt(args);
+        console.present();
     }
 }
 
@@ -154,6 +164,7 @@ pub fn write_colored(text: &str, foreground: RgbColor) {
         console.foreground = foreground.tuple();
         let _ = console.write_str(text);
         console.foreground = previous;
+        console.present();
     }
 }
 
@@ -183,6 +194,7 @@ pub fn write_status(label: &str, value: &str, state: crate::kernel::boot_status:
         console.foreground = RgbColor::WHITE.tuple();
         let _ = console.write_str("\n");
         console.foreground = previous;
+        console.present();
     }
 }
 
@@ -195,6 +207,7 @@ pub fn try_write_str(text: &str) {
     if let Some(mut guard) = CONSOLE.try_lock() {
         if let Some(console) = guard.as_mut() {
             let _ = console.write_str(text);
+            console.present();
         }
     }
 }
@@ -203,6 +216,7 @@ pub fn try_write_str(text: &str) {
 pub fn write_byte(byte: u8) {
     if let Some(console) = CONSOLE.lock().as_mut() {
         console.write_byte(byte);
+        console.present();
     }
 }
 
@@ -225,6 +239,7 @@ pub fn write_terminal(data: &[u8]) {
                 _ => {}
             }
         }
+        console.present();
     }
 }
 
@@ -241,6 +256,29 @@ pub fn terminal_geometry() -> Option<[u16; 4]> {
 pub fn release_terminal() {
     if render_mode() == BootRenderMode::Terminal {
         set_render_mode(BootRenderMode::FramebufferConsole);
+    }
+}
+
+/// Defer presentation across the entire boot-status frame, including
+/// clearing its old contents. This avoids showing blank/partially rendered
+/// lines and avoids writing pixels that are unchanged in the final frame.
+pub struct BootUiBatch { active:bool }
+pub fn begin_boot_ui_batch()->BootUiBatch {
+    let mut active=false;
+    if let Some(c)=CONSOLE.lock().as_mut(){
+        c.batch_depth=c.batch_depth.saturating_add(1);
+        active=true;
+    }
+    BootUiBatch{active}
+}
+impl Drop for BootUiBatch {
+    fn drop(&mut self){
+        if self.active{
+            if let Some(c)=CONSOLE.lock().as_mut(){
+                c.batch_depth=c.batch_depth.saturating_sub(1);
+                c.present();
+            }
+        }
     }
 }
 
@@ -276,6 +314,7 @@ pub fn clear_boot_ui_region(rows: usize) {
         console.cursor_row = 0;
         let height = rows.saturating_mul(CELL_HEIGHT);
         console.fill_rect(0, 0, console.mode.width(), height, console.background);
+        console.present();
     }
 }
 
@@ -305,6 +344,7 @@ pub fn clear_for_boot_ui() {
     );
     if let Some(console) = CONSOLE.lock().as_mut() {
         console.clear(DEFAULT_BACKGROUND);
+        console.present();
     }
 }
 
@@ -318,6 +358,7 @@ pub fn clear_for_mode_switch() {
     );
     if let Some(console) = CONSOLE.lock().as_mut() {
         console.clear(DEFAULT_BACKGROUND);
+        console.present();
     }
 }
 
@@ -331,6 +372,7 @@ pub fn clear_for_debug_shell() {
     );
     if let Some(console) = CONSOLE.lock().as_mut() {
         console.clear(DEFAULT_BACKGROUND);
+        console.present();
     }
 }
 
@@ -343,6 +385,7 @@ pub fn clear_screen() {
 pub fn put_pixel(x: usize, y: usize, color: (u8, u8, u8)) {
     if let Some(console) = CONSOLE.lock().as_mut() {
         console.put_pixel(x, y, color);
+        console.present();
     }
 }
 
@@ -350,6 +393,7 @@ pub fn put_pixel(x: usize, y: usize, color: (u8, u8, u8)) {
 pub fn fill_rect(x: usize, y: usize, width: usize, height: usize, color: (u8, u8, u8)) {
     if let Some(console) = CONSOLE.lock().as_mut() {
         console.fill_rect(x, y, width, height, color);
+        console.present();
     }
 }
 
@@ -357,6 +401,7 @@ pub fn fill_rect(x: usize, y: usize, width: usize, height: usize, color: (u8, u8
 pub fn scroll() {
     if let Some(console) = CONSOLE.lock().as_mut() {
         console.scroll();
+        console.present();
     }
 }
 
@@ -368,6 +413,53 @@ pub enum FramebufferConsoleError {
     InvalidMode(mirage_fb::FramebufferError),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DirtyRect { x0:usize, y0:usize, x1:usize, y1:usize }
+impl DirtyRect {
+    fn union(self,other:Self)->Self {
+        Self{x0:self.x0.min(other.x0),y0:self.y0.min(other.y0),
+            x1:self.x1.max(other.x1),y1:self.y1.max(other.y1)}
+    }
+}
+
+/// Packed RAM pixels and an optional last-presented copy. A scroll is a
+/// RAM memmove, not a read of the uncached PCI framebuffer. Presentation
+/// compares RAM pixels, so even a full scroll touches only changed pixels.
+struct Shadow {
+    pixels:Vec<u32>,
+    displayed:Vec<u32>,
+    valid:bool,
+    dirty:Option<DirtyRect>,
+}
+impl Shadow {
+    fn new(width:usize,height:usize)->Option<Self>{
+        let count=width.checked_mul(height)?;
+        if count==0 || count>MAX_SHADOW_PIXELS {return None;}
+        let mut pixels=Vec::new();
+        pixels.try_reserve_exact(count).ok()?;
+        pixels.resize(count,0);
+        let mut displayed=Vec::new();
+        if displayed.try_reserve_exact(count).is_ok(){displayed.resize(count,0);}
+        Some(Self{pixels,displayed,valid:false,dirty:None})
+    }
+    fn mark(&mut self,rect:DirtyRect){
+        self.dirty=Some(self.dirty.map_or(rect,|old|old.union(rect)));
+    }
+}
+
+// Limine currently exposes only 32-bit modes. Use one aligned volatile
+// store per pixel; unusual unaligned pitches/bases retain byte accesses.
+unsafe fn write_mmio_pixel(base:*mut u8,offset:usize,word:u32) {
+    let dst=base.add(offset);
+    if dst as usize&3==0 { dst.cast::<u32>().write_volatile(word.to_le()); }
+    else { for (i,b) in word.to_le_bytes().into_iter().enumerate(){dst.add(i).write_volatile(b);} }
+}
+unsafe fn read_mmio_pixel(base:*mut u8,offset:usize)->u32 {
+    let src=base.add(offset);
+    if src as usize&3==0 { u32::from_le(src.cast::<u32>().read_volatile()) }
+    else { u32::from_le_bytes(core::array::from_fn(|i|src.add(i).read_volatile())) }
+}
+
 struct FramebufferConsole {
     base: *mut u8,
     mode: FramebufferMode,
@@ -375,6 +467,8 @@ struct FramebufferConsole {
     cursor_row: usize,
     foreground: (u8, u8, u8),
     background: (u8, u8, u8),
+    shadow:Option<Shadow>,
+    batch_depth:u32,
 }
 
 // The framebuffer console is protected by `CONSOLE`; its raw pointer refers to
@@ -401,17 +495,38 @@ impl FramebufferConsole {
             cursor_row: 0,
             foreground: DEFAULT_FOREGROUND,
             background: DEFAULT_BACKGROUND,
+            shadow:Shadow::new(mode.width(),mode.height()),
+            batch_depth:0,
         })
     }
 
     fn clear(&mut self, color: (u8, u8, u8)) {
-        for y in 0..self.mode.height() {
-            for x in 0..self.mode.width() {
-                self.put_pixel(x, y, color);
-            }
-        }
+        self.fill_rect(0,0,self.mode.width(),self.mode.height(),color);
         self.cursor_column = 0;
         self.cursor_row = 0;
+    }
+
+    fn present(&mut self) {
+        // Failure/debug/terminal ownership takes priority over a pending
+        // milestone batch, even if the old owner was interrupted.
+        if self.batch_depth!=0 && milestone_ui_active(){return;}
+        let Some(shadow)=self.shadow.as_mut() else{return;};
+        let Some(rect)=shadow.dirty.take() else{return;};
+        let width=self.mode.width();
+        let pitch=self.mode.pitch();
+        let differential=!shadow.displayed.is_empty();
+        for y in rect.y0..rect.y1 {
+            let row=y*width;
+            for x in rect.x0..rect.x1 {
+                let i=row+x;
+                let word=shadow.pixels[i];
+                if !differential || !shadow.valid || shadow.displayed[i]!=word {
+                    unsafe{write_mmio_pixel(self.base,y*pitch+x*4,word);}
+                    if differential {shadow.displayed[i]=word;}
+                }
+            }
+        }
+        shadow.valid=true;
     }
 
     fn write_byte(&mut self, byte: u8) {
@@ -435,53 +550,72 @@ impl FramebufferConsole {
 
         let x = self.cursor_column * self.cell_width();
         let y = self.cursor_row * self.cell_height();
-        self.fill_rect(x, y, self.cell_width(), self.cell_height(), self.background);
         self.draw_glyph(x, y, byte);
         self.advance_cursor();
     }
 
+    fn encode(&self,color:(u8,u8,u8))->u32 {
+        let (red,green,blue)=color;
+        match self.mode.pixel_format() {
+            PixelFormat::Rgb=>u32::from_le_bytes(encode_rgb(4,red,green,blue)),
+            PixelFormat::Bgr=>u32::from_le_bytes(encode_bgr(4,red,green,blue)),
+            PixelFormat::Xrgb=>u32::from_le_bytes([0,red,green,blue]),
+            PixelFormat::Masks(masks)=>encode_masked(masks,red,green,blue),
+        }
+    }
+
+    // Draw foreground and background together: exactly one pixel decision,
+    // no clear-then-redraw of the same glyph, and encode colors only once.
     fn draw_glyph(&mut self, x: usize, y: usize, byte: u8) {
-        let glyph = glyph_rows(byte);
-        let scale = self.scale();
-        for (row_index, bits) in glyph.iter().enumerate() {
-            for column_index in 0..CELL_WIDTH {
-                let mask = 0x80u8 >> column_index;
-                if bits & mask != 0 {
-                    self.fill_rect(x + column_index * scale, y + row_index * scale, scale, scale, self.foreground);
+        let glyph=glyph_rows(byte);
+        let width=self.mode.width();
+        let height=self.mode.height();
+        let x1=x.saturating_add(CELL_WIDTH).min(width);
+        let y1=y.saturating_add(CELL_HEIGHT).min(height);
+        if x>=x1 || y>=y1 {return;}
+        let fg=self.encode(self.foreground);
+        let bg=self.encode(self.background);
+        let pitch=self.mode.pitch();
+        if let Some(shadow)=self.shadow.as_mut() {
+            let mut changed=false;
+            for yy in y..y1 {
+                for xx in x..x1 {
+                    let word=if glyph[yy-y]&(0x80>>(xx-x))!=0 {fg}else{bg};
+                    let pixel=&mut shadow.pixels[yy*width+xx];
+                    changed|=*pixel!=word;
+                    *pixel=word;
+                }
+            }
+            if changed || !shadow.valid {shadow.mark(DirtyRect{x0:x,y0:y,x1,y1});}
+        } else {
+            for yy in y..y1 {
+                for xx in x..x1 {
+                    let word=if glyph[yy-y]&(0x80>>(xx-x))!=0 {fg}else{bg};
+                    unsafe{write_mmio_pixel(self.base,yy*pitch+xx*4,word);}
                 }
             }
         }
     }
 
     fn fill_rect(&mut self, x: usize, y: usize, width: usize, height: usize, color: (u8, u8, u8)) {
-        for row in y..y.saturating_add(height).min(self.mode.height()) {
-            for column in x..x.saturating_add(width).min(self.mode.width()) {
-                self.put_pixel(column, row, color);
+        let stride=self.mode.width();
+        let x1=x.saturating_add(width).min(stride);
+        let y1=y.saturating_add(height).min(self.mode.height());
+        if x>=x1 || y>=y1 {return;}
+        let word=self.encode(color);
+        if let Some(shadow)=self.shadow.as_mut(){
+            for yy in y..y1 {shadow.pixels[yy*stride+x..yy*stride+x1].fill(word);}
+            shadow.mark(DirtyRect{x0:x,y0:y,x1,y1});
+        } else {
+            let pitch=self.mode.pitch();
+            for yy in y..y1 {
+                for xx in x..x1 {unsafe{write_mmio_pixel(self.base,yy*pitch+xx*4,word);}}
             }
         }
     }
 
     fn put_pixel(&mut self, x: usize, y: usize, color: (u8, u8, u8)) {
-        if let Ok(offset) = self.mode.pixel_offset(x, y) {
-            self.write_pixel_at_offset(offset, color);
-        }
-    }
-
-    fn write_pixel_at_offset(&mut self, offset: usize, color: (u8, u8, u8)) {
-        let (red, green, blue) = color;
-        let bytes = match self.mode.pixel_format() {
-            PixelFormat::Rgb => encode_rgb(self.mode.bytes_per_pixel(), red, green, blue),
-            PixelFormat::Bgr => encode_bgr(self.mode.bytes_per_pixel(), red, green, blue),
-            PixelFormat::Xrgb => [0, red, green, blue],
-            PixelFormat::Masks(masks) => encode_masked(masks, red, green, blue).to_le_bytes(),
-        };
-
-        let bytes_per_pixel = self.mode.bytes_per_pixel();
-        for (index, byte) in bytes.iter().take(bytes_per_pixel).enumerate() {
-            // MMIO framebuffer writes must be volatile so the compiler does not
-            // elide visible diagnostics during early boot.
-            unsafe { self.base.add(offset + index).write_volatile(*byte) };
-        }
+        self.fill_rect(x,y,1,1,color);
     }
 
     fn advance_cursor(&mut self) {
@@ -510,25 +644,26 @@ impl FramebufferConsole {
             return;
         }
 
-        let pitch = self.mode.pitch();
-        let scroll_bytes = cell_height.saturating_mul(pitch);
-        let visible_bytes = height.saturating_mul(pitch);
-        let bytes_to_copy = visible_bytes.saturating_sub(scroll_bytes);
-
-        for offset in 0..bytes_to_copy {
-            // The source is always above the destination, so a forward volatile
-            // copy is safe for the overlapping MMIO range.
-            let byte = unsafe { self.base.add(offset + scroll_bytes).read_volatile() };
-            unsafe { self.base.add(offset).write_volatile(byte) };
+        let width=self.mode.width();
+        let pitch=self.mode.pitch();
+        let background=self.encode(self.background);
+        if let Some(shadow)=self.shadow.as_mut(){
+            let skip=cell_height*width;
+            let len=width*height;
+            shadow.pixels.copy_within(skip..len,0);
+            shadow.pixels[len-skip..].fill(background);
+            shadow.mark(DirtyRect{x0:0,y0:0,x1:width,y1:height});
+        } else {
+            // Allocation-free fallback: use aligned 32-bit access and
+            // preserve any pitch padding. Only this path reads VRAM.
+            for y in 0..height-cell_height {
+                for x in 0..width {
+                    let word=unsafe{read_mmio_pixel(self.base,(y+cell_height)*pitch+x*4)};
+                    unsafe{write_mmio_pixel(self.base,y*pitch+x*4,word);}
+                }
+            }
+            self.fill_rect(0,height-cell_height,width,cell_height,self.background);
         }
-
-        self.fill_rect(
-            0,
-            height.saturating_sub(cell_height),
-            self.mode.width(),
-            cell_height,
-            self.background,
-        );
     }
 
     fn scale(&self) -> usize {
@@ -792,6 +927,48 @@ mod tests {
             blue_mask_size: 8,
             blue_mask_shift: 0,
         }
+    }
+
+    #[test]
+    fn shadow_batches_glyphs_and_scrolls_without_reading_framebuffer() {
+        // Deliberately padded pitch. The renderer must never touch padding.
+        let mut pixels=[0xa5a5a5a5u32;20*16];
+        let mut info=framebuffer_info();
+        info.width=16;info.height=16;info.pitch=80;
+        info.address=VirtualAddress(pixels.as_mut_ptr() as u64);
+        let mut c=FramebufferConsole::new(info).unwrap();
+        assert!(c.shadow.is_some());
+        c.clear(DEFAULT_BACKGROUND);
+        c.draw_glyph(0,8,b'A');
+        assert_eq!(pixels[0],0xa5a5a5a5);
+        c.present();
+        let lower=pixels[8*20..16*20].to_vec();
+        // Poison VRAM before a scroll: the source must be the RAM shadow.
+        pixels[8*20..16*20].fill(0xdeadbeef);
+        // Invalidate last-presented data because this test deliberately
+        // simulates an external writer; normal ownership has no such writer.
+        c.shadow.as_mut().unwrap().valid=false;
+        c.scroll();
+        c.present();
+        for y in 0..8{
+            assert_eq!(&pixels[y*20..y*20+16],&lower[y*20..y*20+16]);
+            assert_eq!(&pixels[(y+8)*20..(y+8)*20+16],&[0u32;16]);
+        }
+        assert_eq!(&pixels[16..20],&[0xa5a5a5a5;4]);
+    }
+
+    #[test]
+    fn repeated_glyph_skips_dirty_pixels() {
+        let mut pixels=[0u32;8*8];
+        let mut info=framebuffer_info();
+        info.width=8;info.height=8;info.pitch=32;
+        info.address=VirtualAddress(pixels.as_mut_ptr() as u64);
+        let mut c=FramebufferConsole::new(info).unwrap();
+        c.clear(DEFAULT_BACKGROUND);c.draw_glyph(0,0,b'A');c.present();
+        c.draw_glyph(0,0,b'A');
+        assert!(c.shadow.as_ref().unwrap().dirty.is_none());
+        c.draw_glyph(0,0,b'B');
+        assert!(c.shadow.as_ref().unwrap().dirty.is_some());
     }
 
     #[test]

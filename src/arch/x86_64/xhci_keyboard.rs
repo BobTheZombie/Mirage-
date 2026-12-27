@@ -299,6 +299,8 @@ struct UsbDeviceRecord {
     interrupt_in_endpoint: u8,
     interrupt_in_max_packet_size: u16,
     interrupt_in_interval: u8,
+    interrupt_in_max_burst:Option<u8>,
+    interrupt_in_bytes_per_interval:Option<u16>,
     configuration_value: u8,
     is_hid_boot_keyboard_candidate: bool,
     storage_interface_number: u8,
@@ -319,6 +321,9 @@ struct HidDeviceRecord {
     interrupt_in_endpoint: u8,
     max_packet_size: u16,
     interval: u8,
+    speed_class:UsbSpeed,
+    max_burst:Option<u8>,
+    bytes_per_interval:Option<u16>,
     configuration_value: u8,
     polling_live: bool,
     previous_report: HidBootKeyboardReport,
@@ -855,6 +860,9 @@ impl DriverModule for UsbHidModule {
                         interrupt_in_endpoint: device.interrupt_in_endpoint,
                         max_packet_size: device.interrupt_in_max_packet_size,
                         interval: device.interrupt_in_interval,
+                        speed_class:device.speed_class,
+                        max_burst:device.interrupt_in_max_burst,
+                        bytes_per_interval:device.interrupt_in_bytes_per_interval,
                         configuration_value: device.configuration_value,
                         polling_live: false,
                         previous_report: HidBootKeyboardReport::default(),
@@ -994,30 +1002,35 @@ impl DriverModule for UsbKeyboardModule {
         let mut hids = stack.hids;
         drop(stack);
 
-        let mut configured = false;
-        let mut index = 0usize;
-        while index < hids.len() {
-            if let Some(mut hid) = hids[index] {
-                if let Err(error) = unsafe { configure_hid_boot_keyboard_endpoint(&mut controller, &mut hid) } {
-                    // Setup may consume events before failing; preserve the
-                    // controller cursor rather than restoring a stale copy.
-                    let mut stack = USB_DRIVER_STACK.lock();
-                    stack.xhci = Some(controller);
-                    stack.hids = hids;
-                    crate::kprintln!("[usbkbd] endpoint setup error: {}", error.message());
-                    return Err(DriverError::EndpointSetupFailed);
+        // Do not prime any HID transfer until every endpoint setup has
+        // finished: synchronous EP0/command waits must not consume live
+        // interrupt completions. A single broken keyboard is optional.
+        let mut configured_slots=[false;MAX_HID_DEVICES];
+        for index in 0..hids.len(){
+            if controller.command_failed {break;}
+            if let Some(mut hid)=hids[index] {
+                match unsafe{configure_hid_boot_keyboard_endpoint(&mut controller,&mut hid)}{
+                    Ok(())=>{configured_slots[index]=true;hids[index]=Some(hid);}
+                    Err(error)=>{
+                        crate::kernel::boot_diagnostics::log(crate::kernel::boot_diagnostics::BootLogLevel::Warn,
+                            "USB HID",error.message());
+                        crate::kprintln!("[usbkbd] slot={} endpoint setup error: {}",hid.slot_id,error.message());
+                    }
                 }
-                hid.polling_live = true;
-                hids[index] = Some(hid);
-                configured = true;
-                crate::kprintln!(
-                    "[usbkbd] interrupt IN ep={} max_packet={} interval={} configured",
-                    u32::from(hid.interrupt_in_endpoint & 0x0f) * 2 + 1,
-                    hid.max_packet_size,
-                    hid.interval
-                );
             }
-            index += 1;
+        }
+        let mut configured=false;
+        for index in 0..hids.len(){
+            if !configured_slots[index]{continue;}
+            if let Some(mut hid)=hids[index] {
+                if unsafe{prime_interrupt_in_transfer(&mut controller,&hid)}.is_ok(){
+                    hid.polling_live=true;
+                    hids[index]=Some(hid);
+                    configured=true;
+                    crate::kprintln!("[usbkbd] slot={} DCI={} polling enabled",
+                        hid.slot_id,(hid.interrupt_in_endpoint&15)*2+1);
+                }
+            }
         }
 
         let mut stack = USB_DRIVER_STACK.lock();
@@ -1122,17 +1135,7 @@ pub fn initialize_usb_driver_stack(hhdm_offset: Option<u64>) -> UsbStackBootStat
     crate::boot_trace_substep!("[xhci 11]", "probe USB mass storage");
     usb_bot::probe();
     crate::boot_trace_substep!("[xhci 12]", "USB mass storage probe returned");
-    if cfg!(feature="qfs-root-usb") && usb_bot::usb_storage_ready() {
-        // The early USB transport shares one event ring. An optional HID
-        // endpoint setup must not disrupt the admitted root disk.
-        USB_DRIVER_STACK.lock().registry.set_status(USB_KBD_MODULE, DriverStatus::Skipped);
-        crate::kernel::boot_phase::boot_phase_skipped(
-            crate::kernel::boot_phase::BootPhase::UsbKeyboard,
-            "USB root transport prioritized; HID endpoint setup deferred");
-        crate::boot_trace_substep!("[usb root]", "optional keyboard endpoint setup deferred");
-    } else {
-        run_dependency_gated_module(&USB_KEYBOARD_MODULE_INSTANCE, USB_KBD_MODULE);
-    }
+    run_dependency_gated_module(&USB_KEYBOARD_MODULE_INSTANCE, USB_KBD_MODULE);
 
     usb_stack_status()
 }
@@ -1222,9 +1225,11 @@ fn discover_usb_root(hhdm_offset:Option<u64>,platform:&PlatformRegistry<MAX_PLAT
                 let online=USB_DRIVER_STACK.lock().registry.status(XHCI_MODULE)==DriverStatus::Online;
                 let admission=if online {usb_bot::admit_root(expected,attempt)}else{RootAdmission::Reject};
                 if admission==RootAdmission::Ready {
-                    USB_DRIVER_STACK.lock().registry.set_status(USB_KBD_MODULE,DriverStatus::Skipped);
-                    crate::kernel::boot_phase::boot_phase_skipped(
-                        crate::kernel::boot_phase::BootPhase::UsbKeyboard,"boot storage owns early event ring");
+                    // Configure HID only on the selected storage controller,
+                    // after all cache and identity probes. The runtime event
+                    // demultiplexer separates HID and synchronous BOT traffic.
+                    crate::boot_trace_substep!("[usb root]", "configure keyboard alongside admitted storage");
+                    run_dependency_gated_module(&USB_KEYBOARD_MODULE_INSTANCE,USB_KBD_MODULE);
                     return usb_stack_status();
                 }
                 unsafe_dma=!quiesce_current_controller();
@@ -2437,6 +2442,8 @@ unsafe fn enumerate_usb_device(
             .interrupt_in
             .map(|endpoint| endpoint.interval)
             .unwrap_or(0),
+        interrupt_in_max_burst:config.interrupt_in.and_then(|ep|ep.max_burst),
+        interrupt_in_bytes_per_interval:config.interrupt_in.and_then(|ep|ep.bytes_per_interval),
         configuration_value: config.configuration_value,
         is_hid_boot_keyboard_candidate: config.hid_boot_keyboard.is_some()
             && config.interrupt_in.is_some(),
@@ -2862,19 +2869,34 @@ unsafe fn configure_hid_boot_keyboard_endpoint(
         hid.interface_number as u16,
         "HID Set Protocol boot",
     )?;
-    ep0_control_no_data(
-        controller,
-        hid.device_id,
-        hid.slot_id,
-        0x21,
-        10,
-        0,
-        hid.interface_number as u16,
-        "HID Set Idle",
-    )?;
+    // SET_IDLE is not needed for polling reports, and some otherwise
+    // usable firmware keyboards reject it with a control-endpoint stall.
     configure_interrupt_in_endpoint_context(controller, hid)?;
-    prime_interrupt_in_transfer(controller, hid)?;
     Ok(())
+}
+
+// xHCI Interval is exponential, unlike USB2 full/low-speed bInterval,
+// and interrupt endpoints require Max ESIT Payload in addition to MPS.
+fn hid_interrupt_parameters(speed:UsbSpeed,packet:u16,interval:u8,burst:Option<u8>,bytes:Option<u16>)
+    ->Option<(u32,u16)> {
+    if packet<8 || interval==0 {return None;}
+    match speed {
+        UsbSpeed::Low|UsbSpeed::Full=>{
+            if packet>if speed==UsbSpeed::Low{8}else{64} || burst.is_some(){return None;}
+            Some(((31-(interval as u32).leading_zeros())+3,packet))
+        }
+        UsbSpeed::High=>{
+            if packet>1024 || interval>16 || burst.is_some(){return None;}
+            Some((interval as u32-1,packet))
+        }
+        UsbSpeed::Super=>{
+            // Early boot HID uses one transaction per service interval.
+            let bytes=bytes?;
+            if packet>1024 || interval>16 || burst!=Some(0) || bytes<8 || bytes>packet{return None;}
+            Some((interval as u32-1,bytes))
+        }
+        _=>None,
+    }
 }
 
 unsafe fn configure_interrupt_in_endpoint_context(
@@ -2883,7 +2905,7 @@ unsafe fn configure_interrupt_in_endpoint_context(
 ) -> Result<(), UsbKbdError> {
     let device_index = (hid.device_id - 1) as usize;
     let endpoint_number = (hid.interrupt_in_endpoint & 0x0f) as usize;
-    if endpoint_number == 0 || endpoint_number > 15 || hid.max_packet_size < 8 {
+    if endpoint_number == 0 || endpoint_number > 15 || hid.interrupt_in_endpoint&0x80==0 {
         return Err(UsbKbdError::InvalidMmio("invalid HID interrupt endpoint"));
     }
     let endpoint_context_index = endpoint_number * 2 + 1;
@@ -2909,8 +2931,9 @@ unsafe fn configure_interrupt_in_endpoint_context(
         dma_address(core::ptr::addr_of_mut!(XHCI_INTERRUPT_IN_RINGS[device_index].0) as u64)?;
     XHCI_INTERRUPT_IN_RINGS[device_index].0[62] = ring_dma;
     XHCI_INTERRUPT_IN_RINGS[device_index].0[63] = ((6u64) << 42) | (1u64 << 33) | (1u64 << 32);
-    let speed = (slot_word >> 20) & 15;
-    let interval = if speed >= 3 { hid.interval.clamp(1, 16) as u32 - 1 } else { (31 - (hid.interval.max(1) as u32).leading_zeros()) + 3 };
+    let (interval,max_esit)=hid_interrupt_parameters(hid.speed_class,hid.max_packet_size,
+        hid.interval,hid.max_burst,hid.bytes_per_interval)
+        .ok_or(UsbKbdError::InvalidMmio("unsupported USB HID interrupt parameters"))?;
     let ep_type_interrupt_in = 7u32 << 3;
     write_context_u32(
         controller,
@@ -2945,19 +2968,20 @@ unsafe fn configure_interrupt_in_endpoint_context(
         &mut XHCI_INPUT_CONTEXTS[device_index],
         input_endpoint_index,
         4,
-        hid.max_packet_size as u32,
+        ((max_esit as u32)<<16)|8,
     );
     let input_context =
         dma_address(core::ptr::addr_of_mut!(XHCI_INPUT_CONTEXTS[device_index].0) as u64)?;
     let control =
         ((hid.slot_id as u64) << 24) | ((TRB_TYPE_CONFIGURE_ENDPOINT_COMMAND as u64) << 10) | 1;
-    submit_command_and_wait_raw(
+    let event=submit_command_and_wait_raw(
         controller,
         input_context,
         0,
         control,
-        "xHCI Configure Endpoint command",
+        "xHCI Configure HID Endpoint command",
     )?;
+    if event.slot_id!=hid.slot_id{return Err(UsbKbdError::InvalidMmio("HID configure slot mismatch"));}
     Ok(())
 }
 
@@ -2974,7 +2998,7 @@ unsafe fn prime_interrupt_in_transfer(
     let report_dma = dma_address(report.as_mut_ptr() as u64)?;
     if start == 30 { ring[63] = (6u64 << 42) | (1 << 33) | (cycle << 32); }
     ring[start * 2] = report_dma;
-    ring[start * 2 + 1] = (8u64) | (((1u64 << 10) | (1u64 << 5) | cycle) << 32);
+    ring[start * 2 + 1] = (8u64) | (((1u64 << 10) | (1u64 << 5) | (1u64<<2) | cycle) << 32);
     core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
     mmio_write32(
         (controller.doorbells as *mut u8).add(hid.slot_id as usize * 4),
@@ -2984,75 +3008,95 @@ unsafe fn prime_interrupt_in_transfer(
     Ok(())
 }
 
-pub fn poll_configured_hid_keyboards() {
-    let mut stack = USB_DRIVER_STACK.lock();
-    let Some(mut controller) = stack.xhci else {
-        return;
-    };
-    let mut hids = stack.hids;
-    let mut index = 0usize;
-    while index < hids.len() {
-        if let Some(mut hid) = hids[index] {
-            if hid.polling_live {
-                unsafe {
-                    let _ = poll_hid_keyboard_once(&mut controller, &mut hid);
-                }
-                hids[index] = Some(hid);
-            }
-        }
-        index += 1;
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum AsyncEventRoute { Ignore, Hid(usize), Storage, Unknown }
+
+fn route_async_event(control:u32,command_failed:bool,active_storage:Option<(u8,u8)>,
+    hids:&[Option<HidDeviceRecord>])->AsyncEventRoute {
+    let typ=(control>>10)&63;
+    let slot=(control>>24) as u8;
+    let ep=((control>>16)&31) as u8;
+    if typ==34 || (typ==33 && command_failed){return AsyncEventRoute::Ignore;}
+    if typ!=32{return AsyncEventRoute::Unknown;}
+    if active_storage==Some((slot,ep)){return AsyncEventRoute::Storage;}
+    if let Some(i)=hids.iter().position(|h|h.is_some_and(|h|
+        h.slot_id==slot && (h.interrupt_in_endpoint&15)*2+1==ep)){
+        return AsyncEventRoute::Hid(i);
     }
-    stack.xhci = Some(controller);
-    stack.hids = hids;
+    // No synchronous command/control waiter is active in this path.
+    // Unowned completions of abandoned other slots may be retired. Never
+    // consume a completion for a different endpoint of the active disk.
+    if active_storage.is_none_or(|(s,_)|s!=slot){AsyncEventRoute::Ignore}
+    else{AsyncEventRoute::Unknown}
 }
 
-unsafe fn poll_hid_keyboard_once(
-    controller: &mut XhciController,
-    hid: &mut HidDeviceRecord,
-) -> Result<(), UsbKbdError> {
-    let mut count = 0usize;
-    while count < 128 {
-        let event1 = core::ptr::read_volatile(core::ptr::addr_of!(XHCI_EVENT_RING.0[controller.event_index * 2 + 1]));
-        let status = event1 as u32;
-        let control = (event1 >> 32) as u32;
-        if (control & 1) == controller.event_cycle as u32 && (control >> 10) & 0x3f == 34 {
-            acknowledge_event(controller)?;
-            count += 1;
-            continue;
-        }
-        if (control & 1) == controller.event_cycle as u32
-            && ((control >> 10) & 0x3f) as u8 == TRB_TYPE_TRANSFER_EVENT
-            && ((control >> 24) & 0xff) as u8 == hid.slot_id
-        {
-            acknowledge_event(controller)?;
-            if ((status >> 24) & 0xff) as u8 == 1 {
-                let index = (hid.device_id - 1) as usize;
-                let bytes = core::slice::from_raw_parts(
-                    USB_INTERRUPT_REPORT_BUFFER[index].0.as_ptr() as *const u8,
-                    8,
-                );
-                if let Some(report) = decode_boot_keyboard_report(bytes) {
-                    for event in diff_hid_boot_reports(hid.previous_report, report)
-                        .into_iter()
-                        .flatten()
-                    {
-                        publish_keyboard_event(event);
+/// Single event-ring consumer for the runtime. BOT owns its exact slot/DCI
+/// while waiting, HID owns only its interrupt IN endpoint. No polling path
+/// can acknowledge a pending storage completion.
+unsafe fn service_async_event(c:&mut XhciController,hids:&mut[Option<HidDeviceRecord>],
+    active_storage:Option<(u8,u8)>)->Result<bool,UsbKbdError>{
+    let event=core::ptr::addr_of!(XHCI_EVENT_RING.0).cast::<u64>().add(c.event_index*2);
+    let word=event.add(1).read_volatile();
+    let control=(word>>32) as u32;
+    if control&1 != u32::from(c.event_cycle){return Ok(false);}
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+    match route_async_event(control,c.command_failed,active_storage,hids){
+        AsyncEventRoute::Ignore=>{acknowledge_event(c)?;Ok(true)}
+        AsyncEventRoute::Hid(i)=>{
+            let Some(hid)=hids[i].as_mut() else{return Ok(false);};
+            let pointer=event.read_volatile();
+            acknowledge_event(c)?;
+            if !hid.polling_live{return Ok(true);}
+            let index=(hid.device_id-1) as usize;
+            let head=XHCI_INTERRUPT_IN_DEQUEUE_INDEX[index];
+            let expected=dma_address(core::ptr::addr_of!(XHCI_INTERRUPT_IN_RINGS[index].0[head*2]) as u64);
+            let status=word as u32;
+            let completion=(status>>24) as u8;
+            let residual=(status&0x00ff_ffff) as usize;
+            if expected!=Ok(pointer) || residual>8 ||
+                !((completion==1 && residual==0) || completion==13){
+                // An optional HID failure must never poison the root disk.
+                hid.polling_live=false;
+                crate::kprintln!("[usbkbd] interrupt endpoint stopped: slot={} cc={} residue={}",hid.slot_id,completion,residual);
+            }else{
+                if residual==0{
+                    let bytes=core::slice::from_raw_parts(USB_INTERRUPT_REPORT_BUFFER[index].0.as_ptr().cast::<u8>(),8);
+                    if let Some(report)=decode_boot_keyboard_report(bytes){
+                        if !report.keys.iter().any(|&key|matches!(key,1..=3)){
+                            for event in diff_hid_boot_reports(hid.previous_report,report).into_iter().flatten(){
+                                publish_keyboard_event(event);
+                            }
+                            hid.previous_report=report;
+                        }
                     }
-                    hid.previous_report = report;
                 }
-                XHCI_INTERRUPT_IN_DEQUEUE_INDEX[index] += 1;
-                if XHCI_INTERRUPT_IN_DEQUEUE_INDEX[index] >= 31 {
-                    XHCI_INTERRUPT_IN_DEQUEUE_INDEX[index] = 0;
-                    XHCI_INTERRUPT_IN_CYCLE[index] = !XHCI_INTERRUPT_IN_CYCLE[index];
-                }
-                prime_interrupt_in_transfer(controller, hid)?;
+                XHCI_INTERRUPT_IN_DEQUEUE_INDEX[index]=(head+1)%31;
+                if head==30{XHCI_INTERRUPT_IN_CYCLE[index]=!XHCI_INTERRUPT_IN_CYCLE[index];}
+                if prime_interrupt_in_transfer(c,hid).is_err(){hid.polling_live=false;}
             }
-            return Ok(());
+            if !hid.polling_live{
+                // Release modifiers and down keys rather than leave the
+                // terminal in a stuck-shift or control state.
+                for event in diff_hid_boot_reports(hid.previous_report,HidBootKeyboardReport::default()).into_iter().flatten(){
+                    publish_keyboard_event(event);
+                }
+                hid.previous_report=HidBootKeyboardReport::default();
+            }
+            Ok(true)
         }
-        core::hint::spin_loop();
-        count += 1;
+        _=>Ok(false),
     }
-    Ok(())
+}
+
+pub fn poll_configured_hid_keyboards(){
+    let Some(mut stack)=USB_DRIVER_STACK.try_lock() else{return;};
+    let Some(mut c)=stack.xhci else{return;};
+    // Never wait for a device NAK or spin on an empty event ring. BOT polls
+    // use the same consumer while holding this lock.
+    for _ in 0..64 {
+        if !matches!(unsafe{service_async_event(&mut c,&mut stack.hids,None)},Ok(true)){break;}
+    }
+    stack.xhci=Some(c);
 }
 
 pub fn decode_boot_keyboard_report(bytes: &[u8]) -> Option<HidBootKeyboardReport> {
@@ -3288,6 +3332,7 @@ pub struct UsbEndpointDescriptor {
     pub interval: u8,
     /// SuperSpeed Endpoint Companion descriptor bMaxBurst, if present.
     pub max_burst: Option<u8>,
+    pub bytes_per_interval:Option<u16>,
 }
 
 impl UsbEndpointDescriptor {
@@ -3350,6 +3395,7 @@ pub fn scan_configuration_descriptor(bytes: &[u8]) -> Result<UsbConfigurationSca
     let mut offset = 0usize;
     let mut interface_kind = 0u8;
     let mut last_bulk = None;
+    let mut last_hid=false;
     while offset < total_length as usize {
         let remaining = total_length as usize - offset;
         if remaining < 2 {
@@ -3360,7 +3406,7 @@ pub fn scan_configuration_descriptor(bytes: &[u8]) -> Result<UsbConfigurationSca
         if length < 2 || length > remaining {
             return Err(DriverError::DescriptorMalformed);
         }
-        if descriptor_type != 0x30 { last_bulk = None; }
+        if descriptor_type != 0x30 { last_bulk = None;last_hid=false; }
         match descriptor_type {
             4 if length >= 9 => {
                 interface_kind = 0;
@@ -3392,9 +3438,11 @@ pub fn scan_configuration_descriptor(bytes: &[u8]) -> Result<UsbConfigurationSca
                     max_packet_size: u16::from_le_bytes([bytes[offset + 4], bytes[offset + 5]]),
                     interval: bytes[offset + 6],
                     max_burst: None,
+                    bytes_per_interval:None,
                 };
                 if interface_kind == 1 && endpoint.is_interrupt_in() && endpoint.max_packet_size >= 8 {
                     scan.interrupt_in = Some(endpoint);
+                    last_hid=true;
                 }
                 if interface_kind == 2 && endpoint.is_bulk_in() {
                     scan.bulk_in = Some(endpoint);
@@ -3403,6 +3451,14 @@ pub fn scan_configuration_descriptor(bytes: &[u8]) -> Result<UsbConfigurationSca
                 if interface_kind == 2 && endpoint.is_bulk_out() {
                     scan.bulk_out = Some(endpoint);
                     last_bulk = Some(false);
+                }
+            }
+            0x30 if interface_kind==1 && last_hid=>{
+                last_hid=false;
+                if length<6 || bytes[offset+2]>15{return Err(DriverError::DescriptorMalformed);}
+                if let Some(ep)=scan.interrupt_in.as_mut(){
+                    ep.max_burst=Some(bytes[offset+2]);
+                    ep.bytes_per_interval=Some(u16::from_le_bytes([bytes[offset+4],bytes[offset+5]]));
                 }
             }
             0x30 if interface_kind == 2 => {
@@ -3442,6 +3498,52 @@ mod tests {
         assert_eq!(choice,RootChoice::Ambiguous);
         choice.observe((2,8));
         assert_eq!(choice,RootChoice::Ambiguous);
+    }
+
+    fn test_hid(slot:u8,ep:u8)->HidDeviceRecord{
+        HidDeviceRecord{device_id:slot,slot_id:slot,interface_number:0,
+            interrupt_in_endpoint:ep,max_packet_size:8,interval:10,speed_class:UsbSpeed::Full,
+            max_burst:None,bytes_per_interval:None,configuration_value:1,polling_live:true,
+            previous_report:HidBootKeyboardReport::default(),boot_keyboard:true}
+    }
+
+    #[test]
+    fn runtime_event_routing_isolates_storage_and_hid_slots(){
+        let hids=[Some(test_hid(2,0x81)),Some(test_hid(3,0x82)),None,None];
+        let control=|typ:u32,slot:u32,dci:u32|1|(typ<<10)|(dci<<16)|(slot<<24);
+        let storage=Some((4,5));
+        assert_eq!(route_async_event(control(32,4,5),false,storage,&hids),AsyncEventRoute::Storage);
+        assert_eq!(route_async_event(control(32,2,3),false,storage,&hids),AsyncEventRoute::Hid(0));
+        assert_eq!(route_async_event(control(32,3,5),false,storage,&hids),AsyncEventRoute::Hid(1));
+        assert_eq!(route_async_event(control(32,4,1),false,storage,&hids),AsyncEventRoute::Unknown);
+        assert_eq!(route_async_event(control(32,2,1),false,storage,&hids),AsyncEventRoute::Ignore);
+        assert_eq!(route_async_event(control(34,0,0),false,storage,&hids),AsyncEventRoute::Ignore);
+        assert_eq!(route_async_event(control(33,2,0),true,storage,&hids),AsyncEventRoute::Ignore);
+        assert_eq!(route_async_event(control(33,2,0),false,storage,&hids),AsyncEventRoute::Unknown);
+    }
+
+    #[test]
+    fn hid_interval_and_esit_payload_depend_on_protocol_speed(){
+        assert_eq!(hid_interrupt_parameters(UsbSpeed::Low,8,10,None,None),Some((6,8)));
+        assert_eq!(hid_interrupt_parameters(UsbSpeed::Full,8,1,None,None),Some((3,8)));
+        assert_eq!(hid_interrupt_parameters(UsbSpeed::High,64,4,None,None),Some((3,64)));
+        assert_eq!(hid_interrupt_parameters(UsbSpeed::Super,64,4,Some(0),Some(8)),Some((3,8)));
+        assert_eq!(hid_interrupt_parameters(UsbSpeed::Low,16,10,None,None),None);
+        assert_eq!(hid_interrupt_parameters(UsbSpeed::High,0x0808,1,None,None),None);
+        assert_eq!(hid_interrupt_parameters(UsbSpeed::High,8,17,None,None),None);
+        assert_eq!(hid_interrupt_parameters(UsbSpeed::Super,64,4,Some(1),Some(8)),None);
+    }
+    #[test]
+    fn superspeed_hid_companion_supplies_esit_payload(){
+        let config=[
+            9,2,31,0,1,1,0,0x80,50,
+            9,4,0,0,1,3,1,1,0,
+            7,5,0x81,3,64,0,4,
+            6,0x30,0,0,8,0,
+        ];
+        let ep=scan_configuration_descriptor(&config).unwrap().interrupt_in.unwrap();
+        assert_eq!(ep.max_burst,Some(0));
+        assert_eq!(ep.bytes_per_interval,Some(8));
     }
 
     #[test]

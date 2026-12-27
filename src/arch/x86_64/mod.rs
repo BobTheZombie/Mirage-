@@ -1638,31 +1638,6 @@ fn initialize_input_hardware(
     #[cfg(not(feature = "hw-i8042"))]
     boot_phase_skipped(BootPhase::I8042, "hw-i8042 feature disabled");
 
-    #[cfg(feature = "hw-ps2-keyboard")]
-    {
-        boot_phase_start(BootPhase::Ps2Keyboard);
-        // Keep early PS/2 input non-blocking during architecture bring-up.
-        // IRQ1 delivery is not a boot dependency and enabling it here can leave
-        // QEMU servicing keyboard interrupts before the post-kernel pipeline
-        // reaches BootInfoApplied/Supervisor/MTSS.  Polling still allows the
-        // debug-shell hotkey path to drain scancodes without gating boot on the
-        // first key event.
-        match PS2_KEYBOARD_DRIVER.initialize(false) {
-            Ok(()) => {
-                boot_phase_ok(BootPhase::Ps2Keyboard);
-            }
-            Err(error) => {
-                crate::kernel::boot_phase::boot_phase_degraded(
-                    BootPhase::Ps2Keyboard,
-                    "PS/2 keyboard probe failed; input optional",
-                );
-                crate::kprintln!("PS/2 keyboard initialization failed: {:?}", error);
-            }
-        }
-    }
-    #[cfg(not(feature = "hw-ps2-keyboard"))]
-    boot_phase_skipped(BootPhase::Ps2Keyboard, "hw-ps2-keyboard feature disabled");
-
     #[cfg(feature = "hw-usb-hid")]
     {
         let usb_status =
@@ -1710,6 +1685,34 @@ fn initialize_input_hardware(
         boot_phase_skipped(BootPhase::UsbHid, "hw-usb-hid feature disabled");
         boot_phase_skipped(BootPhase::UsbKeyboard, "hw-usb-hid feature disabled");
     }
+
+    // Bring up the physical i8042 only after xHCI has taken firmware
+    // ownership. Legacy USB keyboard SMI emulation must not masquerade
+    // as the physical PS/2 keyboard during this probe.
+    #[cfg(feature = "hw-ps2-keyboard")]
+    {
+        boot_phase_start(BootPhase::Ps2Keyboard);
+        // Keep early PS/2 input non-blocking during architecture bring-up.
+        // IRQ1 delivery is not a boot dependency and enabling it here can leave
+        // QEMU servicing keyboard interrupts before the post-kernel pipeline
+        // reaches BootInfoApplied/Supervisor/MTSS.  Polling still allows the
+        // debug-shell hotkey path to drain scancodes without gating boot on the
+        // first key event.
+        match PS2_KEYBOARD_DRIVER.initialize(false) {
+            Ok(()) => {
+                boot_phase_ok(BootPhase::Ps2Keyboard);
+            }
+            Err(error) => {
+                crate::kernel::boot_phase::boot_phase_degraded(
+                    BootPhase::Ps2Keyboard,
+                    "PS/2 keyboard probe failed; input optional",
+                );
+                crate::kprintln!("PS/2 keyboard initialization failed: {:?}", error);
+            }
+        }
+    }
+    #[cfg(not(feature = "hw-ps2-keyboard"))]
+    boot_phase_skipped(BootPhase::Ps2Keyboard, "hw-ps2-keyboard feature disabled");
 
     #[cfg(feature = "hw-acpi-ec")]
     {
