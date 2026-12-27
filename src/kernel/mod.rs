@@ -770,6 +770,12 @@ fn read_ext4_superblock(
     Ok(())
 }
 
+// A component boundary matters: /build-other is not inside /build.
+fn path_within_root(path:&str, root:&str)->bool {
+    path.starts_with('/') && (root=="/" || path==root ||
+        path.strip_prefix(root).is_some_and(|suffix|suffix.starts_with('/')))
+}
+
 struct KernelPathBuf {
     bytes: [u8; MAX_PATH_BYTES],
     len: usize,
@@ -796,10 +802,6 @@ impl KernelPathBuf {
 
     fn as_path(&self) -> KernelResult<Path<'_>> {
         Path::new(self.as_str()).map_err(map_path_error)
-    }
-
-    fn truncate_to_root(&mut self, root_len: usize) {
-        self.len = root_len.max(1);
     }
 
     fn push_component(&mut self, component: &str) -> KernelResult<()> {
@@ -2597,6 +2599,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             },
             SyscallNumber::Mount => self.syscall_mount(context),
             SyscallNumber::Chdir => self.syscall_chdir(context),
+            SyscallNumber::Chroot => self.syscall_chroot(context),
             SyscallNumber::Fchdir => self.syscall_fchdir(context),
             SyscallNumber::Getcwd => self.syscall_getcwd(context),
             SyscallNumber::Faccessat => self.syscall_faccessat(context),
@@ -3951,7 +3954,8 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
     }
 
     fn syscall_spawn(&mut self, context: SyscallContext) -> KernelResult<u64> {
-        let resolved = copy_user_path_with_len(context.arg(0), context.arg(1) as usize)?;
+        let raw = copy_user_path_with_len(context.arg(0), context.arg(1) as usize)?;
+        let resolved = self.resolve_path_str(context.caller,AT_FDCWD as u64,raw.as_str())?;
         #[cfg(not(test))]
         if context.caller.raw() == 1 && resolved.as_str() == crate::kernel::boot_runtime::BOOTRT_MOUNTED_DISPATCHER {
             let image = self.boot_runtime_image.as_ref().and_then(|fs| fs.file_bytes(resolved.as_str()))
@@ -5007,6 +5011,9 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
     }
 
     fn syscall_mount(&self, context: SyscallContext) -> KernelResult<u64> {
+        if self.process_files(context.caller)?.root().as_str()!="/" {
+            return Err(KernelError::Filesystem(VfsError::Unsupported));
+        }
         if context.arg(0) != 0 {
             let _source = user_cstr(context.arg(0))?;
         }
@@ -5020,6 +5027,60 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             return Err(KernelError::Filesystem(VfsError::Unsupported));
         }
         Ok(0)
+    }
+
+    /// Development chroot: QFS directory roots only, effective UID zero.
+    /// Reset cwd atomically with the root, rather than retaining an outside
+    /// cwd. This is a filesystem view, not a capability or namespace sandbox.
+    fn syscall_chroot(&mut self,context:SyscallContext)->KernelResult<u64>{
+        if self.process_credentials(context.caller)?.euid!=0 {
+            return Err(KernelError::Filesystem(VfsError::PermissionDenied));
+        }
+        if !matches!(&self.root_fs,RootFileSystem::Qfs(_)) {
+            return Err(KernelError::Filesystem(VfsError::Unsupported));
+        }
+        let path=self.resolve_user_path(context.caller,AT_FDCWD as u64,context.arg(0))?;
+        let stat=self.root_fs.stat(path.as_path()?).map_err(KernelError::Filesystem)?;
+        if stat.kind!=InodeKind::Directory {
+            return Err(KernelError::Filesystem(VfsError::NotDirectory));
+        }
+        let new_root=ProcessPath::from_path(path.as_path()?);
+        let files=self.process_files_mut(context.caller)?;
+        files.set_root(new_root,stat.inode);
+        files.set_cwd(new_root);
+        Ok(0)
+    }
+
+    // A pathname snapshot cannot follow arbitrary directory renames yet.
+    // Fail closed if a root is removed, renamed, or replaced instead of
+    // silently resolving a new directory at the old root pathname.
+    fn checked_process_root(&self,pid:ProcessId)->KernelResult<ProcessPath>{
+        let files=self.process_files(pid)?;
+        let root=files.root();
+        if root.as_str()!="/" {
+            let metadata=self.root_fs.stat(Path::new(root.as_str()).map_err(map_path_error)?)
+                .map_err(KernelError::Filesystem)?;
+            if metadata.kind!=InodeKind::Directory || metadata.inode!=files.root_inode(){
+                return Err(KernelError::Filesystem(VfsError::NotFound));
+            }
+        }
+        Ok(root)
+    }
+
+    fn checked_directory_fd_path(&self,pid:ProcessId,fd:usize,root:&str)->KernelResult<KernelPathBuf>{
+        let description=self.fd_description(pid,fd)?;
+        let file=self.open_files.get(description).map_err(map_file_table_error)?;
+        let stat=self.root_fs.fstat(&file).map_err(KernelError::Filesystem)?;
+        if stat.kind!=InodeKind::Directory{return Err(KernelError::Filesystem(VfsError::NotDirectory));}
+        if !path_within_root(file.path(),root){
+            return Err(KernelError::Filesystem(VfsError::PermissionDenied));
+        }
+        // Fd paths are snapshots. Never use a replaced path as a dirfd.
+        let path=KernelPathBuf::from_str(file.path())?;
+        if root!="/" && self.root_fs.stat(path.as_path()?).map_err(KernelError::Filesystem)?.inode!=stat.inode {
+            return Err(KernelError::Filesystem(VfsError::NotFound));
+        }
+        Ok(path)
     }
 
     fn syscall_chdir(&mut self, context: SyscallContext) -> KernelResult<u64> {
@@ -5037,30 +5098,26 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
     }
 
     fn syscall_fchdir(&mut self, context: SyscallContext) -> KernelResult<u64> {
-        let description = self.fd_description(context.caller, context.arg(0) as usize)?;
-        let file = self
-            .open_files
-            .get(description)
-            .map_err(map_file_table_error)?;
-        let stat = self.root_fs.fstat(&file).map_err(KernelError::Filesystem)?;
-        if stat.kind != crate::kernel::fs::inode::InodeKind::Directory {
-            return Err(KernelError::Filesystem(VfsError::NotDirectory));
-        }
-        let path = Path::new(file.path()).map_err(map_path_error)?;
-        self.process_files_mut(context.caller)?
-            .set_cwd(ProcessPath::from_path(path));
+        let root=self.checked_process_root(context.caller)?;
+        let path=self.checked_directory_fd_path(context.caller,context.arg(0) as usize,root.as_str())?;
+        self.process_files_mut(context.caller)?.set_cwd(ProcessPath::from_path(path.as_path()?));
         Ok(0)
     }
 
     fn syscall_getcwd(&self, context: SyscallContext) -> KernelResult<u64> {
-        let buffer = user_slice_mut(context.arg(0), context.arg(1) as usize)?;
-        let cwd = self.process_files(context.caller)?.cwd();
-        let raw = cwd.as_str().as_bytes();
-        if buffer.len() < raw.len() + 1 {
-            return Err(KernelError::InvalidArgument);
+        let root=self.checked_process_root(context.caller)?;
+        let cwd=self.process_files(context.caller)?.cwd();
+        let root=root.as_str();
+        let cwd=cwd.as_str();
+        if !path_within_root(cwd,root){
+            return Err(KernelError::Filesystem(VfsError::NotFound));
         }
+        let visible=if root=="/" {cwd} else if cwd==root {"/"} else {&cwd[root.len()..]};
+        let raw=visible.as_bytes();
+        let buffer=user_slice_mut(context.arg(0),context.arg(1) as usize)?;
+        if buffer.len()<raw.len()+1{return Err(KernelError::InvalidArgument);}
         buffer[..raw.len()].copy_from_slice(raw);
-        buffer[raw.len()] = 0;
+        buffer[raw.len()]=0;
         Ok(context.arg(0))
     }
 
@@ -5249,37 +5306,26 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         raw: &str,
     ) -> KernelResult<KernelPathBuf> {
         Path::new_unchecked_rooted(raw).map_err(map_path_error)?;
-        let files = self.process_files(pid)?;
-        let root = files.root();
-        let root_str = root.as_str();
-        let root_len = root.len();
-        let mut resolved = if raw.starts_with('/') {
+        let root=self.checked_process_root(pid)?;
+        let root_str=root.as_str();
+        let mut resolved=if raw.starts_with('/') {
             KernelPathBuf::from_str(root_str)?
-        } else if dirfd as i32 == AT_FDCWD {
-            KernelPathBuf::from_str(files.cwd().as_str())?
+        } else if dirfd as i32==AT_FDCWD {
+            KernelPathBuf::from_str(self.process_files(pid)?.cwd().as_str())?
         } else {
-            let description = files
-                .get(dirfd as usize)
-                .map_err(map_process_file_table_error)?
-                .description();
-            let file = self
-                .open_files
-                .get(description)
-                .map_err(map_file_table_error)?;
-            let metadata = self.root_fs.fstat(&file).map_err(KernelError::Filesystem)?;
-            if metadata.kind != crate::kernel::fs::inode::InodeKind::Directory {
-                return Err(KernelError::Filesystem(VfsError::NotDirectory));
-            }
-            KernelPathBuf::from_str(file.path())?
+            self.checked_directory_fd_path(pid,dirfd as usize,root_str)?
         };
+        if !path_within_root(resolved.as_str(),root_str){
+            return Err(KernelError::Filesystem(VfsError::PermissionDenied));
+        }
         for component in raw.split('/') {
-            let before = resolved.len;
+            // Walk only inside the selected root. Absolute or relative
+            // aliases with arbitrarily many ".." cannot ascend past it.
+            if component==".." && resolved.as_str()==root_str {continue;}
             resolved.push_component(component)?;
-            if component == ".." && resolved.len < root_len {
-                resolved.truncate_to_root(root_len);
-            } else if before < root_len {
-                resolved.truncate_to_root(root_len);
-            }
+        }
+        if !path_within_root(resolved.as_str(),root_str){
+            return Err(KernelError::Filesystem(VfsError::PermissionDenied));
         }
         if raw.ends_with('/') && fs::procfs::Node::lookup(resolved.as_path()?.as_str()).is_ok_and(|node| !node.is_dir()) {
             return Err(KernelError::Filesystem(VfsError::NotDirectory));
@@ -9754,6 +9800,53 @@ mod tests {
             assert!(matches!(kernel.clone_thread(request),Err(KernelError::AllocationFailed)));
             assert_eq!(kernel.open_files.ref_count(description).unwrap(),baseline);
         }
+    }
+
+    #[test]
+    fn chroot_confines_paths_cwd_dirfds_and_inherited_process_roots() {
+        let mut kernel=boot_kernel();
+        use_in_memory_qfs(&mut kernel);
+        let root=kernel.spawn_initial_process(Credentials::system()).unwrap();
+        let cred=FsCredentials::kernel();
+        for path in ["/jail","/jail/work","/jail-other"] {
+            kernel.root_fs.mkdir(Path::new(path).unwrap(),fs::Permissions::new(0o755,0,0),cred).unwrap();
+        }
+        let open_dir=|k:&mut Kernel<16,4>,path:&[u8]| {
+            k.handle_syscall(SyscallNumber::OpenAt.raw(),SyscallContext::new(root,None,
+                [AT_FDCWD as u64,path.as_ptr() as u64,(fs::O_RDONLY|fs::O_DIRECTORY) as u64,0,0,0])).unwrap()
+        };
+        let outside=open_dir(&mut kernel,b"/jail-other\0");
+        let inside=open_dir(&mut kernel,b"/jail/work\0");
+        let mut cwd=[0u8;128];
+        let getcwd=|k:&mut Kernel<16,4>,buf:&mut [u8]| {
+            k.handle_syscall(SyscallNumber::Getcwd.raw(),SyscallContext::new(root,None,
+                [buf.as_mut_ptr() as u64,buf.len() as u64,0,0,0,0])).unwrap()
+        };
+        let newroot=b"/jail\0";
+        kernel.handle_syscall(SyscallNumber::Chroot.raw(),SyscallContext::new(root,None,
+            [newroot.as_ptr() as u64,0,0,0,0,0])).unwrap();
+        getcwd(&mut kernel,&mut cwd);
+        assert_eq!(&cwd[..2],b"/\0");
+        for input in ["/","/../../..","../../../","/work/../.."] {
+            assert_eq!(kernel.resolve_path_str(root,AT_FDCWD as u64,input).unwrap().as_str(),"/jail");
+        }
+        assert_eq!(kernel.resolve_path_str(root,inside,"../../usr").unwrap().as_str(),"/jail/usr");
+        assert!(matches!(kernel.resolve_path_str(root,outside,"."),Err(KernelError::Filesystem(VfsError::PermissionDenied))));
+        assert!(matches!(kernel.handle_syscall(SyscallNumber::Fchdir.raw(),
+            SyscallContext::new(root,None,[outside,0,0,0,0,0])),Err(KernelError::Filesystem(VfsError::PermissionDenied))));
+        kernel.handle_syscall(SyscallNumber::Fchdir.raw(),SyscallContext::new(root,None,[inside,0,0,0,0,0])).unwrap();
+        getcwd(&mut kernel,&mut cwd);
+        assert_eq!(&cwd[..6],b"/work\0");
+        let child=kernel.spawn_child_process(root,0,ProcessPriority::Normal,Credentials::user()).unwrap();
+        assert_eq!(kernel.resolve_path_str(child,AT_FDCWD as u64,"/").unwrap().as_str(),"/jail");
+        let slash=b"/\0";
+        assert!(matches!(kernel.handle_syscall(SyscallNumber::Chroot.raw(),SyscallContext::new(child,None,
+            [slash.as_ptr() as u64,0,0,0,0,0])),Err(KernelError::Filesystem(VfsError::PermissionDenied))));
+        // A trusted process can move a directory, but a stale jailed
+        // root must then fail closed instead of following a replacement.
+        kernel.root_fs.rename(Path::new("/jail").unwrap(),Path::new("/moved").unwrap(),cred).unwrap();
+        kernel.root_fs.mkdir(Path::new("/jail").unwrap(),fs::Permissions::new(0o755,0,0),cred).unwrap();
+        assert!(matches!(kernel.resolve_path_str(root,AT_FDCWD as u64,"/"),Err(KernelError::Filesystem(VfsError::NotFound))));
     }
 
     #[test]

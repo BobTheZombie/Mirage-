@@ -191,6 +191,7 @@ int fcntl(int fd,int cmd,...){
 }
 int remove(const char *p){if(unlink(p)==0)return 0; if(errno==EISDIR)return rmdir(p);return -1;}
 int chdir(const char *p){return (int)C1(CHDIR,p);}
+int chroot(const char *p){return (int)C1(CHROOT,p);}
 int fchdir(int fd){return (int)C1(FCHDIR,fd);}
 char *getcwd(char *p,size_t n){
     int allocated=0;

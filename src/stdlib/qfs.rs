@@ -240,8 +240,17 @@ impl StdQfsBlockDevice {
     }
 
     /// Creates an adapter over an existing image with an explicit sector size.
-    pub fn with_sector_size(file: File, sector_size: usize) -> Result<Self, DeviceError> {
-        let len = file.metadata().map_err(map_std_error)?.len();
+    pub fn with_sector_size(mut file: File, sector_size: usize) -> Result<Self, DeviceError> {
+        let metadata = file.metadata().map_err(map_std_error)?;
+        #[cfg(target_os = "linux")]
+        let len = {
+            use std::os::unix::fs::FileTypeExt;
+            if metadata.file_type().is_block_device() {
+                file.seek(SeekFrom::End(0)).map_err(map_std_error)?
+            } else { metadata.len() }
+        };
+        #[cfg(not(target_os = "linux"))]
+        let len = metadata.len();
         let sector_count = sector_count_from_len(len, sector_size)?;
         Ok(Self {
             file: Mutex::new(file),
@@ -854,3 +863,6 @@ fn dump_mounted_superblock(
     ))?;
     Ok(crate::kernel::fs::qfs_format::read_superblock(device)?)
 }
+
+#[cfg(target_os = "linux")]
+mod host_mount;

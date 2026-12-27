@@ -278,6 +278,7 @@ pub enum SyscallNumber {
     RtSigsuspend = 277,
     Fchmod = 278,
     KernelRestart = 279,
+    Chroot = 280,
 }
 
 impl SyscallNumber {
@@ -401,6 +402,7 @@ impl SyscallNumber {
             277 => Some(Self::RtSigsuspend),
             278 => Some(Self::Fchmod),
             279 => Some(Self::KernelRestart),
+            280 => Some(Self::Chroot),
             _ => None,
         }
     }
@@ -441,6 +443,7 @@ pub const MIRAGE_SYSCALL_RT_SIGSUSPEND: u64 = SyscallNumber::RtSigsuspend.raw();
 pub const MIRAGE_SYSCALL_FCHMOD: u64 = SyscallNumber::Fchmod.raw();
 pub const MIRAGE_SYSCALL_MOUNT: u64 = SyscallNumber::Mount.raw();
 pub const MIRAGE_SYSCALL_CHDIR: u64 = SyscallNumber::Chdir.raw();
+pub const MIRAGE_SYSCALL_CHROOT: u64 = SyscallNumber::Chroot.raw();
 pub const MIRAGE_SYSCALL_FCHDIR: u64 = SyscallNumber::Fchdir.raw();
 pub const MIRAGE_SYSCALL_GETCWD: u64 = SyscallNumber::Getcwd.raw();
 pub const MIRAGE_SYSCALL_FACCESSAT: u64 = SyscallNumber::Faccessat.raw();

@@ -722,7 +722,7 @@ gnu-programs: gnu-sysroot-check gnu-sources
 install-gnu-programs: gnu-programs
 	python3 tools/gnu-port-stage.py --clean "$(abspath $(BUILD_DIR))"
 	mkdir -p $(BUILD_DIR)/rootfs/usr/bin
-	install -m755 $(BUILD_DIR)/libmirage/gnu-smoke $(BUILD_DIR)/libmirage/accel-smoke $(BUILD_DIR)/libmirage/posix-process $(BUILD_DIR)/libmirage/pthread-smoke $(BUILD_DIR)/libmirage/math-smoke $(BUILD_DIR)/libmirage/stdio-buffer-smoke $(BUILD_DIR)/libmirage/smp-scale-smoke $(BUILD_DIR)/libmirage/mtss-bench $(BUILD_DIR)/libmirage/kernel-restart $(BUILD_DIR)/gnu/bin/hello $(BUILD_DIR)/gnu/bin/true $(BUILD_DIR)/gnu/bin/false $(addprefix $(BUILD_DIR)/gnu/bin/,echo printenv basename dirname) $(BUILD_DIR)/rootfs/usr/bin/
+	install -m755 $(BUILD_DIR)/libmirage/gnu-smoke $(BUILD_DIR)/libmirage/accel-smoke $(BUILD_DIR)/libmirage/posix-process $(BUILD_DIR)/libmirage/pthread-smoke $(BUILD_DIR)/libmirage/math-smoke $(BUILD_DIR)/libmirage/stdio-buffer-smoke $(BUILD_DIR)/libmirage/smp-scale-smoke $(BUILD_DIR)/libmirage/mtss-bench $(BUILD_DIR)/libmirage/kernel-restart $(BUILD_DIR)/libmirage/mirage-chroot $(BUILD_DIR)/gnu/bin/hello $(BUILD_DIR)/gnu/bin/true $(BUILD_DIR)/gnu/bin/false $(addprefix $(BUILD_DIR)/gnu/bin/,echo printenv basename dirname) $(BUILD_DIR)/rootfs/usr/bin/
 	+@set -e; $(foreach port,$(GNU_FULL_PORTS),echo "Installing GNU port: $(port)"; $(MAKE) gnu-port-install GNU_PORT="$(port)";) :
 	+@case "$(GNU_TOOLCHAIN)" in "" ) ;; binutils) $(MAKE) gnu-binutils ;; gcc) $(MAKE) gnu-gcc ;; *) echo "invalid GNU_TOOLCHAIN" >&2; exit 1 ;; esac
 
@@ -826,3 +826,15 @@ qemu-smp-qfs-binutils:
 	+$(MAKE) qemu-smp-qfs GNU_FULL_PORTS="coreutils bash" GNU_TOOLCHAIN=binutils
 qemu-smp-qfs-gcc:
 	+$(MAKE) qemu-smp-qfs GNU_FULL_PORTS="coreutils bash" GNU_TOOLCHAIN=gcc
+
+# Host-side QFS tools. libfuse3 is a Linux-only optional dependency.
+.PHONY: qfs-mount qfs-enter
+qfs-mount:
+	pkg-config --exists fuse3
+	+$(CARGO) build --release --features qfs-std --lib
+	mkdir -p $(BUILD_DIR)
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror $$(pkg-config --cflags fuse3) tools/qfs-mount.c target/release/libmirage.a -Wl,--gc-sections $$(pkg-config --libs fuse3) -ldl -lpthread -lm -lrt -lutil -o $(BUILD_DIR)/qfs-mount
+
+QFS_ENTER_ARGS ?=
+qfs-enter:
+	python3 tools/qfs-enter.py "$(USB_IMAGE)" $(QFS_ENTER_ARGS)

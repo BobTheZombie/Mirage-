@@ -72,6 +72,7 @@ int truncate(const char *,off_t);
 int unlinkat(int, const char *, int);
 int rmdir(const char *);
 int chdir(const char *);
+int chroot(const char *);
 int fchdir(int);
 char *getcwd(char *, size_t);
 int access(const char *, int);

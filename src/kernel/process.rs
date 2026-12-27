@@ -1,6 +1,6 @@
 //! Process control structures for the Mirage kernel.
 
-use crate::kernel::fs::{DescriptorFlags, FileDescriptionId, Path, Permissions, MAX_PATH_BYTES};
+use crate::kernel::fs::{DescriptorFlags, FileDescriptionId, InodeId, Path, Permissions, MAX_PATH_BYTES};
 use crate::subkernel::{Credentials, SecurityLabel};
 
 pub const MAX_PENDING_SIGNALS: usize = 32;
@@ -380,6 +380,7 @@ pub struct ProcessFileTable<const MAX: usize> {
     descriptors: [Option<FileDescriptor>; MAX],
     cwd: ProcessPath,
     root: ProcessPath,
+    root_inode: InodeId,
     umask: Permissions,
 }
 
@@ -389,6 +390,7 @@ impl<const MAX: usize> ProcessFileTable<MAX> {
             descriptors: [None; MAX],
             cwd: ProcessPath::root(),
             root: ProcessPath::root(),
+            root_inode: InodeId::ROOT,
             umask: Permissions::new(0o022, 0, 0),
         }
     }
@@ -405,8 +407,13 @@ impl<const MAX: usize> ProcessFileTable<MAX> {
         self.cwd = cwd;
     }
 
-    pub fn set_root(&mut self, root: ProcessPath) {
+    pub const fn root_inode(&self) -> InodeId {
+        self.root_inode
+    }
+
+    pub fn set_root(&mut self, root: ProcessPath, inode: InodeId) {
         self.root = root;
+        self.root_inode = inode;
     }
 
     pub const fn umask(&self) -> Permissions {
