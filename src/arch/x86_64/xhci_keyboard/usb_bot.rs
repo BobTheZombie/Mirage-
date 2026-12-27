@@ -23,7 +23,27 @@ struct Disk {
     device_id: u8, slot: u8, in_dci: u8, out_dci: u8,
     head: [usize; 2], cycle: [bool; 2],
     tag: u32, sectors: u64, size: usize, failed: bool,
+    #[cfg(feature="qfs-root-usb")]
+    cache: CachePolicy,
 }
+
+#[cfg(feature="qfs-root-usb")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CachePolicy { ReadOnly, Sync10, Sync16, WriteThrough, Fua }
+
+#[cfg(feature="qfs-root-usb")]
+impl CachePolicy {
+    fn writable(self)->bool { self!=Self::ReadOnly }
+}
+
+#[cfg(feature="qfs-root-usb")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CacheAttempt { Full, Mode6, Mode10, ReadOnly }
+
+#[cfg(feature="qfs-root-usb")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RootAdmission { Ready, Retry(CacheAttempt), Reject }
+
 
 fn error() -> UsbKbdError { UsbKbdError::InvalidMmio("USB BOT transfer/protocol failure") }
 fn dci(endpoint: u8) -> u8 { (endpoint & 15) * 2 + u8::from(endpoint & 0x80 != 0) }
@@ -69,12 +89,19 @@ fn read_cdb(lba: u32, count: u16) -> [u8; 10] {
     cdb[7..9].copy_from_slice(&count.to_be_bytes()); cdb
 }
 #[cfg(feature="qfs-root-usb")]
-fn write_cdb(lba: u32, count: u16) -> [u8; 10] {
-    let mut cdb = read_cdb(lba,count); cdb[0] = 0x2a; cdb
+fn write_cdb(lba: u32, count: u16, fua: bool) -> [u8; 10] {
+    let mut cdb = read_cdb(lba,count); cdb[0] = 0x2a;
+    if fua { cdb[1] |= 1<<3; }
+    cdb
 }
+#[cfg(feature="qfs-root-usb")]
+const SYNC10: [u8;10]=[0x35,0,0,0,0,0,0,0,0,0];
+#[cfg(feature="qfs-root-usb")]
+const SYNC16: [u8;16]=[0x91,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0];
+
 
 unsafe fn transfer(c: &mut XhciController, hids: &mut [Option<HidDeviceRecord>], disk: &mut Disk,
-                   input: bool, bytes: &mut [u8],allow_short:bool) -> Result<usize, UsbKbdError> {
+                   input: bool, bytes: &mut [u8],allow_short:bool,long_wait:bool) -> Result<usize, UsbKbdError> {
     if bytes.is_empty() || bytes.len() > XHCI_PAGE_SIZE { return Err(error()); }
     let i = usize::from(input);
     let index=(disk.device_id-1) as usize;
@@ -94,7 +121,21 @@ unsafe fn transfer(c: &mut XhciController, hids: &mut [Option<HidDeviceRecord>],
     fence(Ordering::SeqCst);
     let endpoint = if input { disk.in_dci } else { disk.out_dci };
     mmio_write32((c.doorbells as *mut u8).add(disk.slot as usize * 4), 0, endpoint as u32);
-    for _ in 0..BOT_EVENT_POLL_LIMIT {
+    // SYNCHRONIZE CACHE is allowed to take seconds on removable media.
+    // MFINDEX wraps every 2.048 s, so accumulate bounded deltas; also
+    // cap polling with no clock progress so a dead controller cannot hang.
+    let mut frame=if long_wait {mmio_read32(c.runtime as *mut u8,0)&0x3fff}else{0};
+    let mut elapsed=0u32;
+    let mut no_progress=0usize;
+    let limit=if long_wait {1_000_000_000}else{BOT_EVENT_POLL_LIMIT};
+    for poll in 0..limit {
+        if long_wait && poll%1024==0 {
+            let now=mmio_read32(c.runtime as *mut u8,0)&0x3fff;
+            let delta=now.wrapping_sub(frame)&0x3fff;
+            frame=now; elapsed=elapsed.saturating_add(delta);
+            no_progress=if delta==0 {no_progress+1024}else{0};
+            if elapsed>=80_000 || no_progress>=BOT_EVENT_POLL_LIMIT {break;}
+        }
         let event = core::ptr::addr_of!(XHCI_EVENT_RING.0) .cast::<u64>().add(c.event_index*2);
         let word = core::ptr::read_volatile(event.add(1));
         let control = (word >> 32) as u32;
@@ -110,7 +151,11 @@ unsafe fn transfer(c: &mut XhciController, hids: &mut [Option<HidDeviceRecord>],
             let completion=word as u32>>24;
             let residual=(word as u32&0x00ff_ffff) as usize;
             if pointer != ring_phys + (head*16) as u64 || residual>bytes.len() ||
-                !((completion==1 && residual==0) || (input && allow_short && completion==13)) {return Err(error());}
+                !((completion==1 && residual==0) || (input && allow_short && completion==13)) {
+                crate::kprintln!("[usb bot] transfer error slot={} dci={} cc={} residue={} length={}",
+                    disk.slot,endpoint,completion,residual,bytes.len());
+                return Err(error());
+            }
             let transferred=bytes.len()-residual;
             disk.head[i] += 1;
             if disk.head[i] == 31 { disk.head[i] = 0; disk.cycle[i] = !disk.cycle[i]; }
@@ -147,11 +192,18 @@ unsafe fn transaction_status(c: &mut XhciController, hids: &mut [Option<HidDevic
     disk.tag = disk.tag.wrapping_add(1);
     let tag = disk.tag;
     let mut request = cbw(tag, data.len() as u32, input, cdb);
-    transfer(c,hids,disk,false,&mut request,false)?;
-    let transferred=if !data.is_empty() { transfer(c,hids,disk,input,data,allow_short)? } else {0};
+    let long_wait=matches!(cdb[0],0x2a|0x35|0x91);
+    transfer(c,hids,disk,false,&mut request,false,long_wait)?;
+    let transferred=if !data.is_empty() { transfer(c,hids,disk,input,data,allow_short,long_wait)? } else {0};
     let mut status = [0; 13];
-    transfer(c,hids,disk,true,&mut status,false)?;
-    Ok((csw_status_with_residue(&status,tag,(data.len()-transferred) as u32)?,transferred))
+    transfer(c,hids,disk,true,&mut status,false,long_wait)?;
+    let passed=csw_status_with_residue(&status,tag,(data.len()-transferred) as u32)
+        .map_err(|e|{
+            crate::kprintln!("[usb bot] invalid CSW opcode={:02x} tag={} residue={} status={}",
+                cdb[0],tag,u32::from_le_bytes(status[8..12].try_into().unwrap()),status[12]);
+            e
+        })?;
+    Ok((passed,transferred))
 }
 
 // Real removable devices may report Unit Attention or Not Ready on the
@@ -168,6 +220,125 @@ unsafe fn make_ready(c: &mut XhciController, hids: &mut [Option<HidDeviceRecord>
         if !matches!(key,2|6) { return Err(UsbKbdError::InvalidMmio("USB SCSI device not ready")); }
     }
     Err(UsbKbdError::Timeout("USB SCSI TEST UNIT READY"))
+}
+
+// Cache negotiation never assumes write-through from a rejected SCSI
+// command. Use only a successful flush, an explicit WCE=0 caching page,
+// or FUA advertised by the device. Unverifiable clean media remain read-only.
+#[cfg(feature="qfs-root-usb")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Sense { key:u8, asc:u8, ascq:u8, current:bool }
+#[cfg(feature="qfs-root-usb")]
+fn parse_sense(bytes:&[u8])->Option<Sense> {
+    match bytes.first().copied()?&0x7f {
+        code @ (0x70|0x71) if bytes.len()>=14 && bytes[7]>=6 =>
+            Some(Sense{key:bytes[2]&15,asc:bytes[12],ascq:bytes[13],current:code==0x70}),
+        code @ (0x72|0x73) if bytes.len()>=4 =>
+            Some(Sense{key:bytes[1]&15,asc:bytes[2],ascq:bytes[3],current:code==0x72}),
+        _=>None,
+    }
+}
+#[cfg(feature="qfs-root-usb")]
+impl Sense {
+    fn unsupported(self)->bool {
+        self.current && self.key==5 && self.ascq==0 && matches!(self.asc,0x20|0x24)
+    }
+}
+#[cfg(feature="qfs-root-usb")]
+unsafe fn request_sense(c:&mut XhciController,hids:&mut[Option<HidDeviceRecord>],disk:&mut Disk)
+    ->Result<Option<Sense>,UsbKbdError> {
+    let mut bytes=[0;18];
+    let (passed,n)=transaction_status(c,hids,disk,&[3,0,0,0,18,0],&mut bytes,true,true)?;
+    let sense=if passed {parse_sense(&bytes[..n])}else{None};
+    if let Some(s)=sense {
+        crate::kprintln!("[usb cache] SCSI sense key={:02x} ASC={:02x} ASCQ={:02x} current={}",s.key,s.asc,s.ascq,s.current);
+        if s.unsupported(){
+            crate::boot_trace_substep!("[usb cache]", "SCSI command or field unsupported");
+        }
+    } else {
+        crate::boot_trace_substep!("[usb cache]", "no valid SCSI sense details");
+    }
+    Ok(sense)
+}
+
+#[cfg(feature="qfs-root-usb")]
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum SyncResult { Passed, Unsupported, Rejected }
+#[cfg(feature="qfs-root-usb")]
+unsafe fn try_sync(c:&mut XhciController,hids:&mut[Option<HidDeviceRecord>],disk:&mut Disk,cdb:&[u8])
+    ->Result<SyncResult,UsbKbdError> {
+    for _ in 0..3 {
+        if transaction_status(c,hids,disk,cdb,&mut [],false,false)?.0 {return Ok(SyncResult::Passed);}
+        match request_sense(c,hids,disk)? {
+            Some(s) if s.unsupported()=>return Ok(SyncResult::Unsupported),
+            // A current Unit Attention can be cleared by REQUEST SENSE.
+            Some(s) if s.current && s.key==6=>continue,
+            _=>return Ok(SyncResult::Rejected),
+        }
+    }
+    Ok(SyncResult::Rejected)
+}
+
+#[cfg(feature="qfs-root-usb")]
+fn parse_cache_mode(bytes:&[u8],ten:bool)->Option<CachePolicy> {
+    let (header,advertised,device,desc_len)=if ten {
+        if bytes.len()<8{return None;}
+        (8,usize::from(u16::from_be_bytes([bytes[0],bytes[1]]))+2,
+            bytes[3],usize::from(u16::from_be_bytes([bytes[6],bytes[7]])))
+    } else {
+        if bytes.len()<4{return None;}
+        (4,usize::from(bytes[0])+1,bytes[2],usize::from(bytes[3]))
+    };
+    if advertised<header || advertised>bytes.len(){return None;}
+    // Require a complete standard caching mode page. The WP and DPOFUA
+    // bits belong to the mode parameter header, WCE to page 08h.
+    let pos=header+desc_len;
+    if pos+3>advertised || bytes[pos]&0x7f!=8 ||
+        bytes[pos+1]<10 || pos+2+usize::from(bytes[pos+1])>advertised {return None;}
+    Some(if device&0x80!=0 {CachePolicy::ReadOnly}
+         else if bytes[pos+2]&4==0 {CachePolicy::WriteThrough}
+         else if device&0x10!=0 {CachePolicy::Fua}
+         else {CachePolicy::ReadOnly})
+}
+
+#[cfg(feature="qfs-root-usb")]
+unsafe fn mode_cache(c:&mut XhciController,hids:&mut[Option<HidDeviceRecord>],disk:&mut Disk,ten:bool)
+    ->Result<Option<CachePolicy>,UsbKbdError> {
+    let mut data=[0u8;64];
+    // Request current caching page with block descriptors permitted;
+    // parse the actual descriptor length rather than requiring DBD.
+    let six=[0x1a,0,8,0,64,0];
+    let ten_cdb=[0x5a,0,8,0,0,0,0,0,64,0];
+    let cdb:&[u8]=if ten {&ten_cdb}else{&six};
+    crate::boot_trace_substep!("[usb cache]",if ten {"MODE SENSE(10) caching page"}else{"MODE SENSE(6) caching page"});
+    let (passed,n)=transaction_status(c,hids,disk,cdb,&mut data,true,true)?;
+    if passed {return Ok(parse_cache_mode(&data[..n],ten));}
+    let _=request_sense(c,hids,disk)?;
+    Ok(None)
+}
+
+#[cfg(feature="qfs-root-usb")]
+unsafe fn negotiate_cache(c:&mut XhciController,hids:&mut[Option<HidDeviceRecord>],disk:&mut Disk,attempt:CacheAttempt)
+    ->Result<CachePolicy,(UsbKbdError,CacheAttempt)> {
+    if attempt==CacheAttempt::ReadOnly {return Ok(CachePolicy::ReadOnly);}
+    if attempt==CacheAttempt::Full {
+        crate::boot_trace_substep!("[usb cache]", "probe SYNCHRONIZE CACHE(10)");
+        match try_sync(c,hids,disk,&SYNC10).map_err(|e|(e,CacheAttempt::Mode6))? {
+            SyncResult::Passed=>return Ok(CachePolicy::Sync10),
+            SyncResult::Rejected=>return Ok(CachePolicy::ReadOnly),
+            SyncResult::Unsupported=>{}
+        }
+        crate::boot_trace_substep!("[usb cache]", "probe SYNCHRONIZE CACHE(16)");
+        match try_sync(c,hids,disk,&SYNC16).map_err(|e|(e,CacheAttempt::Mode6))? {
+            SyncResult::Passed=>return Ok(CachePolicy::Sync16),
+            SyncResult::Rejected=>return Ok(CachePolicy::ReadOnly),
+            SyncResult::Unsupported=>{}
+        }
+    }
+    if attempt!=CacheAttempt::Mode10 {
+        if let Some(policy)=mode_cache(c,hids,disk,false).map_err(|e|(e,CacheAttempt::Mode10))? {return Ok(policy);}
+    }
+    Ok(mode_cache(c,hids,disk,true).map_err(|e|(e,CacheAttempt::ReadOnly))?.unwrap_or(CachePolicy::ReadOnly))
 }
 
 unsafe fn configure(c: &mut XhciController, dev: UsbDeviceRecord, disk: &Disk) -> Result<(), UsbKbdError> {
@@ -224,7 +395,9 @@ fn probe_device(dev: UsbDeviceRecord) -> bool {
     let Some(mut controller) = stack.xhci else { return false; };
     if controller.command_failed { return false; }
     let mut disk = Disk {device_id:dev.id,slot:dev.slot_id,in_dci:dci(dev.bulk_in_endpoint),out_dci:dci(dev.bulk_out_endpoint),
-        head:[0;2],cycle:[true;2],tag:0,sectors:0,size:0,failed:false};
+        head:[0;2],cycle:[true;2],tag:0,sectors:0,size:0,failed:false,
+        #[cfg(feature="qfs-root-usb")]
+        cache:CachePolicy::ReadOnly};
     let result = (|| unsafe {
         crate::boot_trace_substep!("[usb bot 02]", "configure bulk endpoints");
         configure(&mut controller,dev,&disk)?;
@@ -318,21 +491,17 @@ pub(super) fn scan_roots() -> RootScan {
 }
 
 #[cfg(feature="qfs-root-usb")]
-pub(super) fn admit_root(expected: RootMatch) -> bool {
+pub(super) fn admit_root(expected: RootMatch, attempt: CacheAttempt) -> RootAdmission {
     let devices=USB_DRIVER_STACK.lock().devices;
     let Some(dev)=devices.iter().flatten().copied().find(|d| d.port==expected.port && bot_candidate(d))
-    else { return false; };
-    if !probe_device(dev) { return false; }
+    else { return RootAdmission::Reject; };
+    if !probe_device(dev) { return RootAdmission::Reject; }
     if qfs_root::inspect(&USB_BOT_DRIVER)!=Ok(expected.signature) {
         crate::boot_trace_substep!("[usb root]", "selected disk identity changed or no longer valid");
         clear_root_probe();
-        return false;
+        return RootAdmission::Reject;
     }
-    if !qfs_root::admit(expected.signature) {
-        clear_root_probe();
-        return false;
-    }
-    true
+    qfs_root::admit(expected.signature,attempt)
 }
 
 pub fn usb_storage_ready() -> bool { DISK.lock().as_ref().is_some_and(|d| !d.failed) }
@@ -385,6 +554,57 @@ mod tests {
         assert!(!bulk_packet_supported(UsbSpeed::Super,1024,Some(16)));
         assert!(!bulk_packet_supported(UsbSpeed::High,512,Some(0)));
     }
+    #[cfg(feature="qfs-root-usb")]
+    #[test] fn scsi_sense_requires_current_unsupported_command() {
+        let mut fixed=[0u8;18];
+        fixed[0]=0x70;fixed[2]=5;fixed[7]=10;fixed[12]=0x20;
+        assert!(parse_sense(&fixed).unwrap().unsupported());
+        fixed[12]=0x24;
+        assert!(parse_sense(&fixed).unwrap().unsupported());
+        assert!(parse_sense(&fixed[..13]).is_none());
+        fixed[7]=0;assert!(parse_sense(&fixed).is_none());
+        assert!(parse_sense(&[0x72,5,0x20,0]).unwrap().unsupported());
+        assert!(!parse_sense(&[0x73,5,0x20,0]).unwrap().unsupported());
+        assert!(!parse_sense(&[0x72,3,0x11,0]).unwrap().unsupported());
+        assert!(!parse_sense(&[0x72,5,0x20,1]).unwrap().unsupported());
+    }
+    #[cfg(feature="qfs-root-usb")]
+    #[test] fn mode_sense_six_respects_cache_and_write_protection() {
+        let mut data=[0u8;24];
+        data[0]=23;data[4]=8;data[5]=18;
+        assert_eq!(parse_cache_mode(&data,false),Some(CachePolicy::WriteThrough));
+        data[6]=4;
+        assert_eq!(parse_cache_mode(&data,false),Some(CachePolicy::ReadOnly));
+        data[2]=0x10;
+        assert_eq!(parse_cache_mode(&data,false),Some(CachePolicy::Fua));
+        data[2]=0x90;
+        assert_eq!(parse_cache_mode(&data,false),Some(CachePolicy::ReadOnly));
+        assert!(!CachePolicy::ReadOnly.writable());
+        assert!(CachePolicy::Fua.writable());
+    }
+    #[cfg(feature="qfs-root-usb")]
+    #[test] fn mode_sense_ten_skips_block_descriptors_and_rejects_malformed_pages() {
+        let mut data=[0u8;36];
+        data[1]=34;data[7]=8;data[16]=0x88;data[17]=18;
+        assert_eq!(parse_cache_mode(&data,true),Some(CachePolicy::WriteThrough));
+        assert_eq!(parse_cache_mode(&data[..35],true),None);
+        data[16]=0x48;assert_eq!(parse_cache_mode(&data,true),None);
+        data[16]=8;data[17]=1;assert_eq!(parse_cache_mode(&data,true),None);
+        data[17]=18;data[7]=40;assert_eq!(parse_cache_mode(&data,true),None);
+    }
+    #[cfg(feature="qfs-root-usb")]
+    #[test] fn fua_and_sync_cdbs_preserve_data_and_cache_flags() {
+        let normal=write_cdb(0x1234,8,false);
+        let fua=write_cdb(0x1234,8,true);
+        assert_eq!(normal[1],0);
+        assert_eq!(fua[1],8);
+        assert_eq!(&normal[2..],&fua[2..]);
+        let sync=cbw(99,0,false,&SYNC16);
+        assert_eq!(sync[14],16);
+        assert_eq!(sync[15],0x91);
+        assert_eq!(&sync[8..13],&[0;5]);
+        assert_eq!(&SYNC10[1..],&[0;9]);
+    }
     #[test] fn bot_wire_layout() {
         let c=read_cdb(0x12345678,1); assert_eq!(&c[2..6],&[0x12,0x34,0x56,0x78]); assert_eq!(c[8],1);
         assert_eq!(&read_cdb(7,8)[7..9], &[0,8]);
@@ -433,12 +653,6 @@ mod qfs_root {
         }
         fn write_blocks(&self,_:u64,_:u32,_:&[u8])->Result<(),BlockError>{Err(BlockError::ReadOnly)}
         fn flush(&self)->Result<(),BlockError>{Ok(())}
-    }
-
-    fn root_error(reason: &'static str) -> bool {
-        crate::kernel::boot_diagnostics::log(crate::kernel::boot_diagnostics::BootLogLevel::Error,
-            "USB QFS", reason);
-        false
     }
 
     fn le32(b:&[u8], i:usize)->u32 {u32::from_le_bytes(b[i..i+4].try_into().unwrap())}
@@ -618,16 +832,42 @@ mod qfs_root {
     }
 
     pub(super) fn clear_partition() { *PARTITION.lock()=None; }
-    pub(super) fn admit(signature:RootSignature) -> bool {
-        crate::boot_trace_substep!("[usb qfs 03]", "verify cache synchronization");
-        if sync_cache().is_err() {return root_error("SYNCHRONIZE CACHE failed");}
+    pub(super) fn admit(signature:RootSignature,attempt:CacheAttempt) -> RootAdmission {
+        crate::boot_trace_substep!("[usb qfs 03]", "negotiate cache durability");
+        let mut stack=USB_DRIVER_STACK.lock();
+        let mut state=DISK.lock();
+        let Some(disk)=state.as_mut().filter(|d|!d.failed) else{return RootAdmission::Reject;};
+        let Some(mut c)=stack.xhci else{return RootAdmission::Reject;};
+        let result=unsafe{negotiate_cache(&mut c,&mut stack.hids,disk,attempt)};
+        stack.xhci=Some(c);
+        let policy=match result {
+            Ok(policy)=>policy,
+            Err((error,next))=>{
+                disk.failed=true;
+                crate::kernel::boot_diagnostics::log(crate::kernel::boot_diagnostics::BootLogLevel::Warn,
+                    "USB cache",error.message());
+                return RootAdmission::Retry(next);
+            }
+        };
+        disk.cache=policy;
         *PARTITION.lock()=Some((signature.first,signature.count));
-        crate::boot_trace_substep!("[usb qfs 04]", "writable partition usb0p2 ready");
-        true
+        let message=match policy {
+            CachePolicy::ReadOnly=>"read-only usb0p2: cache durability unverified or write protected",
+            CachePolicy::Sync10=>"writable usb0p2: SYNCHRONIZE CACHE(10)",
+            CachePolicy::Sync16=>"writable usb0p2: SYNCHRONIZE CACHE(16)",
+            CachePolicy::WriteThrough=>"writable usb0p2: reported write-through cache",
+            CachePolicy::Fua=>"writable usb0p2: FUA on every write",
+        };
+        crate::boot_trace_substep!("[usb qfs 04]",message);
+        RootAdmission::Ready
     }
 
     pub fn configure_qfs_root() -> bool {
         PARTITION.lock().is_some() && usb_storage_ready()
+    }
+
+    pub fn qfs_root_read_only() -> bool {
+        DISK.lock().as_ref().is_none_or(|d|d.failed || !d.cache.writable())
     }
 
     fn translated(first:u64,bytes:usize)->Result<u64,DeviceError>{
@@ -640,10 +880,33 @@ mod qfs_root {
         let mut stack=USB_DRIVER_STACK.lock();
         let mut state=DISK.lock();
         let disk=state.as_mut().filter(|d|!d.failed).ok_or(DeviceError::NotFound)?;
+        let cdb:&[u8]=match disk.cache {
+            // No writes are admitted for ReadOnly; FUA and explicitly
+            // reported write-through require no volatile-cache flush.
+            CachePolicy::ReadOnly|CachePolicy::WriteThrough|CachePolicy::Fua=>return Ok(()),
+            CachePolicy::Sync10=>&SYNC10,
+            CachePolicy::Sync16=>&SYNC16,
+        };
         let mut c=stack.xhci.ok_or(DeviceError::NotFound)?;
-        let result=unsafe {transaction(&mut c,&mut stack.hids,disk,&[0x35,0,0,0,0,0,0,0,0,0],&mut [],false)};
+        // A Unit Attention after runtime writes may mean a device reset
+        // lost unflushed data. Unlike read-only boot probing, never retry
+        // it and report success for a later barrier.
+        let result=unsafe {
+            let result=transaction_status(&mut c,&mut stack.hids,disk,cdb,&mut [],false,false);
+            if matches!(result,Ok((false,_))) {
+                let _=request_sense(&mut c,&mut stack.hids,disk);
+            }
+            result
+        };
         stack.xhci=Some(c);
-        if result.is_err(){disk.failed=true;return Err(DeviceError::Unsupported);}
+        if !matches!(result,Ok((true,0))){
+            // Never silently relax a previously negotiated durability policy
+            // after writes have been issued.
+            disk.failed=true;
+            crate::kernel::boot_diagnostics::log(crate::kernel::boot_diagnostics::BootLogLevel::Error,
+                "USB cache","runtime cache flush failed; disk disabled");
+            return Err(DeviceError::Unsupported);
+        }
         Ok(())
     }
     impl DeviceDriver for UsbRootPartition {
@@ -661,12 +924,14 @@ mod qfs_root {
             let mut stack=USB_DRIVER_STACK.lock();
             let mut state=DISK.lock();
             let disk=state.as_mut().filter(|d|!d.failed && d.size==512).ok_or(DeviceError::NotFound)?;
+            if !disk.cache.writable(){return Err(DeviceError::Unsupported);}
+            let fua=disk.cache==CachePolicy::Fua;
             let mut c=stack.xhci.ok_or(DeviceError::NotFound)?;
             let mut lba=start;
             for chunk in buf.chunks(XHCI_PAGE_SIZE){
                 let mut bytes=[0;XHCI_PAGE_SIZE];bytes[..chunk.len()].copy_from_slice(chunk);
                 let count=(chunk.len()/512) as u16;
-                if unsafe{transaction(&mut c,&mut stack.hids,disk,&write_cdb(lba as u32,count),&mut bytes[..chunk.len()],false)}.is_err(){
+                if unsafe{transaction(&mut c,&mut stack.hids,disk,&write_cdb(lba as u32,count,fua),&mut bytes[..chunk.len()],false)}.is_err(){
                     stack.xhci=Some(c);disk.failed=true;return Err(DeviceError::Unsupported);
                 }
                 lba+=count as u64;
@@ -684,4 +949,4 @@ mod qfs_root {
     }
 }
 #[cfg(feature="qfs-root-usb")]
-pub use qfs_root::{configure_qfs_root, USB_QFS_ROOT_DRIVER};
+pub use qfs_root::{configure_qfs_root, qfs_root_read_only, USB_QFS_ROOT_DRIVER};

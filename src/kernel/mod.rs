@@ -1582,15 +1582,19 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             for descriptor in &descriptors[..count] {
                 if descriptor.kind==DeviceKind::BlockStorage && descriptor.name=="usb0p2" {
                     let device=self.devices.block_storage_static(descriptor.id).map_err(|_|KernelError::Filesystem(VfsError::NoDevice))?;
-                    crate::boot_trace_substep!("[usb qfs 05]", "mount native QFS root");
-                    if let Err(error)=self.root_fs.mount_qfs(false,device,descriptor.id.raw()) {
+                    #[cfg(feature="qfs-root-usb")]
+                    let read_only=x86_64::xhci_keyboard::qfs_root_read_only();
+                    #[cfg(not(feature="qfs-root-usb"))]
+                    let read_only=true;
+                    crate::boot_trace_substep!("[usb qfs 05]", if read_only {"mount read-only native QFS root"}else{"mount writable native QFS root"});
+                    if let Err(error)=self.root_fs.mount_qfs(read_only,device,descriptor.id.raw()) {
                         crate::kernel::boot_diagnostics::log(crate::kernel::boot_diagnostics::BootLogLevel::Error,
                             "USB QFS", "partition admitted but filesystem mount failed");
                         crate::kprintln!("[QFS] USB mount failed: {:?}",error);
                         return Err(KernelError::Filesystem(error));
                     }
-                    crate::boot_trace_substep!("[usb qfs 06]", "native QFS root mounted");
-                    crate::kprintln!("[QFS] writable native root mounted on usb0p2");
+                    crate::boot_trace_substep!("[usb qfs 06]", if read_only {"read-only native QFS root mounted"}else{"writable native QFS root mounted"});
+                    crate::kprintln!("[QFS] {} native root mounted on usb0p2",if read_only {"read-only"}else{"writable"});
                     return Ok(RootMountSource::DiscoveredBlockQfs);
                 }
             }

@@ -8,7 +8,7 @@
 mod usb_bot;
 pub use usb_bot::{usb_storage_ready, USB_BOT_DRIVER};
 #[cfg(feature="qfs-root-usb")]
-pub use usb_bot::{configure_qfs_root, USB_QFS_ROOT_DRIVER};
+pub use usb_bot::{configure_qfs_root, qfs_root_read_only, USB_QFS_ROOT_DRIVER};
 use crate::kernel::device::{DeviceDriver, DeviceError, DeviceKind};
 use crate::kernel::mmio::{map_mmio, MmioFlags, PhysAddr};
 use crate::kernel::input::{
@@ -1207,18 +1207,34 @@ fn discover_usb_root(hhdm_offset:Option<u64>,platform:&PlatformRegistry<MAX_PLAT
     }
     if !unsafe_dma {
         if let RootChoice::Found((device,expected))=selected {
-            crate::boot_trace_substep!("[usb discovery]", "reinitialize unique QFS root controller");
-            select_xhci_device(Some(device));
-            initialize_controller_modules(hhdm_offset);
-            let online=USB_DRIVER_STACK.lock().registry.status(XHCI_MODULE)==DriverStatus::Online;
-            if online && usb_bot::admit_root(expected) {
-                USB_DRIVER_STACK.lock().registry.set_status(USB_KBD_MODULE,DriverStatus::Skipped);
-                crate::kernel::boot_phase::boot_phase_skipped(
-                    crate::kernel::boot_phase::BootPhase::UsbKeyboard,"boot storage owns early event ring");
-                return usb_stack_status();
+            use usb_bot::{CacheAttempt,RootAdmission};
+            let mut attempt=CacheAttempt::Full;
+            // At most four attempts; after any transport fault, restart
+            // the selected controller with verified DMA shutdown and verify
+            // GPT identity anew. Never retry on a potentially live DMA ring.
+            for _ in 0..4 {
+                crate::boot_trace_substep!("[usb discovery]", "reinitialize unique QFS root controller");
+                select_xhci_device(Some(device));
+                initialize_controller_modules(hhdm_offset);
+                let online=USB_DRIVER_STACK.lock().registry.status(XHCI_MODULE)==DriverStatus::Online;
+                let admission=if online {usb_bot::admit_root(expected,attempt)}else{RootAdmission::Reject};
+                if admission==RootAdmission::Ready {
+                    USB_DRIVER_STACK.lock().registry.set_status(USB_KBD_MODULE,DriverStatus::Skipped);
+                    crate::kernel::boot_phase::boot_phase_skipped(
+                        crate::kernel::boot_phase::BootPhase::UsbKeyboard,"boot storage owns early event ring");
+                    return usb_stack_status();
+                }
+                unsafe_dma=!quiesce_current_controller();
+                usb_bot::clear_root_probe();
+                if unsafe_dma {break;}
+                match admission {
+                    RootAdmission::Retry(next)=>{
+                        crate::boot_trace_substep!("[usb cache]", "restart transport for next cache capability probe");
+                        attempt=next;
+                    }
+                    _=>break,
+                }
             }
-            unsafe_dma=!quiesce_current_controller();
-            usb_bot::clear_root_probe();
         }
     }
     let reason=if unsafe_dma {"xHCI DMA shutdown could not be verified"}

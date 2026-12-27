@@ -133,7 +133,20 @@ both GPT header CRCs, both complete entry tables, the EFI partition and the
 QFS superblock. Exactly one valid Mirage root must be found across the scanned
 controllers. The selected controller is restarted and the same disk and
 partition GUIDs and geometry are revalidated before its QFS partition is
-published writable. Disconnect other Mirage root sticks before booting.
+published. Disconnect other Mirage root sticks before booting.
+
+USB sticks differ in their SCSI cache commands. The root driver probes
+SYNCHRONIZE CACHE(10), requests sense after a valid SCSI command rejection,
+tries SYNCHRONIZE CACHE(16) for unsupported commands, and checks current
+MODE SENSE(6/10) caching pages. It uses a successful sync command, explicitly
+reported write-through (WCE=0), or advertised FUA on every write. Flush
+and write completions have longer bounded polling deadlines. It does not
+assume an unsupported flush means the cache is disabled. If a probe causes
+a transport error, the controller is safely stopped and the same root
+identity is revalidated before trying the next capability. If no durable
+write policy can be verified, QFS is mounted read-only on clean media;
+a dirty journal still requires writable recovery. A failed runtime flush
+disables the disk rather than changing the write policy after writes.
 
 This remains an early, polling transport: directly connected devices only,
 up to 32 root ports and slots per controller, SCSI LUN 0, 512-byte sectors
@@ -147,7 +160,8 @@ require validation.
 
 The boot diagnostics distinguish enumeration ([usb scan]), BOT endpoint
 setup and SCSI readiness/capacity/read ([usb bot 01]–06), GPT/QFS
-signature and cache synchronization ([usb qfs 01]–04), and actual
+signature and cache durability negotiation ([usb qfs 01]–04 and
+[usb cache]), and actual
 native root mount ([usb qfs 05]–06). No fallback to an internal disk
 is allowed. If boot fails, capture the last such line and the error.
 
