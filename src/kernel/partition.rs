@@ -196,7 +196,12 @@ pub fn parse_gpt_header_and_entries(
 }
 
 pub fn crc32(bytes: &[u8]) -> u32 {
-    let mut crc = 0xffff_ffffu32;
+    crc32_extend(0, bytes)
+}
+
+/// Continue a finalized IEEE CRC32 across another chunk (start with zero).
+pub fn crc32_extend(previous: u32, bytes: &[u8]) -> u32 {
+    let mut crc = !previous;
     for byte in bytes {
         crc ^= *byte as u32;
         for _ in 0..8 {
@@ -294,6 +299,7 @@ mod tests {
     #[test]
     fn gpt_crc_and_partition_entry_parsing() {
         assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
+        assert_eq!(crc32_extend(crc32(b"1234"), b"56789"), 0xcbf4_3926);
         let mut disk = Disk {
             data: [0; 34 * 512],
         };

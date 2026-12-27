@@ -122,19 +122,28 @@ Do not use this path when the userspace/QFS root contents or format need to
 change; use a new complete image instead. Unmount both partitions first.
 Physical USB throughput depends on the stick; fast-mode tests use disposable
 regular files, not a real USB drive.
-Use a directly attached USB 2.0 high-speed or USB 3.x SuperSpeed BOT
-(bulk-only transport) mass-storage device with 512-byte logical sectors.
-The USB 3.x path supports standard speed IDs 4/5 with 1024-byte bulk
-packets and validated SuperSpeed endpoint companion burst sizes. USB hubs,
-UAS-only devices, nonstandard speed IDs, hotplug and multiple-controller
-selection are not yet supported. If no storage is found, try a USB 2.0
-stick or another direct port/controller. In the experimental USB-root
-profile, optional USB keyboard endpoint activation is deferred when BOT
-storage is admitted; PS/2 and serial remain available. This avoids
-compromising early shared event-ring state. Secure Boot may need to be
-disabled for unsigned development builds. The transport is compiled and
-host-tested, but real-hardware USB 3.x boot and durability still require
-validation.
+Use a directly attached USB 2.0 full/high-speed or USB 3.x SuperSpeed
+BOT (bulk-only transport) mass-storage device with 512-byte logical sectors.
+The early root discovery scans PCI xHCI controllers AMD-first, powers their
+root ports, parses Supported Protocol capabilities (including custom speed IDs
+and slot types), and enumerates each connected root port. SuperSpeed supports
+1024-byte bulk packets with validated endpoint companion burst sizes.
+Every candidate BOT disk is inspected read-only, including the protective MBR,
+both GPT header CRCs, both complete entry tables, the EFI partition and the
+QFS superblock. Exactly one valid Mirage root must be found across the scanned
+controllers. The selected controller is restarted and the same disk and
+partition GUIDs and geometry are revalidated before its QFS partition is
+published writable. Disconnect other Mirage root sticks before booting.
+
+This remains an early, polling transport: directly connected devices only,
+up to 32 root ports and slots per controller, SCSI LUN 0, 512-byte sectors
+and READ/WRITE(10) capacity below 2 TiB. USB hubs, UAS-only devices, hotplug,
+and programming non-identity IOMMU DMA mappings are not yet supported.
+The experimental USB-root profile defers USB HID endpoint activation to keep
+the storage event ring exclusive; PS/2 and serial remain available. Secure Boot
+may need to be disabled for unsigned development builds. The transport is
+compiled and host-tested, but real-hardware USB 2/3 boot and durability still
+require validation.
 
 The boot diagnostics distinguish enumeration ([usb scan]), BOT endpoint
 setup and SCSI readiness/capacity/read ([usb bot 01]–06), GPT/QFS

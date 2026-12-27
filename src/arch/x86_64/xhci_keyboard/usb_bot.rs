@@ -1,20 +1,26 @@
-//! Minimal real xHCI Bulk-Only Transport. One directly attached USB 2 high-speed
-//! or USB 3 SuperSpeed/SuperSpeedPlus SCSI-transparent disk, LUN 0. Writes and SYNCHRONIZE CACHE are only
+//! Bounded early xHCI Bulk-Only Transport. Probe directly attached USB 2
+//! full/high-speed and USB 3 SuperSpeed/SuperSpeedPlus SCSI disks, LUN 0.
+//! Only the validated QFS root is admitted to the runtime block registry. Writes and SYNCHRONIZE CACHE are only
 //! enabled by the experimental qfs-root-usb boot profile.
 //! DMA is identity-mapped and permanently pinned; no hotplug/reset recovery.
 use super::*;
 use crate::kernel::device::BlockStorageDevice;
 use core::sync::atomic::{fence, Ordering};
 
-static mut OUT_RING: XhciAlignedPageU64<64> = XhciAlignedPageU64([0; 64]);
-static mut IN_RING: XhciAlignedPageU64<64> = XhciAlignedPageU64([0; 64]);
-static mut DATA: XhciPage = XhciPage([0; XHCI_PAGE_SIZE]);
+// A rejected disk may still own DMA until the controller is stopped.
+// Never recycle its rings/data for a different slot during the same scan.
+static mut OUT_RING: [XhciAlignedPageU64<64>; MAX_USB_DEVICES] =
+    [const { XhciAlignedPageU64([0; 64]) }; MAX_USB_DEVICES];
+static mut IN_RING: [XhciAlignedPageU64<64>; MAX_USB_DEVICES] =
+    [const { XhciAlignedPageU64([0; 64]) }; MAX_USB_DEVICES];
+static mut DATA: [XhciPage; MAX_USB_DEVICES] =
+    [const { XhciPage([0; XHCI_PAGE_SIZE]) }; MAX_USB_DEVICES];
 // Storage has longer completion latency than control transfers on real sticks.
 const BOT_EVENT_POLL_LIMIT: usize = 10_000_000;
 static DISK: crate::kernel::sync::SpinLock<Option<Disk>> = crate::kernel::sync::SpinLock::new(None);
 
 struct Disk {
-    slot: u8, in_dci: u8, out_dci: u8,
+    device_id: u8, slot: u8, in_dci: u8, out_dci: u8,
     head: [usize; 2], cycle: [bool; 2],
     tag: u32, sectors: u64, size: usize, failed: bool,
 }
@@ -31,43 +37,49 @@ fn cbw(tag: u32, len: u32, input: bool, cdb: &[u8]) -> [u8; 31] {
     b[15..15+cdb.len()].copy_from_slice(cdb);
     b
 }
-fn csw_status(b: &[u8; 13], tag: u32) -> Result<bool, UsbKbdError> {
+fn csw_status_with_residue(b: &[u8; 13], tag: u32,residue:u32) -> Result<bool, UsbKbdError> {
     if b[..4] != 0x53425355u32.to_le_bytes() ||
-        b[4..8] != tag.to_le_bytes() || b[8..12] != [0; 4] || b[12] > 1 {
+        b[4..8] != tag.to_le_bytes() || b[8..12] != residue.to_le_bytes() || b[12] > 1 {
         return Err(error());
     }
     Ok(b[12] == 0)
 }
+#[cfg(test)]
+fn csw_status(b:&[u8;13],tag:u32)->Result<bool,UsbKbdError>{csw_status_with_residue(b,tag,0)}
+#[cfg(test)]
 fn valid_csw(b: &[u8; 13], tag: u32) -> bool { csw_status(b,tag) == Ok(true) }
-fn bulk_packet_supported(speed: u8, packet: u16, burst: Option<u8>) -> bool {
+fn bulk_packet_supported(speed: UsbSpeed, packet: u16, burst: Option<u8>) -> bool {
     match speed {
-        3 => packet == 512 && burst.is_none(),
-        4 | 5 => packet == 1024 && burst.is_some_and(|n| n <= 15),
+        UsbSpeed::Full => matches!(packet,8|16|32|64) && burst.is_none(),
+        UsbSpeed::High => packet == 512 && burst.is_none(),
+        UsbSpeed::Super => packet == 1024 && burst.is_some_and(|n| n <= 15),
         _ => false,
     }
 }
 fn bot_candidate(d: &UsbDeviceRecord) -> bool {
     d.is_mass_storage_bot_candidate && !d.is_hid_boot_keyboard_candidate &&
-        bulk_packet_supported(d.port_speed,d.bulk_in_max_packet_size,d.bulk_in_max_burst) &&
-        bulk_packet_supported(d.port_speed,d.bulk_out_max_packet_size,d.bulk_out_max_burst) &&
+        bulk_packet_supported(d.speed_class,d.bulk_in_max_packet_size,d.bulk_in_max_burst) &&
+        bulk_packet_supported(d.speed_class,d.bulk_out_max_packet_size,d.bulk_out_max_burst) &&
         d.bulk_in_endpoint & 0x80 != 0 && d.bulk_out_endpoint & 0x80 == 0 &&
         d.bulk_in_endpoint & 15 != 0 && d.bulk_out_endpoint & 15 != 0
 }
-fn read_cdb(lba: u32) -> [u8; 10] {
+fn read_cdb(lba: u32, count: u16) -> [u8; 10] {
     let mut cdb = [0; 10]; cdb[0] = 0x28;
-    cdb[2..6].copy_from_slice(&lba.to_be_bytes()); cdb[8] = 1; cdb
+    cdb[2..6].copy_from_slice(&lba.to_be_bytes());
+    cdb[7..9].copy_from_slice(&count.to_be_bytes()); cdb
 }
 #[cfg(feature="qfs-root-usb")]
-fn write_cdb(lba: u32) -> [u8; 10] {
-    let mut cdb = read_cdb(lba); cdb[0] = 0x2a; cdb
+fn write_cdb(lba: u32, count: u16) -> [u8; 10] {
+    let mut cdb = read_cdb(lba,count); cdb[0] = 0x2a; cdb
 }
 
 unsafe fn transfer(c: &mut XhciController, hids: &mut [Option<HidDeviceRecord>], disk: &mut Disk,
-                   input: bool, bytes: &mut [u8]) -> Result<(), UsbKbdError> {
+                   input: bool, bytes: &mut [u8],allow_short:bool) -> Result<usize, UsbKbdError> {
     if bytes.is_empty() || bytes.len() > XHCI_PAGE_SIZE { return Err(error()); }
     let i = usize::from(input);
-    let ring = if input { core::ptr::addr_of_mut!(IN_RING.0) } else { core::ptr::addr_of_mut!(OUT_RING.0) } as *mut u64;
-    let data = core::ptr::addr_of_mut!(DATA.0) as *mut u8;
+    let index=(disk.device_id-1) as usize;
+    let ring = if input { core::ptr::addr_of_mut!(IN_RING[index].0) } else { core::ptr::addr_of_mut!(OUT_RING[index].0) } as *mut u64;
+    let data = core::ptr::addr_of_mut!(DATA[index].0) as *mut u8;
     let phys = dma_address(data as u64)?;
     let ring_phys = dma_address(ring as u64)?;
     if !input { core::ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len()); }
@@ -78,7 +90,7 @@ unsafe fn transfer(c: &mut XhciController, hids: &mut [Option<HidDeviceRecord>],
     }
     core::ptr::write_volatile(ring.add(head*2), phys);
     fence(Ordering::SeqCst);
-    core::ptr::write_volatile(ring.add(head*2+1), bytes.len() as u64 | ((1u64 << 10 | 1 << 5 | cycle) << 32));
+    core::ptr::write_volatile(ring.add(head*2+1), bytes.len() as u64 | ((1u64 << 10 | 1 << 5 | (if input {1<<2}else{0}) | cycle) << 32));
     fence(Ordering::SeqCst);
     let endpoint = if input { disk.in_dci } else { disk.out_dci };
     mmio_write32((c.doorbells as *mut u8).add(disk.slot as usize * 4), 0, endpoint as u32);
@@ -95,12 +107,15 @@ unsafe fn transfer(c: &mut XhciController, hids: &mut [Option<HidDeviceRecord>],
         if typ == 32 && slot == disk.slot && ep == endpoint {
             let pointer = core::ptr::read_volatile(event);
             acknowledge_event(c)?;
-            if pointer != ring_phys + (head*16) as u64 || (word as u32 >> 24) != 1 ||
-                word as u32 & 0x00ff_ffff != 0 { return Err(error()); }
+            let completion=word as u32>>24;
+            let residual=(word as u32&0x00ff_ffff) as usize;
+            if pointer != ring_phys + (head*16) as u64 || residual>bytes.len() ||
+                !((completion==1 && residual==0) || (input && allow_short && completion==13)) {return Err(error());}
+            let transferred=bytes.len()-residual;
             disk.head[i] += 1;
             if disk.head[i] == 31 { disk.head[i] = 0; disk.cycle[i] = !disk.cycle[i]; }
-            if input { core::ptr::copy_nonoverlapping(data, bytes.as_mut_ptr(), bytes.len()); }
-            return Ok(());
+            if input { core::ptr::copy_nonoverlapping(data, bytes.as_mut_ptr(), transferred);bytes[transferred..].fill(0); }
+            return Ok(transferred);
         }
         if typ == 32 {
             if let Some(hid) = hids.iter_mut().flatten().find(|h| h.polling_live && h.slot_id == slot && dci(h.interrupt_in_endpoint) == ep) {
@@ -123,20 +138,20 @@ unsafe fn command(c: &mut XhciController, hids: &mut [Option<HidDeviceRecord>], 
 
 unsafe fn transaction(c: &mut XhciController, hids: &mut [Option<HidDeviceRecord>], disk: &mut Disk,
                       cdb: &[u8], data: &mut [u8], input: bool) -> Result<(), UsbKbdError> {
-    if transaction_status(c,hids,disk,cdb,data,input)? { Ok(()) }
+    if transaction_status(c,hids,disk,cdb,data,input,false)?.0 { Ok(()) }
     else { Err(UsbKbdError::InvalidMmio("USB BOT SCSI command failed")) }
 }
 
 unsafe fn transaction_status(c: &mut XhciController, hids: &mut [Option<HidDeviceRecord>], disk: &mut Disk,
-                      cdb: &[u8], data: &mut [u8], input: bool) -> Result<bool, UsbKbdError> {
+                      cdb: &[u8], data: &mut [u8], input: bool,allow_short:bool) -> Result<(bool,usize), UsbKbdError> {
     disk.tag = disk.tag.wrapping_add(1);
     let tag = disk.tag;
     let mut request = cbw(tag, data.len() as u32, input, cdb);
-    transfer(c,hids,disk,false,&mut request)?;
-    if !data.is_empty() { transfer(c,hids,disk,input,data)?; }
+    transfer(c,hids,disk,false,&mut request,false)?;
+    let transferred=if !data.is_empty() { transfer(c,hids,disk,input,data,allow_short)? } else {0};
     let mut status = [0; 13];
-    transfer(c,hids,disk,true,&mut status)?;
-    csw_status(&status,tag)
+    transfer(c,hids,disk,true,&mut status,false)?;
+    Ok((csw_status_with_residue(&status,tag,(data.len()-transferred) as u32)?,transferred))
 }
 
 // Real removable devices may report Unit Attention or Not Ready on the
@@ -144,9 +159,10 @@ unsafe fn transaction_status(c: &mut XhciController, hids: &mut [Option<HidDevic
 // never retry a transport/phase error using potentially live DMA rings.
 unsafe fn make_ready(c: &mut XhciController, hids: &mut [Option<HidDeviceRecord>], disk: &mut Disk) -> Result<(), UsbKbdError> {
     for _ in 0..4 {
-        if transaction_status(c,hids,disk,&[0;6],&mut [],false)? { return Ok(()); }
+        if transaction_status(c,hids,disk,&[0;6],&mut [],false,false)?.0 { return Ok(()); }
         let mut sense=[0u8;18];
-        command(c,hids,disk,&[3,0,0,0,18,0],&mut sense)?;
+        let (passed,n)=transaction_status(c,hids,disk,&[3,0,0,0,18,0],&mut sense,true,true)?;
+        if !passed || n<3 {return Err(error());}
         let key=match sense[0]&0x7f { 0x70|0x71=>sense[2]&15, 0x72|0x73=>sense[1]&15, _=>return Err(error()) };
         crate::kprintln!("[usb bot] TEST UNIT READY sense key={}",key);
         if !matches!(key,2|6) { return Err(UsbKbdError::InvalidMmio("USB SCSI device not ready")); }
@@ -169,8 +185,8 @@ unsafe fn configure(c: &mut XhciController, dev: UsbDeviceRecord, disk: &Disk) -
     write_context_u32(c,context,1,3,0);
     write_context_u32(c,context,0,1,1 | (1u32 << disk.in_dci) | (1u32 << disk.out_dci));
     for (endpoint,typ,ring,packet,burst) in [
-        (disk.out_dci,2u32,core::ptr::addr_of_mut!(OUT_RING.0),dev.bulk_out_max_packet_size,dev.bulk_out_max_burst.unwrap_or(0)),
-        (disk.in_dci,6u32,core::ptr::addr_of_mut!(IN_RING.0),dev.bulk_in_max_packet_size,dev.bulk_in_max_burst.unwrap_or(0)),
+        (disk.out_dci,2u32,core::ptr::addr_of_mut!(OUT_RING[index].0),dev.bulk_out_max_packet_size,dev.bulk_out_max_burst.unwrap_or(0)),
+        (disk.in_dci,6u32,core::ptr::addr_of_mut!(IN_RING[index].0),dev.bulk_in_max_packet_size,dev.bulk_in_max_burst.unwrap_or(0)),
     ] {
         (*ring).fill(0);
         let phys = dma_address(ring as u64)?;
@@ -189,32 +205,34 @@ unsafe fn configure(c: &mut XhciController, dev: UsbDeviceRecord, disk: &Disk) -
 }
 
 pub(super) fn probe() {
+    let devices=USB_DRIVER_STACK.lock().devices;
+    if let Some(dev)=devices.iter().flatten().copied().find(bot_candidate) {
+        probe_device(dev);
+    } else {
+        crate::boot_trace_substep!("[usb bot]", "no supported direct BOT storage");
+    }
+}
+
+fn probe_device(dev: UsbDeviceRecord) -> bool {
     let mut stack = USB_DRIVER_STACK.lock();
     let mut state = DISK.lock();
-    if state.is_some() { return; }
-    let Some(dev) = stack.devices.iter().flatten().copied().find(bot_candidate) else {
-        if stack.devices.iter().flatten().any(|d| d.is_mass_storage_bot_candidate) {
-            crate::boot_trace_substep!("[usb bot]", "BOT found but unsupported endpoint/speed");
-            for d in stack.devices.iter().flatten().filter(|d| d.is_mass_storage_bot_candidate) {
-                crate::kprintln!("[usb bot] rejected port={} speed={} packets={}/{} bursts={:?}/{:?}",
-                    d.port+1,d.port_speed,d.bulk_in_max_packet_size,d.bulk_out_max_packet_size,
-                    d.bulk_in_max_burst,d.bulk_out_max_burst);
-            }
-        } else {
-            crate::boot_trace_substep!("[usb bot]", "no direct BOT storage interface enumerated");
-        }
-        return;
-    };
+    if state.is_some() { return false; }
     crate::boot_trace_substep!("[usb bot 01]", "storage interface selected");
     crate::kprintln!("[usb bot] port={} speed={} packet={}/{} burst={:?}/{:?}",
         dev.port+1,dev.port_speed,dev.bulk_in_max_packet_size,dev.bulk_out_max_packet_size,
         dev.bulk_in_max_burst,dev.bulk_out_max_burst);
-    let Some(mut controller) = stack.xhci else { return; };
-    let mut disk = Disk {slot:dev.slot_id,in_dci:dci(dev.bulk_in_endpoint),out_dci:dci(dev.bulk_out_endpoint),
+    let Some(mut controller) = stack.xhci else { return false; };
+    if controller.command_failed { return false; }
+    let mut disk = Disk {device_id:dev.id,slot:dev.slot_id,in_dci:dci(dev.bulk_in_endpoint),out_dci:dci(dev.bulk_out_endpoint),
         head:[0;2],cycle:[true;2],tag:0,sectors:0,size:0,failed:false};
     let result = (|| unsafe {
         crate::boot_trace_substep!("[usb bot 02]", "configure bulk endpoints");
         configure(&mut controller,dev,&disk)?;
+        let mut inquiry=[0u8;36];
+        let (passed,n)=transaction_status(&mut controller,&mut stack.hids,&mut disk,&[0x12,0,0,0,36,0],&mut inquiry,true,true)?;
+        if !passed || n<5 || inquiry[0]&0xe0 != 0 || inquiry[0]&0x1f != 0 {
+            return Err(UsbKbdError::InvalidMmio("USB BOT LUN0 is not a direct-access disk"));
+        }
         crate::boot_trace_substep!("[usb bot 03]", "SCSI TEST UNIT READY");
         make_ready(&mut controller,&mut stack.hids,&mut disk)?;
         crate::boot_trace_substep!("[usb bot 04]", "SCSI READ CAPACITY");
@@ -226,7 +244,7 @@ pub(super) fn probe() {
         disk.sectors = last as u64 + 1; disk.size = size;
         crate::boot_trace_substep!("[usb bot 05]", "read sector zero");
         let mut sample = [0u8;4096];
-        command(&mut controller,&mut stack.hids,&mut disk,&read_cdb(0),&mut sample[..size])?;
+        command(&mut controller,&mut stack.hids,&mut disk,&read_cdb(0,1),&mut sample[..size])?;
         Ok::<(),UsbKbdError>(())
     })();
     stack.xhci = Some(controller);
@@ -244,8 +262,77 @@ pub(super) fn probe() {
             crate::kprintln!("USB STORAGE [FAILED: {}]",error.message());
         }
     }
-    // Even on failure do not re-use DMA rings without a controller reset.
-    *state = Some(disk);
+    // Rejected slots keep their distinct DMA buffers reserved until halt.
+    let ready=!disk.failed;
+    if ready { *state = Some(disk); }
+    ready
+}
+
+#[cfg(feature="qfs-root-usb")]
+pub(super) fn clear_root_probe() {
+    *DISK.lock()=None;
+    qfs_root::clear_partition();
+}
+
+#[cfg(feature="qfs-root-usb")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct RootMatch {
+    pub port: u8,
+    signature: qfs_root::RootSignature,
+}
+
+#[cfg(feature="qfs-root-usb")]
+pub(super) type RootScan=RootChoice<RootMatch>;
+
+#[cfg(feature="qfs-root-usb")]
+pub(super) fn scan_roots() -> RootScan {
+    let devices=USB_DRIVER_STACK.lock().devices;
+    let mut found=RootScan::None;
+    for dev in devices.iter().flatten().copied() {
+        if !bot_candidate(&dev) {
+            if dev.is_mass_storage_bot_candidate {
+                crate::kprintln!("[usb root] unsupported BOT port={} speed={} packets={}/{}",
+                    dev.port+1,dev.port_speed,dev.bulk_in_max_packet_size,dev.bulk_out_max_packet_size);
+            }
+            continue;
+        }
+        if probe_device(dev) {
+            match qfs_root::inspect(&USB_BOT_DRIVER) {
+                Ok(signature)=>{
+                    crate::kprintln!("[usb root] QFS candidate on root port {}",dev.port+1);
+                    found.observe(RootMatch{port:dev.port,signature});
+                }
+                Err(reason)=>{
+                    crate::kernel::boot_diagnostics::log(crate::kernel::boot_diagnostics::BootLogLevel::Warn,"USB QFS",reason);
+                    crate::kprintln!("[usb root] rejected port {}: {}",dev.port+1,reason);
+                }
+            }
+        }
+        clear_root_probe();
+        if found==RootScan::Ambiguous { break; }
+    }
+    if found==RootScan::None {
+        crate::boot_trace_substep!("[usb discovery]", "no valid QFS disk on this controller");
+    }
+    found
+}
+
+#[cfg(feature="qfs-root-usb")]
+pub(super) fn admit_root(expected: RootMatch) -> bool {
+    let devices=USB_DRIVER_STACK.lock().devices;
+    let Some(dev)=devices.iter().flatten().copied().find(|d| d.port==expected.port && bot_candidate(d))
+    else { return false; };
+    if !probe_device(dev) { return false; }
+    if qfs_root::inspect(&USB_BOT_DRIVER)!=Ok(expected.signature) {
+        crate::boot_trace_substep!("[usb root]", "selected disk identity changed or no longer valid");
+        clear_root_probe();
+        return false;
+    }
+    if !qfs_root::admit(expected.signature) {
+        clear_root_probe();
+        return false;
+    }
+    true
 }
 
 pub fn usb_storage_ready() -> bool { DISK.lock().as_ref().is_some_and(|d| !d.failed) }
@@ -268,10 +355,13 @@ impl BlockStorageDevice for UsbBotDriver {
         if first.checked_add((buffer.len()/disk.size) as u64).map_or(true,|end|end>disk.sectors) { return Err(DeviceError::Unsupported); }
         let mut c=stack.xhci.ok_or(DeviceError::NotFound)?;
         let size=disk.size;
-        for (i,chunk) in buffer.chunks_exact_mut(size).enumerate() {
-            if unsafe { command(&mut c,&mut stack.hids,disk,&read_cdb((first+i as u64) as u32),chunk) }.is_err() {
+        let mut lba=first;
+        for chunk in buffer.chunks_mut(XHCI_PAGE_SIZE) {
+            let count=(chunk.len()/size) as u16;
+            if unsafe { command(&mut c,&mut stack.hids,disk,&read_cdb(lba as u32,count),chunk) }.is_err() {
                 stack.xhci=Some(c); disk.failed=true; return Err(DeviceError::Unsupported);
             }
+            lba+=count as u64;
         }
         stack.xhci=Some(c); Ok(buffer.len())
     }
@@ -285,16 +375,19 @@ impl BlockStorageDevice for UsbBotDriver {
 mod tests {
     use super::*;
     #[test] fn bulk_speed_and_companion_validation() {
-        assert!(bulk_packet_supported(3,512,None));
-        assert!(bulk_packet_supported(4,1024,Some(15)));
-        assert!(bulk_packet_supported(5,1024,Some(0)));
-        assert!(!bulk_packet_supported(4,1024,None));
-        assert!(!bulk_packet_supported(4,512,Some(0)));
-        assert!(!bulk_packet_supported(5,1024,Some(16)));
-        assert!(!bulk_packet_supported(3,512,Some(0)));
+        assert!(bulk_packet_supported(UsbSpeed::Full,64,None));
+        assert!(!bulk_packet_supported(UsbSpeed::Full,512,None));
+        assert!(bulk_packet_supported(UsbSpeed::High,512,None));
+        assert!(bulk_packet_supported(UsbSpeed::Super,1024,Some(15)));
+        assert!(bulk_packet_supported(UsbSpeed::Super,1024,Some(0)));
+        assert!(!bulk_packet_supported(UsbSpeed::Super,1024,None));
+        assert!(!bulk_packet_supported(UsbSpeed::Super,512,Some(0)));
+        assert!(!bulk_packet_supported(UsbSpeed::Super,1024,Some(16)));
+        assert!(!bulk_packet_supported(UsbSpeed::High,512,Some(0)));
     }
     #[test] fn bot_wire_layout() {
-        let c=read_cdb(0x12345678); assert_eq!(&c[2..6],&[0x12,0x34,0x56,0x78]); assert_eq!(c[8],1);
+        let c=read_cdb(0x12345678,1); assert_eq!(&c[2..6],&[0x12,0x34,0x56,0x78]); assert_eq!(c[8],1);
+        assert_eq!(&read_cdb(7,8)[7..9], &[0,8]);
         let b=cbw(7,512,true,&c); assert_eq!(&b[..4],b"USBC"); assert_eq!(b[12],0x80); assert_eq!(b[14],10);
         let write=cbw(8,512,false,&[0x2a,0,0,0,0,1,0,0,1,0]);
         assert_eq!(write[12],0); assert_eq!(write[15],0x2a);
@@ -304,6 +397,8 @@ mod tests {
         assert!(valid_csw(&s,7)); s[12]=1; assert_eq!(csw_status(&s,7),Ok(false));
         s[12]=2; assert!(csw_status(&s,7).is_err());
         s[12]=0; s[8]=1; assert!(!valid_csw(&s,7));
+        assert_eq!(csw_status_with_residue(&s,7,1),Ok(true));
+        assert!(csw_status_with_residue(&s,7,2).is_err());
     }
 }
 
@@ -311,10 +406,16 @@ mod tests {
 mod qfs_root {
     use super::*;
     use crate::kernel::block::{BlockDevice, BlockDeviceInfo, BlockDeviceKind, BlockError, validate_transfer};
-    use crate::kernel::partition::parse_gpt;
+    use crate::kernel::partition::{crc32,crc32_extend};
     // 4d495251-4653-4d52-8952-4f4f54000001, same as the image builder.
     const QFS_TYPE: [u8;16] = [0x51,0x52,0x49,0x4d,0x53,0x46,0x52,0x4d,0x89,0x52,0x4f,0x4f,0x54,0,0,1];
+    const ESP_TYPE: [u8;16] = [0x28,0x73,0x2a,0xc1,0x1f,0xf8,0xd2,0x11,0xba,0x4b,0x00,0xa0,0xc9,0x3e,0xc9,0x3b];
     const QFS_NAME: &[u8] = b"Mirage QFS root";
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) struct RootSignature {
+        disk_guid: [u8;16], partition_guid: [u8;16],
+        capacity: u64, first:u64, count:u64,
+    }
     static PARTITION: crate::kernel::sync::SpinLock<Option<(u64,u64)>> = crate::kernel::sync::SpinLock::new(None);
     pub struct UsbRootPartition;
     pub static USB_QFS_ROOT_DRIVER: UsbRootPartition = UsbRootPartition;
@@ -339,31 +440,194 @@ mod qfs_root {
             "USB QFS", reason);
         false
     }
-    pub fn configure_qfs_root() -> bool {
-        if USB_BOT_DRIVER.sector_size()!=512 {return root_error("unsupported logical sector size");}
-        crate::boot_trace_substep!("[usb qfs 01]", "read and validate GPT");
-        let table=match parse_gpt(&USB_BOT_DRIVER) {
-            Ok(t)=>t, Err(e)=>{crate::kprintln!("[USB QFS] GPT error: {:?}",e);return root_error("GPT parse/read failed");}
-        };
-        let mut candidates=table.partitions.iter().flatten().filter(|p|
-            p.index==2 && p.type_guid==QFS_TYPE && p.name.starts_with(QFS_NAME) && p.name[QFS_NAME.len()..].iter().all(|&b|b==0));
-        let Some(p)=candidates.next() else {return root_error("Mirage QFS partition not found");};
-        let Some(end)=p.first_lba.checked_add(p.block_count) else {return root_error("partition extent overflow");};
-        if candidates.next().is_some() || end>USB_BOT_DRIVER.sector_count() || table.partitions.iter().flatten().any(|other|
-            other.index!=p.index && other.first_lba<end && p.first_lba<other.first_lba.saturating_add(other.block_count)) {
-            return root_error("partition bounds or overlap invalid");
+
+    fn le32(b:&[u8], i:usize)->u32 {u32::from_le_bytes(b[i..i+4].try_into().unwrap())}
+    fn le64(b:&[u8], i:usize)->u64 {u64::from_le_bytes(b[i..i+8].try_into().unwrap())}
+    fn read(device:&dyn BlockDevice,lba:u64,buf:&mut [u8])->Result<(), &'static str> {
+        device.read_blocks(lba,(buf.len()/512) as u32,buf).map_err(|_|"USB sector read failed")
+    }
+    fn header(h:&[u8;512],here:u64,other:u64,entries:u64,last:u64)->Result<(), &'static str> {
+        if &h[..8]!=b"EFI PART" || le32(h,8)!=0x10000 || le32(h,12)!=92 ||
+            le64(h,24)!=here || le64(h,32)!=other || le64(h,40)!=34 ||
+            le64(h,48)!=last-33 || le64(h,72)!=entries ||
+            le32(h,80)!=128 || le32(h,84)!=128 {return Err("invalid GPT header geometry");}
+        let mut bytes=*h; bytes[16..20].fill(0);
+        if crc32(&bytes[..92])!=le32(h,16) {return Err("GPT header CRC mismatch");}
+        Ok(())
+    }
+    fn named(b:&[u8],name:&[u8])->bool {
+        b.chunks_exact(2).enumerate().all(|(i,c)| c[0]==name.get(i).copied().unwrap_or(0) && c[1]==0)
+    }
+    // Strictly recognize the two-partition qfsflash layout. Validate both
+    // GPT copies and the entire table, not just its first 16 entries. This
+    // is read-only; no writable device is published during discovery.
+    pub(super) fn inspect(device:&dyn BlockDevice)->Result<RootSignature,&'static str> {
+        let info=device.info();
+        if info.block_size!=512 || info.block_count<4096 || info.block_count>u32::MAX as u64 {
+            return Err("unsupported USB disk geometry");
         }
-        crate::boot_trace_substep!("[usb qfs 02]", "read QFS superblock");
-        let mut sector=[0;512];
-        if USB_BOT_DRIVER.read_sectors(p.first_lba,&mut sector).ok()!=Some(512) {return root_error("QFS superblock read failed");}
-        let Ok(sb)=crate::kernel::fs::qfs_format::QfsSuperblock::parse_sector(&sector) else {return root_error("invalid QFS superblock");};
-        if sb.total_sectors==0 || sb.total_sectors>p.block_count {return root_error("invalid QFS volume geometry");}
-        // Require a real cache synchronization before exposing a writable root.
+        let last=info.block_count-1;
+        let mut mbr=[0;512]; read(device,0,&mut mbr)?;
+        if mbr[510..512]!=[0x55,0xaa] || mbr[450]!=0xee ||
+           le32(&mbr,454)!=1 || le32(&mbr,458) as u64!=last ||
+           mbr[462..510].iter().any(|&v|v!=0) {return Err("invalid protective MBR");}
+        crate::boot_trace_substep!("[usb qfs 01]", "validate primary and backup GPT");
+        let mut primary=[0;512]; let mut backup=[0;512];
+        read(device,1,&mut primary)?; read(device,last,&mut backup)?;
+        header(&primary,1,last,2,last)?;
+        header(&backup,last,1,last-32,last)?;
+        if primary[56..72]!=backup[56..72] || primary[56..72]==[0;16] ||
+           le32(&primary,88)!=le32(&backup,88) {return Err("GPT copies disagree");}
+        // Stream both full entry tables in bounded chunks instead of
+        // putting a 16 KiB table on the early kernel stack.
+        let mut entries=[0;256];
+        let mut chunk=[0;4096];
+        let mut compare=[0;4096];
+        let mut crc=0;
+        let mut extra_entries=false;
+        for i in 0..4u64 {
+            read(device,2+i*8,&mut chunk)?;
+            read(device,last-32+i*8,&mut compare)?;
+            if chunk!=compare {return Err("backup GPT entry table differs");}
+            crc=crc32_extend(crc,&chunk);
+            if i==0 {
+                entries.copy_from_slice(&chunk[..256]);
+                extra_entries|=chunk[256..].iter().any(|&v|v!=0);
+            } else {
+                extra_entries|=chunk.iter().any(|&v|v!=0);
+            }
+        }
+        if crc!=le32(&primary,88) {return Err("GPT entry CRC mismatch");}
+        if entries[..16]!=ESP_TYPE || entries[128..144]!=QFS_TYPE ||
+            !named(&entries[56..128],b"Mirage EFI") || !named(&entries[184..256],QFS_NAME) ||
+            extra_entries ||
+            entries[16..32]==[0;16] || entries[144..160]==[0;16] ||
+            entries[16..32]==entries[144..160] {
+            return Err("not the two-partition Mirage USB layout");
+        }
+        let es=le64(&entries,32); let ee=le64(&entries,40);
+        let first=le64(&entries,160); let end=le64(&entries,168);
+        if es<34 || es>ee || ee>=first || first>end || end>last-33 {
+            return Err("GPT partition overlaps or exceeds device");
+        }
+        let count=end-first+1;
+        let mut efi=[0;512];read(device,es,&mut efi)?;
+        if efi[510..512]!=[0x55,0xaa] || &efi[82..90]!=b"FAT32   " {return Err("invalid Mirage EFI boot sector");}
+        crate::boot_trace_substep!("[usb qfs 02]", "validate QFS superblock and extent");
+        let mut sector=[0;512]; read(device,first,&mut sector)?;
+        let sb=crate::kernel::fs::qfs_format::QfsSuperblock::parse_sector(&sector)
+            .map_err(|_|"invalid QFS superblock")?;
+        if sb.total_sectors==0 || sb.total_sectors>count {return Err("invalid QFS volume geometry");}
+        Ok(RootSignature{disk_guid:primary[56..72].try_into().unwrap(),
+            partition_guid:entries[144..160].try_into().unwrap(),
+            capacity:info.block_count,first,count})
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        const SECTORS: usize = 4096;
+        const LAST: u64 = (SECTORS - 1) as u64;
+        const ROOT: usize = 512;
+        struct MemDisk(std::vec::Vec<u8>);
+        impl BlockDevice for MemDisk {
+            fn info(&self) -> BlockDeviceInfo {
+                BlockDeviceInfo { id:0, name:"test", kind:BlockDeviceKind::UsbDisk,
+                    block_size:512, block_count:SECTORS as u64, readonly:true }
+            }
+            fn read_blocks(&self,lba:u64,count:u32,buf:&mut[u8])->Result<(),BlockError> {
+                validate_transfer(self.info(),lba,count,buf.len())?;
+                let offset=lba as usize*512;
+                buf.copy_from_slice(&self.0[offset..offset+buf.len()]);
+                Ok(())
+            }
+            fn write_blocks(&self,_:u64,_:u32,_:&[u8])->Result<(),BlockError> {
+                panic!("root discovery must never write")
+            }
+            fn flush(&self)->Result<(),BlockError> { panic!("root discovery must never flush") }
+        }
+        fn n32(b:&mut[u8],i:usize,n:u32){b[i..i+4].copy_from_slice(&n.to_le_bytes());}
+        fn n64(b:&mut[u8],i:usize,n:u64){b[i..i+8].copy_from_slice(&n.to_le_bytes());}
+        fn gpt_header(here:u64,other:u64,table:u64,crc:u32,guid:u8)->[u8;512] {
+            let mut h=[0;512];h[..8].copy_from_slice(b"EFI PART");
+            n32(&mut h,8,0x10000);n32(&mut h,12,92);
+            n64(&mut h,24,here);n64(&mut h,32,other);n64(&mut h,40,34);
+            n64(&mut h,48,LAST-33);h[56..72].fill(guid);n64(&mut h,72,table);
+            n32(&mut h,80,128);n32(&mut h,84,128);n32(&mut h,88,crc);
+            let crc=crc32(&h[..92]);n32(&mut h,16,crc);h
+        }
+        fn refresh(d:&mut MemDisk,guid:u8) {
+            let table=d.0[1024..1024+16384].to_vec();
+            let crc=crc32(&table);
+            let backup=(LAST as usize-32)*512;
+            d.0[backup..backup+16384].copy_from_slice(&table);
+            d.0[512..1024].copy_from_slice(&gpt_header(1,LAST,2,crc,guid));
+            d.0[LAST as usize*512..].copy_from_slice(&gpt_header(LAST,1,LAST-32,crc,guid));
+        }
+        fn entry(b:&mut[u8],kind:[u8;16],id:u8,first:u64,last:u64,name:&[u8]) {
+            b[..16].copy_from_slice(&kind);b[16..32].fill(id);
+            n64(b,32,first);n64(b,40,last);
+            for (i,&c) in name.iter().enumerate(){b[56+i*2]=c;}
+        }
+        fn disk()->MemDisk {
+            let mut d=MemDisk(std::vec![0;SECTORS*512]);
+            d.0[450]=0xee;n32(&mut d.0,454,1);n32(&mut d.0,458,LAST as u32);
+            d.0[510..512].copy_from_slice(&[0x55,0xaa]);
+            entry(&mut d.0[1024..1152],ESP_TYPE,1,34,511,b"Mirage EFI");
+            entry(&mut d.0[1152..1280],QFS_TYPE,2,ROOT as u64,LAST-33,QFS_NAME);
+            d.0[34*512+82..34*512+90].copy_from_slice(b"FAT32   ");
+            d.0[35*512-2..35*512].copy_from_slice(&[0x55,0xaa]);
+            let mut sb=crate::kernel::fs::qfs_format::QfsSuperblock::empty();
+            sb.total_sectors=LAST-33-ROOT as u64+1;
+            let mut sector=[0;512];sb.write_sector(&mut sector).unwrap();
+            d.0[ROOT*512..(ROOT+1)*512].copy_from_slice(&sector);
+            refresh(&mut d,3);d
+        }
+        #[test]
+        fn recognizes_exact_mirage_layout_read_only() {
+            let d=disk();let root=inspect(&d).unwrap();
+            assert_eq!(root.first,ROOT as u64);
+            assert_eq!(root.count,LAST-33-ROOT as u64+1);
+        }
+        #[test]
+        fn rejects_bad_backup_header_or_table() {
+            let mut d=disk();d.0[LAST as usize*512+16]^=1;
+            assert_eq!(inspect(&d),Err("GPT header CRC mismatch"));
+            let mut d=disk();d.0[(LAST as usize-32)*512+9000]^=1;
+            assert_eq!(inspect(&d),Err("backup GPT entry table differs"));
+        }
+        #[test]
+        fn rejects_hidden_additional_partition() {
+            let mut d=disk();d.0[1024+40*128]=1;refresh(&mut d,3);
+            assert_eq!(inspect(&d),Err("not the two-partition Mirage USB layout"));
+        }
+        #[test]
+        fn rejects_overlapping_partitions_and_bad_qfs() {
+            let mut d=disk();n64(&mut d.0,1024+40,ROOT as u64);refresh(&mut d,3);
+            assert_eq!(inspect(&d),Err("GPT partition overlaps or exceeds device"));
+            let mut d=disk();d.0[ROOT*512]^=1;
+            assert_eq!(inspect(&d),Err("invalid QFS superblock"));
+        }
+        #[test]
+        fn selected_identity_detects_disk_swap() {
+            let mut d=disk();let expected=inspect(&d).unwrap();
+            refresh(&mut d,4);assert_ne!(inspect(&d).unwrap(),expected);
+            let mut d=disk();d.0[1152+16]=7;refresh(&mut d,3);
+            assert_ne!(inspect(&d).unwrap(),expected);
+        }
+    }
+
+    pub(super) fn clear_partition() { *PARTITION.lock()=None; }
+    pub(super) fn admit(signature:RootSignature) -> bool {
         crate::boot_trace_substep!("[usb qfs 03]", "verify cache synchronization");
         if sync_cache().is_err() {return root_error("SYNCHRONIZE CACHE failed");}
-        *PARTITION.lock()=Some((p.first_lba,p.block_count));
+        *PARTITION.lock()=Some((signature.first,signature.count));
         crate::boot_trace_substep!("[usb qfs 04]", "writable partition usb0p2 ready");
         true
+    }
+
+    pub fn configure_qfs_root() -> bool {
+        PARTITION.lock().is_some() && usb_storage_ready()
     }
 
     fn translated(first:u64,bytes:usize)->Result<u64,DeviceError>{
@@ -398,11 +662,14 @@ mod qfs_root {
             let mut state=DISK.lock();
             let disk=state.as_mut().filter(|d|!d.failed && d.size==512).ok_or(DeviceError::NotFound)?;
             let mut c=stack.xhci.ok_or(DeviceError::NotFound)?;
-            for (i,chunk) in buf.chunks_exact(512).enumerate(){
-                let mut bytes=[0;512];bytes.copy_from_slice(chunk);
-                if unsafe{transaction(&mut c,&mut stack.hids,disk,&write_cdb((start+i as u64) as u32),&mut bytes,false)}.is_err(){
+            let mut lba=start;
+            for chunk in buf.chunks(XHCI_PAGE_SIZE){
+                let mut bytes=[0;XHCI_PAGE_SIZE];bytes[..chunk.len()].copy_from_slice(chunk);
+                let count=(chunk.len()/512) as u16;
+                if unsafe{transaction(&mut c,&mut stack.hids,disk,&write_cdb(lba as u32,count),&mut bytes[..chunk.len()],false)}.is_err(){
                     stack.xhci=Some(c);disk.failed=true;return Err(DeviceError::Unsupported);
                 }
+                lba+=count as u64;
             }
             stack.xhci=Some(c);Ok(buf.len())
         }
