@@ -36,6 +36,8 @@ const PORTSC_PED: u32 = 1 << 1;
 const PORTSC_PR: u32 = 1 << 4;
 const PORTSC_WPR: u32 = 1 << 31;
 const PORTSC_PP: u32 = 1 << 9;
+const PORTSC_PRC: u32 = 1 << 21;
+const PORTSC_WRC: u32 = 1 << 19;
 const PORT_REGISTER_STRIDE: usize = 0x10;
 const PORT_REGISTER_BASE: usize = 0x400;
 const WAIT_LIMIT: usize = 1_000_000;
@@ -1215,15 +1217,16 @@ fn discover_usb_root(hhdm_offset:Option<u64>,platform:&PlatformRegistry<MAX_PLAT
         if let RootChoice::Found((device,expected))=selected {
             use usb_bot::{CacheAttempt,RootAdmission};
             let mut attempt=CacheAttempt::Full;
-            // At most four attempts; after any transport fault, restart
-            // the selected controller with verified DMA shutdown and verify
-            // GPT identity anew. Never retry on a potentially live DMA ring.
-            for _ in 0..4 {
+            // Four cache attempts and at most one additional enumeration
+            // retry for a transient address/link failure. Every retry requires
+            // verified DMA shutdown and revalidation of the exact disk identity.
+            let mut enumeration_retried=false;
+            for _ in 0..5 {
                 crate::boot_trace_substep!("[usb discovery]", "reinitialize unique QFS root controller");
                 select_xhci_device(Some(device));
                 initialize_controller_modules(hhdm_offset);
                 let online=USB_DRIVER_STACK.lock().registry.status(XHCI_MODULE)==DriverStatus::Online;
-                let admission=if online {usb_bot::admit_root(expected,attempt)}else{RootAdmission::Reject};
+                let admission=if online {usb_bot::admit_root(expected,attempt)}else{RootAdmission::Unavailable};
                 if admission==RootAdmission::Ready {
                     // Configure HID only on the selected storage controller,
                     // after all cache and identity probes. The runtime event
@@ -1239,6 +1242,10 @@ fn discover_usb_root(hhdm_offset:Option<u64>,platform:&PlatformRegistry<MAX_PLAT
                     RootAdmission::Retry(next)=>{
                         crate::boot_trace_substep!("[usb cache]", "restart transport for next cache capability probe");
                         attempt=next;
+                    }
+                    RootAdmission::Unavailable if !enumeration_retried=>{
+                        enumeration_retried=true;
+                        crate::boot_trace_substep!("[usb discovery]", "retry selected controller after enumeration failure");
                     }
                     _=>break,
                 }
@@ -1486,12 +1493,6 @@ impl UsbKbdError {
             Self::InvalidMmio(stage) | Self::Timeout(stage) => stage,
         }
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct XhciRegisters {
-    op: *mut u8,
-    max_ports: u8,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2363,11 +2364,17 @@ unsafe fn enumerate_usb_device(
     let speed_class=controller.protocols[port as usize].speed(port_speed);
     if speed_class==UsbSpeed::Unknown {return Err(UsbEnumerationError::AddressDeviceFailed);}
     let slot_id = enable_slot(controller,controller.protocols[port as usize].slot_type)
-        .map_err(|_| UsbEnumerationError::AddressDeviceFailed)?;
+        .map_err(|err| {
+            crate::kprintln!("[usb scan] port {} Enable Slot: {}",port+1,err.message());
+            UsbEnumerationError::AddressDeviceFailed
+        })?;
     prepare_device_contexts(controller, device_id, slot_id, port, port_speed,speed_class)
         .map_err(|_| UsbEnumerationError::EndpointSetupFailed)?;
     address_device(controller, device_id, slot_id)
-        .map_err(|_| UsbEnumerationError::AddressDeviceFailed)?;
+        .map_err(|err| {
+            crate::kprintln!("[usb scan] port {} Address Device: {}",port+1,err.message());
+            UsbEnumerationError::AddressDeviceFailed
+        })?;
 
     if speed_class==UsbSpeed::Full {
         let mut first=[0u8;8];
@@ -2579,7 +2586,10 @@ unsafe fn submit_command_and_wait_raw(
         controller.command_index = 0;
         controller.command_cycle = !controller.command_cycle;
     }
-    if event.completion_code!=1 {return Err(UsbKbdError::InvalidMmio(stage));}
+    if event.completion_code!=1 {
+        crate::kprintln!("[xhci command] {} slot={} cc={}",stage,event.slot_id,event.completion_code);
+        return Err(UsbKbdError::InvalidMmio(stage));
+    }
     Ok(event)
 }
 
@@ -2745,7 +2755,10 @@ unsafe fn ep0_get_descriptor(
     buffer.fill(0);
     let buffer_dma = dma_address(buffer.as_mut_ptr() as u64)?;
     let ring = &mut XHCI_EP0_TRANSFER_RINGS[index].0;
-    let start = XHCI_EP0_DEQUEUE_INDEX[index].min(28);
+    // Early enumeration/recovery uses a bounded, one-pass EP0 ring.
+    // Refuse exhaustion rather than wrapping before hardware reaches Link.
+    let start = XHCI_EP0_DEQUEUE_INDEX[index];
+    if start+3>31{return Err(UsbKbdError::InvalidMmio("early USB EP0 ring exhausted"));}
     let cycle = u64::from(XHCI_EP0_CYCLE[index]);
     let setup = 0x80u64
         | ((6u64) << 8)
@@ -2757,6 +2770,7 @@ unsafe fn ep0_get_descriptor(
     ring[start * 2 + 3] = (out.len() as u64) | (((3u64 << 10) | (1u64 << 16) | cycle) << 32);
     ring[start * 2 + 4] = 0;
     ring[start * 2 + 5] = ((4u64 << 10) | (1u64 << 5) | cycle) << 32;
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
     mmio_write32(
         (controller.doorbells as *mut u8).add(slot_id as usize * 4),
         0,
@@ -2764,10 +2778,6 @@ unsafe fn ep0_get_descriptor(
     );
     wait_transfer_completion(controller, slot_id, "USB descriptor control transfer")?;
     XHCI_EP0_DEQUEUE_INDEX[index] += 3;
-    if XHCI_EP0_DEQUEUE_INDEX[index] >= 29 {
-        XHCI_EP0_DEQUEUE_INDEX[index] = 0;
-        XHCI_EP0_CYCLE[index] = !XHCI_EP0_CYCLE[index];
-    }
     let bytes = core::slice::from_raw_parts(buffer.as_ptr() as *const u8, out.len());
     out.copy_from_slice(bytes);
     Ok(())
@@ -2821,7 +2831,8 @@ unsafe fn ep0_control_no_data(
 ) -> Result<(), UsbKbdError> {
     let index = (device_id - 1) as usize;
     let ring = &mut XHCI_EP0_TRANSFER_RINGS[index].0;
-    let start = XHCI_EP0_DEQUEUE_INDEX[index].min(28);
+    let start = XHCI_EP0_DEQUEUE_INDEX[index];
+    if start+2>31{return Err(UsbKbdError::InvalidMmio("early USB EP0 ring exhausted"));}
     let cycle = u64::from(XHCI_EP0_CYCLE[index]);
     let setup = (request_type as u64)
         | ((request as u64) << 8)
@@ -2831,6 +2842,7 @@ unsafe fn ep0_control_no_data(
     ring[start * 2 + 1] = 8u64 | (((2u64 << 10) | (1u64 << 6) | cycle) << 32);
     ring[start * 2 + 2] = 0;
     ring[start * 2 + 3] = ((4u64 << 10) | (1u64 << 16) | (1u64 << 5) | cycle) << 32;
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
     mmio_write32(
         (controller.doorbells as *mut u8).add(slot_id as usize * 4),
         0,
@@ -2838,10 +2850,6 @@ unsafe fn ep0_control_no_data(
     );
     wait_transfer_completion(controller, slot_id, stage)?;
     XHCI_EP0_DEQUEUE_INDEX[index] += 2;
-    if XHCI_EP0_DEQUEUE_INDEX[index] >= 29 {
-        XHCI_EP0_DEQUEUE_INDEX[index] = 0;
-        XHCI_EP0_CYCLE[index] = !XHCI_EP0_CYCLE[index];
-    }
     Ok(())
 }
 
@@ -3126,11 +3134,7 @@ unsafe fn port_connected(controller: XhciController, port: u8) -> Result<bool, U
 }
 
 unsafe fn reset_connected_port(controller: XhciController, port: u8) -> Result<(), UsbKbdError> {
-    let registers = XhciRegisters {
-        op: controller.op as *mut u8,
-        max_ports: controller.max_ports,
-    };
-    reset_port(registers, port,controller.protocols[port as usize])
+    reset_port(controller,port,controller.protocols[port as usize])
 }
 
 unsafe fn read_port_speed(controller: XhciController, port: u8) -> u8 {
@@ -3138,34 +3142,68 @@ unsafe fn read_port_speed(controller: XhciController, port: u8) -> u8 {
     ((portsc >> 10) & 0x0f) as u8
 }
 
-unsafe fn reset_port(registers: XhciRegisters, port: u8,protocol:PortProtocol) -> Result<(), UsbKbdError> {
-    let offset = portsc_offset(port);
-    let portsc = mmio_read32(registers.op, offset);
-    if portsc & PORTSC_CCS == 0 {
-        return Err(UsbKbdError::InvalidMmio("port reset target disconnected"));
-    }
-
-    // SuperSpeed ports can be enabled automatically. Never echo the
-    // PED or change-status W1C bits back into PORTSC.
-    let speed = ((portsc >> 10) & 15) as u8;
+// xHCI 1.2 sections 4.19.5/4.19.5.1: even an enabled SuperSpeed port
+// may still contain a configured device after the host controller reset.
+// A hot reset (PR) returns it to address zero; a warm reset (WPR) also
+// retrains a disabled SS link. WPR itself always reads zero.
+fn port_reset_request(portsc:u32,protocol:PortProtocol)->u32 {
+    let speed=((portsc>>10)&15) as u8;
     let usb3=protocol.major==3 || protocol.speed(speed)==UsbSpeed::Super;
-    if usb3 && portsc & PORTSC_PED != 0 { return Ok(()); }
-    let reset=if usb3 {PORTSC_WPR}else{PORTSC_PR};
-    mmio_write32(registers.op, offset, PORTSC_PP | reset);
-    wait_port_bit(
-        registers.op,
-        offset,
-        reset,
-        false,
-        "timeout waiting for port reset",
-    )?;
-    wait_port_bit(
-        registers.op,
-        offset,
-        PORTSC_PED,
-        true,
-        "timeout waiting for port enable",
-    )
+    if usb3 && portsc&PORTSC_PED==0 {PORTSC_WPR} else {PORTSC_PR}
+}
+fn port_reset_finished(portsc:u32,warm:bool)->bool {
+    portsc&PORTSC_PR==0 && portsc&PORTSC_PRC!=0 &&
+        (!warm || portsc&PORTSC_WRC!=0) &&
+        portsc&(PORTSC_CCS|PORTSC_PED)==(PORTSC_CCS|PORTSC_PED) &&
+        (portsc>>5)&15==0
+}
+
+// Use MFINDEX (125 us) for the recovery interval; never spin forever when
+// the controller clock stalls. A fresh reset completion is mandatory.
+unsafe fn wait_usb_frames(controller:XhciController,frames:u32)->Result<(),UsbKbdError>{
+    let first=mmio_read32(controller.runtime as *mut u8,0)&0x3fff;
+    for _ in 0..10_000_000 {
+        let now=mmio_read32(controller.runtime as *mut u8,0)&0x3fff;
+        if now.wrapping_sub(first)&0x3fff>=frames{return Ok(());}
+        core::hint::spin_loop();
+    }
+    Err(UsbKbdError::Timeout("USB port reset recovery clock"))
+}
+unsafe fn reset_port(controller:XhciController,port:u8,protocol:PortProtocol)->Result<(),UsbKbdError>{
+    let op=controller.op as *mut u8;
+    let offset=portsc_offset(port);
+    let portsc=mmio_read32(op,offset);
+    if portsc&PORTSC_CCS==0{return Err(UsbKbdError::InvalidMmio("port reset target disconnected"));}
+    // Do not issue a second reset while the first is active.
+    if portsc&PORTSC_PR!=0 {
+        wait_port_bit(op,offset,PORTSC_PR,false,"port already resetting")?;
+    }
+    let before=mmio_read32(op,offset);
+    let request=port_reset_request(before,protocol);
+    let usb3=protocol.major==3 || protocol.speed(((before>>10)&15) as u8)==UsbSpeed::Super;
+    let changes=PORTSC_PRC | if usb3 {PORTSC_WRC}else{0};
+    // Clear old completion before issuing reset; never echo PED or other W1C bits.
+    mmio_write32(op,offset,PORTSC_PP|changes);
+    if mmio_read32(op,offset)&changes!=0 {
+        return Err(UsbKbdError::InvalidMmio("USB stale port reset completion"));
+    }
+    mmio_write32(op,offset,PORTSC_PP|request);
+    for _ in 0..10_000_000 {
+        let status=mmio_read32(op,offset);
+        if port_reset_finished(status,request==PORTSC_WPR){
+            mmio_write32(op,offset,PORTSC_PP|changes);
+            // USB2 requires recovery after reset; the same bounded delay
+            // avoids racing address assignment on slower SuperSpeed devices.
+            wait_usb_frames(controller,80)?;
+            if mmio_read32(op,offset)&(PORTSC_CCS|PORTSC_PED)!=(PORTSC_CCS|PORTSC_PED){
+                return Err(UsbKbdError::InvalidMmio("USB port disconnected after reset"));
+            }
+            return Ok(());
+        }
+        core::hint::spin_loop();
+    }
+    crate::kprintln!("[usb scan] port={} reset request={:#x} PORTSC={:#x}",port+1,request,mmio_read32(op,offset));
+    Err(UsbKbdError::Timeout("USB port reset completion"))
 }
 
 const fn portsc_offset(port: u8) -> usize {
@@ -3571,6 +3609,23 @@ mod tests {
         mmio[17]=2|(3<<8); // overlapping protocol ranges
         assert!(extended_capabilities(512,0x20,4,|o|mmio[o/4]).is_err());
         assert!(extended_capabilities(32,0x20,4,|_|0).is_err());
+    }
+
+    #[test]
+    fn reset_enabled_superspeed_port_again_and_wait_for_fresh_completion() {
+        let protocol=PortProtocol{major:3,slot_type:0,speeds:[UsbSpeed::Unknown;16]};
+        let active=PORTSC_CCS|PORTSC_PED|(4<<10);
+        assert_eq!(port_reset_request(active,protocol),PORTSC_PR);
+        assert_eq!(port_reset_request(active&!PORTSC_PED,protocol),PORTSC_WPR);
+        assert!(!port_reset_finished(active,false));
+        assert!(!port_reset_finished(active|PORTSC_PR|PORTSC_PRC,false));
+        assert!(port_reset_finished(active|PORTSC_PRC,false));
+        assert!(!port_reset_finished(active|PORTSC_PRC,true));
+        assert!(port_reset_finished(active|PORTSC_PRC|PORTSC_WRC,true));
+        assert!(!port_reset_finished(active|PORTSC_PRC|(3<<5),false));
+        assert!(!port_reset_finished((active&!PORTSC_CCS)|PORTSC_PRC,false));
+        let usb2=PortProtocol{major:2,..protocol};
+        assert_eq!(port_reset_request(PORTSC_CCS,usb2),PORTSC_PR);
     }
 
     #[test]

@@ -2,7 +2,7 @@
 //! full/high-speed and USB 3 SuperSpeed/SuperSpeedPlus SCSI disks, LUN 0.
 //! Only the validated QFS root is admitted to the runtime block registry. Writes and SYNCHRONIZE CACHE are only
 //! enabled by the experimental qfs-root-usb boot profile.
-//! DMA is identity-mapped and permanently pinned; no hotplug/reset recovery.
+//! DMA is identity-mapped and permanently pinned; bounded probe STALL recovery, no hotplug.
 use super::*;
 use crate::kernel::device::BlockStorageDevice;
 use core::sync::atomic::{fence, Ordering};
@@ -23,6 +23,7 @@ struct Disk {
     device_id: u8, slot: u8, in_dci: u8, out_dci: u8,
     head: [usize; 2], cycle: [bool; 2],
     tag: u32, sectors: u64, size: usize, failed: bool,
+    probe_recovery: bool,
     #[cfg(feature="qfs-root-usb")]
     cache: CachePolicy,
 }
@@ -42,7 +43,7 @@ pub(super) enum CacheAttempt { Full, Mode6, Mode10, ReadOnly }
 
 #[cfg(feature="qfs-root-usb")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum RootAdmission { Ready, Retry(CacheAttempt), Reject }
+pub(super) enum RootAdmission { Ready, Retry(CacheAttempt), Unavailable, Reject }
 
 
 fn error() -> UsbKbdError { UsbKbdError::InvalidMmio("USB BOT transfer/protocol failure") }
@@ -100,8 +101,49 @@ const SYNC10: [u8;10]=[0x35,0,0,0,0,0,0,0,0,0];
 const SYNC16: [u8;16]=[0x91,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0];
 
 
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum BulkCompletion { Complete(usize), Stalled(usize) }
+
+// A STALL is only recoverable when the event names the submitted TRB,
+// with a sane residual. Only the explicitly read-only probe path opts in.
+fn classify_bulk_completion(pointer:u64,expected:u64,completion:u32,residual:usize,
+    length:usize,allow_short:bool,allow_stall:bool)->Result<BulkCompletion,UsbKbdError>{
+    if pointer!=expected{return Err(UsbKbdError::InvalidMmio("USB BOT wrong transfer TRB"));}
+    if residual>length{return Err(UsbKbdError::InvalidMmio("USB BOT invalid transfer residue"));}
+    let transferred=length-residual;
+    match completion {
+        1 if residual==0=>Ok(BulkCompletion::Complete(transferred)),
+        13 if allow_short=>Ok(BulkCompletion::Complete(transferred)),
+        6 if allow_stall=>Ok(BulkCompletion::Stalled(transferred)),
+        6=>Err(UsbKbdError::InvalidMmio("USB BOT endpoint stalled")),
+        13=>Err(UsbKbdError::InvalidMmio("USB BOT unexpected short transfer")),
+        _=>Err(error()),
+    }
+}
+
+// USB BOT 1.0 §6.7: clear a stalled bulk-IN pipe and receive the CSW.
+// xHCI §4.10.2.1: Reset Endpoint, ClearFeature(ENDPOINT_HALT), then
+// Set TR Dequeue Pointer at the next unused TRB/DCS. All calls are
+// bounded and the endpoint is never rearmed if any step fails.
+// This is deliberately restricted to probe commands before HID is armed
+// or the QFS partition is published. Runtime I/O retains fail-closed behavior.
+unsafe fn recover_probe_in(c:&mut XhciController,disk:&Disk)->Result<(),UsbKbdError>{
+    let index=(disk.device_id-1) as usize;
+    let control=(u64::from(disk.slot)<<24)|(u64::from(disk.in_dci)<<16);
+    let reset=submit_command_and_wait_raw(c,0,0,control|(14<<10),"USB BOT Reset Endpoint")?;
+    if reset.slot_id!=disk.slot{return Err(error());}
+    let addr=0x80|u16::from(disk.in_dci/2);
+    ep0_control_no_data(c,disk.device_id,disk.slot,0x02,1,0,addr,"USB BOT ClearFeature HALT")?;
+    let next=dma_address(core::ptr::addr_of!(IN_RING[index].0[disk.head[1]*2]) as u64)?
+        |u64::from(disk.cycle[1]);
+    let dequeue=submit_command_and_wait_raw(c,next,0,control|(16<<10),"USB BOT Set TR Dequeue")?;
+    if dequeue.slot_id!=disk.slot{return Err(error());}
+    crate::boot_trace_substep!("[usb bot]", "probe bulk-IN stall recovered");
+    Ok(())
+}
+
 unsafe fn transfer(c: &mut XhciController, hids: &mut [Option<HidDeviceRecord>], disk: &mut Disk,
-                   input: bool, bytes: &mut [u8],allow_short:bool,long_wait:bool) -> Result<usize, UsbKbdError> {
+                   input: bool, bytes: &mut [u8],allow_short:bool,long_wait:bool,allow_stall:bool) -> Result<BulkCompletion, UsbKbdError> {
     if bytes.is_empty() || bytes.len() > XHCI_PAGE_SIZE { return Err(error()); }
     let i = usize::from(input);
     let index=(disk.device_id-1) as usize;
@@ -149,17 +191,18 @@ unsafe fn transfer(c: &mut XhciController, hids: &mut [Option<HidDeviceRecord>],
             acknowledge_event(c)?;
             let completion=word as u32>>24;
             let residual=(word as u32&0x00ff_ffff) as usize;
-            if pointer != ring_phys + (head*16) as u64 || residual>bytes.len() ||
-                !((completion==1 && residual==0) || (input && allow_short && completion==13)) {
-                crate::kprintln!("[usb bot] transfer error slot={} dci={} cc={} residue={} length={}",
-                    disk.slot,endpoint,completion,residual,bytes.len());
-                return Err(error());
-            }
-            let transferred=bytes.len()-residual;
+            let result=classify_bulk_completion(pointer,ring_phys+(head*16) as u64,
+                completion,residual,bytes.len(),input&&allow_short,input&&allow_stall)
+                .map_err(|error|{
+                    crate::kprintln!("[usb bot] transfer error slot={} dci={} cc={} residue={} length={}",
+                        disk.slot,endpoint,completion,residual,bytes.len());
+                    error
+                })?;
+            let transferred=match result {BulkCompletion::Complete(n)|BulkCompletion::Stalled(n)=>n};
             disk.head[i] += 1;
             if disk.head[i] == 31 { disk.head[i] = 0; disk.cycle[i] = !disk.cycle[i]; }
             if input { core::ptr::copy_nonoverlapping(data, bytes.as_mut_ptr(), transferred);bytes[transferred..].fill(0); }
-            return Ok(transferred);
+            return Ok(result);
         }
         if service_async_event(c,hids,Some((disk.slot,endpoint)))? {continue;}
         return Err(error());
@@ -178,23 +221,51 @@ unsafe fn transaction(c: &mut XhciController, hids: &mut [Option<HidDeviceRecord
     else { Err(UsbKbdError::InvalidMmio("USB BOT SCSI command failed")) }
 }
 
+fn probe_relevant_bytes(requested:usize,transferred:usize,residue:usize)->Result<usize,UsbKbdError>{
+    let invalid=UsbKbdError::InvalidMmio("USB BOT CSW residue inconsistent with probe data");
+    let n=requested.checked_sub(residue).ok_or(invalid)?;
+    if n>transferred || transferred>requested {return Err(invalid);}
+    Ok(n)
+}
+
 unsafe fn transaction_status(c: &mut XhciController, hids: &mut [Option<HidDeviceRecord>], disk: &mut Disk,
                       cdb: &[u8], data: &mut [u8], input: bool,allow_short:bool) -> Result<(bool,usize), UsbKbdError> {
     disk.tag = disk.tag.wrapping_add(1);
     let tag = disk.tag;
     let mut request = cbw(tag, data.len() as u32, input, cdb);
     let long_wait=matches!(cdb[0],0x2a|0x35|0x91);
-    transfer(c,hids,disk,false,&mut request,false,long_wait)?;
-    let transferred=if !data.is_empty() { transfer(c,hids,disk,input,data,allow_short,long_wait)? } else {0};
+    // Recovery is only for boot-time capability/inquiry commands that
+    // cannot write media. Never resend the CBW, and never recover a write
+    // or a runtime flush using this path.
+    let probe=disk.probe_recovery && !hids.iter().flatten().any(|h|h.polling_live)
+        && matches!(cdb[0],0|0x03|0x12|0x1a|0x5a|0x35|0x91);
+    transfer(c,hids,disk,false,&mut request,false,long_wait,false)?;
+    let transferred=if data.is_empty(){0}else{
+        match transfer(c,hids,disk,input,data,allow_short,long_wait,probe&&allow_short)? {
+            BulkCompletion::Complete(n)=>n,
+            BulkCompletion::Stalled(n)=>{recover_probe_in(c,disk)?;n}
+        }
+    };
     let mut status = [0; 13];
-    transfer(c,hids,disk,true,&mut status,false,long_wait)?;
-    let passed=csw_status_with_residue(&status,tag,(data.len()-transferred) as u32)
+    if let BulkCompletion::Stalled(_)=transfer(c,hids,disk,true,&mut status,false,long_wait,probe)? {
+        recover_probe_in(c,disk)?;
+        // BOT permits a single CSW retry after clearing BULK-IN. A second
+        // stall/invalid CSW requires a transport restart, not fake success.
+        transfer(c,hids,disk,true,&mut status,false,long_wait,false)?;
+    }
+    let residue=u32::from_le_bytes(status[8..12].try_into().unwrap()) as usize;
+    // Probe responses may contain padding (BOT §6.7.2). Trust only the
+    // relevant bytes declared by a valid CSW, never data not transferred.
+    let relevant=if probe&&allow_short {
+        probe_relevant_bytes(data.len(),transferred,residue)?
+    }else{transferred};
+    let passed=csw_status_with_residue(&status,tag,(data.len()-relevant) as u32)
         .map_err(|e|{
             crate::kprintln!("[usb bot] invalid CSW opcode={:02x} tag={} residue={} status={}",
                 cdb[0],tag,u32::from_le_bytes(status[8..12].try_into().unwrap()),status[12]);
             e
         })?;
-    Ok((passed,transferred))
+    Ok((passed,relevant))
 }
 
 // Real removable devices may report Unit Attention or Not Ready on the
@@ -386,7 +457,7 @@ fn probe_device(dev: UsbDeviceRecord) -> bool {
     let Some(mut controller) = stack.xhci else { return false; };
     if controller.command_failed { return false; }
     let mut disk = Disk {device_id:dev.id,slot:dev.slot_id,in_dci:dci(dev.bulk_in_endpoint),out_dci:dci(dev.bulk_out_endpoint),
-        head:[0;2],cycle:[true;2],tag:0,sectors:0,size:0,failed:false,
+        head:[0;2],cycle:[true;2],tag:0,sectors:0,size:0,failed:false,probe_recovery:true,
         #[cfg(feature="qfs-root-usb")]
         cache:CachePolicy::ReadOnly};
     let result = (|| unsafe {
@@ -485,8 +556,11 @@ pub(super) fn scan_roots() -> RootScan {
 pub(super) fn admit_root(expected: RootMatch, attempt: CacheAttempt) -> RootAdmission {
     let devices=USB_DRIVER_STACK.lock().devices;
     let Some(dev)=devices.iter().flatten().copied().find(|d| d.port==expected.port && bot_candidate(d))
-    else { return RootAdmission::Reject; };
-    if !probe_device(dev) { return RootAdmission::Reject; }
+    else {
+        crate::boot_trace_substep!("[usb root]", "selected storage port not enumerated");
+        return RootAdmission::Unavailable;
+    };
+    if !probe_device(dev) { return RootAdmission::Unavailable; }
     if qfs_root::inspect(&USB_BOT_DRIVER)!=Ok(expected.signature) {
         crate::boot_trace_substep!("[usb root]", "selected disk identity changed or no longer valid");
         clear_root_probe();
@@ -534,6 +608,24 @@ impl BlockStorageDevice for UsbBotDriver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn probe_stall_requires_exact_trb_and_sane_residual() {
+        let c=|ptr,cc,res,short,stall|classify_bulk_completion(ptr,0x1400,cc,res,64,short,stall);
+        assert_eq!(c(0x1400,6,64,true,true),Ok(BulkCompletion::Stalled(0)));
+        assert_eq!(c(0x1400,6,40,true,true),Ok(BulkCompletion::Stalled(24)));
+        assert_eq!(c(0x1400,13,40,true,false),Ok(BulkCompletion::Complete(24)));
+        assert!(c(0x1400,6,64,true,false).is_err());
+        assert!(c(0x1410,6,64,true,true).is_err());
+        assert!(c(0x1400,6,65,true,true).is_err());
+        assert!(c(0x1400,4,64,true,true).is_err());
+    }
+    #[test] fn probe_csw_residue_allows_padding_not_missing_data() {
+        assert_eq!(probe_relevant_bytes(64,64,40),Ok(24));
+        assert_eq!(probe_relevant_bytes(64,24,40),Ok(24));
+        assert_eq!(probe_relevant_bytes(64,0,64),Ok(0));
+        assert!(probe_relevant_bytes(64,0,0).is_err());
+        assert!(probe_relevant_bytes(64,24,39).is_err());
+        assert!(probe_relevant_bytes(64,24,65).is_err());
+    }
     #[test] fn bulk_speed_and_companion_validation() {
         assert!(bulk_packet_supported(UsbSpeed::Full,64,None));
         assert!(!bulk_packet_supported(UsbSpeed::Full,512,None));
@@ -841,6 +933,7 @@ mod qfs_root {
             }
         };
         disk.cache=policy;
+        disk.probe_recovery=false;
         *PARTITION.lock()=Some((signature.first,signature.count));
         let message=match policy {
             CachePolicy::ReadOnly=>"read-only usb0p2: cache durability unverified or write protected",

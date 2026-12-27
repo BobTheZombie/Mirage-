@@ -133,7 +133,13 @@ both GPT header CRCs, both complete entry tables, the EFI partition and the
 QFS superblock. Exactly one valid Mirage root must be found across the scanned
 controllers. The selected controller is restarted and the same disk and
 partition GUIDs and geometry are revalidated before its QFS partition is
-published. Disconnect other Mirage root sticks before booting.
+published. Every enumeration resets the connected USB device to its default
+address, even if its SuperSpeed port is already enabled after controller
+restart. The driver clears old reset-change bits and waits for fresh PRC,
+PR clear, connected/enabled U0 (and WRC for a warm reset), then waits a
+bounded recovery interval. One additional re-enumeration attempt is allowed
+for transient address/link failures; a changed disk identity is rejected.
+Disconnect other Mirage root sticks before booting.
 
 USB sticks differ in their SCSI cache commands. The root driver probes
 SYNCHRONIZE CACHE(10), requests sense after a valid SCSI command rejection,
@@ -141,8 +147,14 @@ tries SYNCHRONIZE CACHE(16) for unsupported commands, and checks current
 MODE SENSE(6/10) caching pages. It uses a successful sync command, explicitly
 reported write-through (WCE=0), or advertised FUA on every write. Flush
 and write completions have longer bounded polling deadlines. It does not
-assume an unsupported flush means the cache is disabled. If a probe causes
-a transport error, the controller is safely stopped and the same root
+assume an unsupported flush means the cache is disabled. During read-only
+capability probes, a matching bulk-IN STALL is handled with Reset Endpoint,
+ClearFeature(ENDPOINT_HALT) and Set TR Dequeue Pointer, followed by the CSW
+(one retry if the CSW itself stalls). CSW tag, signature, status and residue
+still have to validate; probe padding is accepted only when all declared
+relevant bytes really arrived. No write or runtime flush is retried this way.
+If a probe causes an unrecoverable transport error, the controller is safely
+stopped and the same root
 identity is revalidated before trying the next capability. If no durable
 write policy can be verified, QFS is mounted read-only on clean media;
 a dirty journal still requires writable recovery. A failed runtime flush
@@ -174,6 +186,16 @@ pixel access; no PAT/MTRR changes are required. Secure Boot
 may need to be disabled for unsigned development builds. The transport is
 compiled and host-tested, but real-hardware USB 2/3 boot and durability still
 require validation.
+
+These fixes address the Dell/AMD boot report where the QFS superblock was
+validated, both sync commands were unsupported, MODE SENSE(6) failed and
+the next controller initialization failed at Address Device. The log did
+not reveal the exact BOT completion code. References: [Intel xHCI
+specification](https://www.intel.com/content/dam/www/public/us/en/documents/technical-specifications/extensible-host-controler-interface-usb-xhci.pdf)
+§4.19.5/4.19.5.1 (port reset) and §4.10.2 (halt recovery);
+[USB MSC BOT 1.0](https://www.usb.org/sites/default/files/usbmassbulk_10.pdf)
+§6.7.1–6.7.2 (data/CSW stalls and residue). No claim of physical hardware
+acceptance until a fresh Dell test.
 
 The boot diagnostics distinguish enumeration ([usb scan]), BOT endpoint
 setup and SCSI readiness/capacity/read ([usb bot 01]–06), GPT/QFS
