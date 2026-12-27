@@ -170,6 +170,41 @@ make usb-qfs-check
 cargo test --features qfs-std,qfs-root-usb --lib qfs
 ```
 
+### USB-root QEMU regression (before flashing hardware)
+
+On a Linux host with Python 3.11+, QEMU and OVMF, build a regular GPT image
+without specifying a physical device or its capacity. Use a separate checkout
+if you want to preserve an existing local root image.
+
+```sh
+make usb-qfs-image GNU_FULL_PORTS="coreutils bash" USB_ROOT_SECTORS=1049089
+make usb-qfs-qemu-check
+# Also test discovery past a non-Mirage disk on a separate xHCI controller:
+make usb-qfs-qemu-check USB_QEMU_CHECK_ARGS="--profile multi"
+```
+
+The check uses separate sparse regular-file copies of the existing image, not
+the NVMe QEMU profile. It tests USB2 high-speed (512-byte bulk packets) and
+USB3 SuperSpeed (1024-byte bulk packets), with no internal disk. Each run
+requires USB storage online, writable `usb0p2`, native Bash, successful
+`sync`, and identical file SHA-256 after a cold VM reboot, followed by offline
+QFS fsck. The multi-controller profile puts a non-Mirage BOT disk on the
+first controller and the root disk on the second; it verifies the decoy is
+rejected and unmodified. The original image is not opened writable by QEMU.
+Serial and fsck logs remain under `build/usb-qemu-check/`.
+
+Validation on 2026-12-27 (QEMU 10.0.13, OVMF, TCG, 2 vCPUs): USB2,
+USB3 and the two-controller decoy profile passed all six cold boots,
+matching synced-file hashes and clean offline fsck. The current cache
+negotiation selected SYNCHRONIZE CACHE(10) for the virtual disk. These
+results are for the tested virtual transport, not physical AMD hardware.
+
+Override distro-specific OVMF paths with
+`USB_QEMU_CHECK_ARGS="--ovmf-code /path/to/OVMF_CODE.fd --ovmf-vars /path/to/OVMF_VARS.fd"`;
+use matching firmware files. Virtual USB tests do not prove Dell/AMD hardware
+compatibility or throughput. The bootable EFI-only update remains the faster
+physical test path after an initial installation.
+
 ## Fork and memory regression checks
 
 The scheduler retains its bounded process/address-space tables. A full table

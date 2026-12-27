@@ -501,6 +501,13 @@ $(BUILD_DIR)/qfsflash: tools/qfsflash.c
 usb-qfs-check: qfsflash
 	python3 -m unittest discover -s tools/tests -p test_qfs_usb.py
 
+# Boot disposable file copies of a previously built USB GPT image.
+# Never regenerates the image or opens a physical USB device.
+USB_QEMU_CHECK_ARGS ?=
+.PHONY: usb-qfs-qemu-check
+usb-qfs-qemu-check:
+	python3 tools/check-qfs-usb-boot.py --image "$(USB_IMAGE)" $(USB_QEMU_CHECK_ARGS)
+
 qemu-smp-qfs: qfs-root-image
 	+$(MAKE) qemu-smp-qfs-reuse
 

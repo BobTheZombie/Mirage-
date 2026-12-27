@@ -232,8 +232,11 @@ fn extended_capabilities(
                 let count=((range>>8)&255) as usize;
                 let psi_count=(range>>28) as usize;
                 if offset+16+psi_count*4>limit {return Err(invalid);}
-                if read(offset+4)==0x20425355 && matches!(major,2|3) {
-                    if port_first==0 || count==0 || port_first+count-1>ports ||
+                // QEMU exposes both Supported Protocol capabilities even
+                // when one generation has no ports (p2=0 or p3=0). An empty
+                // range owns no ports; validate nonempty ranges as before.
+                if read(offset+4)==0x20425355 && matches!(major,2|3) && count!=0 {
+                    if port_first==0 || port_first+count-1>ports ||
                         port_first+count-1>MAX_ROOT_PORTS {return Err(invalid);}
                     let mut protocol=PortProtocol{major,slot_type:(read(offset+12)&31) as u8,speeds:[UsbSpeed::Unknown;16]};
                     if psi_count==0 {
@@ -2028,9 +2031,8 @@ unsafe fn bring_up_xhci(
     crate::boot_trace_substep!("[xhci 07]", "configure DMA command and event rings");
     let context_size = if hccparams1 & (1 << 2) != 0 { 64 } else { 32 };
     let max_scratchpads = decode_max_scratchpad_buffers(hcsparams2);
-    configure_static_xhci_rings(op, base.add(rtsoff), max_scratchpads)?;
+    configure_static_xhci_rings(op, base.add(rtsoff), max_scratchpads, function)?;
     mmio_write32(op, 0x38, max_slots as u32);
-    if !set_pci_master(function,true) {return Err(UsbKbdError::InvalidMmio("xHCI cannot enable PCI DMA"));}
 
     // The early transport polls the event ring; do not enable an unowned IRQ.
     crate::boot_trace_substep!("[xhci 08]", "start controller");
@@ -2204,6 +2206,7 @@ unsafe fn configure_static_xhci_rings(
     op: *mut u8,
     runtime: *mut u8,
     max_scratchpads: usize,
+    function: PciFunction,
 ) -> Result<(), UsbKbdError> {
     XHCI_EARLY_DMA_ARENA.reset();
     XHCI_DCBAA.0.fill(0);
@@ -2240,6 +2243,13 @@ unsafe fn configure_static_xhci_rings(
     XHCI_ERST.0[0] = event_ring;
     XHCI_ERST.0[1] = XHCI_EVENT_TRBS as u64;
 
+    // The controller is halted and all DMA buffers are initialized.
+    // ERSTBA programming may fetch the segment table immediately, even
+    // before USBCMD.RUN; allow PCI DMA before publishing its address.
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+    if !set_pci_master(function,true) {
+        return Err(UsbKbdError::InvalidMmio("xHCI cannot enable PCI DMA"));
+    }
     mmio_write32(op, 0x30, dcbaa as u32);
     mmio_write32(op, 0x34, (dcbaa >> 32) as u32);
     mmio_write32(op, 0x18, command_ring as u32);
@@ -3459,6 +3469,28 @@ mod tests {
         mmio[17]=2|(3<<8); // overlapping protocol ranges
         assert!(extended_capabilities(512,0x20,4,|o|mmio[o/4]).is_err());
         assert!(extended_capabilities(32,0x20,4,|_|0).is_err());
+    }
+
+    #[test]
+    fn supported_protocol_ignores_empty_usb_generation() {
+        let mut mmio=[0u32;16];
+        // QEMU exposes USB2 at 0x20 and USB3 at 0x30 even if
+        // one of its p2/p3 controller properties is zero.
+        mmio[8]=0x02000402;
+        mmio[9]=0x20425355;
+        mmio[12]=0x03000002;
+        mmio[13]=0x20425355;
+        for (p2,p3,expected) in [(4,0,UsbSpeed::High),(0,4,UsbSpeed::Super)] {
+            mmio[10]=(p2<<8)|(p3+1);
+            mmio[14]=(p3<<8)|1;
+            let (ports,_)=extended_capabilities(64,0x20,4,|o|mmio[o/4]).unwrap();
+            for port in &ports[..4] {
+                assert_eq!(port.speed(if p2>0 {3}else{4}),expected);
+            }
+        }
+        // Nonempty out-of-bounds ranges must still fail.
+        mmio[14]=(5<<8)|1;
+        assert!(extended_capabilities(64,0x20,4,|o|mmio[o/4]).is_err());
     }
 
     #[test]
