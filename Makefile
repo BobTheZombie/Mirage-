@@ -728,10 +728,14 @@ install-gnu-programs: gnu-programs
 
 # Experimental cross-configure probe for upstream packages (not an ISO dependency).
 GNU_PORT ?= coreutils
-PYTHON_PORT_HOST ?= python3.12
+PYTHON_PORT_HOST ?= auto
 .PHONY: gnu-port-probe
 gnu-port-probe: gnu-sysroot gnu-port-source
-	$(if $(filter python,$(GNU_PORT)),$(PYTHON_PORT_HOST),python3) tools/gnu-port-probe.py "$(GNU_PORT)" "$(abspath $(GNU_SOURCE_DIR))" "$(abspath $(BUILD_DIR))"
+ifeq ($(GNU_PORT),python)
+	+python3 tools/mirage_python_host.py --host "$(PYTHON_PORT_HOST)" --sources "$(abspath $(GNU_SOURCE_DIR))" --build "$(abspath $(BUILD_DIR))" --make "$(MAKE)" --host-cc "$(HOST_CC)" --probe
+else
+	python3 tools/gnu-port-probe.py "$(GNU_PORT)" "$(abspath $(GNU_SOURCE_DIR))" "$(abspath $(BUILD_DIR))"
+endif
 
 # Build the production port after configure. Coreutils 8.32's recursive
 # all target also builds gnulib-tests (including CPU-accounting benchmarks).
@@ -848,6 +852,6 @@ qfs-enter:
 gnu-python:
 	+$(MAKE) gnu-port-install GNU_PORT=python
 python-port-check: gnu-python
-	python3 -m unittest discover -s tools/tests -p test_python_port.py
+	python3 -m unittest discover -s tools/tests -p 'test_python_*.py'
 python-usb-qemu-check:
 	python3 tools/check-qfs-usb-boot.py --image "$(USB_IMAGE)" --python-smoke $(USB_QEMU_CHECK_ARGS)

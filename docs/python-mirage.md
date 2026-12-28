@@ -3,18 +3,27 @@
 The initial port uses the pinned upstream CPython 3.12.10 source, built
 with Mirage's freestanding C SDK and CRT for x86-64. It does not execute
 a Linux interpreter, use Linux system calls or require a Linux chroot on
-the target. The build host needs CPython 3.12 for CPython's source-generation
-steps (override `PYTHON_PORT_HOST` with its executable path).
+the target. CPython's source-generation steps require host CPython 3.12.
+By default the build finds a usable installed interpreter or bootstraps
+one from the same verified CPython source release. The generated host
+interpreter is cached under `build/host-python-3.12.10` and is never
+installed in the system or copied into QFS. A first bootstrap takes extra
+time and requires the normal native C build tools, but does not require
+a Python 3.12 distribution package, sudo, or a second source download.
 
 ## Build and install
 
 ```sh
-make -j"$(nproc)" gnu-python PYTHON_PORT_HOST=python3.12
-make python-port-check PYTHON_PORT_HOST=python3.12
+make -j"$(nproc)" gnu-python
+make python-port-check
 ```
 
 The first build fetches the pinned source and verifies its configured
 digest. Subsequent builds can use `GNU_OFFLINE=1` with the cached source.
+To choose a particular existing interpreter, pass
+`PYTHON_PORT_HOST=/absolute/path/to/python3.12`. Use
+`PYTHON_PORT_HOST=bootstrap` to force selection of the cached or
+source-built host interpreter even if an installed 3.12 is available.
 The staged files are:
 
 - `/usr/bin/python3`
@@ -41,7 +50,7 @@ never the machine's system drive.
 ```sh
 lsblk -o NAME,SIZE,TRAN,MODEL,FSTYPE,MOUNTPOINTS
 make -j"$(nproc)" usb-qfs-image GNU_FULL_PORTS="coreutils bash python" \
-  PYTHON_PORT_HOST=python3.12 USB_DISK_BYTES="$(sudo blockdev --getsize64 /dev/sdX)"
+  USB_DISK_BYTES="$(sudo blockdev --getsize64 /dev/sdX)"
 make qfsflash
 sudo build/qfsflash --image build/mirage-usb.img --device /dev/sdX --fast --verify
 ```
