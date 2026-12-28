@@ -1271,3 +1271,6 @@ mod tests {
 
 // Offline packet encoders; no hardware queue is initialized by this module.
 pub mod offload_packets;
+pub mod firmware;
+pub mod memory;
+pub mod sdma;

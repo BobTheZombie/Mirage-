@@ -88,3 +88,9 @@ messages.
 
 A future POSIX/Linux compatibility shim may translate selected userspace
 expectations, but that shim is not the native Mirage GPU ABI.
+
+## Native Renoir stage 2
+
+The existing mock scaffold above remains available. See [Renoir hardware
+staging](AMDGPU-RENOIR.md) for the separate native firmware and memory
+path and the remaining hardware admission gates.

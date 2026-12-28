@@ -120,7 +120,7 @@ hw-mtss-pmu = ["hw-smp-next"]
 hw-mtss-local-window = ["hw-mtss-clock"]
 emergency-boot = []
 seed-rs-qemu-emergency = ["emergency-boot"]
-hw-amdgpu = ["hw-graphics"]
+hw-amdgpu = ["hw-graphics", "dep:mirage-amdgpu"]
 hw-apu-renoir = ["hw-amd64", "hw-ryzen", "hw-amd-chipset", "hw-acpi", "hw-pci"]
 hw-ryzen-4500u = ["hw-apu-renoir"]
 # Conservative laptop profile; experimental controller initialization is opt-in.
@@ -152,6 +152,7 @@ hw-renoir-baremetal-interrupts = ["hw-renoir-kernel-boot", "hw-x86_64-apic", "hw
 mirage-abi = { path = "crates/mirage-abi" }
 mirage-acpi = { path = "crates/mirage-acpi" }
 mirage-gpu = { path = "crates/mirage-gpu" }
+mirage-amdgpu = { path = "crates/mirage-amdgpu", optional = true }
 mirage-device-db = { path = "crates/mirage-device-db" }
 mirage-block = { path = "crates/mirage-block", optional = true }
 mirage-storage = { path = "crates/mirage-storage", optional = true }

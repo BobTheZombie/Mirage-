@@ -99,7 +99,10 @@ pub(crate) fn discover<const N:usize>(registry:&PlatformRegistry<N>) {
     });
 }
 pub(crate) fn release_owner(owner:u64) { if ENABLED { OBJECTS.lock().release_owner(owner); } }
-pub(crate) fn reset() { if ENABLED { OBJECTS.lock().release_all(); } }
+pub(crate) fn reset() { if ENABLED { OBJECTS.lock().release_all();
+    #[cfg(feature="hw-amdgpu")]
+    renoir::reset();
+} }
 
 fn geometry()->[u64;4]{
     #[cfg(feature="hw-framebuffer")]
@@ -151,6 +154,8 @@ pub(crate) fn control(owner:u64,args:[u64;6])->crate::kernel::KernelResult<u64>{
     let n=|i:usize|usize::try_from(args[i]).map_err(|_|K::InvalidArgument);
     let zero=|i:usize|args[i..].iter().all(|&v|v==0);
     match args[0]{
+        #[cfg(feature="hw-amdgpu")]
+        7..=9 => renoir::control(args),
         0 if zero(2)=>{
             let out=user_slice_mut(args[1],32)?;
             for (i,v) in geometry().into_iter().enumerate(){out[i*8..i*8+8].copy_from_slice(&v.to_le_bytes());}
@@ -192,6 +197,8 @@ pub(crate) fn diagnostics(out:&mut impl Write)->core::fmt::Result{
     writeln!(out,"objects: {}\nsystem_bytes: {}\npinned_dma_staging_bytes: {}\nallocations: {}\nreleases: {}\nsubmissions: {}\ncommands: {}\nfill_bytes: {}\ncpu_copy_bytes: {}\nuploaded_bytes: {}\ndownloaded_bytes: {}\ncompleted_fence: {}\npresents: {}\npresent_bytes: {}",
         s.objects,s.system_bytes,s.pinned_bytes,s.allocations,s.releases,s.submissions,s.commands,s.fill_bytes,s.copy_bytes,s.uploaded_bytes,s.downloaded_bytes,s.completed_fence,PRESENTS.load(Ordering::Relaxed),PRESENT_BYTES.load(Ordering::Relaxed))?;
     writeln!(out,"hardware_acceleration: disabled\ngpu_vm: unavailable\nphysical_dma_submissions: 0\nvram_allocated_bytes: 0\ncommand_submission: synchronous-validated-cpu\nPCI graphics inventory (unclaimed, BAR bases only):")?;
+    #[cfg(feature="hw-amdgpu")]
+    renoir::diagnostics(out)?;
     for d in INVENTORY.lock().iter().flatten(){
         writeln!(out,"device: {} {:?} vendor={:#06x} device={:#06x}",d.name,d.location,d.vendor_id.unwrap_or(0),d.device_id.unwrap_or(0))?;
         for b in d.bars.iter().flatten().filter(|b|b.is_present()){
@@ -200,3 +207,6 @@ pub(crate) fn diagnostics(out:&mut impl Write)->core::fmt::Result{
     }
     Ok(())
 }
+
+#[cfg(feature="hw-amdgpu")]
+mod renoir;

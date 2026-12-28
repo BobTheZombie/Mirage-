@@ -3251,7 +3251,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         if self.process_credentials(context.caller)?.euid!=0{
             return Err(KernelError::Filesystem(VfsError::PermissionDenied));
         }
-        if context.arg(0)>6{return Err(KernelError::InvalidArgument);}
+        if context.arg(0)>9 || (!cfg!(feature="hw-amdgpu") && context.arg(0)>6){return Err(KernelError::InvalidArgument);}
         graphics::control(context.caller.raw(),context.args)
     }
 
@@ -8796,7 +8796,7 @@ mod tests {
         k.process_credentials_mut(pid).unwrap().euid=1000;
         assert!(matches!(k.handle_syscall(SyscallNumber::GraphicsControl.raw(),ctx([1,4096,0,0,0,0])),Err(KernelError::Filesystem(VfsError::PermissionDenied))));
         k.process_credentials_mut(pid).unwrap().euid=0;
-        assert!(matches!(k.handle_syscall(SyscallNumber::GraphicsControl.raw(),ctx([7,0,0,0,0,0])),Err(KernelError::InvalidArgument)));
+        assert!(matches!(k.handle_syscall(SyscallNumber::GraphicsControl.raw(),ctx([10,0,0,0,0,0])),Err(KernelError::InvalidArgument)));
         assert!(matches!(k.handle_syscall(SyscallNumber::GraphicsControl.raw(),ctx([1,4096,1,0,0,0])),Err(KernelError::Filesystem(VfsError::Unsupported))));
     }
 

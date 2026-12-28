@@ -133,3 +133,10 @@ Display ownership, connectors/EDID, atomic modesetting, vblank/page flip,
 and buffer sharing/DRM-compatible interfaces are further milestones.
 For initial Mesa bring-up use software rendering and the native bounded
 framebuffer tile ABI instead of claiming compatibility with Linux DRM.
+
+## Renoir hardware staging
+
+See [AMDGPU stage 2](AMDGPU-RENOIR.md) for native firmware ingestion, GPU page-table
+construction, VRAM allocation primitives, SDMA4 copy packets and the gated
+hardware ring/IRQ retirement boundary. The working CPU graphics path remains
+the default; staging success does not mean hardware acceleration is online.
