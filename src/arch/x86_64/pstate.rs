@@ -110,19 +110,19 @@ fn legacy_enabled()->Option<u8>{
 
 #[cfg(all(feature="hw-amd-pstate",target_os="none",not(feature="emergency-boot"),not(test)))]
 fn discover()->(u64,u64,u64,u64){
-    use core::arch::x86_64::__cpuid;
-    let basic=__cpuid(0);
+    use super::cpuid_count;
+    let basic=cpuid_count(0,0);
     if (basic.ebx,basic.edx,basic.ecx)!=(0x68747541,0x69746e65,0x444d4163){
         return (UNSUPPORTED,0,0,0);
     }
-    let id=__cpuid(1);
+    let id=cpuid_count(1,0);
     // Deliberately avoid optional power writes/probes under a hypervisor.
     if id.ecx&(1<<31)!=0{return (VIRTUALIZED,0,0,0);}
     if id.edx&(1<<5)==0{return (NO_FEATURE,0,0,0);}
     let base=(id.eax>>8)&0xf;
     let family=if base==0xf{base+((id.eax>>20)&0xff)}else{base};
-    let extended=__cpuid(0x8000_0000).eax;
-    if extended>=0x8000_0008 && __cpuid(0x8000_0008).ebx&(1<<27)!=0{
+    let extended=cpuid_count(0x8000_0000,0).eax;
+    if extended>=0x8000_0008 && cpuid_count(0x8000_0008,0).ebx&(1<<27)!=0{
         let Some(enable)=read(CPPC_ENABLE)else{return (FAULT,0,0,0);};
         // Firmware must have enabled CPPC. No package-wide enable writes
         // without ACPI _CPC ownership / coordination support.
@@ -136,7 +136,7 @@ fn discover()->(u64,u64,u64,u64){
     // ACPI shared-memory CPPC. Do not guess AML/SMU addresses. Use only the
     // documented family 17h/19h hardware-P-state interface if advertised.
     if !matches!(family,0x17|0x19) || extended<0x8000_0007 ||
-        __cpuid(0x8000_0007).edx&(1<<7)==0{return (NO_FEATURE,0,0,0);}
+        cpuid_count(0x8000_0007,0).edx&(1<<7)==0{return (NO_FEATURE,0,0,0);}
     if let (Some(limits),Some(enabled),Some(cmd),Some(status))=
         (read(PSTATE_LIMIT),legacy_enabled(),read(PSTATE_CONTROL),read(PSTATE_STATUS)){
         if legacy_request(limits,enabled,cmd,Policy::Firmware).is_some(){

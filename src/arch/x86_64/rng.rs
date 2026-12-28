@@ -18,10 +18,10 @@ pub(crate) struct Features { pub rdseed: bool, pub rdrand: bool }
 pub(crate) fn features() -> Features {
     #[cfg(target_arch="x86_64")]
     {
-        let max = core::arch::x86_64::__cpuid(0).eax;
+        let max = super::cpuid_count(0, 0).eax;
         Features {
-            rdrand: max >= 1 && core::arch::x86_64::__cpuid(1).ecx & (1<<30) != 0,
-            rdseed: max >= 7 && core::arch::x86_64::__cpuid_count(7,0).ebx & (1<<18) != 0,
+            rdrand: max >= 1 && super::cpuid_count(1, 0).ecx & (1<<30) != 0,
+            rdseed: max >= 7 && super::cpuid_count(7, 0).ebx & (1<<18) != 0,
         }
     }
     #[cfg(not(target_arch="x86_64"))]

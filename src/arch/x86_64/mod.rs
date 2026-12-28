@@ -811,7 +811,8 @@ struct CpuProbe {
     invariant_tsc: bool,
 }
 
-#[cfg(not(feature = "emergency-boot"))]
+// CPUID is available on x86-64. Older Rust releases mark this intrinsic
+// unsafe; keep the compatibility boundary here for all boot profiles.
 fn cpuid_count(leaf: u32, subleaf: u32) -> core::arch::x86_64::CpuidResult {
     #[allow(unused_unsafe)]
     unsafe {
