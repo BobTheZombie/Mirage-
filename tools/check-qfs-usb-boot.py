@@ -143,6 +143,11 @@ def run_profile(args, name, logdir):
                     serial = Serial(qemu, log, args.timeout)
                     try:
                         serial.expect(rb"mirage:/# ")
+                        if args.python_smoke and boot == 1:
+                            serial.command("python3 /usr/bin/python-smoke.py; echo python_status=$?")
+                            serial.expect(rb"python-smoke: PASS \(native CPython, stdlib ZIP, entropy, math, clock, QFS\)")
+                            serial.expect(rb"(?:\r*\n|\\n)python_status=0\r*\n")
+                            serial.expect(rb"mirage:/# ")
                         if boot == 1:
                             serial.command(f"printf '{marker}\\n' > /tmp/usb-boot-check; sync; "
                                            "echo sync_status=$?; sha256sum /tmp/usb-boot-check; "
@@ -196,6 +201,7 @@ def main():
     parser.add_argument("--log-dir", type=Path, default=Path("build/usb-qemu-check"))
     parser.add_argument("--profile", choices=PROFILES, action="append",
                         help="repeat for multiple profiles (default: usb2 and usb3)")
+    parser.add_argument("--python-smoke", action="store_true", help="require native CPython smoke success before persistence test")
     parser.add_argument("--timeout", type=float, default=120, help="seconds per serial gate")
     args = parser.parse_args()
     args.image = regular_file(args.image)

@@ -36,6 +36,7 @@ __BEGIN_DECLS
 #define _PC_ALLOC_SIZE_MIN 18
 #define _PC_SYMLINK_MAX 19
 #define _PC_2_SYMLINKS 20
+int getentropy(void *,size_t);
 long pathconf(const char *,int);
 long fpathconf(int,int);
 extern char **environ;
@@ -54,6 +55,9 @@ int sethostname(const char *,size_t);
 #define _SC_PAGE_SIZE _SC_PAGESIZE
 #define _SC_OPEN_MAX 1
 #define _SC_CLK_TCK 2
+#define _SC_GETPW_R_SIZE_MAX 3
+#define _SC_GETGR_R_SIZE_MAX 4
+#define _SC_TTY_NAME_MAX 5
 unsigned sleep(unsigned);
 unsigned alarm(unsigned);
 long sysconf(int);

@@ -4,6 +4,7 @@
 #include <features.h>
 #include <mirage/signal-types.h>
 #include <sched.h>
+#include <time.h>
 __BEGIN_DECLS
 /* Process-private synchronization; worker creation is opt-in until
  * the guest acceptance tests pass. */
@@ -68,6 +69,7 @@ int pthread_condattr_destroy(pthread_condattr_t *);
 int pthread_cond_init(pthread_cond_t *,const pthread_condattr_t *);
 int pthread_cond_destroy(pthread_cond_t *);
 int pthread_cond_wait(pthread_cond_t *,pthread_mutex_t *);
+int pthread_cond_timedwait(pthread_cond_t *,pthread_mutex_t *,const struct timespec *);
 int pthread_cond_signal(pthread_cond_t *);
 int pthread_cond_broadcast(pthread_cond_t *);
 int pthread_sigmask(int,const sigset_t *,sigset_t *);

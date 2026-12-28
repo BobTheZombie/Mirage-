@@ -136,5 +136,13 @@ long double atan2l(long double,long double);
 float powf(float,float);
 double pow(double,double);
 long double powl(long double,long double);
+double acosh(double);
+double asinh(double);
+double atanh(double);
+double erf(double);
+double erfc(double);
+double cbrt(double);
+double hypot(double,double);
+double nextafter(double,double);
 __END_DECLS
 #endif

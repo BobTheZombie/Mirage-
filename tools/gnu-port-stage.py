@@ -5,12 +5,13 @@ import pathlib
 import shutil
 import subprocess
 import sys
+from mirage_python import PYTHON_DATA, stage_python
 from importlib.machinery import SourceFileLoader
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 check = SourceFileLoader("mirage_elf", str(ROOT / "tools/check-user-elf.py")).load_module()
 BOOTSTRAP = {"hello","true","false","echo","printenv","basename","dirname"}
-PACKAGES = ("coreutils","grep","sed","bash","gawk")
+PACKAGES = ("coreutils","grep","sed","bash","gawk","python")
 
 def manifest(build, package):
     return build / "ports" / (package + ".installed.json")
@@ -20,6 +21,8 @@ def safe_relative(name):
     # Accept exactly bin/<command> or usr/bin/<command>. Comparing a
     # two-component slice with ("bin",) rejects every bin/<command>.
     parts = p.parts
+    if name in PYTHON_DATA:
+        return p
     valid_bin = len(parts) == 2 and parts[0] == "bin"
     valid_usr_bin = len(parts) == 3 and parts[:2] == ("usr", "bin")
     if p.is_absolute() or ".." in parts or not (valid_bin or valid_usr_bin):
@@ -78,6 +81,10 @@ def coreutils_paths(port):
     return paths
 
 def stage(package,build):
+    if package == "python":
+        files = stage_python(build,check.validate,ROOT)
+        manifest(build,package).write_text(json.dumps({"package":package,"files":files},indent=2)+"\n")
+        return
     port = build / "ports" / package
     if package == "coreutils":
         paths = coreutils_paths(port)

@@ -3,6 +3,7 @@ import hashlib
 from mirage_coreutils import prepare_coreutils
 from mirage_bash import prepare_bash
 from mirage_gawk import prepare_gawk
+from mirage_python import prepare_python, setup_python
 import os
 import pathlib
 import shlex
@@ -82,6 +83,10 @@ if package == "bash":
 if package == "gawk":
     hash_file(root / "tools/mirage_gawk.py", "gawk-port-adapter")
     hash_file(src / "io.c", "upstream-gawk-io.c")
+if package == "python":
+    hash_file(root / "tools/mirage_python.py", "python-port-adapter")
+    digest.update(sys.executable.encode())
+    digest.update(sys.version.encode())
 parallel_gnu = os.environ.get("MIRAGE_GNU_THREADS", "0")
 if parallel_gnu not in ("0", "1"):
     raise SystemExit("MIRAGE_GNU_THREADS must be 0 or 1")
@@ -104,7 +109,14 @@ if package == "bash":
     src = prepare_bash(src, out / ".mirage-source")
 if package == "gawk":
     src = prepare_gawk(src, out / ".mirage-source")
-wrapper.write_text("#!/bin/sh\nset -eu\nfor arg in \"$@\"; do\ncase \"$arg\" in -c|-S|-E|-M|-MM|-fsyntax-only|--version|-dump*|-print*) exec "+shlex.join(cc+flags)+" \"$@\";; esac\ndone\nexec "+shlex.join(cc+flags+link)+" \"$@\" "+shlex.join(["-Wl,--start-group",str(sdk/"lib/libc.a"),compiler_runtime,"-Wl,--end-group"])+"\n")
+if package == "python":
+    src = prepare_python(src, out / ".mirage-source")
+    setup_python(out)
+link_guard = ""
+if package == "python":
+    link_guard = 'for arg in "$@"; do case "$arg" in -lpthread|-lm) ;; -l*) exit 1;; esac; done\n'
+    link += ["-L"+str(sdk/"lib")]
+wrapper.write_text("#!/bin/sh\nset -eu\n"+link_guard+"for arg in \"$@\"; do\ncase \"$arg\" in -c|-S|-E|-M|-MM|-fsyntax-only|--version|-dump*|-print*) exec "+shlex.join(cc+flags)+" \"$@\";; esac\ndone\nexec "+shlex.join(cc+flags+link)+" \"$@\" "+shlex.join(["-Wl,--start-group",str(sdk/"lib/libc.a"),compiler_runtime,"-Wl,--end-group"])+"\n")
 wrapper.chmod(0o755)
 env = dict(os.environ, CC=str(wrapper), CFLAGS="-O2", CPPFLAGS="", LDFLAGS="", LIBS="", CONFIG_SITE="/dev/null",
            CC_FOR_BUILD=shlex.join(cc), BUILD_CC=shlex.join(cc), LC_ALL="C")
@@ -198,7 +210,16 @@ if package == "gawk":
     # No dynamic loader or persistent allocator in the native bootstrap ABI.
     args += ["--disable-extensions","--disable-pma","--without-mpfr","--without-readline"]
 if package == "python":
-    args += ["--disable-shared","--without-ensurepip","--with-build-python="+sys.executable]
+    if sys.version_info[:2] != (3, 12):
+        raise SystemExit("CPython 3.12 requires a host Python 3.12; run the probe with python3.12")
+    # No dlopen, shared library ABI, /dev/ptmx or /dev/ptc in Mirage.
+    # libm and pthread symbols are implemented directly in libmirage libc.a.
+    env.update(MODULE_BUILDTYPE="static", DYNLOADFILE="dynload_stub.o",
+               ac_cv_file__dev_ptmx="no", ac_cv_file__dev_ptc="no",
+               ac_cv_posix_semaphores_enabled="no", CFLAGS="-O2 -g0 -DUNRELIABLE_FMA")
+    args += ["--disable-shared", "--disable-test-modules", "--without-ensurepip",
+             "--without-readline", "--without-libm", "--disable-ipv6",
+             "--with-build-python="+sys.executable]
 print("EXPERIMENTAL configure probe:", shlex.join(args),flush=True)
 # Invalidate the marker until configure successfully finishes. A partial
 # configure must not be reused as a valid configuration.

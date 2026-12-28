@@ -4,6 +4,7 @@
 #include <limits.h>
 #include <stdlib.h>
 #include <time.h>
+#include <stdint.h>
 long double fabsl(long double x){return __builtin_fabsl(x);}
 double fabs(double x){return __builtin_fabs(x);}
 float fabsf(float x){return __builtin_fabsf(x);}
@@ -392,3 +393,93 @@ BINARY(pow)
 /* Cast before subtraction to avoid signed time_t overflow. This lives in
  * the floating-point translation unit, not the general-regs-only time.c. */
 double difftime(time_t end,time_t start){return (double)((long double)end-(long double)start);}
+
+// Stable C99 inverse hyperbolic functions. Evaluate in extended precision
+// and use log1p near the domain boundary to avoid cancellation.
+double acosh(double x){
+    if(isnan(x)||x==HUGE_VAL)return x;
+    if(x<1)return (double)math_domain();
+    if(x==1)return 0;
+    long double a=x-1.0L;
+    return (double)log1pl(a+sqrtl(a*(a+2)));
+}
+double asinh(double x){
+    if(!isfinite(x)||x==0)return x;
+    long double a=fabsl(x);
+    return (double)copysignl(log1pl(a+a*a/(1+sqrtl(1+a*a))),x);
+}
+double atanh(double x){
+    if(isnan(x)||x==0)return x;
+    long double a=fabsl(x);
+    if(a>1)return (double)math_domain();
+    if(a==1)return (double)copysignl(math_range(HUGE_VALL),x);
+    return (double)copysignl(0.5L*log1pl(2*a/(1-a)),x);
+}
+double cbrt(double x){
+    if(!isfinite(x)||x==0)return x;
+    long double a=fabsl(x), r=expl(logl(a)/3);
+    for(int i=0;i<2;i++)r=(2*r+a/(r*r))/3;
+    return (double)copysignl(r,x);
+}
+double hypot(double x,double y){
+    if(isinf(x)||isinf(y))return HUGE_VAL;
+    if(isnan(x)||isnan(y))return x+y;
+    // A squared double fits in the x86 extended-precision range.
+    long double a=x,b=y;
+    double r=(double)sqrtl(a*a+b*b);
+    if(isinf(r))errno=ERANGE;
+    return r;
+}
+double nextafter(double x,double y){
+    if(isnan(x)||isnan(y))return x+y;
+    if(x==y)return y;
+    union {double d;uint64_t u;} bits={.d=x};
+    if(x==0){
+        bits.u=UINT64_C(1)|(signbit(y)?UINT64_C(0x8000000000000000):0);
+    }else if((x<y)==(x>0))++bits.u;
+    else --bits.u;
+    if(isinf(bits.d)&&isfinite(x))errno=ERANGE;
+    else if(fpclassify(bits.d)==FP_SUBNORMAL||bits.d==0)errno=ERANGE;
+    return bits.d;
+}
+// erf(x) = P(1/2,x*x), erfc(x) = Q(1/2,x*x).
+// For small arguments use the convergent series for P; for large
+// arguments use the continued fraction for Q (modified Lentz).
+// The latter avoids cancellation in the exponentially small tail.
+static void erf_positive(long double x,long double *p,long double *q){
+    const long double inv_sqrt_pi=0.564189583547756286948079451560772586L;
+    if(x==0){*p=0;*q=1;return;}
+    if(x>=28){*p=1;*q=0;return;}
+    long double z=x*x, scale=expl(-z)*x*inv_sqrt_pi;
+    if(z<1.5L){
+        long double term=2,sum=term;
+        for(int n=1;n<=200;n++){
+            term*=z/(n+0.5L);sum+=term;
+            if(fabsl(term)<=fabsl(sum)*0x1p-63L)break;
+        }
+        *p=scale*sum;*q=1-*p;
+    }else{
+        const long double tiny=0x1p-1000L;
+        long double b=z+0.5L,c=1/tiny,d=1/b,h=d;
+        for(int n=1;n<=200;n++){
+            long double a=-n*(n-0.5L);
+            b+=2;d=a*d+b;if(fabsl(d)<tiny)d=tiny;
+            c=b+a/c;if(fabsl(c)<tiny)c=tiny;
+            d=1/d;long double delta=d*c;h*=delta;
+            if(fabsl(delta-1)<=0x1p-62L)break;
+        }
+        *q=scale*h;*p=1-*q;
+    }
+}
+double erf(double x){
+    if(isnan(x)||x==0)return x;
+    long double p,q;erf_positive(fabsl(x),&p,&q);
+    return (double)copysignl(p,x);
+}
+double erfc(double x){
+    if(isnan(x))return x;
+    long double p,q;erf_positive(fabsl(x),&p,&q);
+    double r=(double)(x<0?2-q:q);
+    if(x>0&&isfinite(x)&&r==0)errno=ERANGE;
+    return r;
+}

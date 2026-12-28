@@ -2637,6 +2637,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             SyscallNumber::Sigaltstack => self.syscall_sigaltstack(context),
             SyscallNumber::Sigdepth => {let i=self.locate_thread(context.thread.ok_or(KernelError::UnknownThread)?)?;let t=self.thread_table[i].ok_or(KernelError::UnknownThread)?;if t.process!=context.caller{return Err(KernelError::InvalidArgument);} Ok(t.signal_depth as u64)},
             SyscallNumber::ClockGettime => self.syscall_clock_gettime(context),
+            SyscallNumber::ClockGetres => self.syscall_clock_getres(context),
             SyscallNumber::Nanosleep => self.syscall_nanosleep(context),
             SyscallNumber::TimerCreate => self.syscall_timer_create(context),
             SyscallNumber::TimerSettime => self.syscall_timer_settime(context),
@@ -3205,6 +3206,19 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             write_user_value(context.arg(0),[ticks(pcb.user_time_ns),0,ticks(pcb.waited_user_time_ns),0])?;
         }
         Ok(ticks(KERNEL_TIME.now().as_nanos()) as u64)
+    }
+
+    fn syscall_clock_getres(&self, context: SyscallContext) -> KernelResult<u64> {
+        match context.arg(0) {
+            0 => { KERNEL_TIME.realtime_nanos().ok_or(KernelError::Filesystem(VfsError::Unsupported))?; }
+            1 => {}
+            _ => return Err(KernelError::InvalidArgument),
+        }
+        if context.arg(1)!=0 {
+            validate_user_access(context.arg(1),core::mem::size_of::<MirageTimespec>(),true)?;
+            write_user_value(context.arg(1),nanos_to_timespec(u128::from(crate::arch::x86_64::clock::resolution_ns())))?;
+        }
+        Ok(0)
     }
 
     fn syscall_clock_gettime(&self, context: SyscallContext) -> KernelResult<u64> {
@@ -8027,6 +8041,22 @@ mod tests {
         assert!(!DriverError::Busy.is_fatal_during_boot_info_applied());
         assert!(!DriverError::Unsupported.is_fatal_during_boot_info_applied());
         assert!(!DriverError::NotFound.is_fatal_during_boot_info_applied());
+    }
+
+    #[test]
+    fn clock_getres_reports_positive_monotonic_resolution() {
+        let mut kernel = boot_kernel();
+        let owner = kernel.spawn_initial_process(Credentials::system()).unwrap();
+        let mut result = MirageTimespec { tv_sec: 0, tv_nsec: 0 };
+        let call = |args| SyscallContext::new(owner, None, args);
+        assert_eq!(kernel.handle_syscall(SyscallNumber::ClockGetres.raw(),
+            call([1, &mut result as *mut MirageTimespec as u64, 0, 0, 0, 0])).unwrap(), 0);
+        assert_eq!(result.tv_sec, 0);
+        assert!(result.tv_nsec > 0 && result.tv_nsec < 1_000_000_000);
+        assert_eq!(kernel.handle_syscall(SyscallNumber::ClockGetres.raw(),
+            call([1, 0, 0, 0, 0, 0])).unwrap(), 0);
+        assert!(matches!(kernel.handle_syscall(SyscallNumber::ClockGetres.raw(),
+            call([99, 0, 0, 0, 0, 0])), Err(KernelError::InvalidArgument)));
     }
 
     fn boot_kernel() -> Kernel<16, 4> {

@@ -6,6 +6,7 @@
 #include <string.h>
 #include <ctype.h>
 #include <time.h>
+#include <wchar.h>
 int main(void){
     assert(!isascii(-1)&&!isascii(-128)&&!isascii(256));
     for(int c=0;c<256;c++){
@@ -33,6 +34,18 @@ int main(void){
     assert(fabs(sinh(one)-1.175201193643801)<1e-14);
     assert(fabs(cosh(one)-1.543080634815244)<1e-14);
     assert(fabs(tanh(one)-0.761594155955765)<1e-14);
+    assert(fabs(acosh(two)-1.3169578969248166)<1e-14);
+    assert(fabs(asinh(one)-0.881373587019543)<1e-14);
+    assert(fabs(atanh(angle)-0.5493061443340548)<1e-14);
+    assert(fabs(erf(one)-0.8427007929497149)<1e-14);
+    assert(fabs(erfc(one)-0.15729920705028513)<1e-14);
+    assert(cbrt(-8.0)==-2.0 && hypot(3.0,4.0)==5.0);
+    assert(nextafter(one,two)==0x1.0000000000001p0);
+    wchar_t *wend, tokens[]=L"alpha:beta", *state=NULL;
+    assert(wcstol(L" -0x1f!",&wend,0)==-31 && *wend==L'!');
+    assert(wcscmp(wcstok(tokens,L":",&state),L"alpha")==0);
+    assert(wcscmp(wcstok(NULL,L":",&state),L"beta")==0);
+    assert(wcstok(NULL,L":",&state)==NULL);
     assert(difftime((time_t)5,(time_t)8)==-3.0);
     errno=0;assert(isnan(acos(two))&&errno==EDOM);
     errno=0;assert(isinf(log(0.0))&&errno==ERANGE);

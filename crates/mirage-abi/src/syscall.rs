@@ -279,6 +279,7 @@ pub enum SyscallNumber {
     Fchmod = 278,
     KernelRestart = 279,
     Chroot = 280,
+    ClockGetres = 281,
 }
 
 impl SyscallNumber {
@@ -403,6 +404,7 @@ impl SyscallNumber {
             278 => Some(Self::Fchmod),
             279 => Some(Self::KernelRestart),
             280 => Some(Self::Chroot),
+            281 => Some(Self::ClockGetres),
             _ => None,
         }
     }
@@ -479,6 +481,7 @@ pub const MIRAGE_SYSCALL_RT_SIGRETURN: u64 = SyscallNumber::RtSigreturn.raw();
 pub const MIRAGE_SYSCALL_SIGLONGJMP: u64 = SyscallNumber::Siglongjmp.raw();
 pub const MIRAGE_SYSCALL_SIGALTSTACK: u64 = SyscallNumber::Sigaltstack.raw();
 pub const MIRAGE_SYSCALL_SIGDEPTH: u64 = SyscallNumber::Sigdepth.raw();
+pub const MIRAGE_SYSCALL_CLOCK_GETRES: u64 = SyscallNumber::ClockGetres.raw();
 pub const MIRAGE_SYSCALL_CLOCK_GETTIME: u64 = SyscallNumber::ClockGettime.raw();
 pub const MIRAGE_SYSCALL_NANOSLEEP: u64 = SyscallNumber::Nanosleep.raw();
 pub const MIRAGE_SYSCALL_TIMER_CREATE: u64 = SyscallNumber::TimerCreate.raw();

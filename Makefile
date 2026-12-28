@@ -728,9 +728,10 @@ install-gnu-programs: gnu-programs
 
 # Experimental cross-configure probe for upstream packages (not an ISO dependency).
 GNU_PORT ?= coreutils
+PYTHON_PORT_HOST ?= python3.12
 .PHONY: gnu-port-probe
 gnu-port-probe: gnu-sysroot gnu-port-source
-	python3 tools/gnu-port-probe.py "$(GNU_PORT)" "$(abspath $(GNU_SOURCE_DIR))" "$(abspath $(BUILD_DIR))"
+	$(if $(filter python,$(GNU_PORT)),$(PYTHON_PORT_HOST),python3) tools/gnu-port-probe.py "$(GNU_PORT)" "$(abspath $(GNU_SOURCE_DIR))" "$(abspath $(BUILD_DIR))"
 
 # Build the production port after configure. Coreutils 8.32's recursive
 # all target also builds gnulib-tests (including CPU-accounting benchmarks).
@@ -741,6 +742,9 @@ gnu-port-probe: gnu-sysroot gnu-port-source
 gnu-port-build: gnu-port-probe
 ifeq ($(GNU_PORT),coreutils)
 	$(MAKE) -C "$(BUILD_DIR)/ports/coreutils" all SUBDIRS="po ."
+else ifeq ($(GNU_PORT),python)
+	# Cross build the static interpreter, not upstream shared modules or host-run tests.
+	$(MAKE) -C "$(BUILD_DIR)/ports/python" python platform
 else ifeq ($(GNU_PORT),gawk)
 	# Build the recursive Automake prerequisite before linking the native executable.
 	$(MAKE) -C "$(BUILD_DIR)/ports/gawk/support" libsupport.a
@@ -838,3 +842,12 @@ qfs-mount:
 QFS_ENTER_ARGS ?=
 qfs-enter:
 	python3 tools/qfs-enter.py "$(USB_IMAGE)" $(QFS_ENTER_ARGS)
+
+# CPython cross-build/stage; add python to GNU_FULL_PORTS for USB/QFS images.
+.PHONY: gnu-python python-port-check python-usb-qemu-check
+gnu-python:
+	+$(MAKE) gnu-port-install GNU_PORT=python
+python-port-check: gnu-python
+	python3 -m unittest discover -s tools/tests -p test_python_port.py
+python-usb-qemu-check:
+	python3 tools/check-qfs-usb-boot.py --image "$(USB_IMAGE)" --python-smoke $(USB_QEMU_CHECK_ARGS)

@@ -33,6 +33,7 @@ struct rusage {
 #define RLIMIT_NICE 13
 #define RLIMIT_RTPRIO 14
 #define RLIMIT_RTTIME 15
+#define RLIM_NLIMITS 16
 int getrlimit(int,struct rlimit *);
 int setrlimit(int,const struct rlimit *);
 __END_DECLS

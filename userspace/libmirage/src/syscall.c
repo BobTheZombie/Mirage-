@@ -74,6 +74,8 @@ long sysconf(int name){
         case _SC_PAGESIZE:return (long)MIRAGE_PAGE_SIZE;
         case _SC_OPEN_MAX:return (long)MIRAGE_OPEN_MAX;
         case _SC_CLK_TCK:return 100;
+        case _SC_GETPW_R_SIZE_MAX:case _SC_GETGR_R_SIZE_MAX:return 4096;
+        case _SC_TTY_NAME_MAX:return sizeof "/dev/console";
         default:errno=EINVAL;return -1;
     }
 }
@@ -276,6 +278,7 @@ int getgroups(int n,gid_t groups[]){
 }
 int setuid(uid_t u){return (int)C1(SETUID,u);}
 int setgid(gid_t g){return (int)C1(SETGID,g);}
+int clock_getres(clockid_t id,struct timespec *t){return (int)C2(CLOCK_GETRES,id,t);}
 int clock_gettime(clockid_t id,struct timespec *t){if(!t){errno=EFAULT;return -1;}if(id!=CLOCK_MONOTONIC&&id!=CLOCK_REALTIME){errno=EINVAL;return -1;}return (int)C2(CLOCK_GETTIME,id,t);}
 /* Timer-backed sleep: do not use wall time or spin. The underlying
  * sleep syscall still has incomplete signal interruption semantics. */
@@ -354,7 +357,7 @@ int poll(struct pollfd *fds,nfds_t n,int timeout){
     return poll_wait(fds,n,timeout<0?0:&duration);
 }
 int select(int nfds,fd_set *rd,fd_set *wr,fd_set *ex,struct timeval *tv){
-    if(nfds<0||nfds>FD_SETSIZE){errno=EINVAL;return -1;}
+    if(nfds<0||nfds>(int)FD_SETSIZE){errno=EINVAL;return -1;}
     struct timespec duration={0,0};
     if(tv){
         if(tv->tv_sec<0||tv->tv_usec<0||tv->tv_usec>=1000000L){errno=EINVAL;return -1;}

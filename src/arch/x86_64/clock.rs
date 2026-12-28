@@ -318,3 +318,18 @@ pub(crate) fn tsc_status()->&'static str{
     #[cfg(not(all(feature="hw-mtss-clock",target_os="none",not(feature="emergency-boot"),not(test))))]
     {"disabled"}
 }
+
+// Nanosecond granularity of the selected clock, rounded UP to the next
+// representable nanosecond. PIT fallback advances by one programmed IRQ.
+pub(crate) fn resolution_ns()->u64 {
+    #[cfg(all(target_os="none", not(test)))]
+    {
+        let tsc=tsc_frequency();
+        if tsc!=0 {return 1_000_000_000u64.div_ceil(tsc).max(1);}
+        let hpet=hpet_period_fs();
+        if hpet!=0 {return hpet.div_ceil(1_000_000).max(1);}
+        (PIT_DIVISOR*1_000_000_000).div_ceil(PIT_HZ)
+    }
+    #[cfg(not(all(target_os="none", not(test))))]
+    {1_000_000_000u64.div_ceil(HARDWARE_CLOCK.frequency()).max(1)}
+}

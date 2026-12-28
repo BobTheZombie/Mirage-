@@ -243,3 +243,44 @@ char *nl_langinfo(nl_item item){
     case ALT_DIGITS:case CRNCYSTR:default:return empty;
     }
 }
+
+static int wide_digit(wchar_t c){
+    if(c>=L'0'&&c<=L'9')return c-L'0';
+    if(c>=L'a'&&c<=L'z')return c-L'a'+10;
+    if(c>=L'A'&&c<=L'Z')return c-L'A'+10;
+    return -1;
+}
+long wcstol(const wchar_t *s,wchar_t **end,int base){
+    const wchar_t *original=s;
+    if(end)*end=(wchar_t *)original;
+    if(base!=0&&(base<2||base>36)){errno=EINVAL;return 0;}
+    while(iswspace((wint_t)*s))s++;
+    int neg=*s==L'-';
+    if(*s==L'+'||*s==L'-')s++;
+    if((base==0||base==16)&&s[0]==L'0'&&(s[1]==L'x'||s[1]==L'X')
+       &&wide_digit(s[2])>=0&&wide_digit(s[2])<16){base=16;s+=2;}
+    if(base==0)base=*s==L'0'?8:10;
+    unsigned long limit=(unsigned long)LONG_MAX+(unsigned)neg,value=0;
+    int any=0,overflow=0,digit;
+    while((digit=wide_digit(*s))>=0&&digit<base){
+        any=1;
+        if(value>(limit-(unsigned)digit)/(unsigned)base)overflow=1;
+        else if(!overflow)value=value*(unsigned)base+(unsigned)digit;
+        s++;
+    }
+    if(!any)return 0;
+    if(end)*end=(wchar_t *)s;
+    if(overflow){errno=ERANGE;return neg?LONG_MIN:LONG_MAX;}
+    if(neg)return value==(unsigned long)LONG_MAX+1?LONG_MIN:-(long)value;
+    return (long)value;
+}
+wchar_t *wcstok(wchar_t *s,const wchar_t *delim,wchar_t **state){
+    if(!s)s=*state;
+    if(!s)return NULL;
+    while(*s&&wcschr(delim,*s))s++;
+    if(!*s){*state=NULL;return NULL;}
+    wchar_t *token=s;
+    while(*s&&!wcschr(delim,*s))s++;
+    if(*s){*s++=0;*state=s;}else *state=NULL;
+    return token;
+}

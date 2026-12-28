@@ -59,6 +59,17 @@ int main(void){
     assert(compiler_tls==123 && compiler_zero==0 && ((uintptr_t)&compiler_zero%64)==0);
     compiler_tls=321;compiler_zero=99;
     assert(mirage_pthread_enable()==0);
+    struct timespec deadline;
+    if(clock_gettime(CLOCK_REALTIME,&deadline)==0){
+        pthread_mutex_t timed_lock=PTHREAD_MUTEX_INITIALIZER;
+        pthread_cond_t timed_cond=PTHREAD_COND_INITIALIZER;
+        assert(pthread_mutex_lock(&timed_lock)==0);
+        assert(pthread_cond_timedwait(&timed_cond,&timed_lock,&deadline)==ETIMEDOUT);
+        assert(pthread_mutex_unlock(&timed_lock)==0);
+        assert(pthread_cond_destroy(&timed_cond)==0);
+        assert(pthread_mutex_destroy(&timed_lock)==0);
+    }
+
     assert(pthread_key_create(&key,destroy_value)==0);
     pthread_t workers[WORKERS];errno=99;
     for(unsigned i=0;i<WORKERS;i++)assert(pthread_create(&workers[i],NULL,worker,(void *)(uintptr_t)i)==0);

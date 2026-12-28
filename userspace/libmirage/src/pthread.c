@@ -12,10 +12,12 @@
 _Static_assert(sizeof(int)==4,"futex word ABI");
 _Static_assert(sizeof(sigset_t)==8,"signal mask ABI");
 
-static int futex(void *word,unsigned long op,unsigned int value){
-    unsigned long raw=mirage_syscall6(MIRAGE_SYS_FUTEX,(unsigned long)word,op|0x80,value,0,0,0);
+static int futex_timeout(void *word,unsigned long op,unsigned int value,const struct timespec *relative){
+    unsigned long raw=mirage_syscall6(MIRAGE_SYS_FUTEX,(unsigned long)word,op|0x80,value,(unsigned long)relative,0,0);
     return mirage_error_to_errno(raw);
 }
+
+static int futex(void *word,unsigned long op,unsigned int value){return futex_timeout(word,op,value,NULL);}
 
 /* The worker's mapped stack is reclaimed by a different thread only
  * after the kernel publishes completion and removes the MTSS record. */
@@ -338,18 +340,38 @@ int pthread_cond_init(pthread_cond_t *c,const pthread_condattr_t *a){
 int pthread_cond_destroy(pthread_cond_t *c){
     return __atomic_load_n(&c->waiters,__ATOMIC_ACQUIRE)?EBUSY:0;
 }
-int pthread_cond_wait(pthread_cond_t *c,pthread_mutex_t *m){
+static int cond_wait(pthread_cond_t *c,pthread_mutex_t *m,const struct timespec *absolute){
     unsigned int seq=__atomic_load_n(&c->sequence,__ATOMIC_SEQ_CST);
     __atomic_add_fetch(&c->waiters,1,__ATOMIC_SEQ_CST);
     int e=pthread_mutex_unlock(m);
     if(!e){
-        e=futex(&c->sequence,0,seq);
+        struct timespec relative={0,0};
+        if(absolute){
+            struct timespec now;
+            if(clock_gettime(CLOCK_REALTIME,&now)<0)e=errno;
+            else if(absolute->tv_sec>now.tv_sec ||
+                (absolute->tv_sec==now.tv_sec&&absolute->tv_nsec>now.tv_nsec)){
+                // Use wide subtraction so even a distant deadline cannot
+                // overflow signed time_t. Futex uses a relative interval.
+                __int128 sec=(__int128)absolute->tv_sec-now.tv_sec;
+                long nsec=absolute->tv_nsec-now.tv_nsec;
+                if(nsec<0){--sec;nsec+=1000000000L;}
+                relative.tv_sec=sec>LONG_MAX?LONG_MAX:(long)sec;
+                relative.tv_nsec=nsec;
+            }
+        }
+        if(!e)e=futex_timeout(&c->sequence,0,seq,absolute?&relative:NULL);
         if(e==EAGAIN||e==EINTR)e=0; /* legal spurious wakeup */
         int locked=pthread_mutex_lock(m);
         if(locked)e=locked;
     }
     __atomic_sub_fetch(&c->waiters,1,__ATOMIC_SEQ_CST);
     return e;
+}
+int pthread_cond_wait(pthread_cond_t *c,pthread_mutex_t *m){return cond_wait(c,m,NULL);}
+int pthread_cond_timedwait(pthread_cond_t *c,pthread_mutex_t *m,const struct timespec *absolute){
+    if(!absolute||absolute->tv_nsec<0||absolute->tv_nsec>=1000000000L)return EINVAL;
+    return cond_wait(c,m,absolute);
 }
 static int cond_wake(pthread_cond_t *c,unsigned int n){
     __atomic_add_fetch(&c->sequence,1,__ATOMIC_SEQ_CST);
