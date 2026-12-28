@@ -104,6 +104,7 @@ name = "mirage"
 version = "0.1.0"
 dependencies = [
  "mirage-abi",
+ "mirage-acpi",
  "mirage-block",
  "mirage-boot",
  "mirage-device-db",

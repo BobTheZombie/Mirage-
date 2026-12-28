@@ -58,6 +58,8 @@ pub mod msr;
 pub(crate) mod rng;
 pub(crate) mod pstate;
 pub(crate) mod cpufreq;
+pub(crate) mod acpi;
+pub(crate) mod cpuidle;
 pub mod paging;
 #[cfg(all(feature="hw-mtss-pmu",target_os="none",not(feature="emergency-boot"),not(test)))]
 pub(crate) mod perf;
@@ -275,6 +277,8 @@ pub fn init_architecture(boot_info: &BootInfo) {
         setup_memory_layout(boot_info);
         initialize_framebuffer_console(boot_info);
         configure_interrupts(boot_info);
+        acpi::initialize(boot_info);
+        cpuidle::probe_local(0);
         pstate::probe_local(0);
         #[cfg(all(feature="hw-smp-probe",target_os="none",not(test)))]
         {
@@ -704,9 +708,10 @@ pub fn service_cpufreq(){let _=pstate::service_local(0);}
 /// Halt the CPU while the boot core is idle until the next interrupt arrives.
 #[inline(always)]
 pub fn idle_halt() {
-    let start=crate::kernel::time::KERNEL_TIME.now().as_nanos();
+    if cfg!(feature="hw-cpuidle") && !interrupts::are_enabled(){cpu_relax();return;}
+    let start=cpuidle::begin_halt(0);
     interrupts::halt();
-    account_idle(0,start);
+    cpuidle::record_halt(0,start);
 }
 
 // PIT-resolution elapsed time spent in HLT, not scheduler iteration counts.
@@ -719,9 +724,11 @@ pub(crate) fn bsp_syscall_ns()->u64{BSP_SYSCALL_NS.load(Ordering::Relaxed)}
 pub(crate) struct SyscallServiceTimer(u128);
 impl SyscallServiceTimer{pub(crate) fn start()->Self{Self(crate::kernel::time::KERNEL_TIME.now().as_nanos())}}
 impl Drop for SyscallServiceTimer{fn drop(&mut self){let n=crate::kernel::time::KERNEL_TIME.now().as_nanos().saturating_sub(self.0);BSP_SYSCALL_NS.fetch_add(n.min(u64::MAX as u128) as u64,Ordering::Relaxed);}}
-pub(crate) fn account_idle(cpu:usize,start:u128){
+pub(crate) fn account_idle(cpu:usize,start:u128)->u64{
     let elapsed=crate::kernel::time::KERNEL_TIME.now().as_nanos().saturating_sub(start);
-    if let Some(v)=IDLE_NS.get(cpu){v.fetch_add(elapsed.min(u64::MAX as u128) as u64,Ordering::Relaxed);}
+    let elapsed=elapsed.min(u64::MAX as u128) as u64;
+    if let Some(v)=IDLE_NS.get(cpu){v.fetch_add(elapsed,Ordering::Relaxed);}
+    elapsed
 }
 pub(crate) fn account_user(cpu:usize,elapsed:u128){
     if let Some(v)=USER_NS.get(cpu){v.fetch_add(elapsed.min(u64::MAX as u128) as u64,Ordering::Relaxed);}
@@ -1384,10 +1391,10 @@ fn initialize_platform_probes(
     }
 
     boot_phase_start(BootPhase::AcpiTables);
-    if boot_info.rsdp.is_some() {
-        boot_phase_ok(BootPhase::AcpiTables);
-    } else {
-        boot_phase_skipped(BootPhase::AcpiTables, "RSDP not provided by bootloader");
+    match acpi::status(){
+        "validated"=>boot_phase_ok(BootPhase::AcpiTables),
+        "disabled"|"no-rsdp"=>boot_phase_skipped(BootPhase::AcpiTables, acpi::status()),
+        _=>crate::kernel::boot_phase::boot_phase_degraded(BootPhase::AcpiTables, acpi::status()),
     }
 
     boot_phase_start(BootPhase::Thermal);
@@ -1951,7 +1958,6 @@ fn configure_interrupts(boot_info: &BootInfo) {
             crate::kprintln!("x86_64: missing HHDM; using legacy PIC interrupt path");
         }
     } else {
-        boot_phase_skipped(BootPhase::AcpiTables, "MADT unavailable; using legacy PIC");
         irq::select_pic();
         pic::initialize();
         boot_phase_ok(BootPhase::Pic);

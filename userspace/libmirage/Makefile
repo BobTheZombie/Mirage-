@@ -104,10 +104,13 @@ $(OBJDIR)/amd-pstate: tools/amd-pstate.c $(LIB)/libc.a $(LIB)/crt0.o
 	$(CC) $(CFLAGS) -nostdlib -static -no-pie -Wl,-e,_start -Wl,-z,noexecstack -Wl,--build-id=none -Wl,-T,$(ROOT)/linker/x86_64-user.ld $(LIB)/crt0.o $< $(LIB)/libc.a -o $@
 $(OBJDIR)/cpufreq: tools/cpufreq.c $(LIB)/libc.a $(LIB)/crt0.o
 	$(CC) $(CFLAGS) -nostdlib -static -no-pie -Wl,-e,_start -Wl,-z,noexecstack -Wl,--build-id=none -Wl,-T,$(ROOT)/linker/x86_64-user.ld $(LIB)/crt0.o $< $(LIB)/libc.a -o $@
+$(OBJDIR)/cpuidle: tools/cpuidle.c $(LIB)/libc.a $(LIB)/crt0.o
+	$(CC) $(CFLAGS) -nostdlib -static -no-pie -Wl,-e,_start -Wl,-z,noexecstack -Wl,--build-id=none -Wl,-T,$(ROOT)/linker/x86_64-user.ld $(LIB)/crt0.o $< $(LIB)/libc.a -o $@
 $(OBJDIR)/rng-smoke: tests/rng-smoke.c $(LIB)/libc.a $(LIB)/crt0.o
 	$(CC) $(CFLAGS) -nostdlib -static -no-pie -Wl,-e,_start -Wl,-z,noexecstack -Wl,--build-id=none -Wl,-T,$(ROOT)/linker/x86_64-user.ld $(LIB)/crt0.o $< $(LIB)/libc.a -o $@
-.PHONY: amd-pstate rng-smoke cpufreq
+.PHONY: amd-pstate rng-smoke cpufreq cpuidle
 cpufreq: $(OBJDIR)/cpufreq
+cpuidle: $(OBJDIR)/cpuidle
 amd-pstate: $(OBJDIR)/amd-pstate
 rng-smoke: $(OBJDIR)/rng-smoke
 # Model Gnulib's stdint -> time -> sys/types include interposition.
@@ -116,7 +119,7 @@ header-order-check: headers
 	$(CC) -Itests/gnulib-headers $(CFLAGS) -fsyntax-only tests/header-order.c
 	$(CC) -Itests/gnulib-headers $(CFLAGS) -DMIRAGE_TIME_FIRST -fsyntax-only tests/header-order.c
 	$(CC) -Itests/gnulib-headers $(CFLAGS) -DMIRAGE_STDINT_FIRST -fsyntax-only tests/header-order.c
-check: all header-order-check $(OBJDIR)/cpufreq $(OBJDIR)/amd-pstate $(OBJDIR)/rng-smoke $(OBJDIR)/mirage-chroot $(OBJDIR)/accel-smoke $(OBJDIR)/kernel-restart $(OBJDIR)/gnu-smoke $(OBJDIR)/posix-process $(OBJDIR)/math-smoke $(OBJDIR)/pthread-smoke $(OBJDIR)/stdio-buffer-smoke $(OBJDIR)/smp-scale-smoke $(OBJDIR)/mtss-bench
+check: all header-order-check $(OBJDIR)/cpufreq $(OBJDIR)/cpuidle $(OBJDIR)/amd-pstate $(OBJDIR)/rng-smoke $(OBJDIR)/mirage-chroot $(OBJDIR)/accel-smoke $(OBJDIR)/kernel-restart $(OBJDIR)/gnu-smoke $(OBJDIR)/posix-process $(OBJDIR)/math-smoke $(OBJDIR)/pthread-smoke $(OBJDIR)/stdio-buffer-smoke $(OBJDIR)/smp-scale-smoke $(OBJDIR)/mtss-bench
 	test -z "$($(NM) -u $(OBJDIR)/mtss-bench)"
 	test -z "$($(NM) -u $(OBJDIR)/smp-scale-smoke)"
 	test -z "$($(NM) -u $(OBJDIR)/stdio-buffer-smoke)"

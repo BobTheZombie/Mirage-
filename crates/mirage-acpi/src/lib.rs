@@ -7,6 +7,9 @@
 //! physical addresses, execute AML, enable EC regions, or make power policy.
 
 extern crate alloc;
+pub mod catalog;
+pub mod power;
+pub mod aml;
 use alloc::vec::Vec;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

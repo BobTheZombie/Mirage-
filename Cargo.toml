@@ -59,7 +59,8 @@ required-features = ["qfs-std"]
 default = ["mock"]
 mock = []
 hw-pci = ["mirage-platform/hw-pci"]
-hw-acpi = []
+hw-acpi = ["mirage-acpi/hw-acpi"]
+hw-cpuidle = []
 hw-amd64 = ["mirage-platform/hw-amd64"]
 hw-ryzen = ["hw-amd64", "mirage-platform/hw-ryzen"]
 hw-amd-chipset = ["hw-ryzen", "hw-pci", "mirage-platform/hw-amd-chipset"]
@@ -148,6 +149,7 @@ hw-renoir-baremetal-interrupts = ["hw-renoir-kernel-boot", "hw-x86_64-apic", "hw
 # Rust `alloc` crate from source so kernel `Box`/`Vec` users route through the
 # skeleton heap allocator instead of implying a production memory subsystem.
 mirage-abi = { path = "crates/mirage-abi" }
+mirage-acpi = { path = "crates/mirage-acpi" }
 mirage-device-db = { path = "crates/mirage-device-db" }
 mirage-block = { path = "crates/mirage-block", optional = true }
 mirage-storage = { path = "crates/mirage-storage", optional = true }

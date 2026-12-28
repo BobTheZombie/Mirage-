@@ -1194,6 +1194,7 @@ fn run_ap_workers(cpu:usize)->! {
     lapic_write(base,LAPIC_TIMER,(1<<17)|0xe2);
     lapic_write(base,LAPIC_INITIAL,period);
     super::pstate::probe_local(cpu);
+    super::cpuidle::probe_local(cpu);
     DISPATCH_READY[cpu].store(true,Ordering::Release);
     let slot=&DISPATCH[cpu];
     let mut warm=false;
@@ -1222,11 +1223,7 @@ fn run_ap_workers(cpu:usize)->! {
         // submissions without an IPI or HLT round trip.
         if warm {
             warm=false;
-            for _ in 0..256{
-                if executor_has_work(cpu){break;}
-                core::hint::spin_loop();
-            }
-            if executor_has_work(cpu){continue;}
+            if super::cpuidle::poll_warm(cpu,||executor_has_work(cpu)){continue;}
         }
         EXECUTOR_PARKED[cpu].store(true,Ordering::SeqCst);
         if executor_has_work(cpu){
@@ -1234,10 +1231,10 @@ fn run_ap_workers(cpu:usize)->! {
         }
         #[cfg(feature="hw-mtss-clock")]
         arm_idle_watchdog(base,period);
-        let start=crate::kernel::time::KERNEL_TIME.now().as_nanos();
+        let start=super::cpuidle::begin_halt(cpu);
         unsafe{core::arch::asm!("sti","hlt","cli",options(nostack));}
         EXECUTOR_PARKED[cpu].store(false,Ordering::SeqCst);
-        super::account_idle(cpu,start);
+        super::cpuidle::record_halt(cpu,start);
     }
 }
 
