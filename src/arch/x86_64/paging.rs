@@ -1102,3 +1102,75 @@ fn private_root_writer_waits_for_reader_and_unrelated_root_is_independent(){
     });
     assert!(acquired.load(Ordering::Acquire));
 }
+
+/// Verify an allocator-owned 4 KiB frame's supervisor writable direct-map
+/// alias, including bootloader huge-page mappings. No new mapping or page
+/// table mutation. Caller must hold ownership of the physical frame.
+pub(crate) fn verified_writable_hhdm_frame(phys:u64)->Option<u64>{
+    if phys & (PAGE_SIZE-1)!=0 || phys & !ADDRESS_MASK!=0{return None;}
+    let virt=hhdm_virt_for_phys(phys)?;
+    if virt & (PAGE_SIZE-1)!=0 || virt<0xffff_8000_0000_0000{return None;}
+    let root=unsafe{KERNEL_PML4_PHYSICAL};
+    if root==0{return None;}
+    let mapped=resolve_supervisor_writable(virt,root,|table,slot|{
+        let ptr=table_for_physical(table);
+        if ptr.is_null(){return None;}
+        // Bootloader/kernel-owned page tables; no client-provided pointers.
+        Some(unsafe{(*ptr).entries[slot]})
+    })?;
+    (mapped==phys).then_some(virt)
+}
+
+fn resolve_supervisor_writable(virt:u64,mut table:u64,mut entry_at:impl FnMut(u64,usize)->Option<u64>)->Option<u64>{
+    let mut user=true;
+    for shift in [39,30,21,12]{
+        let entry=entry_at(table,index(virt,shift))?;
+        if entry&(PRESENT|WRITABLE)!=(PRESENT|WRITABLE){return None;}
+        user &= entry&USER_ACCESSIBLE!=0;
+        let huge=entry&(1<<7)!=0;
+        if shift==12 || (huge && matches!(shift,30|21)){
+            let mask=(1u64<<shift)-1;
+            return (!user).then_some((entry&ADDRESS_MASK&!mask)|(virt&mask));
+        }
+        if huge{return None;}
+        table=entry&ADDRESS_MASK;
+        if table==0{return None;}
+    }
+    None
+}
+
+#[cfg(test)]
+mod graphics_mapping_tests{
+    use super::*;
+    #[test]
+    fn graphics_hhdm_verifies_small_and_large_leaves(){
+        const VA:u64=0xffff_8000_0123_4000;
+        let flags=PRESENT|WRITABLE;
+        let read=|table,_| match table{
+            1=>Some(0x2000|flags),0x2000=>Some(0x3000|flags),0x3000=>Some(0x4000|flags),
+            0x4000=>Some(0x9876_5000|flags),_=>None,
+        };
+        assert_eq!(resolve_supervisor_writable(VA,1,read),Some(0x9876_5000));
+        let read=|table,_|match table{
+            1=>Some(0x2000|flags),0x2000=>Some(0x3000|flags),0x3000=>Some(0x2000_0000|flags|(1<<7)),_=>panic!("huge leaf followed"),
+        };
+        assert_eq!(resolve_supervisor_writable(VA,1,read),Some(0x2000_0000|(VA&((1<<21)-1))));
+        let read=|table,_|match table{
+            1=>Some(0x2000|flags),0x2000=>Some(0x8000_0000|flags|(1<<7)),_=>panic!("huge leaf followed"),
+        };
+        assert_eq!(resolve_supervisor_writable(VA,1,read),Some(0x8000_0000|(VA&((1<<30)-1))));
+    }
+
+    #[test]
+    fn graphics_hhdm_rejects_user_readonly_and_missing_entries(){
+        let va=0xffff_8000_0000_0000;
+        let read=|table,_|match table{
+            1=>Some(0x2000|PRESENT|WRITABLE|USER_ACCESSIBLE),
+            0x2000=>Some(0x4000_0000|PRESENT|WRITABLE|USER_ACCESSIBLE|(1<<7)),_=>None,
+        };
+        assert_eq!(resolve_supervisor_writable(va,1,read),None);
+        assert_eq!(resolve_supervisor_writable(va,1,|_,_|Some(PRESENT)),None);
+        assert_eq!(resolve_supervisor_writable(va,1,|_,_|None),None);
+        assert_eq!(resolve_supervisor_writable(va,1,|_,_|Some(PRESENT|WRITABLE|(1<<7))),None);
+    }
+}

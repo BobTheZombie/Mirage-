@@ -15,6 +15,7 @@ pub mod elf;
 pub mod exec;
 pub mod fs;
 pub mod futex;
+pub(crate) mod graphics;
 pub mod input;
 pub mod ipc;
 pub mod kso;
@@ -1492,6 +1493,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             }
             self.ipc_queues[index].clear();
         }
+        graphics::reset();
         self.security.reset();
         self.service_registry.reset();
         self.open_files.clear();
@@ -2297,6 +2299,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                 pcb.address_space_root == x86_64::paging::current_address_space_root()) {
                 let _ = x86_64::paging::switch_address_space(0);
             }
+            graphics::release_owner(pid.raw());
             memory::release_process(pid);
             self.security.revoke_task(pid);
             self.timers.release_process(pid);
@@ -2642,6 +2645,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             SyscallNumber::AmdPstatePolicy => self.syscall_amd_pstate_policy(context),
             SyscallNumber::CpuFreqControl => self.syscall_cpufreq_control(context),
             SyscallNumber::CpuIdlePolicy => self.syscall_cpuidle_policy(context),
+            SyscallNumber::GraphicsControl => self.syscall_graphics_control(context),
             SyscallNumber::Nanosleep => self.syscall_nanosleep(context),
             SyscallNumber::TimerCreate => self.syscall_timer_create(context),
             SyscallNumber::TimerSettime => self.syscall_timer_settime(context),
@@ -3241,6 +3245,14 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             (1..6).any(|i|context.arg(i)!=0){return Err(KernelError::InvalidArgument);}
         if crate::arch::x86_64::cpuidle::request(context.arg(0)){Ok(0)}
         else{Err(KernelError::Filesystem(VfsError::Unsupported))}
+    }
+
+    fn syscall_graphics_control(&self, context:SyscallContext)->KernelResult<u64>{
+        if self.process_credentials(context.caller)?.euid!=0{
+            return Err(KernelError::Filesystem(VfsError::PermissionDenied));
+        }
+        if context.arg(0)>6{return Err(KernelError::InvalidArgument);}
+        graphics::control(context.caller.raw(),context.args)
     }
 
     fn syscall_getrandom(&self, context: SyscallContext) -> KernelResult<u64> {
@@ -8706,11 +8718,11 @@ mod tests {
         let mut kernel=boot_kernel();
         use_in_memory_qfs(&mut kernel);
         let pid=kernel.spawn_initial_process(Credentials::system()).unwrap();
-        let paths: [&[u8];13]=[
+        let paths: [&[u8];14]=[
             b"/proc/meminfo\0", b"/proc/uptime\0", b"/proc/cpuinfo\0",
             b"/proc/interrupts\0", b"/proc/mtss\0", b"/proc/qfs\0",
             b"/proc/kernel/restart\0", b"/proc/rng\0", b"/proc/amd_pstate\0", b"/proc/cpufreq\0",
-            b"/proc/acpi\0", b"/proc/acpi_namespace\0", b"/proc/cpuidle\0",
+            b"/proc/acpi\0", b"/proc/acpi_namespace\0", b"/proc/cpuidle\0", b"/proc/graphics\0",
         ];
         for path in paths {
             let open=[AT_FDCWD as u64,path.as_ptr() as u64,fs::O_RDONLY as u64,0,0,0];
@@ -8774,6 +8786,18 @@ mod tests {
         k.process_credentials_mut(pid).unwrap().euid=0;
         assert!(matches!(k.handle_syscall(SyscallNumber::AmdPstatePolicy.raw(),ctx([4,0,0,0,0,0])),Err(KernelError::InvalidArgument)));
         assert!(matches!(k.handle_syscall(SyscallNumber::AmdPstatePolicy.raw(),ctx([1,0,0,0,0,0])),Err(KernelError::Filesystem(VfsError::Unsupported))));
+    }
+
+    #[test]
+    fn graphics_control_requires_root_and_supported_backend() {
+        let mut k=boot_kernel();
+        let pid=k.spawn_initial_process(Credentials::system()).unwrap();
+        let ctx=|args|SyscallContext::new(pid,None,args);
+        k.process_credentials_mut(pid).unwrap().euid=1000;
+        assert!(matches!(k.handle_syscall(SyscallNumber::GraphicsControl.raw(),ctx([1,4096,0,0,0,0])),Err(KernelError::Filesystem(VfsError::PermissionDenied))));
+        k.process_credentials_mut(pid).unwrap().euid=0;
+        assert!(matches!(k.handle_syscall(SyscallNumber::GraphicsControl.raw(),ctx([7,0,0,0,0,0])),Err(KernelError::InvalidArgument)));
+        assert!(matches!(k.handle_syscall(SyscallNumber::GraphicsControl.raw(),ctx([1,4096,1,0,0,0])),Err(KernelError::Filesystem(VfsError::Unsupported))));
     }
 
     #[test]

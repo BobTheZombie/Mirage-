@@ -109,6 +109,7 @@ dependencies = [
  "mirage-boot",
  "mirage-device-db",
  "mirage-fb",
+ "mirage-gpu",
  "mirage-mtss",
  "mirage-platform",
  "mirage-storage",

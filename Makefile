@@ -473,7 +473,7 @@ USB_IMAGE ?= $(BUILD_DIR)/mirage-usb.img
 USB_QFS_ROOT := $(BUILD_DIR)/qfs-usb-root.img
 USB_ISO_ROOT := $(BUILD_DIR)/usb-iso_root
 USB_BOOT_ISO := $(BUILD_DIR)/mirage-usb-boot.iso
-USB_FEATURES ?= full-boot hw-framebuffer hw-ps2-keyboard bootdiag-serial hw-smp-next qfs-root-usb hw-amd-pstate hw-acpi hw-cpuidle
+USB_FEATURES ?= full-boot hw-framebuffer hw-ps2-keyboard bootdiag-serial hw-smp-next qfs-root-usb hw-amd-pstate hw-acpi hw-cpuidle hw-graphics
 HOST_CC ?= cc
 .PHONY: usb-qfs-image usb-qfs-esp qfsflash usb-qfs-check
 usb-qfs-image:
@@ -519,7 +519,7 @@ qemu-smp-qfs-bash:
 
 qemu-smp-qfs-reuse:
 	test -f $(QFS_ROOT_IMAGE)
-	MIRAGE_ROOT_MODE=qfs MIRAGE_QFS_ROOT_IMAGE="$(abspath $(QFS_ROOT_IMAGE))" MIRAGE_REUSE_IMAGE=0 MIRAGE_FEATURES="full-boot hw-framebuffer hw-ps2-keyboard bootdiag-serial hw-smp-next qfs-root-nvme hw-acpi hw-cpuidle $(if $(filter 1,$(SMP_AVX)),hw-smp-avx) $(if $(filter 1,$(SMP_CLOCK)),hw-mtss-clock) $(if $(filter 1,$(SMP_KTHREADS)),hw-mtss-kthreads) $(if $(filter 1,$(SMP_SYSRET)),hw-mtss-sysret) $(if $(filter 1,$(SMP_PMU)),hw-mtss-pmu) $(if $(filter 1,$(SMP_LOCAL_WINDOW)),hw-mtss-local-window) $(if $(filter 1,$(QFS_SMP_TRACE)),qfs-smp-trace) $(if $(filter 1,$(QFS_VERBOSE_TRACE)),qfs-verbose-trace) $(if $(filter 1,$(QFS_WRITEBACK)),qfs-writeback) $(if $(filter 1,$(QFS_MTSS_WORKERS)),qfs-mtss-workers) $(if $(filter 1,$(QFS_PERFORMANCE)),qfs-performance) $(if $(filter 1,$(NVME_PARALLEL_IO)),nvme-parallel-io) $(if $(filter 1,$(NVME_DEEP_QUEUES)),nvme-deep-queues) $(if $(filter 1,$(QFS_LARGE_STAGING)),qfs-large-staging) $(if $(filter 1,$(QFS_ASYNC_WRITEBACK)),qfs-async-writeback) $(if $(filter 1,$(NVME_MSIX)),nvme-msix) $(if $(filter 1,$(SMP_X2APIC)),hw-x2apic) $(if $(filter 1,$(SMP_NUMA)),hw-numa) $(if $(filter 1,$(NVME_MULTIQUEUE)),nvme-multiqueue)" MIRAGE_QEMU_EXTRA_ARGS="-smp $(SMP_CPUS) -drive file=$(QFS_ROOT_IMAGE),if=none,id=qfsroot,format=raw -device nvme,drive=qfsroot,serial=mirage-qfs-root" tools/run-qemu.sh
+	MIRAGE_ROOT_MODE=qfs MIRAGE_QFS_ROOT_IMAGE="$(abspath $(QFS_ROOT_IMAGE))" MIRAGE_REUSE_IMAGE=0 MIRAGE_FEATURES="full-boot hw-framebuffer hw-ps2-keyboard bootdiag-serial hw-smp-next qfs-root-nvme hw-acpi hw-cpuidle hw-graphics $(if $(filter 1,$(SMP_AVX)),hw-smp-avx) $(if $(filter 1,$(SMP_CLOCK)),hw-mtss-clock) $(if $(filter 1,$(SMP_KTHREADS)),hw-mtss-kthreads) $(if $(filter 1,$(SMP_SYSRET)),hw-mtss-sysret) $(if $(filter 1,$(SMP_PMU)),hw-mtss-pmu) $(if $(filter 1,$(SMP_LOCAL_WINDOW)),hw-mtss-local-window) $(if $(filter 1,$(QFS_SMP_TRACE)),qfs-smp-trace) $(if $(filter 1,$(QFS_VERBOSE_TRACE)),qfs-verbose-trace) $(if $(filter 1,$(QFS_WRITEBACK)),qfs-writeback) $(if $(filter 1,$(QFS_MTSS_WORKERS)),qfs-mtss-workers) $(if $(filter 1,$(QFS_PERFORMANCE)),qfs-performance) $(if $(filter 1,$(NVME_PARALLEL_IO)),nvme-parallel-io) $(if $(filter 1,$(NVME_DEEP_QUEUES)),nvme-deep-queues) $(if $(filter 1,$(QFS_LARGE_STAGING)),qfs-large-staging) $(if $(filter 1,$(QFS_ASYNC_WRITEBACK)),qfs-async-writeback) $(if $(filter 1,$(NVME_MSIX)),nvme-msix) $(if $(filter 1,$(SMP_X2APIC)),hw-x2apic) $(if $(filter 1,$(SMP_NUMA)),hw-numa) $(if $(filter 1,$(NVME_MULTIQUEUE)),nvme-multiqueue)" MIRAGE_QEMU_EXTRA_ARGS="-smp $(SMP_CPUS) -drive file=$(QFS_ROOT_IMAGE),if=none,id=qfsroot,format=raw -device nvme,drive=qfsroot,serial=mirage-qfs-root" tools/run-qemu.sh
 
 # Enable MTSS-serviced QFS writeback on an existing disposable root image.
 # Preserve guest data; the ordinary qemu-smp-qfs target creates a new image.
@@ -722,7 +722,7 @@ gnu-programs: gnu-sysroot-check gnu-sources
 install-gnu-programs: gnu-programs
 	python3 tools/gnu-port-stage.py --clean "$(abspath $(BUILD_DIR))"
 	mkdir -p $(BUILD_DIR)/rootfs/usr/bin
-	install -m755 $(BUILD_DIR)/libmirage/gnu-smoke $(BUILD_DIR)/libmirage/accel-smoke $(BUILD_DIR)/libmirage/posix-process $(BUILD_DIR)/libmirage/pthread-smoke $(BUILD_DIR)/libmirage/math-smoke $(BUILD_DIR)/libmirage/stdio-buffer-smoke $(BUILD_DIR)/libmirage/smp-scale-smoke $(BUILD_DIR)/libmirage/mtss-bench $(BUILD_DIR)/libmirage/kernel-restart $(BUILD_DIR)/libmirage/mirage-chroot $(BUILD_DIR)/libmirage/amd-pstate $(BUILD_DIR)/libmirage/cpufreq $(BUILD_DIR)/libmirage/cpuidle $(BUILD_DIR)/libmirage/rng-smoke $(BUILD_DIR)/gnu/bin/hello $(BUILD_DIR)/gnu/bin/true $(BUILD_DIR)/gnu/bin/false $(addprefix $(BUILD_DIR)/gnu/bin/,echo printenv basename dirname) $(BUILD_DIR)/rootfs/usr/bin/
+	install -m755 $(BUILD_DIR)/libmirage/gnu-smoke $(BUILD_DIR)/libmirage/accel-smoke $(BUILD_DIR)/libmirage/posix-process $(BUILD_DIR)/libmirage/pthread-smoke $(BUILD_DIR)/libmirage/math-smoke $(BUILD_DIR)/libmirage/stdio-buffer-smoke $(BUILD_DIR)/libmirage/smp-scale-smoke $(BUILD_DIR)/libmirage/mtss-bench $(BUILD_DIR)/libmirage/kernel-restart $(BUILD_DIR)/libmirage/mirage-chroot $(BUILD_DIR)/libmirage/amd-pstate $(BUILD_DIR)/libmirage/cpufreq $(BUILD_DIR)/libmirage/cpuidle $(BUILD_DIR)/libmirage/graphics-smoke $(BUILD_DIR)/libmirage/rng-smoke $(BUILD_DIR)/gnu/bin/hello $(BUILD_DIR)/gnu/bin/true $(BUILD_DIR)/gnu/bin/false $(addprefix $(BUILD_DIR)/gnu/bin/,echo printenv basename dirname) $(BUILD_DIR)/rootfs/usr/bin/
 	+@set -e; $(foreach port,$(GNU_FULL_PORTS),echo "Installing GNU port: $(port)"; $(MAKE) gnu-port-install GNU_PORT="$(port)";) :
 	+@case "$(GNU_TOOLCHAIN)" in "" ) ;; binutils) $(MAKE) gnu-binutils ;; gcc) $(MAKE) gnu-gcc ;; *) echo "invalid GNU_TOOLCHAIN" >&2; exit 1 ;; esac
 

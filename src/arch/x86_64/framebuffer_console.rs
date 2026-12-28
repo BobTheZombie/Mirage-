@@ -253,6 +253,45 @@ pub fn terminal_geometry() -> Option<[u16; 4]> {
     ])
 }
 
+/// Native graphics clients see only geometry, not the framebuffer address.
+pub(crate) fn graphics_geometry()->Option<(usize,usize,usize)>{
+    CONSOLE.lock().as_ref().map(|c|(c.mode.width(),c.mode.height(),c.mode.pitch()))
+}
+
+/// Privileged, bounded BGRX8888 tile presentation to the existing console
+/// scanout. This is a software overlay, not an exclusive modeset or GPU flip.
+/// Integrate with the shadow buffer so subsequent terminal output is coherent.
+pub(crate) fn graphics_blit(x:usize,y:usize,w:usize,h:usize,bytes:&[u8])->bool{
+    if !matches!(render_mode(),BootRenderMode::Terminal|BootRenderMode::FramebufferConsole){return false;}
+    let Some(mut guard)=CONSOLE.try_lock() else{return false;};
+    if !matches!(render_mode(),BootRenderMode::Terminal|BootRenderMode::FramebufferConsole){return false;}
+    let Some(c)=guard.as_mut() else{return false;};
+    blit_graphics_tile(c,x,y,w,h,bytes)
+}
+
+fn blit_graphics_tile(c:&mut FramebufferConsole,x:usize,y:usize,w:usize,h:usize,bytes:&[u8])->bool{
+    if w==0 || h==0 || x.checked_add(w).is_none_or(|v|v>c.mode.width()) ||
+        y.checked_add(h).is_none_or(|v|v>c.mode.height()) ||
+        w.checked_mul(h).and_then(|v|v.checked_mul(4))!=Some(bytes.len()) ||
+        bytes.len()>mirage_gpu::runtime::MAX_TRANSFER{return false;}
+    let stride=c.mode.width();
+    let pitch=c.mode.pitch();
+    for yy in 0..h{
+        for xx in 0..w{
+            let i=(yy*w+xx)*4;
+            let word=c.encode((bytes[i+2],bytes[i+1],bytes[i]));
+            if let Some(shadow)=c.shadow.as_mut(){
+                shadow.pixels[(y+yy)*stride+x+xx]=word;
+            }else{
+                unsafe{write_mmio_pixel(c.base,(y+yy)*pitch+(x+xx)*4,word);}
+            }
+        }
+    }
+    if let Some(shadow)=c.shadow.as_mut(){shadow.mark(DirtyRect{x0:x,y0:y,x1:x+w,y1:y+h});}
+    c.present();
+    true
+}
+
 pub fn release_terminal() {
     if render_mode() == BootRenderMode::Terminal {
         set_render_mode(BootRenderMode::FramebufferConsole);
@@ -955,6 +994,33 @@ mod tests {
             assert_eq!(&pixels[(y+8)*20..(y+8)*20+16],&[0u32;16]);
         }
         assert_eq!(&pixels[16..20],&[0xa5a5a5a5;4]);
+    }
+
+    #[test]
+    fn graphics_tile_preserves_pitch_and_bounds(){
+        let mut pixels=[0xa5a5a5a5u32;6*4];
+        let mut info=framebuffer_info();
+        info.width=4;info.height=4;info.pitch=24;
+        info.address=VirtualAddress(pixels.as_mut_ptr() as u64);
+        let mut c=FramebufferConsole::new(info).unwrap();
+        c.clear(DEFAULT_BACKGROUND);c.present();
+        let data=[0x11,0x22,0x33,0xff, 0x44,0x55,0x66,0x99];
+        assert!(blit_graphics_tile(&mut c,1,2,2,1,&data));
+        assert_eq!(pixels[13],c.encode((0x33,0x22,0x11)));
+        assert_eq!(pixels[14],c.encode((0x66,0x55,0x44)));
+        assert_eq!(&pixels[16..18],&[0xa5a5a5a5;2]);
+        assert_eq!(pixels[12],c.encode(DEFAULT_BACKGROUND));
+        let before=pixels;
+        assert!(!blit_graphics_tile(&mut c,3,2,2,1,&data));
+        assert!(!blit_graphics_tile(&mut c,1,2,2,1,&data[..4]));
+        assert_eq!(pixels,before);
+        // Terminal overwrite after presentation uses the same shadow.
+        c.fill_rect(1,2,1,1,DEFAULT_BACKGROUND);c.present();
+        assert_eq!(pixels[13],c.encode(DEFAULT_BACKGROUND));
+        // Exercise allocation-free scanout fallback too.
+        c.shadow=None;
+        assert!(blit_graphics_tile(&mut c,1,2,2,1,&data));
+        assert_eq!(pixels[14],c.encode((0x66,0x55,0x44)));
     }
 
     #[test]

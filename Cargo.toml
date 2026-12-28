@@ -61,6 +61,7 @@ mock = []
 hw-pci = ["mirage-platform/hw-pci"]
 hw-acpi = ["mirage-acpi/hw-acpi"]
 hw-cpuidle = []
+hw-graphics = ["hw-pci", "hw-framebuffer"]
 hw-amd64 = ["mirage-platform/hw-amd64"]
 hw-ryzen = ["hw-amd64", "mirage-platform/hw-ryzen"]
 hw-amd-chipset = ["hw-ryzen", "hw-pci", "mirage-platform/hw-amd-chipset"]
@@ -119,7 +120,7 @@ hw-mtss-pmu = ["hw-smp-next"]
 hw-mtss-local-window = ["hw-mtss-clock"]
 emergency-boot = []
 seed-rs-qemu-emergency = ["emergency-boot"]
-hw-amdgpu = ["hw-pci", "hw-framebuffer"]
+hw-amdgpu = ["hw-graphics"]
 hw-apu-renoir = ["hw-amd64", "hw-ryzen", "hw-amd-chipset", "hw-acpi", "hw-pci"]
 hw-ryzen-4500u = ["hw-apu-renoir"]
 # Conservative laptop profile; experimental controller initialization is opt-in.
@@ -150,6 +151,7 @@ hw-renoir-baremetal-interrupts = ["hw-renoir-kernel-boot", "hw-x86_64-apic", "hw
 # skeleton heap allocator instead of implying a production memory subsystem.
 mirage-abi = { path = "crates/mirage-abi" }
 mirage-acpi = { path = "crates/mirage-acpi" }
+mirage-gpu = { path = "crates/mirage-gpu" }
 mirage-device-db = { path = "crates/mirage-device-db" }
 mirage-block = { path = "crates/mirage-block", optional = true }
 mirage-storage = { path = "crates/mirage-storage", optional = true }

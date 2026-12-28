@@ -287,6 +287,7 @@ pub fn init_architecture(boot_info: &BootInfo) {
             smp_probe::run();
         }
         let mut platform_registry = initialize_platform_probes(boot_info);
+        crate::kernel::graphics::discover(&platform_registry);
         initialize_storage_hardware(boot_info, &platform_registry);
         initialize_input_hardware(boot_info, &mut platform_registry);
         // Renoir platform probing is intentionally not executed from the early
