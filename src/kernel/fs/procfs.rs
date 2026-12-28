@@ -15,12 +15,12 @@ const MAX_SNAPSHOT: usize = 96 * 1024;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u64)]
 pub(crate) enum Node {
-    Root = 1, Meminfo, Uptime, Cpuinfo, Interrupts, Mtss, Qfs, Kernel, Restart,
+    Root = 1, Meminfo, Uptime, Cpuinfo, Interrupts, Mtss, Qfs, Kernel, Restart, Rng, AmdPstate,
 }
 const ROOT_CHILDREN: &[(Node, &str)] = &[
     (Node::Meminfo,"meminfo"), (Node::Uptime,"uptime"), (Node::Cpuinfo,"cpuinfo"),
     (Node::Interrupts,"interrupts"), (Node::Mtss,"mtss"), (Node::Qfs,"qfs"),
-    (Node::Kernel,"kernel"),
+    (Node::Kernel,"kernel"), (Node::Rng,"rng"), (Node::AmdPstate,"amd_pstate"),
 ];
 const KERNEL_CHILDREN: &[(Node, &str)] = &[(Node::Restart,"restart")];
 
@@ -37,6 +37,8 @@ impl Node {
             "/proc/interrupts" => Ok(Self::Interrupts),
             "/proc/mtss" => Ok(Self::Mtss),
             "/proc/qfs" => Ok(Self::Qfs),
+            "/proc/rng" => Ok(Self::Rng),
+            "/proc/amd_pstate" => Ok(Self::AmdPstate),
             "/proc/kernel" | "/proc/kernel/" => Ok(Self::Kernel),
             "/proc/kernel/restart" => Ok(Self::Restart),
             _ => {
@@ -44,7 +46,7 @@ impl Node {
                 let mut cursor=path;
                 while let Some((parent,_))=cursor.rsplit_once('/') {
                     if !contains(parent) {break;}
-                    if matches!(parent,"/proc/meminfo"|"/proc/uptime"|"/proc/cpuinfo"|"/proc/interrupts"|"/proc/mtss"|"/proc/qfs"|"/proc/kernel/restart") {
+                    if matches!(parent,"/proc/meminfo"|"/proc/uptime"|"/proc/cpuinfo"|"/proc/interrupts"|"/proc/mtss"|"/proc/qfs"|"/proc/rng"|"/proc/amd_pstate"|"/proc/kernel/restart") {
                         return Err(VfsError::NotDirectory);
                     }
                     cursor=parent;
@@ -57,7 +59,7 @@ impl Node {
     pub(crate) fn from_inode(id: InodeId) -> Option<Self> {
         Some(match id.raw().checked_sub(INODE_BASE)? {
             1=>Self::Root, 2=>Self::Meminfo, 3=>Self::Uptime, 4=>Self::Cpuinfo,
-            5=>Self::Interrupts, 6=>Self::Mtss, 7=>Self::Qfs, 8=>Self::Kernel, 9=>Self::Restart,
+            5=>Self::Interrupts, 6=>Self::Mtss, 7=>Self::Qfs, 8=>Self::Kernel, 9=>Self::Restart, 10=>Self::Rng, 11=>Self::AmdPstate,
             _=>return None,
         })
     }
@@ -98,7 +100,7 @@ pub(crate) fn statvfs() -> crate::kernel::MirageStatvfsTyped {
     let mut basetype=[0u8;16]; basetype[..4].copy_from_slice(b"proc");
     MirageStatvfsTyped {
         usage: MirageStatvfs { bsize:4096,frsize:4096,blocks:0,bfree:0,bavail:0,
-            files:9,ffree:0,favail:0,fsid:DEVICE,flag:1,namemax:super::MAX_COMPONENT_BYTES as u64 },
+            files:11,ffree:0,favail:0,fsid:DEVICE,flag:1,namemax:super::MAX_COMPONENT_BYTES as u64 },
         fs_type:DEVICE,basetype,
     }
 }
@@ -357,6 +359,8 @@ fn render<const P:usize,const M:usize>(kernel:&Kernel<P,M>,node:Node,out:&mut Sn
                 RootFileSystem::Ext4(_)=>writeln!(out,"root_filesystem: ext4\nqfs_root: unavailable"),
             }
         }
+        Node::Rng=>x86_64::rng::diagnostics(out),
+        Node::AmdPstate=>x86_64::pstate::diagnostics(out),
         Node::Restart=>{
             writeln!(out,"runtime_generation: {}",kernel.runtime_generation())?;
             writeln!(out,"restart_pending: {}",kernel.runtime_restart_pending())?;
@@ -384,8 +388,8 @@ mod tests {
         assert_eq!(open(p,OpenFlags::DIRECTORY).err(),Some(VfsError::NotDirectory));
         assert_eq!(Node::lookup("/proc/meminfo/x"),Err(VfsError::NotDirectory));
         assert_eq!(Node::lookup("/proc/missing"),Err(VfsError::NotFound));
-        let mut entries=[DirEntry::empty();8];
-        assert_eq!(readdir(Node::Root,0,&mut entries).unwrap(),7);
+        let mut entries=[DirEntry::empty();10];
+        assert_eq!(readdir(Node::Root,0,&mut entries).unwrap(),9);
         assert_eq!(readdir(Node::Kernel,0,&mut entries).unwrap(),1);
         assert_eq!(entries[0].name(),"restart");
     }

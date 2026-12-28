@@ -55,6 +55,8 @@ pub mod ioapic;
 pub mod irq;
 pub mod limine_block;
 pub mod msr;
+pub(crate) mod rng;
+pub(crate) mod pstate;
 pub mod paging;
 #[cfg(all(feature="hw-mtss-pmu",target_os="none",not(feature="emergency-boot"),not(test)))]
 pub(crate) mod perf;
@@ -272,6 +274,7 @@ pub fn init_architecture(boot_info: &BootInfo) {
         setup_memory_layout(boot_info);
         initialize_framebuffer_console(boot_info);
         configure_interrupts(boot_info);
+        pstate::probe_local(0);
         #[cfg(all(feature="hw-smp-probe",target_os="none",not(test)))]
         {
             #[cfg(feature="hw-numa")]

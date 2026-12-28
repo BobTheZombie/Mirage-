@@ -85,3 +85,22 @@ pub fn enable_syscall_entry(entry: usize, kernel_code_selector: u16, user_code_s
     #[cfg(test)]
     let _ = (entry, kernel_code_selector, user_code_selector);
 }
+
+// Optional hardware probes only, after IDT installation. The assembly
+// handles #GP(0) at the two guarded instruction addresses and nowhere else.
+#[cfg(all(target_os="none",not(test),not(feature="emergency-boot")))]
+extern "C" {
+    fn __mirage_try_rdmsr(index:u32,value:*mut u64)->u32;
+    fn __mirage_try_wrmsr(index:u32,value:u64)->u32;
+}
+
+#[cfg(all(target_os="none",not(test),not(feature="emergency-boot")))]
+pub(super) unsafe fn try_read(index:u32)->Option<u64>{
+    let mut value=0;
+    (__mirage_try_rdmsr(index,&mut value)!=0).then_some(value)
+}
+
+#[cfg(all(target_os="none",not(test),not(feature="emergency-boot")))]
+pub(super) unsafe fn try_write(index:u32,value:u64)->bool{
+    __mirage_try_wrmsr(index,value)!=0
+}

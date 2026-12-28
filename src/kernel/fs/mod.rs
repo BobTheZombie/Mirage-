@@ -56,5 +56,6 @@ pub use vfs::{FileSystem, FsError, SuperBlock, VfsError};
 pub mod null;
 pub mod console;
 pub mod zero;
+pub(crate) mod rng;
 
-pub fn is_builtin_device(path: &str) -> bool { null::matches(path) || console::matches(path) || zero::matches(path) }
+pub fn is_builtin_device(path: &str) -> bool { null::matches(path) || console::matches(path) || zero::matches(path) || rng::matches(path) }

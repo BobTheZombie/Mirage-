@@ -260,32 +260,39 @@ impl EventFdId {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PseudoKind { Null, Zero, Rng }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DeviceHandle {
     id: crate::kernel::device::DeviceId,
     // Pseudo devices are not PCI devices and never enter the raw device API.
     pseudo_mode: Option<FileMode>,
     pseudo_append: bool,
-    zero: bool,
+    kind: PseudoKind,
 }
 
 impl DeviceHandle {
     pub const fn new(id: crate::kernel::device::DeviceId) -> Self {
-        Self { id, pseudo_mode: None, pseudo_append: false, zero: false }
+        Self { id, pseudo_mode: None, pseudo_append: false, kind: PseudoKind::Null }
     }
 
     pub const fn null(mode: FileMode) -> Self {
-        Self { id: crate::kernel::device::DeviceId::new(0), pseudo_mode: Some(mode), pseudo_append: false, zero: false }
+        Self { id: crate::kernel::device::DeviceId::new(0), pseudo_mode: Some(mode), pseudo_append: false, kind: PseudoKind::Null }
     }
 
     pub const fn zero(mode: FileMode) -> Self {
-        Self { id: crate::kernel::device::DeviceId::new(0), pseudo_mode: Some(mode), pseudo_append: false, zero: true }
+        Self { id: crate::kernel::device::DeviceId::new(0), pseudo_mode: Some(mode), pseudo_append: false, kind: PseudoKind::Zero }
     }
 
+    pub const fn rng() -> Self {
+        Self { id: crate::kernel::device::DeviceId::new(0), pseudo_mode: Some(FileMode::ReadOnly), pseudo_append: false, kind: PseudoKind::Rng }
+    }
+    pub const fn is_rng(self) -> bool { self.pseudo_mode.is_some() && matches!(self.kind, PseudoKind::Rng) }
     pub const fn null_mode(self) -> Option<FileMode> {
         if self.is_null() { self.pseudo_mode } else { None }
     }
-    pub const fn is_null(self) -> bool { self.pseudo_mode.is_some() && !self.zero }
-    pub const fn is_zero(self) -> bool { self.pseudo_mode.is_some() && self.zero }
+    pub const fn is_null(self) -> bool { self.pseudo_mode.is_some() && matches!(self.kind, PseudoKind::Null) }
+    pub const fn is_zero(self) -> bool { self.pseudo_mode.is_some() && matches!(self.kind, PseudoKind::Zero) }
     pub const fn pseudo_mode(self) -> Option<FileMode> { self.pseudo_mode }
     pub const fn is_pseudo(self) -> bool { self.pseudo_mode.is_some() }
 

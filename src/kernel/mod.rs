@@ -2638,6 +2638,8 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             SyscallNumber::Sigdepth => {let i=self.locate_thread(context.thread.ok_or(KernelError::UnknownThread)?)?;let t=self.thread_table[i].ok_or(KernelError::UnknownThread)?;if t.process!=context.caller{return Err(KernelError::InvalidArgument);} Ok(t.signal_depth as u64)},
             SyscallNumber::ClockGettime => self.syscall_clock_gettime(context),
             SyscallNumber::ClockGetres => self.syscall_clock_getres(context),
+            SyscallNumber::GetRandom => self.syscall_getrandom(context),
+            SyscallNumber::AmdPstatePolicy => self.syscall_amd_pstate_policy(context),
             SyscallNumber::Nanosleep => self.syscall_nanosleep(context),
             SyscallNumber::TimerCreate => self.syscall_timer_create(context),
             SyscallNumber::TimerSettime => self.syscall_timer_settime(context),
@@ -3206,6 +3208,25 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             write_user_value(context.arg(0),[ticks(pcb.user_time_ns),0,ticks(pcb.waited_user_time_ns),0])?;
         }
         Ok(ticks(KERNEL_TIME.now().as_nanos()) as u64)
+    }
+
+    fn syscall_amd_pstate_policy(&self,context:SyscallContext)->KernelResult<u64>{
+        if self.process_credentials(context.caller)?.euid!=0{
+            return Err(KernelError::Filesystem(VfsError::PermissionDenied));
+        }
+        if (1..6).any(|i|context.arg(i)!=0){return Err(KernelError::InvalidArgument);}
+        let policy=crate::arch::x86_64::pstate::Policy::from_raw(context.arg(0))
+            .ok_or(KernelError::InvalidArgument)?;
+        if crate::arch::x86_64::pstate::request_policy(policy){Ok(0)}
+        else{Err(KernelError::Filesystem(VfsError::Unsupported))}
+    }
+
+    fn syscall_getrandom(&self, context: SyscallContext) -> KernelResult<u64> {
+        if context.arg(2)!=0 || (3..6).any(|i|context.arg(i)!=0) ||
+            context.arg(1)>isize::MAX as u64 {return Err(KernelError::InvalidArgument);}
+        let count=(context.arg(1) as usize).min(crate::arch::x86_64::rng::MAX_READ);
+        let buffer=user_slice_mut(context.arg(0),count)?;
+        fs::rng::read(buffer).map(|n|n as u64).map_err(KernelError::Filesystem)
     }
 
     fn syscall_clock_getres(&self, context: SyscallContext) -> KernelResult<u64> {
@@ -4373,7 +4394,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         let raw_flags = open_flags_from_libc(context.arg(2) as u32);
         let descriptor_flags = DescriptorFlags::from_open_flags(raw_flags);
         let credentials = self.fs_credentials_for(context.caller)?;
-        let description = if fs::null::matches(path.as_str()) || fs::zero::matches(path.as_str()) {
+        let description = if fs::null::matches(path.as_str()) || fs::zero::matches(path.as_str()) || fs::rng::matches(path.as_str()) {
             let flags=context.arg(2) as u32;
             if flags & 0o200000 != 0 {return Err(KernelError::Filesystem(VfsError::NotDirectory));}
             if flags & 0o300 == 0o300 {return Err(KernelError::Filesystem(VfsError::AlreadyExists));}
@@ -4381,7 +4402,10 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                 0=>fs::FileMode::ReadOnly,1=>fs::FileMode::WriteOnly,2=>fs::FileMode::ReadWrite,
                 _=>return Err(KernelError::InvalidArgument),
             };
-            let handle=if fs::zero::matches(path.as_str()){fs::DeviceHandle::zero(mode)}else{fs::DeviceHandle::null(mode)};
+            let handle=if fs::rng::matches(path.as_str()){
+                if mode.can_write() || flags & fs::O_TRUNC != 0 {return Err(KernelError::Filesystem(VfsError::PermissionDenied));}
+                fs::DeviceHandle::rng()
+            }else if fs::zero::matches(path.as_str()){fs::DeviceHandle::zero(mode)}else{fs::DeviceHandle::null(mode)};
             self.open_files.insert_object(DescriptorObject::Device(handle))
                 .map_err(map_file_table_error)?
         } else if fs::console::matches(path.as_str()) {
@@ -4438,6 +4462,11 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                 if !mode.can_read(){return Err(KernelError::Filesystem(VfsError::InvalidHandle));}
                 
                 if context.arg(2)>isize::MAX as u64{return Err(KernelError::InvalidArgument);}
+                if handle.is_rng(){
+                    let count=(context.arg(2) as usize).min(crate::arch::x86_64::rng::MAX_READ);
+                    let buffer=user_slice_mut(context.arg(1),count)?;
+                    return fs::rng::read(buffer).map(|n|n as u64).map_err(KernelError::Filesystem);
+                }
                 if handle.is_zero(){
                     let buffer=user_slice_mut(context.arg(1),context.arg(2) as usize)?;
                     return Ok(fs::zero::read(buffer) as u64);
@@ -4670,6 +4699,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                 if !mode.can_read(){return Err(KernelError::Filesystem(VfsError::InvalidHandle));}
                 if context.arg(3)>i64::MAX as u64{return Err(KernelError::InvalidArgument);}
                 if context.arg(2)>isize::MAX as u64{return Err(KernelError::InvalidArgument);}
+                if handle.is_rng(){return Err(KernelError::Filesystem(VfsError::Unsupported));}
                 if handle.is_zero(){
                     let buffer=user_slice_mut(context.arg(1),context.arg(2) as usize)?;
                     return Ok(fs::zero::read(buffer) as u64);
@@ -4720,6 +4750,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         let offset = context.arg(1) as i64;
         let whence = context.arg(2);
         let description = self.fd_description(context.caller, fd)?;
+        if matches!(self.open_files.get_object(description).map_err(map_file_table_error)?,DescriptorObject::Device(h) if h.is_rng()){return Err(KernelError::Filesystem(VfsError::Unsupported));}
         if matches!(self.open_files.get_object(description).map_err(map_file_table_error)?,DescriptorObject::Device(h) if h.is_pseudo()){
             return if matches!(whence,SEEK_SET|SEEK_CUR|SEEK_END){Ok(0)}else{Err(KernelError::InvalidArgument)};
         }
@@ -4825,7 +4856,9 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         let stat = if path_ptr == 0 {
             let description = self.fd_description(context.caller, context.arg(0) as usize)?;
             let object=self.open_files.get_object(description).map_err(map_file_table_error)?;
-            if matches!(object,DescriptorObject::Device(h) if h.is_zero()){
+            if matches!(object,DescriptorObject::Device(h) if h.is_rng()){
+                fs::rng::stat()
+            }else if matches!(object,DescriptorObject::Device(h) if h.is_zero()){
                 fs::zero::stat()
             }else if matches!(object,DescriptorObject::Device(h) if h.is_null()){
                 fs::null::stat()
@@ -4859,6 +4892,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             let path=path_buf.as_path()?;
             if fs::null::matches(path.as_str()){fs::null::stat()}
             else if fs::zero::matches(path.as_str()){fs::zero::stat()}
+            else if fs::rng::matches(path.as_str()){fs::rng::stat()}
             else if fs::console::matches(path.as_str()){fs::console::stat()}
             else if fs::procfs::contains(path.as_str()) { fs::procfs::c_stat(fs::procfs::Node::lookup(path.as_str()).map_err(KernelError::Filesystem)?) }
             else { match &self.root_fs {
@@ -4897,6 +4931,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             path_buf=self.resolve_user_path(context.caller,context.arg(0),context.arg(1))?;
             (Some(path_buf.as_path()?),None)
         };
+        if path.is_some_and(|p| fs::is_builtin_device(p.as_str())){return Err(KernelError::Filesystem(VfsError::ReadOnly));}
         if path.is_some_and(|p| fs::procfs::contains(p.as_str())) || inode.is_some_and(|id| fs::procfs::Node::from_inode(id).is_some()) {
             return Err(KernelError::Filesystem(VfsError::ReadOnly));
         }
@@ -4917,18 +4952,18 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         let virtual_dev=file.path()=="/dev";
         let mut written = 0usize;
         while written < entries.len() {
-            if virtual_dev&&cursor<3 {
-                entries[written]=match cursor{0=>fs::null::dirent(),1=>fs::console::dirent(),_=>fs::zero::dirent()};
+            if virtual_dev&&cursor<6 {
+                entries[written]=match cursor{0=>fs::null::dirent(),1=>fs::console::dirent(),2=>fs::zero::dirent(),n=>fs::rng::dirent(n-3)};
                 cursor+=1;written+=1;continue;
             }
             let mut kernel_entry = [DirEntry::empty(); 1];
             let count = self
                 .root_fs
-                .readdir_inode(file.inode(), cursor-if virtual_dev{3}else{0}, &mut kernel_entry)
+                .readdir_inode(file.inode(), cursor-if virtual_dev{6}else{0}, &mut kernel_entry)
                 .map_err(KernelError::Filesystem)?;
             if count == 0 {break;}
             cursor += count;
-            if virtual_dev&&matches!(kernel_entry[0].name(),"null"|"console"|"zero"){continue;}
+            if virtual_dev&&(matches!(kernel_entry[0].name(),"null"|"console"|"zero")||fs::rng::matches_name(kernel_entry[0].name())){continue;}
             entries[written] = CDirEntry::from_kernel(&kernel_entry[0], cursor);
             written += 1;
         }
@@ -5153,6 +5188,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             return Ok(0);
         }
         if fs::is_builtin_device(path_buf.as_path()?.as_str()){
+            if fs::rng::matches(path_buf.as_path()?.as_str()) && mode & fs::W_OK != 0 {return Err(KernelError::Filesystem(VfsError::PermissionDenied));}
             return if mode & fs::X_OK != 0 {Err(KernelError::Filesystem(VfsError::PermissionDenied))}else{Ok(0)};
         }
         let stat = self
@@ -6384,6 +6420,10 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                 }
             }
             DescriptorObject::Console(_) => {revents|=events&POLLOUT;}
+            DescriptorObject::Device(h) if h.is_rng() => {
+                let f=crate::arch::x86_64::rng::features();
+                if f.rdrand||f.rdseed {revents|=events&POLLIN;}else{revents|=POLLERR;}
+            }
             DescriptorObject::Device(h) if h.is_pseudo() => {revents|=events&(POLLIN|POLLOUT);}
             // No device/socket readiness contract yet. Do not report readiness
             // just because an asynchronous service handle exists.
@@ -8644,10 +8684,10 @@ mod tests {
         let mut kernel=boot_kernel();
         use_in_memory_qfs(&mut kernel);
         let pid=kernel.spawn_initial_process(Credentials::system()).unwrap();
-        let paths: [&[u8];7]=[
+        let paths: [&[u8];9]=[
             b"/proc/meminfo\0", b"/proc/uptime\0", b"/proc/cpuinfo\0",
             b"/proc/interrupts\0", b"/proc/mtss\0", b"/proc/qfs\0",
-            b"/proc/kernel/restart\0",
+            b"/proc/kernel/restart\0", b"/proc/rng\0", b"/proc/amd_pstate\0",
         ];
         for path in paths {
             let open=[AT_FDCWD as u64,path.as_ptr() as u64,fs::O_RDONLY as u64,0,0,0];
@@ -8674,6 +8714,43 @@ mod tests {
         let description=kernel.fd_description(pid,fd as usize).unwrap();
         kernel.reset_runtime_state().unwrap();
         assert!(kernel.open_files.proc_snapshot(description).is_none());
+    }
+
+    #[test]
+    fn rng_device_and_syscall_access_contract() {
+        let mut k=boot_kernel();
+        let pid=k.spawn_initial_process(Credentials::system()).unwrap();
+        let ctx=|args|SyscallContext::new(pid,None,args);
+        for path in [b"/dev/rng\0".as_slice(), b"/dev/urandom\0".as_slice(), b"/dev/random\0".as_slice()]{
+            let open=[AT_FDCWD as u64,path.as_ptr() as u64,fs::O_RDONLY as u64,0,0,0];
+            let fd=k.handle_syscall(SyscallNumber::OpenAt.raw(),ctx(open)).unwrap();
+            let mut st=core::mem::MaybeUninit::<CStat>::uninit();
+            k.handle_syscall(SyscallNumber::NewFstatAt.raw(),ctx([fd,0,st.as_mut_ptr() as u64,0,0,0])).unwrap();
+            let st=unsafe{st.assume_init()};
+            assert_eq!(st.st_ino,fs::rng::stat().st_ino);
+            assert_eq!(st.st_mode,0o20444);
+            assert_eq!(k.handle_syscall(SyscallNumber::Read.raw(),ctx([fd,0,0,0,0,0])).unwrap(),0);
+            assert!(matches!(k.handle_syscall(SyscallNumber::Read.raw(),ctx([fd,0,1,0,0,0])),Err(KernelError::InvalidPointer)));
+            assert!(matches!(k.handle_syscall(SyscallNumber::Write.raw(),ctx([fd,0,0,0,0,0])),Err(KernelError::Filesystem(VfsError::InvalidHandle))));
+            k.handle_syscall(SyscallNumber::Close.raw(),ctx([fd,0,0,0,0,0])).unwrap();
+            let mut wo=open;wo[2]=fs::O_WRONLY as u64;
+            assert!(matches!(k.handle_syscall(SyscallNumber::OpenAt.raw(),ctx(wo)),Err(KernelError::Filesystem(VfsError::PermissionDenied))));
+        }
+        assert_eq!(k.handle_syscall(SyscallNumber::GetRandom.raw(),ctx([0;6])).unwrap(),0);
+        assert!(matches!(k.handle_syscall(SyscallNumber::GetRandom.raw(),ctx([0,1,0,0,0,0])),Err(KernelError::InvalidPointer)));
+        assert!(matches!(k.handle_syscall(SyscallNumber::GetRandom.raw(),ctx([0,0,99,0,0,0])),Err(KernelError::InvalidArgument)));
+    }
+
+    #[test]
+    fn pstate_policy_requires_root_and_valid_mode() {
+        let mut k=boot_kernel();
+        let pid=k.spawn_initial_process(Credentials::system()).unwrap();
+        let ctx=|args|SyscallContext::new(pid,None,args);
+        k.process_credentials_mut(pid).unwrap().euid=1000;
+        assert!(matches!(k.handle_syscall(SyscallNumber::AmdPstatePolicy.raw(),ctx([1,0,0,0,0,0])),Err(KernelError::Filesystem(VfsError::PermissionDenied))));
+        k.process_credentials_mut(pid).unwrap().euid=0;
+        assert!(matches!(k.handle_syscall(SyscallNumber::AmdPstatePolicy.raw(),ctx([4,0,0,0,0,0])),Err(KernelError::InvalidArgument)));
+        assert!(matches!(k.handle_syscall(SyscallNumber::AmdPstatePolicy.raw(),ctx([1,0,0,0,0,0])),Err(KernelError::Filesystem(VfsError::Unsupported))));
     }
 
     #[test]

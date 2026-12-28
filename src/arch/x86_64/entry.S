@@ -51,7 +51,67 @@
     ISR_ERR   __mirage_isr_invalid_tss, 10
     ISR_ERR   __mirage_isr_segment_not_present, 11
     ISR_ERR   __mirage_isr_stack_segment_fault, 12
-    ISR_ERR   __mirage_isr_general_protection, 13
+    /* Only two exact, kernel-mode optional-MSR instruction sites may
+       recover from #GP(0). Every other #GP follows the original path.
+       No global probe flag or user-controlled exception-table entry. */
+    .global __mirage_isr_general_protection
+    .type __mirage_isr_general_protection,@function
+__mirage_isr_general_protection:
+    push rax
+    cmp qword ptr [rsp + 8], 0 /* error code */
+    jne .Lgp_normal
+    test byte ptr [rsp + 24], 3 /* saved CS */
+    jnz .Lgp_normal
+    lea rax, [rip + .Ltry_rdmsr]
+    cmp [rsp + 16], rax /* saved RIP */
+    je .Lgp_read_fix
+    lea rax, [rip + .Ltry_wrmsr]
+    cmp [rsp + 16], rax
+    jne .Lgp_normal
+    lea rax, [rip + .Ltry_wrmsr_fail]
+    jmp .Lgp_fix
+.Lgp_read_fix:
+    lea rax, [rip + .Ltry_rdmsr_fail]
+.Lgp_fix:
+    mov [rsp + 16], rax
+    pop rax
+    add rsp, 8
+    iretq
+.Lgp_normal:
+    pop rax
+    push 13
+    jmp __mirage_interrupt_entry
+
+    .global __mirage_try_rdmsr
+    .type __mirage_try_rdmsr,@function
+__mirage_try_rdmsr:
+    mov ecx, edi
+.Ltry_rdmsr:
+    rdmsr
+    shl rdx, 32
+    or rax, rdx
+    mov [rsi], rax
+    mov eax, 1
+    ret
+.Ltry_rdmsr_fail:
+    xor eax, eax
+    ret
+
+    .global __mirage_try_wrmsr
+    .type __mirage_try_wrmsr,@function
+__mirage_try_wrmsr:
+    mov ecx, edi
+    mov eax, esi
+    mov rdx, rsi
+    shr rdx, 32
+.Ltry_wrmsr:
+    wrmsr
+    mov eax, 1
+    ret
+.Ltry_wrmsr_fail:
+    xor eax, eax
+    ret
+
     ISR_ERR   __mirage_isr_page_fault, 14
     ISR_NOERR __mirage_isr_x87, 16
     ISR_ERR   __mirage_isr_alignment_check, 17

@@ -1159,6 +1159,7 @@ pub(super) fn diagnostic_timer_arms(cpu:usize)->(u64,u64){
 }
 #[cfg(feature="hw-smp-mtss")]
 fn executor_has_work(cpu:usize)->bool{
+    if super::pstate::pending(cpu){return true;}
     if DISPATCH[cpu].state.load(Ordering::SeqCst)==1{return true;}
     #[cfg(feature="qfs-async-writeback")]
     if background_qfs::busy(cpu){return true;}
@@ -1192,10 +1193,12 @@ fn run_ap_workers(cpu:usize)->! {
     AP_WORKER_PERIOD[cpu].store(period as u64,Ordering::Release);
     lapic_write(base,LAPIC_TIMER,(1<<17)|0xe2);
     lapic_write(base,LAPIC_INITIAL,period);
+    super::pstate::probe_local(cpu);
     DISPATCH_READY[cpu].store(true,Ordering::Release);
     let slot=&DISPATCH[cpu];
     let mut warm=false;
     loop {
+        if super::pstate::service_local(cpu){warm=true;continue;}
         #[cfg(feature="hw-mtss-clock")]
         if service_tsc_sample(cpu){warm=true;continue;}
         #[cfg(feature="qfs-mtss-workers")]

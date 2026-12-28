@@ -280,6 +280,8 @@ pub enum SyscallNumber {
     KernelRestart = 279,
     Chroot = 280,
     ClockGetres = 281,
+    GetRandom = 282,
+    AmdPstatePolicy = 283,
 }
 
 impl SyscallNumber {
@@ -405,6 +407,8 @@ impl SyscallNumber {
             279 => Some(Self::KernelRestart),
             280 => Some(Self::Chroot),
             281 => Some(Self::ClockGetres),
+            282 => Some(Self::GetRandom),
+            283 => Some(Self::AmdPstatePolicy),
             _ => None,
         }
     }
@@ -482,6 +486,8 @@ pub const MIRAGE_SYSCALL_SIGLONGJMP: u64 = SyscallNumber::Siglongjmp.raw();
 pub const MIRAGE_SYSCALL_SIGALTSTACK: u64 = SyscallNumber::Sigaltstack.raw();
 pub const MIRAGE_SYSCALL_SIGDEPTH: u64 = SyscallNumber::Sigdepth.raw();
 pub const MIRAGE_SYSCALL_CLOCK_GETRES: u64 = SyscallNumber::ClockGetres.raw();
+pub const MIRAGE_SYSCALL_GET_RANDOM: u64 = SyscallNumber::GetRandom.raw();
+pub const MIRAGE_SYSCALL_AMD_PSTATE_POLICY: u64 = SyscallNumber::AmdPstatePolicy.raw();
 pub const MIRAGE_SYSCALL_CLOCK_GETTIME: u64 = SyscallNumber::ClockGettime.raw();
 pub const MIRAGE_SYSCALL_NANOSLEEP: u64 = SyscallNumber::Nanosleep.raw();
 pub const MIRAGE_SYSCALL_TIMER_CREATE: u64 = SyscallNumber::TimerCreate.raw();
