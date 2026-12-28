@@ -57,6 +57,7 @@ pub mod limine_block;
 pub mod msr;
 pub(crate) mod rng;
 pub(crate) mod pstate;
+pub(crate) mod cpufreq;
 pub mod paging;
 #[cfg(all(feature="hw-mtss-pmu",target_os="none",not(feature="emergency-boot"),not(test)))]
 pub(crate) mod perf;
@@ -696,6 +697,9 @@ pub fn poll_debug_shell_hotkey() -> bool {
     ACPI_EC_HOTKEY_DRIVER.poll();
     crate::kernel::input::poll_debug_escape()
 }
+
+/// Service explicit frequency policy at a BSP runtime boundary.
+pub fn service_cpufreq(){let _=pstate::service_local(0);}
 
 /// Halt the CPU while the boot core is idle until the next interrupt arrives.
 #[inline(always)]

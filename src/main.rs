@@ -476,6 +476,7 @@ pub extern "Rust" fn kernel_main(boot_info: BootInfo) -> ! {
                     }
                 }
             }
+            x86_64::service_cpufreq();
             kernel.service_terminal_irq();
             // The reference IRQ must have been accounted by the scheduler.
             // A returned ring-3 timer frame proves the hardware context path;

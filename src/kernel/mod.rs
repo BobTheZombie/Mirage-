@@ -2640,6 +2640,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             SyscallNumber::ClockGetres => self.syscall_clock_getres(context),
             SyscallNumber::GetRandom => self.syscall_getrandom(context),
             SyscallNumber::AmdPstatePolicy => self.syscall_amd_pstate_policy(context),
+            SyscallNumber::CpuFreqControl => self.syscall_cpufreq_control(context),
             SyscallNumber::Nanosleep => self.syscall_nanosleep(context),
             SyscallNumber::TimerCreate => self.syscall_timer_create(context),
             SyscallNumber::TimerSettime => self.syscall_timer_settime(context),
@@ -3215,9 +3216,19 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             return Err(KernelError::Filesystem(VfsError::PermissionDenied));
         }
         if (1..6).any(|i|context.arg(i)!=0){return Err(KernelError::InvalidArgument);}
+        if context.arg(0)>3{return Err(KernelError::InvalidArgument);}
         let policy=crate::arch::x86_64::pstate::Policy::from_raw(context.arg(0))
             .ok_or(KernelError::InvalidArgument)?;
         if crate::arch::x86_64::pstate::request_policy(policy){Ok(0)}
+        else{Err(KernelError::Filesystem(VfsError::Unsupported))}
+    }
+
+    fn syscall_cpufreq_control(&self, context:SyscallContext)->KernelResult<u64>{
+        if self.process_credentials(context.caller)?.euid!=0{
+            return Err(KernelError::Filesystem(VfsError::PermissionDenied));
+        }
+        if context.arg(0)>5 || (1..6).any(|i|context.arg(i)!=0){return Err(KernelError::InvalidArgument);}
+        if crate::arch::x86_64::cpufreq::request(context.arg(0)){Ok(0)}
         else{Err(KernelError::Filesystem(VfsError::Unsupported))}
     }
 
@@ -8684,10 +8695,10 @@ mod tests {
         let mut kernel=boot_kernel();
         use_in_memory_qfs(&mut kernel);
         let pid=kernel.spawn_initial_process(Credentials::system()).unwrap();
-        let paths: [&[u8];9]=[
+        let paths: [&[u8];10]=[
             b"/proc/meminfo\0", b"/proc/uptime\0", b"/proc/cpuinfo\0",
             b"/proc/interrupts\0", b"/proc/mtss\0", b"/proc/qfs\0",
-            b"/proc/kernel/restart\0", b"/proc/rng\0", b"/proc/amd_pstate\0",
+            b"/proc/kernel/restart\0", b"/proc/rng\0", b"/proc/amd_pstate\0", b"/proc/cpufreq\0",
         ];
         for path in paths {
             let open=[AT_FDCWD as u64,path.as_ptr() as u64,fs::O_RDONLY as u64,0,0,0];
@@ -8751,6 +8762,23 @@ mod tests {
         k.process_credentials_mut(pid).unwrap().euid=0;
         assert!(matches!(k.handle_syscall(SyscallNumber::AmdPstatePolicy.raw(),ctx([4,0,0,0,0,0])),Err(KernelError::InvalidArgument)));
         assert!(matches!(k.handle_syscall(SyscallNumber::AmdPstatePolicy.raw(),ctx([1,0,0,0,0,0])),Err(KernelError::Filesystem(VfsError::Unsupported))));
+    }
+
+    #[test]
+    fn cpufreq_control_requires_root_and_valid_operation() {
+        let mut k=boot_kernel();
+        let pid=k.spawn_initial_process(Credentials::system()).unwrap();
+        let ctx=|args|SyscallContext::new(pid,None,args);
+        k.process_credentials_mut(pid).unwrap().euid=1000;
+        for op in [4,5]{
+            assert!(matches!(k.handle_syscall(SyscallNumber::CpuFreqControl.raw(),ctx([op,0,0,0,0,0])),Err(KernelError::Filesystem(VfsError::PermissionDenied))));
+        }
+        k.process_credentials_mut(pid).unwrap().euid=0;
+        assert!(matches!(k.handle_syscall(SyscallNumber::CpuFreqControl.raw(),ctx([6,0,0,0,0,0])),Err(KernelError::InvalidArgument)));
+        assert!(matches!(k.handle_syscall(SyscallNumber::CpuFreqControl.raw(),ctx([4,1,0,0,0,0])),Err(KernelError::InvalidArgument)));
+        for op in [4,5]{
+            assert!(matches!(k.handle_syscall(SyscallNumber::CpuFreqControl.raw(),ctx([op,0,0,0,0,0])),Err(KernelError::Filesystem(VfsError::Unsupported))));
+        }
     }
 
     #[test]

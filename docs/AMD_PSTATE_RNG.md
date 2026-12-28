@@ -29,6 +29,10 @@ the hardware entropy generator or a cryptographic certification.
 
 ## AMD performance control
 
+See [CPUFREQ.md](CPUFREQ.md) for the newer generic CPUFreq interface,
+dynamic utilization governor, legacy fallback and optional guarded
+Renoir package activation.
+
 The `hw-amd-pstate` feature is enabled in the normal USB kernel profile.
 It does not change performance settings during boot. Discovery occurs
 on each admitted CPU, after installing its exception handlers. Only
@@ -41,15 +45,16 @@ Two explicit, mutually exclusive hardware mechanisms are supported:
   The driver preserves the firmware's min/max performance limits.
   Explicit policies request autonomous control (desired performance 0)
   with EPP 0 (performance), 128 (balanced), or 255 (powersave).
-  No package-level CPPC enable, boost, SMU, voltage or frequency-table
-  writes are performed. A CPPC probe failure is reported, not hidden
-  by speculative writes to a different backend.
+  No package-level CPPC enable is attempted by default. Optional
+  root-requested activation is described in CPUFREQ.md. No boost, SMU,
+  voltage or frequency-table writes are performed. A faulting CPPC
+  probe is reported rather than used to select legacy control.
 - Legacy hardware P-states: for AMD family 17h/19h only, with
   CPUID 80000007h EDX bit 7 and successfully read architectural P-state
   registers. The driver reads the live limits and firmware-enabled
   definitions before choosing the fastest, nearest middle, or slowest
-  allowed state. These are fixed requests, **not** a dynamic
-  utilization-based governor or the Linux amd-pstate interface.
+  allowed state. These three original policies are fixed requests;
+  the new CPUFreq dynamic governor can also select among these indices.
   No private or model-specific voltage/frequency formulas are used.
 
 The default policy is `firmware`, leaving firmware settings unchanged.
