@@ -20,8 +20,15 @@ int main(int argc,char **argv){
         puts("Ring initialization not attempted; hardware DMA NOT ACTIVE");
         return 0;
     }
+    if(argc==2&&!strcmp(argv[1],"--psp-ring-test")){
+        unsigned long result=mirage_gfx(MIRAGE_AMDGPU_PSP_RING_TEST,0,0,0,0,0);
+        if(!check(result,"AMDGPU PSP ring lifecycle (see /proc/graphics)")||result!=1)return 1;
+        puts("AMDGPU PSP RING [PASS: created and destroyed]");
+        puts("No command frames submitted; firmware upload and SDMA NOT ACTIVE");
+        return 0;
+    }
     int test=argc==2&&!strcmp(argv[1],"--test");
-    if(argc>1&&!test){fputs("usage: amdgpu-init [--test|--psp-query]\n",stderr);return 2;}
+    if(argc>1&&!test){fputs("usage: amdgpu-init [--test|--psp-query|--psp-ring-test]\n",stderr);return 2;}
     if(!test){
         unsigned char *data=malloc(MAX_BLOB+1);
         if(!data){perror("firmware buffer");return 1;}

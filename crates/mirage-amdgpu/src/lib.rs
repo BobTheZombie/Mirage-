@@ -1275,3 +1275,5 @@ pub mod firmware;
 pub mod memory;
 pub mod sdma;
 pub mod renoir;
+pub mod atom_reservations;
+pub mod psp_ring;

@@ -89,6 +89,39 @@ pub fn size_bar5(c: &mut impl Config) -> Result<Extent, Error> {
     Ok(Extent { base, bytes })
 }
 
+/// Size the standalone 64-bit prefetchable framebuffer BAR, using the
+/// same exclusive boot-time configuration transaction as BAR5. The
+/// aperture is used only to translate the GOP scanout address.
+pub fn size_bar0(c:&mut impl Config)->Result<Extent,Error>{
+    if c.read(0)!=DEVICE_ID || (c.read(0x0c)>>16)&0x7f!=0 || c.read(8)>>24!=3{
+        return Err(Error::Identity);
+    }
+    let lo=c.read(0x10);let hi=c.read(0x14);
+    if lo&15!=12{return Err(Error::BarType);}
+    let command=c.read(4)as u16;
+    if command&2==0{return Err(Error::Decode);}
+    c.command(command&!3);
+    if c.read(4)as u16!=command&!3{
+        c.command(command);
+        return Err(if c.read(4)as u16==command{Error::Decode}else{Error::Restore});
+    }
+    c.write(0x10,u32::MAX);c.write(0x14,u32::MAX);
+    let mask_lo=c.read(0x10);let mask_hi=c.read(0x14);
+    c.write(0x14,hi);c.write(0x10,lo);
+    if c.read(0x10)!=lo||c.read(0x14)!=hi{return Err(Error::Restore);}
+    c.command(command);
+    if c.read(4)as u16!=command{return Err(Error::Restore);}
+    if mask_lo&15!=12{return Err(Error::BarMask);}
+    let mask=(u64::from(mask_hi)<<32)|u64::from(mask_lo&!15);
+    let bytes=(!mask).wrapping_add(1);
+    let base=(u64::from(hi)<<32)|u64::from(lo&!15);
+    if !bytes.is_power_of_two()||bytes<4096||bytes>64u64<<30||base<0x100000
+        ||base%bytes!=0||base.checked_add(bytes).is_none_or(|e|e>1u64<<52){
+        return Err(Error::BarMask);
+    }
+    Ok(Extent{base,bytes})
+}
+
 /// Decode both hubs independently. The GPU MC address is not a CPU
 /// physical address; the APU framebuffer-offset register is the candidate.
 /// The caller must independently verify reservation of the physical range.
@@ -238,6 +271,28 @@ mod tests {
         assert_eq!((p.bar,p.command),(0xd0400000,7));
         p.mask=0xfff85000;
         assert_eq!(size_bar5(&mut p),Err(Error::BarMask));
+    }
+    #[test]
+    fn bar0_preserves_both_halves_and_decode() {
+        struct Pci64 { lo:u32, hi:u32, command:u16, mask_lo:u32, mask_hi:u32 }
+        impl Config for Pci64 {
+            fn read(&mut self,o:u8)->u32 { match o {
+                0=>DEVICE_ID, 4=>self.command as u32, 8=>0x03000000,
+                0x10=>if self.lo==u32::MAX{self.mask_lo}else{self.lo},
+                0x14=>if self.hi==u32::MAX{self.mask_hi}else{self.hi}, _=>0,
+            }}
+            fn write(&mut self,o:u8,v:u32){
+                assert_eq!(self.command&3,0);
+                match o{0x10=>self.lo=v,0x14=>self.hi=v,_=>panic!("unexpected BAR")}
+            }
+            fn command(&mut self,v:u16){self.command=v;}
+        }
+        let mut p=Pci64{lo:0xe000000c,hi:0xfa,command:7,mask_lo:0xe000000c,mask_hi:u32::MAX};
+        assert_eq!(size_bar0(&mut p),Ok(Extent{base:0xfae0000000,bytes:512<<20}));
+        assert_eq!((p.lo,p.hi,p.command),(0xe000000c,0xfa,7));
+        p.mask_lo=0xe001000c;
+        assert_eq!(size_bar0(&mut p),Err(Error::BarMask));
+        assert_eq!((p.lo,p.hi,p.command),(0xe000000c,0xfa,7));
     }
     #[test]
     fn uma_requires_agreement() {

@@ -65,6 +65,54 @@ per boot. Busy/unsupported/error/timeout results leave DMA disabled.
 The last observed status appears in /proc/graphics. This is not
 firmware authentication, a PSP ring, or a GPU DMA transfer.
 
+## Dell hardware checkpoint: empty PSP ring
+
+On the Dell Renoir (1002:1636), the BAR5 aperture was verified and the
+PSP CAN_INIT_RINGS response was 0x80040000. Both hubs and NBIO agreed
+on 512 MiB, with the CPU physical UMA range 0x410000000–0x430000000
+covered by a firmware Reserved boot-map region. This establishes CPU
+allocator exclusion, not general VRAM availability.
+
+The next opt-in root operation, `amdgpu-init --psp-ring-test`, attempts
+one empty GPCOM ring create/destroy lifecycle per boot. A validated,
+unique ACPI VFCT PCI-matched ATOM ROM must explicitly designate a
+driver reservation of sufficient size, disjoint from firmware memory
+and the actual boot framebuffer. The entire UMA remains quarantined.
+The kernel verifies the local page mapping, clears one 4 KiB page,
+flushes CPU cache if needed, and requires inactive SDMA/IH/VM0 and an
+empty PSP ring. It publishes only that page's GPU MC address and size.
+No ring write pointer increment or command frame submission occurs.
+Both create and destroy need matching ready/zero-status responses.
+On uncertainty the operation fails closed; no automatic retry or DMA.
+If VFCT/ATOM admission fails, send the new diagnostic fields rather
+than bypassing the gate.
+
+Rebuild the full USB image for this change because the kernel and
+`amdgpu-init` userspace command both changed. Select the removable
+whole device using lsblk, unmount its partitions, and confirm the path
+before writing (this erases that USB):
+
+```sh
+make usb-qfs-image GNU_FULL_PORTS="coreutils bash" AMDGPU_FIRMWARE=1 AMDGPU_STAGE3=1 USB_DISK_BYTES="$(sudo blockdev --getsize64 "$USB")"
+make qfsflash
+sudo build/qfsflash --image build/mirage-usb.img --device "$USB" --fast --verify
+```
+
+After reboot:
+
+```sh
+amdgpu-init
+amdgpu-init --psp-query
+amdgpu-init --psp-ring-test
+cat /proc/graphics
+```
+
+Expected admission is `driver-page-verified`. Retired means the
+hardware acknowledged both control commands, not that firmware was
+uploaded or a GPU DMA transfer was verified. A missing or unsupported
+VFCT/ATOM driver reservation prevents the test. Capture
+`amdgpu_psp_ring_admission` and `amdgpu_psp_ring_result`.
+
 ## Implementation and boundaries
 
 - Reads the PCI identity and standalone BAR5 format, disables BAR
@@ -111,6 +159,9 @@ not copied Linux driver routines:
 - https://codebrowser.dev/linux/linux/drivers/gpu/drm/amd/include/asic_reg/sdma0/sdma0_4_0_sh_mask.h.html
 - https://codebrowser.dev/linux/linux/drivers/gpu/drm/amd/include/asic_reg/oss/osssys_4_0_sh_mask.h.html
 - https://codebrowser.dev/linux/linux/drivers/gpu/drm/amd/amdgpu/psp_v12_0.c.html
+- https://codebrowser.dev/linux/linux/drivers/gpu/drm/amd/include/atomfirmware.h.html
+- https://codebrowser.dev/linux/linux/drivers/gpu/drm/amd/include/atombios.h.html
+- https://codebrowser.dev/linux/linux/drivers/gpu/drm/amd/amdgpu/amdgpu_bios.c.html
 - https://codebrowser.dev/linux/linux/drivers/gpu/drm/amd/amdgpu/psp_gfx_if.h.html
 - https://codebrowser.dev/linux/linux/drivers/gpu/drm/amd/include/asic_reg/mmhub/mmhub_1_0_offset.h.html
 - https://codebrowser.dev/linux/linux/drivers/gpu/drm/amd/include/asic_reg/gc/gc_9_1_offset.h.html

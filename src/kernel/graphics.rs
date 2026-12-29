@@ -155,7 +155,7 @@ pub(crate) fn control(owner:u64,args:[u64;6])->crate::kernel::KernelResult<u64>{
     let zero=|i:usize|args[i..].iter().all(|&v|v==0);
     match args[0]{
         #[cfg(feature="hw-amdgpu")]
-        7..=10 => renoir::control(args),
+        7..=11 => renoir::control(args),
         0 if zero(2)=>{
             let out=user_slice_mut(args[1],32)?;
             for (i,v) in geometry().into_iter().enumerate(){out[i*8..i*8+8].copy_from_slice(&v.to_le_bytes());}

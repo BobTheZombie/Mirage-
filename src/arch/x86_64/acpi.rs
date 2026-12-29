@@ -62,6 +62,16 @@ pub(super) fn initialize(info:&BootInfo){
     #[cfg(not(all(feature="hw-acpi",target_os="none",not(test),not(feature="emergency-boot"))))]
     let _=info;
 }
+/// Single checksum-validated ACPI VFCT table, if the firmware published it.
+/// No AML evaluation or ROM BAR writes.
+#[cfg(feature="hw-amdgpu-stage3")]
+pub(super) fn vfct()->Option<&'static [u8]>{
+    let guard=FIRMWARE.lock();
+    let mut tables=guard.as_ref()?.catalog.tables.iter().filter(|t|&t.header.signature==b"VFCT");
+    let first=tables.next()?.bytes;
+    if tables.next().is_some(){return None;}
+    Some(first)
+}
 pub(super) fn status()->&'static str{*STATUS.lock()}
 pub(crate) fn diagnostics(out:&mut impl Write)->core::fmt::Result{
     writeln!(out,"interface: mirage-acpi\nstatus: {}\nmode: bounded-read-only\nregister_access: disabled\naml_execution: disabled",status())?;

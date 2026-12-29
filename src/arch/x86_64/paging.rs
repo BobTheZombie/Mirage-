@@ -1121,6 +1121,28 @@ pub(crate) fn verified_writable_hhdm_frame(phys:u64)->Option<u64>{
     (mapped==phys).then_some(virt)
 }
 
+/// Read an existing kernel mapping, including 1 GiB/2 MiB leaves.
+/// Unlike the debug walker this never descends through a huge page.
+#[cfg(all(feature="hw-amdgpu-stage3",target_os="none",not(test)))]
+pub(crate) fn kernel_mapped_phys(virt:u64)->Option<u64>{
+    let mut table=unsafe{KERNEL_PML4_PHYSICAL};
+    if table==0{return None;}
+    for shift in [39,30,21,12] {
+        let ptr=unsafe{table_for_physical(table)};
+        if ptr.is_null(){return None;}
+        let entry=unsafe{(*ptr).entries[index(virt,shift)]};
+        if entry&PRESENT==0{return None;}
+        let huge=entry&(1<<7)!=0;
+        if shift==12||(huge&&matches!(shift,30|21)){
+            let mask=(1u64<<shift)-1;
+            return Some((entry&ADDRESS_MASK&!mask)|(virt&mask));
+        }
+        if huge{return None;}
+        table=entry&ADDRESS_MASK;
+    }
+    None
+}
+
 fn resolve_supervisor_writable(virt:u64,mut table:u64,mut entry_at:impl FnMut(u64,usize)->Option<u64>)->Option<u64>{
     let mut user=true;
     for shift in [39,30,21,12]{
