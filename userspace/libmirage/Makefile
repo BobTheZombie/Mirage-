@@ -159,5 +159,5 @@ accel-host-check:
 
 $(OBJDIR)/audio-smoke: tests/audio-smoke.c $(LIB)/libc.a $(LIB)/crt0.o
 	$(CC) $(CFLAGS) -nostdlib -static -no-pie -Wl,-e,_start -Wl,-z,noexecstack -Wl,--build-id=none -Wl,-T,$(ROOT)/linker/x86_64-user.ld $(LIB)/crt0.o $< $(LIB)/libc.a -o $@
-$(OBJDIR)/input-smoke: tests/input-smoke.c $(LIB)/libc.a $(LIB)/crt0.o
+$(OBJDIR)/input-smoke: tests/input-smoke.c include/mirage/input.h $(LIB)/libc.a $(LIB)/crt0.o
 	$(CC) $(CFLAGS) -nostdlib -static -no-pie -Wl,-e,_start -Wl,-z,noexecstack -Wl,--build-id=none -Wl,-T,$(ROOT)/linker/x86_64-user.ld $(LIB)/crt0.o $< $(LIB)/libc.a -o $@

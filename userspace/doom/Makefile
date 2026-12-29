@@ -16,8 +16,14 @@ $(OBJDIR)/%.o: $(SRC)/%.c
 $(OBJDIR)/doomgeneric_mirage.o: doomgeneric_mirage.c
 	@mkdir -p $(OBJDIR)
 	$(CC) $(CFLAGS) -MMD -MP -c $< -o $@
-$(OBJDIR)/doom: $(OBJS) $(LIB)/libc.a $(LIB)/crt0.o $(LIB)/libm.a
-	$(CC) -nostdlib -static -no-pie -Wl,-e,_start -Wl,-z,noexecstack -Wl,--build-id=none -Wl,--gc-sections -Wl,--wrap=I_Quit -Wl,-T,$(ROOT)/linker/x86_64-user.ld $(LIB)/crt0.o $(OBJS) $(LIB)/libc.a $(LIB)/libm.a -lgcc -o $@
+$(OBJDIR)/doom: Makefile $(OBJS) $(LIB)/libc.a $(LIB)/crt0.o $(LIB)/libm.a
+	$(CC) -nostdlib -static -no-pie -Wl,-e,_start -Wl,-z,noexecstack -Wl,--build-id=none -Wl,--gc-sections -Wl,--wrap=I_Quit -Wl,--wrap=I_GetEvent -Wl,-T,$(ROOT)/linker/x86_64-user.ld $(LIB)/crt0.o $(OBJS) $(LIB)/libc.a $(LIB)/libm.a -lgcc -o $@
 	@test -z "$$(nm -u $@)"
 	@! readelf -l $@ | grep -q INTERP
 -include $(OBJS:.o=.d)
+
+.PHONY: mouse-host-check
+mouse-host-check:
+	@set -eu; tmp=$$(mktemp); trap 'rm -f "$$tmp"' EXIT HUP INT TERM; \
+	$(CC) -std=c11 -Wall -Wextra -Werror mouse_bridge_test.c -o "$$tmp"; "$$tmp"; \
+	echo "Mirage native mouse bridge: PASS"

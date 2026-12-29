@@ -10,6 +10,8 @@
 #include <mirage/input.h>
 #include "doomgeneric.h"
 #include "doomkeys.h"
+#include "d_event.h"
+#include "mouse_bridge.h"
 
 #define FRAME_BYTES ((unsigned long)DOOMGENERIC_RESX * DOOMGENERIC_RESY * sizeof(pixel_t))
 static unsigned long surface;
@@ -17,6 +19,11 @@ static uint32_t x, y;
 static int grabbed;
 static unsigned char held[256], physical_down[65536];
 static int resync, release_cursor;
+static struct mouse_bridge mouse;
+static int mouse_enabled=1;
+static struct mirage_key_event input_batch[64];
+static unsigned batch_pos,batch_len;
+static int next_input(struct mirage_key_event *e);
 static int failed(unsigned long r) { return mirage_error_to_errno(r) != 0; }
 static void cleanup(void) {
     if (grabbed) { mirage_input(MIRAGE_INPUT_RELEASE,0,0); grabbed=0; }
@@ -43,7 +50,7 @@ void DG_Init(void) {
     r=mirage_gfx(MIRAGE_GFX_CREATE,FRAME_BYTES,MIRAGE_GFX_SYSTEM,0,0,0);
     if (failed(r) || !r) fatal("graphics surface allocation failed (requires root)");
     surface=r;
-    if (failed(mirage_input(MIRAGE_INPUT_GRAB,0,0))) fatal("foreground keyboard grab failed");
+    if (failed(mirage_input(MIRAGE_INPUT_GRAB,0,0))) fatal("foreground input grab failed");
     grabbed=1;
     if (atexit(cleanup)) fatal("could not register cleanup");
 }
@@ -82,6 +89,15 @@ static unsigned char translate(uint16_t code) {
         default:return 0;
     }
 }
+static int next_input(struct mirage_key_event *e) {
+    if(batch_pos==batch_len){
+        unsigned long n=mirage_input(MIRAGE_INPUT_READ,(unsigned long)input_batch,64);
+        if(failed(n)||n>64)fatal("input ownership lost");
+        batch_pos=0;batch_len=(unsigned)n;
+        if(!n)return 0;
+    }
+    *e=input_batch[batch_pos++];return 1;
+}
 int DG_GetKey(int *pressed, unsigned char *key) {
     for (int i=0;i<128;i++) {
         if (resync) {
@@ -92,10 +108,12 @@ int DG_GetKey(int *pressed, unsigned char *key) {
             resync=0;
         }
         struct mirage_key_event e;
-        unsigned long r=mirage_input(MIRAGE_INPUT_READ,(unsigned long)&e,1);
-        if (failed(r)) fatal("keyboard ownership lost");
-        if (!r) return 0;
-        if (e.type==MIRAGE_INPUT_RESYNC) {memset(physical_down,0,sizeof(physical_down));resync=1;release_cursor=0;continue;}
+        if (!next_input(&e))return 0;
+        if (e.type==MIRAGE_INPUT_RESYNC) {memset(physical_down,0,sizeof(physical_down));resync=1;release_cursor=0;mouse_resync(&mouse);continue;}
+        if(e.type==MIRAGE_INPUT_MOUSE){
+            if(mouse_enabled)mouse_sample(&mouse,e.code,mirage_mouse_dx(&e),mirage_mouse_dy(&e));
+            continue;
+        }
         if (e.type!=MIRAGE_INPUT_KEY) continue;
         unsigned char c=translate(e.code);
         if (!c || physical_down[e.code]==(e.value!=0)) continue;
@@ -107,6 +125,15 @@ int DG_GetKey(int *pressed, unsigned char *key) {
         *pressed=(e.value!=0); *key=c; return 1;
     }
     return 0;
+}
+/* DoomGeneric's keyboard callback is consumed by I_GetEvent. Keep that
+ * code intact and emit one accumulated relative-pointer event per tic,
+ * because multiple engine mouse events can overwrite earlier deltas. */
+extern void __real_I_GetEvent(void);
+void __wrap_I_GetEvent(void) {
+    __real_I_GetEvent();
+    event_t e={0};e.type=ev_mouse;
+    if(mouse_enabled && mouse_tick(&mouse,&e.data1,&e.data2,&e.data3))D_PostEvent(&e);
 }
 /* The upstream non-SDL I_Quit runs registered engine shutdown hooks but
  * returns instead of exiting; on Mirage the foreground session must end. */
@@ -130,6 +157,10 @@ int main(int argc,char **argv) {
         puts("doom: PASS (native display, input grab, monotonic clock; no WAD)");
         return 0;
     }
+    /* Native pointer enabled by default; explicit -nomouse remains available. */
+    for(int i=1;i<argc;i++)if(!strcmp(argv[i],"-nomouse"))mouse_enabled=0;
+    extern int usemouse;
+    usemouse=mouse_enabled;
     /* The build intentionally has no sound/music backend or bundled WAD. */
     doomgeneric_Create(argc,argv);
     for (;;) doomgeneric_Tick();

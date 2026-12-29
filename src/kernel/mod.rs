@@ -6137,7 +6137,12 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
     fn pump_terminal_input(&mut self,now:u128) {
         let raw_owner = input::grab_owner();
         if raw_owner != 0 {
-            if self.terminal_can_read(ProcessId::new(raw_owner)) { return; }
+            if self.terminal_can_read(ProcessId::new(raw_owner)) {
+                // Do not consume input as terminal bytes, but keep hardware
+                // reports flowing between foreground game ticks.
+                input::poll_hardware();
+                return;
+            }
             input::release_owner(raw_owner);
         }
         let Some(pid)=self.terminal_foreground.or(self.terminal_owner) else{return;};

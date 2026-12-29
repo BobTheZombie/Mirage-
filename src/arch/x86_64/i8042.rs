@@ -17,6 +17,8 @@ const CMD_WRITE_CONFIG: u8 = 0x60;
 const CMD_DISABLE_FIRST: u8 = 0xad;
 const CMD_ENABLE_FIRST: u8 = 0xae;
 const CMD_DISABLE_SECOND: u8 = 0xa7;
+const CMD_ENABLE_SECOND: u8 = 0xa8;
+const CMD_WRITE_SECOND: u8 = 0xd4;
 const CMD_TEST_SECOND: u8 = 0xa9;
 const CMD_TEST_FIRST: u8 = 0xab;
 const CMD_SELF_TEST: u8 = 0xaa;
@@ -141,8 +143,8 @@ impl I8042Controller {
         } else {
             config |= CONFIG_TRANSLATION;
         }
-        // No auxiliary mouse driver is active; prevent its bytes from
-        // sharing and filling the keyboard output buffer.
+        // Keep the auxiliary clock disabled until optional mouse admission
+        // after the keyboard command/ACK sequence has finished.
         config |= CONFIG_SECOND_CLOCK_DISABLED;
         if irq_mode {
             config |= CONFIG_IRQ1;
@@ -163,6 +165,52 @@ impl I8042Controller {
             translated: actual & CONFIG_TRANSLATION != 0,
             second_port_present,
         })
+    }
+
+    /// Optional auxiliary device initialization after keyboard bring-up.
+    /// No controller reset, no IRQ12, no indefinite waits. Temporarily
+    /// inhibit the first port so its bytes cannot be mistaken for mouse ACKs.
+    pub fn initialize_aux_mouse(&self) -> Result<usize,I8042Error> {
+        self.write_command(CMD_DISABLE_FIRST)?;
+        let result=(||{
+            self.write_command(CMD_ENABLE_SECOND)?;
+            self.flush_output();
+            self.send_aux_command(0xf5)?; // disable data reporting
+            self.send_aux_command(0xf6)?; // defaults, stream mode
+            self.send_aux_command(0xf2)?; // get device ID, determines packet size
+            let size=match self.read_aux_data()? {
+                0=>3,3|4=>4,id=>return Err(I8042Error::DeviceError(id)),
+            };
+            self.send_aux_command(0xf4)?; // enable data reporting
+            Ok(size)
+        })();
+        // On failure leave the auxiliary clock inhibited. Always restore the
+        // already configured keyboard, without changing its translation mode.
+        if result.is_err(){let _=self.write_command(CMD_DISABLE_SECOND);}
+        if let Err(error)=self.write_command(CMD_ENABLE_FIRST){
+            let _=self.write_command(CMD_DISABLE_SECOND);
+            return Err(error);
+        }
+        result
+    }
+    fn read_aux_data(&self)->Result<u8,I8042Error>{
+        for _ in 0..WAIT_LIMIT {
+            match self.read_data_with_status_nonblocking()? {
+                Some((status,byte)) if status.aux_data=>return Ok(byte),
+                _=>core::hint::spin_loop(),
+            }
+        }
+        Err(I8042Error::Timeout)
+    }
+    fn send_aux_command(&self,command:u8)->Result<(),I8042Error>{
+        for _ in 0..RETRIES {
+            self.write_command(CMD_WRITE_SECOND)?;
+            self.write_data(command)?;
+            match self.read_aux_data()? {
+                PS2_ACK=>return Ok(()),PS2_RESEND=>continue,byte=>return Err(I8042Error::DeviceError(byte)),
+            }
+        }
+        Err(I8042Error::ResendLimit)
     }
 
     pub fn read_config(&self) -> Result<u8, I8042Error> {

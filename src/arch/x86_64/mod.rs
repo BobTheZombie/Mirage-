@@ -72,6 +72,8 @@ pub(crate) mod hda;
 pub mod pic;
 #[cfg(feature = "hw-ps2-keyboard")]
 pub mod ps2_keyboard;
+#[cfg(feature = "hw-ps2-keyboard")]
+mod ps2_mouse;
 #[cfg(all(not(test), not(feature = "qfs-std"), target_os = "none"))]
 pub mod seed_rs;
 #[cfg(all(feature="hw-smp-probe",target_os="none",not(feature="emergency-boot"),not(test)))]

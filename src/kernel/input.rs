@@ -10,6 +10,9 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::kernel::device::{MirageInputEvent, MIRAGE_DEVICE_KIND_INPUT_CONTROLLER};
 use crate::kernel::sync::SpinLock;
+#[path = "input_pointer.rs"]
+mod pointer;
+pub use pointer::RelativePointer;
 
 pub const INPUT_EVENT_TYPE_KEYBOARD: u16 = 1;
 pub const INPUT_EVENT_TYPE_VENDOR: u16 = 2;
@@ -165,6 +168,8 @@ struct InputQueue {
     dropped: u64,
     owner: u64,
     observed_drops: u64,
+    pointer: pointer::PointerQueue,
+    prefer_pointer: bool,
 }
 
 impl InputQueue {
@@ -185,6 +190,8 @@ impl InputQueue {
             dropped: 0,
             owner: 0,
             observed_drops: 0,
+            pointer: pointer::PointerQueue::new(),
+            prefer_pointer: false,
         }
     }
 
@@ -256,6 +263,23 @@ pub fn try_publish_keyboard_event(event: KeyboardEvent) -> bool {
     }
 }
 
+/// Sources: 0 = PS/2; 1..=4 = admitted USB HID endpoint slots.
+pub fn mark_pointer_online(source:usize,ready:bool) {
+    let mut q=INPUT_QUEUE.lock();
+    let grabbed=q.owner!=0;
+    q.pointer.online(source,ready,grabbed);
+}
+pub fn publish_pointer(source:usize,sample:RelativePointer,irq:bool) {
+    if irq {
+        if let Some(mut q)=INPUT_QUEUE.try_lock() {
+            let grabbed=q.owner!=0;
+            q.pointer.report(source,sample,grabbed);
+        }else{INPUT_QUEUE_BUSY_DROPS.fetch_add(1,Ordering::Relaxed);}
+    }else{
+        let mut q=INPUT_QUEUE.lock();let grabbed=q.owner!=0;
+        q.pointer.report(source,sample,grabbed);
+    }
+}
 pub fn input_queue_overflows() -> u64 {
     INPUT_QUEUE
         .lock()
@@ -312,7 +336,7 @@ pub fn any_keyboard_online() -> bool {
 }
 
 /// Poll configured sources once, without blocking.
-fn poll_hardware() {
+pub(super) fn poll_hardware() {
     #[cfg(all(feature = "hw-usb-hid", not(test), target_os = "none"))]
     crate::arch::x86_64::xhci_keyboard::poll_configured_hid_keyboards();
     #[cfg(all(feature = "hw-ps2-keyboard", not(test), target_os = "none"))]
@@ -391,14 +415,15 @@ fn raw_key(event: KeyboardEvent) -> u16 {
 pub fn grab_owner() -> u64 { INPUT_QUEUE.lock().owner }
 pub fn release_owner(owner: u64) {
     let mut q = INPUT_QUEUE.lock();
-    if owner != 0 && q.owner == owner { q.owner = 0; q.head = 0; q.len = 0; }
+    if owner != 0 && q.owner == owner { q.owner = 0; q.head = 0; q.len = 0; q.pointer.clear(); }
 }
 pub fn grab(owner: u64) -> Result<(), crate::kernel::fs::VfsError> {
     let mut q = INPUT_QUEUE.lock();
     if owner == 0 || (q.owner != 0 && q.owner != owner) { return Err(crate::kernel::fs::VfsError::Busy); }
     if q.owner == 0 {
-        q.owner = owner; q.head = 0; q.len = 0;
-        q.observed_drops = q.dropped.saturating_add(INPUT_QUEUE_BUSY_DROPS.load(Ordering::Relaxed));
+        q.owner = owner; q.head = 0; q.len = 0; q.pointer.clear();
+        if q.pointer.buttons()!=0 {q.pointer.snapshot();}
+        q.observed_drops = q.dropped.saturating_add(q.pointer.drops).saturating_add(INPUT_QUEUE_BUSY_DROPS.load(Ordering::Relaxed));
     }
     Ok(())
 }
@@ -407,15 +432,21 @@ pub fn read_grabbed(owner: u64, out: &mut [MirageInputEvent], now: u64) -> Resul
     let mut q = INPUT_QUEUE.lock();
     if q.owner != owner || owner == 0 { return Err(crate::kernel::fs::VfsError::PermissionDenied); }
     if out.is_empty() { return Ok(0); }
-    let drops = q.dropped.saturating_add(INPUT_QUEUE_BUSY_DROPS.load(Ordering::Relaxed));
+    let drops = q.dropped.saturating_add(q.pointer.drops).saturating_add(INPUT_QUEUE_BUSY_DROPS.load(Ordering::Relaxed));
     if drops != q.observed_drops {
-        q.head = 0; q.len = 0; q.observed_drops = drops;
+        q.head = 0; q.len = 0; q.pointer.clear(); q.pointer.snapshot(); q.observed_drops = drops;
         out[0] = MirageInputEvent { event_type: INPUT_EVENT_TYPE_RESYNC, code: 0, value: 0, timestamp_ns: now };
         return Ok(1);
     }
     let mut count = 0;
     while count < out.len() {
+        if q.prefer_pointer || q.len==0 {
+            if let Some(sample)=q.pointer.pop() {
+                out[count]=sample.event(now);count+=1;q.prefer_pointer=false;continue;
+            }
+        }
         let Some(event) = q.pop() else { break; };
+        q.prefer_pointer=true;
         let code = raw_key(event);
         if code == 0 { continue; }
         out[count] = MirageInputEvent { event_type: INPUT_EVENT_TYPE_KEYBOARD, code,
@@ -429,7 +460,10 @@ pub fn diagnostics(out: &mut impl core::fmt::Write) -> core::fmt::Result {
     let registry = INPUT_REGISTRY.lock();
     writeln!(out, "interface: mirage-input-v1\nps2_online: {}\nusb_online: {}\nraw_owner: {}\nqueued: {}\ndropped: {}",
         registry.ps2_online, registry.usb_online, q.owner, q.len,
-        q.dropped.saturating_add(INPUT_QUEUE_BUSY_DROPS.load(Ordering::Relaxed)))
+        q.dropped.saturating_add(INPUT_QUEUE_BUSY_DROPS.load(Ordering::Relaxed)))?;
+    writeln!(out,"pointer_abi: relative-v1\nps2_mouse_online: {}\nusb_mouse_online: {}\nps2_mouse_reports: {}\nusb_mouse_reports: {}\nmouse_queued: {}\nmouse_dropped: {}\nmouse_buttons: {:#x}",
+        q.pointer.ps2_online(),q.pointer.usb_online(),q.pointer.ps2_reports,q.pointer.usb_reports,
+        q.pointer.len(),q.pointer.drops,q.pointer.buttons())
 }
 
 pub const fn encode_keycode(keycode: KeyCode, ascii: Option<u8>) -> u16 {

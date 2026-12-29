@@ -1,10 +1,16 @@
-# Native audio, raw keyboard events and DoomGeneric
+# Native audio, raw keyboard and relative pointer events, and DoomGeneric
 ## Current milestone
 * Raw foreground input session: PS/2 and USB HID stable unshifted key IDs,
   explicit press/release events, bounded reads and overflow resynchronization.
   The terminal no longer consumes the game keyboard events during an active
   session. Ownership is released on exit, successful exec, foreground loss,
-  explicit release or runtime restart. This is a keyboard ABI, not a mouse API.
+  explicit release or runtime restart. Type 4 extends the same 16-byte input
+  record with a full three-button mask and packed signed 16-bit X/Y deltas.
+  Relative motion is coalesced only across unchanged button masks; the
+  pointer queue cannot fill the keyboard queue. Overflow triggers the same
+  foreground resync and current pointer snapshot. The BSP polls hardware even
+  while the foreground application owns raw input, without consuming terminal
+  bytes or depending on game frame rate.
 * Native PCM v1: S16LE stereo at 48 kHz; single process-owned bounded
   16 KiB software queue and explicit backpressure. Loopback remains separate.
   PCM operation 0 mode 0 opens physical HDA (root only); operation 4 polls
@@ -25,7 +31,8 @@
 * Native DoomGeneric GPL engine adapter: static ELF, 640x400 BGRX8888 centered
   CPU framebuffer tile, monotonic time, foreground raw input and exit cleanup.
   Sound/music backend is **not active**. No OpenGL/SDL/X11, no game assets
-  included. The port targets the engine; actual gameplay is unverified.
+  included. Bare-metal gameplay rendering was observed on the Dell; native
+  mouse gameplay remains to be validated.
   Upstream source: https://github.com/ozkl/doomgeneric/tree/e257a09527062bfb986b6e5e0780839b6cbd5b71
   License GPL-2.0-or-later, upstream LICENSE staged with the executable.
   Native adapter source and build recipes are in userspace/doom.
@@ -54,15 +61,60 @@ audio-smoke                # software loopback
 audio-smoke --physical     # 1 second low-amplitude stereo test tone; root
 cat /proc/audio           # check link retirement counters and errors
 input-smoke                # press and release A; Escape aborts
+input-smoke --mouse        # move both axes, click/release left and right
+cat /proc/input            # verify mouse report counters advanced
 doom --mirage-smoke        # 300 ms original color tile; no WAD
 doom -iwad /usr/share/games/doom/game.wad -nosound -nomusic -nogui
 ```
 Arrow keys, Ctrl, Alt, Shift, Space and function keys use native events.
+Mouse motion turns/moves the player through the engine's relative pointer
+events; default left button fires, right button strafes, middle button moves
+forward (the engine's bindings/config may differ). A click completed within
+one engine tic is latched for one tic, and held buttons are released on resync.
+The engine accepts -nomouse to disable this bridge.
 F10 opens the game's quit confirmation; Ctrl+Escape exits the adapter.
 The native graphics interface currently requires root. If the framebuffer is
 smaller than 640x400, the adapter rejects it rather than writing outside bounds.
 Terminal graphics are a software overlay, not a hardware modeset.
 `doom --mirage-smoke` does not prove playable WAD loading or game timing.
+## Relative mouse verification
+Plug a conventional wired USB boot-protocol mouse directly into a root port
+**before boot**. The selected xHCI storage controller is retained: the mouse
+must be attached to that controller, not a different controller or hub.
+PS/2 uses the auxiliary channel of an admitted i8042 controller. The keyboard
+initialization is preserved; the optional mouse command sequence disables
+reporting, requests defaults/ID, enables reporting and restores the keyboard
+clock. The driver handles synchronized 3-byte packets and IDs 3/4 with a
+fourth byte consumed but no wheel/side-button ABI. IRQ12 stays masked; the
+shared controller poll routes AUX-tagged bytes separately.
+
+USB HID boot keyboard and mouse interfaces retain separate DMA rings, even
+on the same device, with one SetConfiguration per admitted composite device.
+The existing shared xHCI event consumer routes by exact slot/DCI and verifies
+the completion report pointer and length. A disconnected or failed mouse
+releases held buttons without resetting the storage controller. No generic
+HID report-descriptor parsing, hotplug re-enumeration, USB hub, absolute
+touchpad/tablet or I2C HID support is claimed.
+
+In /proc/input expect usb_mouse_online or ps2_mouse_online to be true for the
+admitted device, and its report count to increase during input-smoke --mouse.
+The smoke requires both axes and left/right press/release pairs, then releases
+the foreground grab. Test both transports separately; use a PS/2 relative
+mouse on an available auxiliary port or a direct USB boot mouse. Reboot with
+the device already connected when changing ports. Verify keyboard input and
+QFS I/O still work after each test.
+
+Host regression: make -C userspace/doom mouse-host-check. Rust tests cover the
+PS/2 parser, boot HID mouse reports, composite endpoint selection/event
+routing, signed ABI packing, coalescing, button aggregation and resync.
+For VM validation use QEMU's default PS/2 mouse (no USB mouse device) or
+attach a USB mouse with -device qemu-xhci,id=xhci -device usb-mouse,bus=xhci.0
+to an accelerated guest using the default PS/2 keyboard; when booting from
+USB place the mouse on the same xHCI controller as the QFS disk. In each
+guest run input-smoke --mouse and move/click inside the VM window. Use a
+disposable disk copy. QEMU and VirtualBox are unavailable in the development
+executor; neither VM nor physical mouse verification has been performed.
+
 ## Physical audio verification
 The physical test must complete 192000 bytes of 48 kHz S16LE stereo and return
 zero outstanding bytes. An audible tone on a real speaker/headphone is a

@@ -78,7 +78,7 @@ fn bulk_packet_supported(speed: UsbSpeed, packet: u16, burst: Option<u8>) -> boo
     }
 }
 fn bot_candidate(d: &UsbDeviceRecord) -> bool {
-    d.is_mass_storage_bot_candidate && !d.is_hid_boot_keyboard_candidate &&
+    d.is_mass_storage_bot_candidate && !d.is_hid_boot_keyboard_candidate && d.mouse_interrupt_in.is_none() &&
         bulk_packet_supported(d.speed_class,d.bulk_in_max_packet_size,d.bulk_in_max_burst) &&
         bulk_packet_supported(d.speed_class,d.bulk_out_max_packet_size,d.bulk_out_max_burst) &&
         d.bulk_in_endpoint & 0x80 != 0 && d.bulk_out_endpoint & 0x80 == 0 &&

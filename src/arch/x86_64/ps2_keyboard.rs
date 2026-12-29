@@ -2,6 +2,7 @@
 
 use core::cmp::min;
 
+use crate::arch::x86_64::ps2_mouse::Ps2MouseDecoder;
 use crate::arch::x86_64::i8042::{I8042Controller, I8042ControllerState, I8042Error};
 use crate::kernel::device::{
     copy_input_event_to_bytes, DeviceDriver, DeviceError, DeviceKind, MirageInputEvent,
@@ -30,6 +31,7 @@ struct DriverState {
     controller_state: I8042ControllerState,
     scan_set: Ps2ScanSet,
     decoder: Ps2Decoder,
+    mouse: Option<Ps2MouseDecoder>,
     events: [MirageInputEvent; Ps2KeyboardDriver::QUEUE_CAPACITY],
     head: usize,
     len: usize,
@@ -50,6 +52,7 @@ impl DriverState {
             controller_state: I8042ControllerState::Absent,
             scan_set: Ps2ScanSet::Set1Translated,
             decoder: Ps2Decoder::new(Ps2ScanSet::Set1Translated),
+            mouse: None,
             events: [MirageInputEvent {
                 event_type: 0,
                 code: 0,
@@ -124,8 +127,16 @@ impl Ps2KeyboardDriver {
             self.controller.flush_output();
             self.controller.send_device_command(0xf4)
         });
+        let mouse=if init.second_port_present {
+            match self.controller.initialize_aux_mouse() {
+                Ok(size)=>{crate::kprintln!("[ps2mouse] online: {}-byte relative packets",size);Some(Ps2MouseDecoder::new(size))}
+                Err(error)=>{crate::kprintln!("[ps2mouse] optional probe failed: {:?}",error);None}
+            }
+        }else{None};
+        crate::kernel::input::mark_pointer_online(0,mouse.is_some());
         {
             let mut state=self.state.lock();
+            state.mouse=mouse;
             state.initialized=true;
             state.online=enabled.is_ok();
             state.irq_mode=irq_mode;
@@ -144,15 +155,26 @@ impl Ps2KeyboardDriver {
     // releases, auxiliary and erroneous bytes are not "empty" polls.
     fn poll_locked(&self,state:&mut DriverState,irq:bool)->(bool,Option<KeyboardEvent>){
         if !state.initialized {return (false,None);}
+        // Auxiliary input is polled (IRQ12 stays masked). Do not consume
+        // its bytes in IRQ1 context, where the foreground queue may be locked.
+        if irq && self.controller.parsed_status().aux_data{return (false,None);}
         let (status,scancode)=match self.controller.read_data_with_status_nonblocking(){
             Ok(Some(v))=>v,
             Ok(None)=>return (false,None),
             Err(_)=>{
                 state.decode_errors=state.decode_errors.saturating_add(1);
+                if let Some(mouse)=state.mouse.as_mut(){mouse.reset_packet();}
                 return (true,None);
             }
         };
-        if status.aux_data {return (true,None);}
+        if status.aux_data {
+            if let Some(mouse)=state.mouse.as_mut(){
+                if let Some(sample)=mouse.feed(scancode){
+                    crate::kernel::input::publish_pointer(0,sample,irq);
+                }
+            }
+            return (true,None);
+        }
         state.bytes_received=state.bytes_received.saturating_add(1);
         let mut first=None;
         for event in state.decoder.feed(scancode).into_iter().flatten(){
