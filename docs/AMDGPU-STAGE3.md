@@ -32,8 +32,12 @@ Look for `amdgpu_stage3_probe: bar5-read-only-verified`, the BAR size
 and the boot-time register snapshot. Capture all PSP, MMHUB, GFXHUB,
 SDMA0 and IH values, plus the UMA candidate and reservation result.
 These are observations, not proof of exclusive ownership or readiness.
-If registers are inaccessible, all ones/zero or inconsistent, no
-GPU submission will be attempted. A BAR restore failure may require a
+All-ones values are interpreted per block: e.g. the Dell reports
+C2PMSG_35 (bootloader) as all ones while the secure OS sign-of-life and
+C2PMSG_64 are readable. This is not an aperture-wide failure. The
+probe prints independent PSP admission, NBIO memory size, decoded
+SDMA/IH and VM0 enable bits, and the overlapping boot memory records.
+No GPU submission is attempted. A BAR restore failure may require a
 cold boot; normal builds do not probe this BAR. Firmware may retain
 ownership even when Mirage has not bound a GPU driver.
 
@@ -51,8 +55,9 @@ cat /proc/graphics
 ```
 
 This tests the documented CAN_INIT_RINGS mailbox command only. It
-requires a live PSP, ready boot/mailbox status, and empty ring
-configuration. It accepts a response only if it carries the command
+requires a nonzero, readable secure OS sign-of-life, ready command
+mailbox status, and empty ring configuration. C2PMSG_35 is diagnostic
+only on this already-booted PSP path. It accepts a response only if it carries the command
 identity, ready bit and zero status. Some PSP versions may not echo
 the command; this conservative policy then reports inconsistency
 rather than success. There is a finite polling budget and one attempt
@@ -73,8 +78,10 @@ firmware authentication, a PSP ring, or a GPU DMA transfer.
   address, and reads only an allowlist of Renoir registers. A private
   writable mapping of just the mailbox page permits the single root query.
 - Derives a candidate memory-controller aperture and physical UMA range
-  independently from both hubs. Only a wholly firmware-reserved range is
-  quarantined in the VRAM allocator. No claimed available VRAM until the
+  independently from both hubs. Only a wholly firmware-reserved range whose size agrees with
+  NBIO RCC_CONFIG_MEMSIZE is quarantined in the VRAM allocator.
+  The 512 MiB Dell hub aperture is a candidate, not proof of a
+  physical reservation. No claimed available VRAM until the
   physical carveout, scanout and PSP reservations are independently proven.
 - IH v4 decoding filters the SDMA0 trap client/source, ring and VMID;
   ring geometry rejects overflow or misalignment. An unrelated interrupt
@@ -99,6 +106,10 @@ not copied Linux driver routines:
 
 - https://codebrowser.dev/linux/linux/drivers/gpu/drm/amd/include/renoir_ip_offset.h.html
 - https://codebrowser.dev/linux/linux/drivers/gpu/drm/amd/include/asic_reg/mp/mp_12_0_0_offset.h.html
+- https://codebrowser.dev/linux/linux/drivers/gpu/drm/amd/amdgpu/nbio_v7_0.c.html
+- https://codebrowser.dev/linux/linux/drivers/gpu/drm/amd/include/asic_reg/nbio/nbio_7_0_offset.h.html
+- https://codebrowser.dev/linux/linux/drivers/gpu/drm/amd/include/asic_reg/sdma0/sdma0_4_0_sh_mask.h.html
+- https://codebrowser.dev/linux/linux/drivers/gpu/drm/amd/include/asic_reg/oss/osssys_4_0_sh_mask.h.html
 - https://codebrowser.dev/linux/linux/drivers/gpu/drm/amd/amdgpu/psp_v12_0.c.html
 - https://codebrowser.dev/linux/linux/drivers/gpu/drm/amd/amdgpu/psp_gfx_if.h.html
 - https://codebrowser.dev/linux/linux/drivers/gpu/drm/amd/include/asic_reg/mmhub/mmhub_1_0_offset.h.html

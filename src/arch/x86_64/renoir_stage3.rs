@@ -1,7 +1,7 @@
 //! Experimental hardware probe, deliberately before SMP and PCI drivers.
 //! No GPU engine initialization, DMA, PCI bus-master enable, or display
 //! modesetting is performed. The sole GPU write is an explicit PSP query.
-use super::{boot::{BootInfo,MemoryRegionKind}, interrupts, io, paging,
+use super::{boot::{BootInfo,MemoryMapEntry,MemoryRegionKind}, interrupts, io, paging,
     pci_config_address,pci_probe_read_u32,scan_pci_devices,PciProbeFunction};
 use crate::kernel::{mmio::{self,MmioFlags,MmioRegion,PhysAddr},sync::SpinLock};
 use core::fmt::Write;
@@ -31,6 +31,11 @@ struct State {
     mc: Option<Extent>,
     uma: Option<Extent>,
     excluded: Option<Vram>,
+    psp_admission: Option<Result<(),hw::Error>>,
+    uma_status: &'static str,
+    uma_map: [Option<MemoryMapEntry>;8],
+    uma_map_count: usize,
+    nbio_bytes: Option<u64>,
     query_attempt: bool,
     query_result: Option<Result<u32,hw::Error>>,
     query_last_status: Option<u32>,
@@ -38,6 +43,7 @@ struct State {
 static STATE:SpinLock<State>=SpinLock::new(State{
     status:"not-probed",pci:None,error:None,aperture:None,mapping:None,mailbox:None,
     values:[0;hw::REGISTERS.len()],mc:None,uma:None,excluded:None,
+    psp_admission:None,uma_status:"not-probed",uma_map:[None;8],uma_map_count:0,nbio_bytes:None,
     query_attempt:false,query_result:None,query_last_status:None,
 });
 
@@ -65,30 +71,35 @@ fn bar_safe(boot:&BootInfo,a:Extent)->bool {
 }
 /// Require explicit, continuous firmware reservation of a candidate UMA
 /// range. A hole in the map is not proof that the physical memory is VRAM.
-fn boot_reserved(boot:&BootInfo,a:Extent)->bool{
-    let Some(map)=boot.memory_map else{return false;};
-    let Some(end)=a.base.checked_add(a.bytes)else{return false;};
+fn boot_reserved(boot:&BootInfo,a:Extent,s:&mut State)->Result<(),&'static str>{
+    let Some(map)=boot.memory_map else{return Err("missing-boot-memory-map");};
+    let Some(end)=a.base.checked_add(a.bytes)else{return Err("range-overflow");};
+    let mut conflict=false;
     for i in 0..map.len(){
-        let Some(e)=map.entry(i)else{return false;};
-        if overlap(a,Extent{base:e.base.0,bytes:e.length})
-            && !matches!(e.kind,MemoryRegionKind::Reserved|MemoryRegionKind::Framebuffer){
-            return false;
+        let Some(e)=map.entry(i)else{return Err("invalid-boot-memory-map");};
+        if overlap(a,Extent{base:e.base.0,bytes:e.length}){
+            if s.uma_map_count<s.uma_map.len(){s.uma_map[s.uma_map_count]=Some(e);}
+            s.uma_map_count=s.uma_map_count.saturating_add(1);
+            if !matches!(e.kind,MemoryRegionKind::Reserved|MemoryRegionKind::Framebuffer){
+                conflict=true;
+            }
         }
     }
+    if conflict{return Err("conflicting-boot-memory");}
     let mut next=a.base;
     while next<end{
         let mut covered=next;
         for i in 0..map.len(){
-            let Some(e)=map.entry(i)else{return false;};
-            let Some(ee)=e.base.0.checked_add(e.length)else{return false;};
+            let Some(e)=map.entry(i)else{return Err("invalid-boot-memory-map");};
+            let Some(ee)=e.base.0.checked_add(e.length)else{return Err("range-overflow");};
             if e.base.0<=next&&ee>covered&&matches!(e.kind,MemoryRegionKind::Reserved|MemoryRegionKind::Framebuffer){
                 covered=ee;
             }
         }
-        if covered==next{return false;}
+        if covered==next{return Err("uncovered-boot-memory");}
         next=covered;
     }
-    true
+    Ok(())
 }
 fn map_checked(a:Extent,writable:bool)->Option<MmioRegion>{
     let flags=if writable{MmioFlags::DEVICE}else{MmioFlags::READ};
@@ -133,25 +144,38 @@ pub(crate) fn probe(boot:&BootInfo){
     let Some(m)=map_checked(a,false)else{s.status="bar5-map-failed";return;};
     s.mapping=Some(m);
     for (i,&(_,reg)) in hw::REGISTERS.iter().enumerate(){s.values[i]=read(m,reg);}
-    if s.values.iter().any(|&v|v==u32::MAX)||s.values.iter().all(|&v|v==0){
+    let snapshot=hw::Snapshot{values:&s.values};
+    let observed=snapshot.observed();
+    let psp=snapshot.psp();
+    let uma=snapshot.uma();
+    let memsize=snapshot.memsize_bytes().ok();
+    s.psp_admission=Some(psp);
+    s.nbio_bytes=memsize;
+    if !observed{
         s.status="registers-unavailable";return;
     }
     s.status="bar5-read-only-verified";
-    let values=&s.values;
-    if let Ok((mc,uma))=hw::uma_candidate([values[6],values[7],values[8]],[values[10],values[11],values[12]]){
-        s.mc=Some(mc);s.uma=Some(uma);
-        // The range is already excluded by the firmware's physical memory
-        // map. Keep ALL of it off limits to the GPU allocator as well, until
-        // PSP, scanout and usable VRAM boundaries have been established.
-        if !overlap(a,uma)&&boot_reserved(boot,uma){
-            s.excluded=Vram::new(uma,&[uma]).ok();
+    match uma {
+        Ok((mc,uma))=>{
+            s.mc=Some(mc);s.uma=Some(uma);
+            // Capture the overlapping memory-map records independently of
+            // the NBIO size check, so a failed admission is diagnosable.
+            let reserved=boot_reserved(boot,uma,&mut s);
+            s.uma_status=if overlap(a,uma){"bar5-conflict"}
+                else if let Err(reason)=reserved{reason}
+                else if memsize!=Some(uma.bytes){"nbio-size-unverified"}
+                else {
+                    s.excluded=Vram::new(uma,&[uma]).ok();
+                    if s.excluded.is_some(){"quarantined"}else{"allocator-rejected"}
+                };
         }
+        Err(_)=>s.uma_status="hub-range-unverified",
     }
     // Dedicated writable mapping of exactly the mailbox page. Never expose
     // this alias to userspace or general register writes. An explicit root
     // operation is required even when stage 3 was enabled at build time.
     let page=(u64::from(hw::PSP_STATUS)*4)&!4095;
-    if page+4096<=a.bytes{
+    if psp.is_ok() && page+4096<=a.bytes{
         s.mailbox=map_checked(Extent{base:a.base+page,bytes:4096},true);
     }
 }
@@ -189,13 +213,25 @@ pub(crate) fn diagnostics(out:&mut impl Write)->core::fmt::Result{
     if let Some(a)=s.aperture{writeln!(out,"amdgpu_bar5_base: {:#x}\namdgpu_bar5_bytes: {}",a.base,a.bytes)?;}
     writeln!(out,"amdgpu_bar5_mapping_verified: {}\namdgpu_psp_query_available: {}",
         s.mapping.is_some(),s.mailbox.is_some()&&!s.query_attempt)?;
+    writeln!(out,"amdgpu_psp_admission: {:?}\namdgpu_uma_status: {}\namdgpu_nbio_vram_bytes: {:?}",
+        s.psp_admission,s.uma_status,s.nbio_bytes)?;
     if s.mapping.is_some(){
+        let snapshot=hw::Snapshot{values:&s.values};
+        writeln!(out,"amdgpu_sdma_registers_observed: {}",snapshot.sdma_observed())?;
+        writeln!(out,"amdgpu_sdma0_halted: {:?}\namdgpu_sdma0_ring_enabled: {:?}\namdgpu_ih_ring_enabled: {:?}\namdgpu_gfxhub_vm0_enabled: {:?}\namdgpu_mmhub_vm0_enabled: {:?}",
+            snapshot.bit0(hw::SDMA0+0x2a),snapshot.bit0(hw::SDMA0+0x80),
+            snapshot.bit0(hw::IH+0x80),snapshot.bit0(hw::GC+0x0880),
+            snapshot.bit0(hw::MMHUB+0x06c0))?;
         for (i,&(name,_)) in hw::REGISTERS.iter().enumerate(){
             writeln!(out,"  {name}: {:#010x}",s.values[i])?;
         }
     }
     if let Some(a)=s.mc{writeln!(out,"amdgpu_mc_candidate: {:#x}+{:#x}",a.base,a.bytes)?;}
     if let Some(a)=s.uma{writeln!(out,"amdgpu_uma_candidate: {:#x}+{:#x}",a.base,a.bytes)?;}
+    for e in s.uma_map.iter().flatten(){
+        writeln!(out,"amdgpu_uma_boot_map: {:#x}+{:#x} {:?}",e.base.0,e.length,e.kind)?;
+    }
+    writeln!(out,"amdgpu_uma_boot_map_overlaps: {}",s.uma_map_count)?;
     writeln!(out,"amdgpu_uma_boot_reserved_and_quarantined: {}\namdgpu_vram_allocatable: 0",
         s.excluded.is_some())
 }

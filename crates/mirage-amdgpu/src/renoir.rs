@@ -15,6 +15,8 @@ pub const PSP_RING_LO: u32 = MP0 + 0x85;
 pub const PSP_RING_HI: u32 = MP0 + 0x86;
 pub const PSP_RING_SIZE: u32 = MP0 + 0x87;
 pub const PSP_SOL: u32 = MP0 + 0x91;
+// NBIF0 segment 2 + NBIO 7.0 RCC_CONFIG_MEMSIZE (MiB).
+pub const NBIO_MEMSIZE: u32 = 0x0d20 + 0x00c3;
 pub const PSP_READY: u32 = 1 << 31;
 pub const PSP_CAN_INIT_RINGS: u32 = 0x0004_0000;
 
@@ -31,6 +33,7 @@ pub const REGISTERS: &[(&str, u32)] = &[
     ("sdma0_rptr", SDMA0 + 0x83), ("sdma0_rptr_hi", SDMA0 + 0x84),
     ("sdma0_wptr", SDMA0 + 0x85), ("sdma0_wptr_hi", SDMA0 + 0x86),
     ("ih_rb_cntl", IH + 0x80), ("ih_rptr", IH + 0x83), ("ih_wptr", IH + 0x84),
+    ("nbio_memsize_mib", NBIO_MEMSIZE),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,6 +107,55 @@ pub fn uma_candidate(mm: [u32; 3], gfx: [u32; 3]) -> Result<(Extent, Extent), Er
     Ok(m)
 }
 
+/// Interpret each block independently. C2PMSG_35 is a bootloader mailbox,
+/// not a prerequisite for communicating with an already running secure OS.
+pub fn psp_admission(sol:u32,status:u32,ring:[u32;3])->Result<(),Error>{
+    if sol==0 || sol==u32::MAX || status==u32::MAX || ring.contains(&u32::MAX) {
+        return Err(Error::Unavailable);
+    }
+    if status&PSP_READY==0 || status&0xffff!=0 || ring!=[0;3]{
+        return Err(Error::Busy);
+    }
+    Ok(())
+}
+pub struct Snapshot<'a> { pub values: &'a [u32; REGISTERS.len()] }
+impl Snapshot<'_>{
+    pub fn reg(&self,r:u32)->u32{
+        REGISTERS.iter().position(|&(_,reg)|reg==r).map_or(u32::MAX,|i|self.values[i])
+    }
+    pub fn psp(&self)->Result<(),Error>{
+        psp_admission(self.reg(PSP_SOL),self.reg(PSP_STATUS),
+            [self.reg(PSP_RING_LO),self.reg(PSP_RING_HI),self.reg(PSP_RING_SIZE)])
+    }
+    pub fn uma(&self)->Result<(Extent,Extent),Error>{
+        uma_candidate(
+            [self.reg(MMHUB+0x082c),self.reg(MMHUB+0x082d),self.reg(MMHUB+0x0817)],
+            [self.reg(GC+0x0980),self.reg(GC+0x0981),self.reg(GC+0x096b)])
+    }
+    pub fn memsize_bytes(&self)->Result<u64,Error>{
+        let mib=self.reg(NBIO_MEMSIZE);
+        if mib==0 || mib==u32::MAX || mib>65536{return Err(Error::Unavailable);}
+        Ok(u64::from(mib)<<20)
+    }
+    /// Report enable/halt bits only; an inaccessible register produces None.
+    pub fn bit0(&self,reg:u32)->Option<bool>{
+        let v=self.reg(reg);
+        (v!=u32::MAX).then_some(v&1!=0)
+    }
+    pub fn sdma_observed(&self)->bool{
+        let status=self.reg(SDMA0+0x25);
+        status!=0 && status!=u32::MAX && self.reg(SDMA0+0x2a)!=u32::MAX
+    }
+    /// Independent evidence of at least one functioning register block.
+    /// This is read-only discovery, not hardware readiness or ownership.
+    pub fn observed(&self)->bool{
+        let sol=self.reg(PSP_SOL);
+        let status=self.reg(PSP_STATUS);
+        (sol!=0 && sol!=u32::MAX && status!=u32::MAX && status!=0)
+            || self.uma().is_ok() || self.sdma_observed()
+    }
+}
+
 pub trait Mailbox {
     fn read(&mut self, register: u32) -> u32;
     fn send_query(&mut self);
@@ -113,15 +165,14 @@ pub trait Mailbox {
 /// calls and quarantine the mailbox after timeout; never reissue blindly.
 pub fn can_init_rings(m: &mut impl Mailbox, polls: usize) -> Result<u32, Error> {
     if polls == 0 { return Err(Error::Timeout); }
-    let boot = m.read(PSP_BOOT);
     let sol = m.read(PSP_SOL);
     let status = m.read(PSP_STATUS);
-    if boot == u32::MAX || sol == 0 || sol == u32::MAX || status == u32::MAX
-        || boot & PSP_READY == 0 { return Err(Error::Unavailable); }
-    if status & PSP_READY == 0 || status & 0xffff != 0
-        || [PSP_RING_LO, PSP_RING_HI, PSP_RING_SIZE].iter().any(|&r| m.read(r) != 0) {
-        return Err(Error::Busy);
-    }
+    let ring = [m.read(PSP_RING_LO), m.read(PSP_RING_HI), m.read(PSP_RING_SIZE)];
+    psp_admission(sol,status,ring)?;
+    // A preexisting response for this exact query is ambiguous unless
+    // the command is observed in progress after our own write.
+    let stale = status & 0x7fff_0000 == PSP_CAN_INIT_RINGS;
+    let mut saw_busy=false;
     m.send_query();
     for _ in 0..polls {
         let s = m.read(PSP_STATUS);
@@ -129,9 +180,10 @@ pub fn can_init_rings(m: &mut impl Mailbox, polls: usize) -> Result<u32, Error> 
         if s & PSP_READY != 0 {
             // Do not accept an unchanged stale response. The command field
             // must still identify the submitted query.
-            if s & 0x7fff_0000 != PSP_CAN_INIT_RINGS { return Err(Error::Inconsistent); }
+            if s & 0x7fff_0000 != PSP_CAN_INIT_RINGS || (stale && !saw_busy) { return Err(Error::Inconsistent); }
             return if s & 0xffff == 0 { Ok(s) } else { Err(Error::Rejected(s as u16)) };
         }
+        saw_busy=true;
         core::hint::spin_loop();
     }
     Err(Error::Timeout)
@@ -193,21 +245,44 @@ mod tests {
         assert_eq!(uma_candidate(hub,hub),Ok((Extent{base:0x4_0000_0000,bytes:0x20000000},Extent{base:0x80000000,bytes:0x20000000})));
         assert_eq!(uma_candidate(hub,[0x400,0x41e,0x80]),Err(Error::Inconsistent));
     }
-    struct Psp { sent:bool, busy:bool, response:u32 }
+    struct Psp { sent:bool, busy:bool, initial:u32, response:u32 }
     impl Mailbox for Psp {
         fn read(&mut self,r:u32)->u32{match r{
-            PSP_BOOT=>PSP_READY, PSP_SOL=>1, PSP_STATUS=>if self.sent{self.response}else{PSP_READY},
+            PSP_BOOT=>u32::MAX, PSP_SOL=>1, PSP_STATUS=>if self.sent{self.response}else{self.initial},
             PSP_RING_LO=>self.busy as u32,_=>0
         }}
         fn send_query(&mut self){assert!(!self.sent);self.sent=true;}
     }
     #[test]
     fn mailbox_rejects_busy_stale_and_timeout() {
-        let mut p=Psp{sent:false,busy:true,response:PSP_READY|PSP_CAN_INIT_RINGS};
+        let mut p=Psp{sent:false,busy:true,initial:PSP_READY,response:PSP_READY|PSP_CAN_INIT_RINGS};
         assert_eq!(can_init_rings(&mut p,3),Err(Error::Busy));assert!(!p.sent);
         p.busy=false;assert_eq!(can_init_rings(&mut p,3),Ok(PSP_READY|PSP_CAN_INIT_RINGS));
         p.sent=false;p.response=PSP_READY;assert_eq!(can_init_rings(&mut p,3),Err(Error::Inconsistent));
         p.sent=false;p.response=0;assert_eq!(can_init_rings(&mut p,3),Err(Error::Timeout));
+        p.sent=false;p.initial=PSP_READY|PSP_CAN_INIT_RINGS;p.response=p.initial;
+        assert_eq!(can_init_rings(&mut p,3),Err(Error::Inconsistent));
+    }
+    #[test]
+    fn dell_live_snapshot_boot_mailbox_unavailable(){
+        // Observed Dell registers, plus a synthetic NBIO size for decoder coverage.
+        let mut values=[0;REGISTERS.len()];
+        let mut set=|reg,value|values[REGISTERS.iter().position(|&(_,r)|r==reg).unwrap()]=value;
+        set(PSP_BOOT,u32::MAX);set(PSP_SOL,0xe2f85);set(PSP_STATUS,PSP_READY);
+        for (reg,value) in [
+            (MMHUB+0x082c,0xf400),(MMHUB+0x082d,0xf41f),(MMHUB+0x0817,0x410),
+            (GC+0x0980,0xf400),(GC+0x0981,0xf41f),(GC+0x096b,0x410),
+            (SDMA0+0x25,0x46dee557),(SDMA0+0x2a,1),
+            (NBIO_MEMSIZE,512)]{set(reg,value);}
+        let snapshot=Snapshot{values:&values};
+        assert!(snapshot.observed());assert!(snapshot.psp().is_ok());assert!(snapshot.sdma_observed());
+        assert_eq!(snapshot.uma(),Ok((Extent{base:0xf4_0000_0000,bytes:0x20000000},
+            Extent{base:0x4_1000_0000,bytes:0x20000000})));
+        assert_eq!(snapshot.memsize_bytes(),Ok(512<<20));
+        assert!(!Snapshot{values:&[u32::MAX;REGISTERS.len()]}.observed());
+        assert!(!Snapshot{values:&[0;REGISTERS.len()]}.observed());
+        assert_eq!(psp_admission(1,PSP_READY,[0,0,u32::MAX]),Err(Error::Unavailable));
+        assert_eq!(psp_admission(1,PSP_READY,[0,0,4096]),Err(Error::Busy));
     }
     #[test]
     fn interrupt_and_data_validation() {
