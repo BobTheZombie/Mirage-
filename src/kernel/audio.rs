@@ -1,6 +1,9 @@
-//! Native PCM transport, deliberately distinct from physical HDA playback.
-//! The bounded loopback is explicit opt-in; a hardware open never falls back
-//! silently. PCI discovery does not claim devices or enable DMA.
+//! Native PCM transport: explicit hardware or software loopback. Physical
+//! output drains allocator-owned HDA DMA periods at BSP scheduler boundaries.
+#[cfg(all(feature="hw-hda-playback",target_os="none",not(test),not(feature="emergency-boot")))]
+use crate::arch::x86_64::hda::playback;
+#[cfg(all(feature="hw-hda-playback",target_os="none",not(test),not(feature="emergency-boot")))]
+use super::time::KERNEL_TIME;
 use core::fmt::Write;
 use mirage_platform::{PlatformDevice, PlatformRegistry};
 use super::{fs::VfsError, sync::SpinLock, KernelError, KernelResult, user_slice, user_slice_mut};
@@ -12,18 +15,19 @@ const RATE: u64 = 48_000;
 struct Pcm {
     owner: u64, head: usize, len: usize, bytes: [u8; CAPACITY],
     written: u64, read: u64, backpressure: u64,
+    physical: bool, failed: bool, pending: usize, queued_since: Option<u64>,
 }
 impl Pcm {
     const fn new() -> Self {
-        Self { owner: 0, head: 0, len: 0, bytes: [0; CAPACITY], written: 0, read: 0, backpressure: 0 }
+        Self { owner: 0, head: 0, len: 0, bytes: [0; CAPACITY], written: 0, read: 0, backpressure: 0, physical:false, failed:false, pending:0, queued_since:None }
     }
     fn open(&mut self, owner: u64) -> Result<(), VfsError> {
         if owner == 0 || self.owner != 0 { return Err(VfsError::Busy); }
-        self.owner = owner; self.head = 0; self.len = 0; Ok(())
+        self.owner = owner; self.head = 0; self.len = 0; self.physical=false; self.failed=false; self.pending=0; self.queued_since=None; Ok(())
     }
     fn close(&mut self, owner: u64) {
         if owner != 0 && self.owner == owner {
-            self.bytes.fill(0); self.head = 0; self.len = 0; self.owner = 0;
+            self.bytes.fill(0); self.head = 0; self.len = 0; self.owner = 0; self.physical=false; self.pending=0; self.failed=false; self.queued_since=None;
         }
     }
     fn check(&self, owner: u64, n: usize) -> Result<(), VfsError> {
@@ -43,12 +47,15 @@ impl Pcm {
     }
     fn read(&mut self, owner: u64, out: &mut [u8]) -> Result<usize, VfsError> {
         self.check(owner, out.len())?;
+        Ok(self.take(out))
+    }
+    fn take(&mut self, out:&mut[u8])->usize {
         let n = out.len().min(self.len);
         let first = n.min(CAPACITY - self.head);
         out[..first].copy_from_slice(&self.bytes[self.head..self.head+first]);
         out[first..n].copy_from_slice(&self.bytes[..n-first]);
         self.head = (self.head + n) % CAPACITY; self.len -= n;
-        self.read = self.read.saturating_add(n as u64); Ok(n)
+        self.read = self.read.saturating_add(n as u64); n
     }
 }
 static PCM: SpinLock<Pcm> = SpinLock::new(Pcm::new());
@@ -62,35 +69,94 @@ pub(crate) fn discover<const N: usize>(registry: &PlatformRegistry<N>) {
         }
     });
 }
-pub(crate) fn release_owner(owner: u64) { PCM.lock().close(owner); }
-pub(crate) fn reset() {
-    let mut pcm = PCM.lock();
-    let owner = pcm.owner;
+fn close(pcm:&mut Pcm,owner:u64)->Result<(),VfsError>{
+    if owner==0||pcm.owner!=owner{return Ok(());}
+    #[cfg(all(feature="hw-hda-playback",target_os="none",not(test),not(feature="emergency-boot")))]
+    let result=if pcm.physical{playback::close()}else{Ok(())};
+    #[cfg(not(all(feature="hw-hda-playback",target_os="none",not(test),not(feature="emergency-boot"))))]
+    let result=Ok(());
     pcm.close(owner);
+    result
 }
-pub(crate) fn control(owner: u64, a: [u64;6]) -> KernelResult<u64> {
-    let err = KernelError::Filesystem;
-    let zero = |n:usize| a[n..].iter().all(|v| *v == 0);
-    match a[0] {
-        // mode 0 is physical playback (unavailable until verified HDA); mode 1 is loopback.
-        0 if a[1] <= 1 && a[2] == RATE && a[3] == 2 && a[4] == 16 && zero(5) => {
-            if a[1] == 0 { return Err(err(VfsError::Unsupported)); }
-            PCM.lock().open(owner).map_err(err)?; Ok(0)
+pub(crate) fn release_owner(owner:u64){let _=close(&mut PCM.lock(),owner);}
+pub(crate) fn reset(){let mut pcm=PCM.lock();let owner=pcm.owner;let _=close(&mut pcm,owner);}
+#[cfg(all(feature="hw-hda-playback",target_os="none",not(test),not(feature="emergency-boot")))]
+fn now()->u64{KERNEL_TIME.now().as_nanos().min(u64::MAX as u128) as u64}
+/// No interrupt-context calls; the BSP owns this lock at joined MTSS barriers.
+#[cfg(all(feature="hw-hda-playback",target_os="none",not(test),not(feature="emergency-boot")))]
+fn service(pcm:&mut Pcm,at:u64,force:bool)->Result<(),VfsError>{
+    if !pcm.physical{return Ok(());}
+    if pcm.failed{return Err(VfsError::Io);}
+    let start=pcm.len!=0&&(force||pcm.len==CAPACITY||
+        pcm.queued_since.is_some_and(|t|at.saturating_sub(t)>=20_000_000));
+    match playback::service(at,start,|out|pcm.take(out)){
+        Ok(n)=>{pcm.pending=n;if pcm.len==0{pcm.queued_since=None;}Ok(())},
+        Err(e)=>{pcm.failed=true;Err(e)}
+    }
+}
+#[cfg(all(feature="hw-hda-playback",target_os="none",not(test),not(feature="emergency-boot")))]
+pub(crate) fn tick(at:u128){
+    if let Some(mut pcm)=PCM.try_lock(){if pcm.physical&&!pcm.failed{let _=service(&mut pcm,at.min(u64::MAX as u128) as u64,false);}}
+}
+pub(crate) fn control(owner:u64,a:[u64;6])->KernelResult<u64>{
+    let err=KernelError::Filesystem;
+    let zero=|n:usize|a[n..].iter().all(|v|*v==0);
+    match a[0]{
+        0 if a[1]<=1&&a[2]==RATE&&a[3]==2&&a[4]==16&&zero(5)=>{
+            let mut pcm=PCM.lock();
+            pcm.open(owner).map_err(err)?;
+            if a[1]==0{
+                #[cfg(all(feature="hw-hda-playback",target_os="none",not(test),not(feature="emergency-boot")))]
+                {
+                    if let Err(e)=playback::open(){pcm.close(owner);return Err(err(e));}
+                    pcm.physical=true;
+                }
+                #[cfg(not(all(feature="hw-hda-playback",target_os="none",not(test),not(feature="emergency-boot"))))]
+                {pcm.close(owner);return Err(err(VfsError::Unsupported));}
+            }
+            Ok(0)
         }
-        1 | 2 if zero(3) && a[2] != 0 && a[2] <= MAX_IO as u64 && a[2] % FRAME as u64 == 0 => {
-            let n = a[2] as usize;
-            let mut pcm = PCM.lock();
-            pcm.check(owner, n).map_err(err)?;
-            if a[0] == 1 { pcm.write(owner, user_slice(a[1], n)?).map(|n| n as u64).map_err(err) }
-            else { pcm.read(owner, user_slice_mut(a[1], n)?).map(|n| n as u64).map_err(err) }
+        1|2 if zero(3)&&a[2]!=0&&a[2]<=MAX_IO as u64&&a[2]%FRAME as u64==0=>{
+            let n=a[2] as usize;
+            let mut pcm=PCM.lock();pcm.check(owner,n).map_err(err)?;
+            if pcm.failed{return Err(err(VfsError::Io));}
+            if a[0]==2{
+                if pcm.physical{return Err(err(VfsError::Unsupported));}
+                return pcm.read(owner,user_slice_mut(a[1],n)?).map(|n|n as u64).map_err(err);
+            }
+            let data=user_slice(a[1],n)?;
+            #[cfg(all(feature="hw-hda-playback",target_os="none",not(test),not(feature="emergency-boot")))]
+            service(&mut pcm,now(),false).map_err(err)?;
+            let n=pcm.write(owner,data).map_err(err)?;
+            #[cfg(all(feature="hw-hda-playback",target_os="none",not(test),not(feature="emergency-boot")))]
+            if pcm.physical {
+                if n!=0&&pcm.queued_since.is_none(){pcm.queued_since=Some(now());}
+                service(&mut pcm,now(),false).map_err(err)?;
+            }
+            Ok(n as u64)
         }
-        3 if zero(1) => { release_owner(owner); Ok(0) }
-        _ => Err(KernelError::InvalidArgument),
+        3 if zero(1)=>{
+            let mut pcm=PCM.lock();
+            if pcm.owner!=owner||owner==0{return Err(err(VfsError::PermissionDenied));}
+            close(&mut pcm,owner).map_err(err)?;Ok(0)
+        }
+        // Nonblocking drain: force short-buffer start and return actual
+        // accepted but not yet link-retired bytes. Zero means drained.
+        4 if zero(1)=>{
+            let mut pcm=PCM.lock();
+            if pcm.owner!=owner||owner==0{return Err(err(VfsError::PermissionDenied));}
+            if !pcm.physical{return Err(err(VfsError::Unsupported));}
+            #[cfg(all(feature="hw-hda-playback",target_os="none",not(test),not(feature="emergency-boot")))]
+            {service(&mut pcm,now(),true).map_err(err)?;Ok((pcm.len+pcm.pending) as u64)}
+            #[cfg(not(all(feature="hw-hda-playback",target_os="none",not(test),not(feature="emergency-boot"))))]
+            Err(err(VfsError::Unsupported))
+        }
+        _=>Err(KernelError::InvalidArgument),
     }
 }
 pub(crate) fn diagnostics(out: &mut impl Write) -> core::fmt::Result {
     let pcm = PCM.lock();
-    writeln!(out, "interface: mirage-pcm-v1\nhda_probe_enabled: {}\nformat: s16le stereo 48000Hz\nphysical_playback: unavailable\nbackend: explicit-software-loopback\nqueue_capacity: {CAPACITY}\nowner: {}\nqueued_bytes: {}\nwritten_bytes: {}\nread_bytes: {}\nbackpressure: {}\nPCI audio inventory (unclaimed):", cfg!(feature="hw-hda-probe"), pcm.owner, pcm.len, pcm.written, pcm.read, pcm.backpressure)?;
+    writeln!(out, "interface: mirage-pcm-v1\nhda_probe_enabled: {}\nhda_playback_enabled: {}\nformat: s16le stereo 48000Hz\nphysical_playback: {}\nbackend: {}\nphysical_pending_bytes: {}\nphysical_fault: {}\nqueue_capacity: {CAPACITY}\nowner: {}\nqueued_bytes: {}\nwritten_bytes: {}\nread_bytes: {}\nbackpressure: {}\nPCI audio inventory (unclaimed):", cfg!(feature="hw-hda-probe"),cfg!(feature="hw-hda-playback"),if pcm.physical&&!pcm.failed{"route-open"}else{"not-open"},if pcm.physical{"native-hda"}else if pcm.owner!=0{"explicit-software-loopback"}else{"none"},pcm.pending,pcm.failed, pcm.owner, pcm.len, pcm.written, pcm.read, pcm.backpressure)?;
     drop(pcm);
     for d in INVENTORY.lock().iter().flatten() {
         writeln!(out, "device: {} {:?} vendor={:#06x} device={:#06x} subclass={:#04x}", d.name, d.location, d.vendor_id.unwrap_or(0), d.device_id.unwrap_or(0), d.subclass.unwrap_or(0))?;

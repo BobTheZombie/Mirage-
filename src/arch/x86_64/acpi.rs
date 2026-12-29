@@ -131,3 +131,20 @@ pub(crate) fn namespace_diagnostics(out:&mut impl Write)->core::fmt::Result{
     }
     writeln!(out,"omitted_objects: {}",f.namespace.objects.len().saturating_sub(512))
 }
+
+
+/// DMA identity admission must see a complete, checksum-validated root
+/// catalog. Absence of a table is useful only if discovery was complete.
+#[cfg(feature="hw-hda-playback")]
+pub(super) fn dma_remapping_tables()->Option<[Option<&'static [u8]>;2]> {
+    let guard=FIRMWARE.lock();
+    let c=&guard.as_ref()?.catalog;
+    if c.unavailable!=0 || c.limited || c.duplicates!=0 {return None;}
+    let mut tables=[None;2];
+    for t in &c.tables {
+        let i=match &t.header.signature {b"IVRS"=>0,b"DMAR"=>1,_=>continue};
+        if tables[i].is_some(){return None;}
+        tables[i]=Some(t.bytes);
+    }
+    Some(tables)
+}

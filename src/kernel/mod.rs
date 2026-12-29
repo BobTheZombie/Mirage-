@@ -2652,7 +2652,12 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             SyscallNumber::CpuIdlePolicy => self.syscall_cpuidle_policy(context),
             SyscallNumber::GraphicsControl => self.syscall_graphics_control(context),
             SyscallNumber::InputControl => self.syscall_input_control(context),
-            SyscallNumber::AudioControl => audio::control(context.caller.raw(), context.args),
+            SyscallNumber::AudioControl => {
+                if context.args[0]==0&&context.args[1]==0&&self.process_credentials(context.caller)?.euid!=0{
+                    return Err(KernelError::Filesystem(VfsError::PermissionDenied));
+                }
+                audio::control(context.caller.raw(),context.args)
+            },
             SyscallNumber::Nanosleep => self.syscall_nanosleep(context),
             SyscallNumber::TimerCreate => self.syscall_timer_create(context),
             SyscallNumber::TimerSettime => self.syscall_timer_settime(context),
@@ -6739,6 +6744,8 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         self.wake_expired_timeouts(now_ns);
         self.wake_expired_futexes(now_ns);
         self.pump_terminal_input(now_ns);
+        #[cfg(all(feature="hw-hda-playback",target_os="none",not(test),not(feature="emergency-boot")))]
+        audio::tick(now_ns);
         self.service_io_waiters(true);
         // The BSP owns selection, completion and all VM edits; APs execute
         // independent user slices simultaneously between batch barriers.

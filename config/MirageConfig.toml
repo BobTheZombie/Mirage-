@@ -517,6 +517,18 @@ type = "bool"
 cargo_feature = "hw-hda-probe"
 
 [[options]]
+symbol = "CONFIG_MIRAGE_HW_HDA_PLAYBACK"
+prompt = "Native HDA physical PCM playback"
+category = "Hardware"
+default = false
+help = "Explicit privileged PCM open; validated analog codec routing, IOMMU admission and polled DMA completion."
+depends_on = []
+selects = ["CONFIG_MIRAGE_HW_HDA_PROBE", "CONFIG_MIRAGE_HW_ACPI"]
+visible_if = []
+type = "bool"
+cargo_feature = "hw-hda-playback"
+
+[[options]]
 symbol = "CONFIG_MIRAGE_HW_GRAPHICS"
 prompt = "Mirage graphics subsystem"
 category = "Graphics"

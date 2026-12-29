@@ -928,7 +928,7 @@ DOOM_WAD ?=
 .PHONY: doom-source doom install-doom
 doom-source:
 	@test -d "$(DOOM_SOURCE)/.git" || git clone --filter=blob:none --no-checkout https://github.com/ozkl/doomgeneric.git "$(DOOM_SOURCE)"
-	git -C "$(DOOM_SOURCE)" sparse-checkout set doomgeneric
+	git -C "$(DOOM_SOURCE)" sparse-checkout set --cone doomgeneric
 	git -C "$(DOOM_SOURCE)" fetch --depth=1 origin $(DOOM_REVISION)
 	git -C "$(DOOM_SOURCE)" checkout --detach $(DOOM_REVISION)
 doom: gnu-sysroot
@@ -937,5 +937,8 @@ doom: gnu-sysroot
 	python3 tools/check-user-elf.py "$(BUILD_DIR)/doom/doom"
 install-doom: doom
 	install -Dm755 "$(BUILD_DIR)/doom/doom" "$(BUILD_DIR)/rootfs/usr/bin/doom"
-	install -Dm644 "$(DOOM_SOURCE)/LICENSE" "$(BUILD_DIR)/rootfs/usr/share/doc/doom/LICENSE"
+	@set -eu; license=$$(mktemp "$(BUILD_DIR)/doom/LICENSE.XXXXXX"); \
+	trap 'rm -f "$$license"' EXIT HUP INT TERM; \
+	git -C "$(DOOM_SOURCE)" show "$(DOOM_REVISION):LICENSE" > "$$license"; \
+	test -s "$$license"; install -Dm644 "$$license" "$(BUILD_DIR)/rootfs/usr/share/doc/doom/LICENSE"
 	@if test -n "$(DOOM_WAD)"; then install -Dm644 "$(DOOM_WAD)" "$(BUILD_DIR)/rootfs/usr/share/games/doom/game.wad"; fi

@@ -5,11 +5,14 @@
 #define MIRAGE_PCM_WRITE 1ul
 #define MIRAGE_PCM_READ 2ul
 #define MIRAGE_PCM_CLOSE 3ul
+#define MIRAGE_PCM_DRAIN 4ul /* poll: outstanding physical PCM bytes */
 #define MIRAGE_PCM_PHYSICAL 0ul
 #define MIRAGE_PCM_LOOPBACK 1ul
 #define MIRAGE_PCM_MAX_IO 4096ul
 /* 48kHz stereo S16LE, nonblocking and frame aligned. Write returns actual
- * accepted bytes (possibly zero). Loopback is not hardware sound. */
+ * accepted bytes (possibly zero). Physical playback is privileged and
+ * polled; DRAIN starts a short buffer and returns remaining bytes, zero
+ * when retired. CLOSE discards any outstanding PCM. Loopback is not hardware sound. */
 static inline unsigned long mirage_pcm_open(unsigned long backend) {
     return mirage_syscall6(MIRAGE_SYS_AUDIO_CONTROL, MIRAGE_PCM_OPEN, backend,48000,2,16,0);
 }

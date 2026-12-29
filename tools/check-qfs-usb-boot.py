@@ -119,6 +119,11 @@ def run_profile(args, name, logdir):
                 "-smp", "2", "-drive", f"if=pflash,format=raw,readonly=on,file={args.ovmf_code}",
                 "-drive", f"if=pflash,format=raw,file={nvram}", "-nic", "none",
                 "-display", "none", "-serial", "stdio", "-monitor", "none", "-no-reboot"]
+        if args.hda_smoke:
+            # Emulated physical HDA stream; the none backend consumes audio
+            # without claiming host sound output.
+            qemu += ["-audiodev", "none,id=hda-test", "-device", "ich9-intel-hda,id=hda",
+                     "-device", "hda-output,bus=hda.0,audiodev=hda-test"]
         if args.qemu_data:
             qemu += ["-L", str(args.qemu_data)]
         if name == "multi":
@@ -143,6 +148,11 @@ def run_profile(args, name, logdir):
                     serial = Serial(qemu, log, args.timeout)
                     try:
                         serial.expect(rb"mirage:/# ")
+                        if args.hda_smoke and boot == 1:
+                            serial.command("audio-smoke --physical; cat /proc/audio")
+                            serial.expect(rb"audio-smoke: PASS \(physical PCM link retirement; confirm audible tone\)")
+                            serial.expect(rb"hda_completed_bytes: 192000(?:\r|\n|\\n)")
+                            serial.expect(rb"mirage:/# ")
                         if args.python_smoke and boot == 1:
                             serial.command("python3 /usr/bin/python-smoke.py; echo python_status=$?")
                             serial.expect(rb"python-smoke: PASS \(native CPython, stdlib ZIP, entropy, math, clock, QFS\)")
@@ -201,6 +211,7 @@ def main():
     parser.add_argument("--log-dir", type=Path, default=Path("build/usb-qemu-check"))
     parser.add_argument("--profile", choices=PROFILES, action="append",
                         help="repeat for multiple profiles (default: usb2 and usb3)")
+    parser.add_argument("--hda-smoke", action="store_true", help="attach emulated HDA and require physical PCM link retirement")
     parser.add_argument("--python-smoke", action="store_true", help="require native CPython smoke success before persistence test")
     parser.add_argument("--timeout", type=float, default=120, help="seconds per serial gate")
     args = parser.parse_args()
