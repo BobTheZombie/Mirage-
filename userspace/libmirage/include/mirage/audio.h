@@ -1,0 +1,19 @@
+#ifndef _MIRAGE_AUDIO_H
+#define _MIRAGE_AUDIO_H
+#include <mirage/syscall.h>
+#define MIRAGE_PCM_OPEN 0ul
+#define MIRAGE_PCM_WRITE 1ul
+#define MIRAGE_PCM_READ 2ul
+#define MIRAGE_PCM_CLOSE 3ul
+#define MIRAGE_PCM_PHYSICAL 0ul
+#define MIRAGE_PCM_LOOPBACK 1ul
+#define MIRAGE_PCM_MAX_IO 4096ul
+/* 48kHz stereo S16LE, nonblocking and frame aligned. Write returns actual
+ * accepted bytes (possibly zero). Loopback is not hardware sound. */
+static inline unsigned long mirage_pcm_open(unsigned long backend) {
+    return mirage_syscall6(MIRAGE_SYS_AUDIO_CONTROL, MIRAGE_PCM_OPEN, backend,48000,2,16,0);
+}
+static inline unsigned long mirage_pcm_io(unsigned long op, unsigned long ptr, unsigned long len) {
+    return mirage_syscall6(MIRAGE_SYS_AUDIO_CONTROL, op,ptr,len,0,0,0);
+}
+#endif

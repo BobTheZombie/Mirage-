@@ -104,6 +104,9 @@ install-amdgpu-firmware:
 	python3 tools/stage-amdgpu-firmware.py "$(FIRMWARE_DIR)" "$(BUILD_DIR)/rootfs/usr/lib/firmware/amdgpu"
 
 rootfs-stage: install-spider-rs install-gnu-programs
+ifeq ($(DOOM),1)
+	+$(MAKE) install-doom
+endif
 ifeq ($(AMDGPU_FIRMWARE),1)
 	+$(MAKE) install-amdgpu-firmware
 endif
@@ -782,7 +785,7 @@ gnu-programs: gnu-sysroot-check gnu-sources
 install-gnu-programs: gnu-programs
 	python3 tools/gnu-port-stage.py --clean "$(abspath $(BUILD_DIR))"
 	mkdir -p $(BUILD_DIR)/rootfs/usr/bin
-	install -m755 $(BUILD_DIR)/libmirage/gnu-smoke $(BUILD_DIR)/libmirage/accel-smoke $(BUILD_DIR)/libmirage/posix-process $(BUILD_DIR)/libmirage/pthread-smoke $(BUILD_DIR)/libmirage/math-smoke $(BUILD_DIR)/libmirage/stdio-buffer-smoke $(BUILD_DIR)/libmirage/smp-scale-smoke $(BUILD_DIR)/libmirage/mtss-bench $(BUILD_DIR)/libmirage/kernel-restart $(BUILD_DIR)/libmirage/mirage-chroot $(BUILD_DIR)/libmirage/amd-pstate $(BUILD_DIR)/libmirage/cpufreq $(BUILD_DIR)/libmirage/cpuidle $(BUILD_DIR)/libmirage/graphics-smoke $(BUILD_DIR)/libmirage/amdgpu-init $(BUILD_DIR)/libmirage/rng-smoke $(BUILD_DIR)/gnu/bin/hello $(BUILD_DIR)/gnu/bin/true $(BUILD_DIR)/gnu/bin/false $(addprefix $(BUILD_DIR)/gnu/bin/,echo printenv basename dirname) $(BUILD_DIR)/rootfs/usr/bin/
+	install -m755 $(BUILD_DIR)/libmirage/gnu-smoke $(BUILD_DIR)/libmirage/accel-smoke $(BUILD_DIR)/libmirage/posix-process $(BUILD_DIR)/libmirage/pthread-smoke $(BUILD_DIR)/libmirage/math-smoke $(BUILD_DIR)/libmirage/stdio-buffer-smoke $(BUILD_DIR)/libmirage/smp-scale-smoke $(BUILD_DIR)/libmirage/mtss-bench $(BUILD_DIR)/libmirage/kernel-restart $(BUILD_DIR)/libmirage/mirage-chroot $(BUILD_DIR)/libmirage/amd-pstate $(BUILD_DIR)/libmirage/cpufreq $(BUILD_DIR)/libmirage/cpuidle $(BUILD_DIR)/libmirage/graphics-smoke $(BUILD_DIR)/libmirage/audio-smoke $(BUILD_DIR)/libmirage/input-smoke $(BUILD_DIR)/libmirage/amdgpu-init $(BUILD_DIR)/libmirage/rng-smoke $(BUILD_DIR)/gnu/bin/hello $(BUILD_DIR)/gnu/bin/true $(BUILD_DIR)/gnu/bin/false $(addprefix $(BUILD_DIR)/gnu/bin/,echo printenv basename dirname) $(BUILD_DIR)/rootfs/usr/bin/
 	+@set -e; $(foreach port,$(GNU_FULL_PORTS),echo "Installing GNU port: $(port)"; $(MAKE) gnu-port-install GNU_PORT="$(port)";) :
 	+@case "$(GNU_TOOLCHAIN)" in "" ) ;; binutils) $(MAKE) gnu-binutils ;; gcc) $(MAKE) gnu-gcc ;; *) echo "invalid GNU_TOOLCHAIN" >&2; exit 1 ;; esac
 
@@ -915,3 +918,24 @@ python-port-check: gnu-python
 	python3 -m unittest discover -s tools/tests -p 'test_python_*.py'
 python-usb-qemu-check:
 	python3 tools/check-qfs-usb-boot.py --image "$(USB_IMAGE)" --python-smoke $(USB_QEMU_CHECK_ARGS)
+
+
+# Optional native GPL engine. No IWAD is downloaded, bundled or generated.
+DOOM ?= 0
+DOOM_SOURCE ?= $(CURDIR)/sources/doomgeneric
+DOOM_REVISION := e257a09527062bfb986b6e5e0780839b6cbd5b71
+DOOM_WAD ?=
+.PHONY: doom-source doom install-doom
+doom-source:
+	@test -d "$(DOOM_SOURCE)/.git" || git clone --filter=blob:none --no-checkout https://github.com/ozkl/doomgeneric.git "$(DOOM_SOURCE)"
+	git -C "$(DOOM_SOURCE)" sparse-checkout set doomgeneric
+	git -C "$(DOOM_SOURCE)" fetch --depth=1 origin $(DOOM_REVISION)
+	git -C "$(DOOM_SOURCE)" checkout --detach $(DOOM_REVISION)
+doom: gnu-sysroot
+	@test "$$(git -C "$(DOOM_SOURCE)" rev-parse HEAD)" = "$(DOOM_REVISION)" || { echo "Run make doom-source (pinned engine required)" >&2; exit 1; }
+	$(MAKE) -C userspace/doom DOOM_SOURCE="$(abspath $(DOOM_SOURCE))" SYSROOT="$(abspath $(BUILD_DIR)/sysroot)" OBJDIR="$(abspath $(BUILD_DIR)/doom)"
+	python3 tools/check-user-elf.py "$(BUILD_DIR)/doom/doom"
+install-doom: doom
+	install -Dm755 "$(BUILD_DIR)/doom/doom" "$(BUILD_DIR)/rootfs/usr/bin/doom"
+	install -Dm644 "$(DOOM_SOURCE)/LICENSE" "$(BUILD_DIR)/rootfs/usr/share/doc/doom/LICENSE"
+	@if test -n "$(DOOM_WAD)"; then install -Dm644 "$(DOOM_WAD)" "$(BUILD_DIR)/rootfs/usr/share/games/doom/game.wad"; fi

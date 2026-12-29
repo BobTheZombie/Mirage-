@@ -241,6 +241,8 @@ impl<const NPROC: usize, const MSG_DEPTH: usize> Kernel<NPROC, MSG_DEPTH> {
         )?;
         // Graphics object handles are close-on-exec and not inherited by fork.
         super::graphics::release_owner(request.caller.raw());
+        super::input::release_owner(request.caller.raw());
+        super::audio::release_owner(request.caller.raw());
         if old_root != 0 && old_root != request.image.address_space_root {
             let _ =
                 crate::arch::x86_64::paging::switch_address_space(request.image.address_space_root);

@@ -13,6 +13,7 @@ use crate::kernel::sync::SpinLock;
 
 pub const INPUT_EVENT_TYPE_KEYBOARD: u16 = 1;
 pub const INPUT_EVENT_TYPE_VENDOR: u16 = 2;
+pub const INPUT_EVENT_TYPE_RESYNC: u16 = 3;
 pub const INPUT_QUEUE_CAPACITY: usize = 128;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -162,6 +163,8 @@ struct InputQueue {
     head: usize,
     len: usize,
     dropped: u64,
+    owner: u64,
+    observed_drops: u64,
 }
 
 impl InputQueue {
@@ -180,6 +183,8 @@ impl InputQueue {
             head: 0,
             len: 0,
             dropped: 0,
+            owner: 0,
+            observed_drops: 0,
         }
     }
 
@@ -263,7 +268,8 @@ pub fn input_queue_depth() -> usize {
 }
 
 pub fn pop_keyboard_event() -> Option<KeyboardEvent> {
-    INPUT_QUEUE.lock().pop()
+    let mut queue=INPUT_QUEUE.lock();
+    if queue.owner != 0 {None} else {queue.pop()}
 }
 
 pub fn copy_mirage_events(buffer: &mut [u8]) -> usize {
@@ -275,6 +281,7 @@ pub fn copy_mirage_events(buffer: &mut [u8]) -> usize {
     let event_capacity = buffer.len() / event_size;
     let mut written = 0usize;
     let mut queue = INPUT_QUEUE.lock();
+    if queue.owner != 0 { return 0; }
     while written < min(event_capacity, INPUT_QUEUE_CAPACITY) {
         let Some(event) = queue.pop() else { break };
         let abi = event.to_mirage_input_event();
@@ -304,14 +311,17 @@ pub fn any_keyboard_online() -> bool {
     INPUT_REGISTRY.lock().any_online()
 }
 
-/// Nonblocking foreground console input. Only the authorized owner of
-/// the console descriptor may call this via SYS_READ.
-pub fn read_terminal_input(buffer: &mut [u8]) -> usize {
-    if buffer.is_empty() { return 0; }
+/// Poll configured sources once, without blocking.
+fn poll_hardware() {
     #[cfg(all(feature = "hw-usb-hid", not(test), target_os = "none"))]
     crate::arch::x86_64::xhci_keyboard::poll_configured_hid_keyboards();
     #[cfg(all(feature = "hw-ps2-keyboard", not(test), target_os = "none"))]
     crate::arch::x86_64::ps2_keyboard::PS2_KEYBOARD_DRIVER.poll_hardware();
+}
+
+pub fn read_terminal_input(buffer: &mut [u8]) -> usize {
+    if buffer.is_empty() || grab_owner() != 0 { return 0; }
+    poll_hardware();
     let mut count = 0;
     while count < buffer.len() {
         let Some(event) = pop_keyboard_event() else { break; };
@@ -335,6 +345,7 @@ pub fn read_terminal_input(buffer: &mut [u8]) -> usize {
 }
 
 pub fn poll_debug_escape() -> bool {
+    if grab_owner() != 0 { return false; }
     let mut found = false;
     let mut requeue = [InputQueue::EMPTY_EVENT; 8];
     let mut requeue_len = 0usize;
@@ -357,6 +368,68 @@ pub fn poll_debug_escape() -> bool {
     }
 
     found
+}
+
+/// Stable unshifted physical-key identity; text ASCII is deliberately separate.
+fn raw_key(event: KeyboardEvent) -> u16 {
+    match event.keycode {
+        KeyCode::Char(_) | KeyCode::Raw(_) => {
+            let ascii = match event.raw_source {
+                #[cfg(feature="hw-ps2-keyboard")]
+                InputRawSource::Ps2 if event.keycode == KeyCode::Char(0) =>
+                    crate::arch::x86_64::ps2_keyboard::ascii_for_set1_raw(event.raw_code, KeyModifiers::empty()),
+                #[cfg(feature="hw-usb-hid")]
+                InputRawSource::UsbHid if event.raw_code <= 0xff =>
+                    crate::arch::x86_64::xhci_keyboard::hid_usage_ascii(event.raw_code as u8, KeyModifiers::empty()),
+                _ => match event.keycode { KeyCode::Char(c) if c != 0 => Some(c.to_ascii_lowercase()), _ => None },
+            };
+            ascii.filter(|c| *c >= 32 && *c < 127).map_or(0, |c| 0x200 | u16::from(c))
+        }
+        _ => encode_keycode(event.keycode, None),
+    }
+}
+pub fn grab_owner() -> u64 { INPUT_QUEUE.lock().owner }
+pub fn release_owner(owner: u64) {
+    let mut q = INPUT_QUEUE.lock();
+    if owner != 0 && q.owner == owner { q.owner = 0; q.head = 0; q.len = 0; }
+}
+pub fn grab(owner: u64) -> Result<(), crate::kernel::fs::VfsError> {
+    let mut q = INPUT_QUEUE.lock();
+    if owner == 0 || (q.owner != 0 && q.owner != owner) { return Err(crate::kernel::fs::VfsError::Busy); }
+    if q.owner == 0 {
+        q.owner = owner; q.head = 0; q.len = 0;
+        q.observed_drops = q.dropped.saturating_add(INPUT_QUEUE_BUSY_DROPS.load(Ordering::Relaxed));
+    }
+    Ok(())
+}
+pub fn read_grabbed(owner: u64, out: &mut [MirageInputEvent], now: u64) -> Result<usize, crate::kernel::fs::VfsError> {
+    poll_hardware();
+    let mut q = INPUT_QUEUE.lock();
+    if q.owner != owner || owner == 0 { return Err(crate::kernel::fs::VfsError::PermissionDenied); }
+    if out.is_empty() { return Ok(0); }
+    let drops = q.dropped.saturating_add(INPUT_QUEUE_BUSY_DROPS.load(Ordering::Relaxed));
+    if drops != q.observed_drops {
+        q.head = 0; q.len = 0; q.observed_drops = drops;
+        out[0] = MirageInputEvent { event_type: INPUT_EVENT_TYPE_RESYNC, code: 0, value: 0, timestamp_ns: now };
+        return Ok(1);
+    }
+    let mut count = 0;
+    while count < out.len() {
+        let Some(event) = q.pop() else { break; };
+        let code = raw_key(event);
+        if code == 0 { continue; }
+        out[count] = MirageInputEvent { event_type: INPUT_EVENT_TYPE_KEYBOARD, code,
+            value: i32::from(event.state == KeyState::Pressed), timestamp_ns: now };
+        count += 1;
+    }
+    Ok(count)
+}
+pub fn diagnostics(out: &mut impl core::fmt::Write) -> core::fmt::Result {
+    let q = INPUT_QUEUE.lock();
+    let registry = INPUT_REGISTRY.lock();
+    writeln!(out, "interface: mirage-input-v1\nps2_online: {}\nusb_online: {}\nraw_owner: {}\nqueued: {}\ndropped: {}",
+        registry.ps2_online, registry.usb_online, q.owner, q.len,
+        q.dropped.saturating_add(INPUT_QUEUE_BUSY_DROPS.load(Ordering::Relaxed)))
 }
 
 pub const fn encode_keycode(keycode: KeyCode, ascii: Option<u8>) -> u16 {
@@ -423,6 +496,25 @@ mod tests {
         assert_eq!(abi.event_type, INPUT_EVENT_TYPE_KEYBOARD);
         assert_eq!(abi.code, 1);
         assert_eq!(abi.value, 1);
+    }
+
+    #[test]
+    fn raw_identity_ignores_press_release_ascii_and_shift() {
+        #[cfg(feature="hw-ps2-keyboard")]
+        {
+            let press = KeyboardEvent::new(KeyCode::Char(0), KeyState::Pressed,
+                KeyModifiers { left_shift:true, ..KeyModifiers::empty() }, Some(b'A'), InputRawSource::Ps2, 0x1e);
+            let mut release=press; release.state=KeyState::Released; release.ascii=None;
+            assert_eq!(raw_key(press),0x261); assert_eq!(raw_key(release),0x261);
+        }
+        #[cfg(feature="hw-usb-hid")]
+        {
+            let press=crate::arch::x86_64::xhci_keyboard::hid_usage_to_event(0x04,KeyState::Pressed,KeyModifiers::empty()).unwrap();
+            let release=crate::arch::x86_64::xhci_keyboard::hid_usage_to_event(0x04,KeyState::Released,KeyModifiers::empty()).unwrap();
+            assert_eq!(raw_key(press),0x261); assert_eq!(raw_key(release),0x261);
+            let space=crate::arch::x86_64::xhci_keyboard::hid_usage_to_event(0x2c,KeyState::Released,KeyModifiers::empty()).unwrap();
+            assert_eq!(raw_key(space),0x220);
+        }
     }
 
     #[test]

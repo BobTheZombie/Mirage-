@@ -284,7 +284,7 @@ impl MirageInputControllerDescriptor {
     }
 }
 
-/// Stable C ABI input event payload. The built-in driver currently has no events.
+/// Stable C ABI input event payload. Raw session timestamps denote dequeue time.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MirageInputEvent {

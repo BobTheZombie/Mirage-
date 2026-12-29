@@ -124,7 +124,7 @@ header-order-check: headers
 	$(CC) -Itests/gnulib-headers $(CFLAGS) -fsyntax-only tests/header-order.c
 	$(CC) -Itests/gnulib-headers $(CFLAGS) -DMIRAGE_TIME_FIRST -fsyntax-only tests/header-order.c
 	$(CC) -Itests/gnulib-headers $(CFLAGS) -DMIRAGE_STDINT_FIRST -fsyntax-only tests/header-order.c
-check: all header-order-check $(OBJDIR)/amdgpu-init $(OBJDIR)/cpufreq $(OBJDIR)/cpuidle $(OBJDIR)/graphics-smoke $(OBJDIR)/amd-pstate $(OBJDIR)/rng-smoke $(OBJDIR)/mirage-chroot $(OBJDIR)/accel-smoke $(OBJDIR)/kernel-restart $(OBJDIR)/gnu-smoke $(OBJDIR)/posix-process $(OBJDIR)/math-smoke $(OBJDIR)/pthread-smoke $(OBJDIR)/stdio-buffer-smoke $(OBJDIR)/smp-scale-smoke $(OBJDIR)/mtss-bench
+check: all header-order-check $(OBJDIR)/audio-smoke $(OBJDIR)/input-smoke $(OBJDIR)/amdgpu-init $(OBJDIR)/cpufreq $(OBJDIR)/cpuidle $(OBJDIR)/graphics-smoke $(OBJDIR)/amd-pstate $(OBJDIR)/rng-smoke $(OBJDIR)/mirage-chroot $(OBJDIR)/accel-smoke $(OBJDIR)/kernel-restart $(OBJDIR)/gnu-smoke $(OBJDIR)/posix-process $(OBJDIR)/math-smoke $(OBJDIR)/pthread-smoke $(OBJDIR)/stdio-buffer-smoke $(OBJDIR)/smp-scale-smoke $(OBJDIR)/mtss-bench
 	test -z "$($(NM) -u $(OBJDIR)/mtss-bench)"
 	test -z "$($(NM) -u $(OBJDIR)/smp-scale-smoke)"
 	test -z "$($(NM) -u $(OBJDIR)/stdio-buffer-smoke)"
@@ -132,6 +132,10 @@ check: all header-order-check $(OBJDIR)/amdgpu-init $(OBJDIR)/cpufreq $(OBJDIR)/
 	test -z "$$($(NM) -u $(OBJDIR)/math-smoke)"
 	test -z "$$($(NM) -u $(OBJDIR)/amdgpu-init)"
 	! $(READELF) -l $(OBJDIR)/amdgpu-init | grep -q INTERP
+	test -z "$$($(NM) -u $(OBJDIR)/audio-smoke)"
+	test -z "$$($(NM) -u $(OBJDIR)/input-smoke)"
+	! $(READELF) -l $(OBJDIR)/audio-smoke | grep -q INTERP
+	! $(READELF) -l $(OBJDIR)/input-smoke | grep -q INTERP
 	test -z "$$($(NM) -u $(OBJDIR)/graphics-smoke)"
 	! $(READELF) -l $(OBJDIR)/graphics-smoke | grep -q INTERP
 	$(READELF) -h $(OBJDIR)/gnu-smoke | grep -E 'Type:.*EXEC'
@@ -152,3 +156,8 @@ accel-host-check:
 	    $(HOSTCC) -std=gnu11 -O2 -Wall -Wextra -Werror -msse2 -mno-avx -fno-tree-vectorize -I"$$tmp" $$flags src/accel.c tests/accel-smoke.c -o "$$tmp/accel-smoke"; \
 	    "$$tmp/accel-smoke"; \
 	done
+
+$(OBJDIR)/audio-smoke: tests/audio-smoke.c $(LIB)/libc.a $(LIB)/crt0.o
+	$(CC) $(CFLAGS) -nostdlib -static -no-pie -Wl,-e,_start -Wl,-z,noexecstack -Wl,--build-id=none -Wl,-T,$(ROOT)/linker/x86_64-user.ld $(LIB)/crt0.o $< $(LIB)/libc.a -o $@
+$(OBJDIR)/input-smoke: tests/input-smoke.c $(LIB)/libc.a $(LIB)/crt0.o
+	$(CC) $(CFLAGS) -nostdlib -static -no-pie -Wl,-e,_start -Wl,-z,noexecstack -Wl,--build-id=none -Wl,-T,$(ROOT)/linker/x86_64-user.ld $(LIB)/crt0.o $< $(LIB)/libc.a -o $@

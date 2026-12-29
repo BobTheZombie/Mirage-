@@ -505,6 +505,18 @@ type = "bool"
 cargo_feature = "hw-cpuidle"
 
 [[options]]
+symbol = "CONFIG_MIRAGE_HW_HDA_PROBE"
+prompt = "High Definition Audio controller discovery"
+category = "Hardware"
+default = false
+help = "Read-only verified HDA BAR0/register probe before SMP; no reset, codec programming or DMA."
+depends_on = []
+selects = ["CONFIG_MIRAGE_HW_PCI"]
+visible_if = []
+type = "bool"
+cargo_feature = "hw-hda-probe"
+
+[[options]]
 symbol = "CONFIG_MIRAGE_HW_GRAPHICS"
 prompt = "Mirage graphics subsystem"
 category = "Graphics"

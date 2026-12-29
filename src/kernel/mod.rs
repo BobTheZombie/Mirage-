@@ -17,6 +17,7 @@ pub mod fs;
 pub mod futex;
 pub(crate) mod graphics;
 pub mod input;
+pub mod audio;
 pub mod ipc;
 pub mod kso;
 pub mod memory;
@@ -1494,6 +1495,8 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             self.ipc_queues[index].clear();
         }
         graphics::reset();
+        audio::reset();
+        input::release_owner(input::grab_owner());
         self.security.reset();
         self.service_registry.reset();
         self.open_files.clear();
@@ -2249,6 +2252,8 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         pid: ProcessId,
         status: ExitStatus,
     ) -> Option<ProcessExitReport> {
+        input::release_owner(pid.raw());
+        audio::release_owner(pid.raw());
         let before=self.nonorphan_groups();
         if let Ok(index) = self.locate_process(pid) {
             if self.terminal_controller == Some(pid) {
@@ -2646,6 +2651,8 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             SyscallNumber::CpuFreqControl => self.syscall_cpufreq_control(context),
             SyscallNumber::CpuIdlePolicy => self.syscall_cpuidle_policy(context),
             SyscallNumber::GraphicsControl => self.syscall_graphics_control(context),
+            SyscallNumber::InputControl => self.syscall_input_control(context),
+            SyscallNumber::AudioControl => audio::control(context.caller.raw(), context.args),
             SyscallNumber::Nanosleep => self.syscall_nanosleep(context),
             SyscallNumber::TimerCreate => self.syscall_timer_create(context),
             SyscallNumber::TimerSettime => self.syscall_timer_settime(context),
@@ -3245,6 +3252,29 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             (1..6).any(|i|context.arg(i)!=0){return Err(KernelError::InvalidArgument);}
         if crate::arch::x86_64::cpuidle::request(context.arg(0)){Ok(0)}
         else{Err(KernelError::Filesystem(VfsError::Unsupported))}
+    }
+
+    fn syscall_input_control(&mut self, context: SyscallContext) -> KernelResult<u64> {
+        let owner = context.caller.raw();
+        if context.arg(0) == 2 && (1..6).all(|i| context.arg(i) == 0) {
+            input::release_owner(owner); return Ok(0);
+        }
+        if !self.terminal_can_read(context.caller) {
+            input::release_owner(owner);
+            return Err(KernelError::Filesystem(VfsError::PermissionDenied));
+        }
+        match context.arg(0) {
+            0 if (1..6).all(|i| context.arg(i) == 0) => {
+                input::grab(owner).map_err(KernelError::Filesystem)?;
+                self.terminal_line.flush(); Ok(0)
+            }
+            1 if context.arg(2) > 0 && context.arg(2) <= 64 && (3..6).all(|i| context.arg(i) == 0) => {
+                let output = user_slice_mut_typed::<device::MirageInputEvent>(context.arg(1), context.arg(2) as usize)?;
+                input::read_grabbed(owner, output, KERNEL_TIME.now().as_nanos().min(u128::from(u64::MAX)) as u64)
+                    .map(|n| n as u64).map_err(KernelError::Filesystem)
+            }
+            _ => Err(KernelError::InvalidArgument)
+        }
     }
 
     fn syscall_graphics_control(&self, context:SyscallContext)->KernelResult<u64>{
@@ -6100,6 +6130,11 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
     pub fn terminal_active(&self) -> bool { self.terminal_owner.is_some() }
 
     fn pump_terminal_input(&mut self,now:u128) {
+        let raw_owner = input::grab_owner();
+        if raw_owner != 0 {
+            if self.terminal_can_read(ProcessId::new(raw_owner)) { return; }
+            input::release_owner(raw_owner);
+        }
         let Some(pid)=self.terminal_foreground.or(self.terminal_owner) else{return;};
         // Never steal input from the original raw Terminator polling mode.
         if self.terminal_line.settings.lflag & (tty_line::ISIG|tty_line::ICANON)==0 &&

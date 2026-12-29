@@ -66,6 +66,8 @@ pub(crate) mod renoir_stage3;
 #[cfg(all(feature="hw-mtss-pmu",target_os="none",not(feature="emergency-boot"),not(test)))]
 pub(crate) mod perf;
 pub mod platform;
+#[cfg(all(feature="hw-hda-probe", not(feature="emergency-boot")))]
+pub(crate) mod hda;
 
 pub mod pic;
 #[cfg(feature = "hw-ps2-keyboard")]
@@ -282,6 +284,8 @@ pub fn init_architecture(boot_info: &BootInfo) {
         acpi::initialize(boot_info);
         #[cfg(all(feature="hw-amdgpu-stage3",target_os="none",not(test)))]
         renoir_stage3::probe(boot_info);
+        #[cfg(all(feature="hw-hda-probe", target_os="none", not(test)))]
+        hda::probe(boot_info);
         cpuidle::probe_local(0);
         pstate::probe_local(0);
         #[cfg(all(feature="hw-smp-probe",target_os="none",not(test)))]
@@ -292,6 +296,7 @@ pub fn init_architecture(boot_info: &BootInfo) {
         }
         let mut platform_registry = initialize_platform_probes(boot_info);
         crate::kernel::graphics::discover(&platform_registry);
+        crate::kernel::audio::discover(&platform_registry);
         initialize_storage_hardware(boot_info, &platform_registry);
         initialize_input_hardware(boot_info, &mut platform_registry);
         // Renoir platform probing is intentionally not executed from the early
