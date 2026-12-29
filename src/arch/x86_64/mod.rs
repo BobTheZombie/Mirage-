@@ -61,6 +61,8 @@ pub(crate) mod cpufreq;
 pub(crate) mod acpi;
 pub(crate) mod cpuidle;
 pub mod paging;
+#[cfg(all(feature="hw-amdgpu-stage3",target_os="none",not(test),not(feature="emergency-boot")))]
+pub(crate) mod renoir_stage3;
 #[cfg(all(feature="hw-mtss-pmu",target_os="none",not(feature="emergency-boot"),not(test)))]
 pub(crate) mod perf;
 pub mod platform;
@@ -277,6 +279,8 @@ pub fn init_architecture(boot_info: &BootInfo) {
         setup_memory_layout(boot_info);
         initialize_framebuffer_console(boot_info);
         configure_interrupts(boot_info);
+        #[cfg(all(feature="hw-amdgpu-stage3",target_os="none",not(test)))]
+        renoir_stage3::probe(boot_info);
         acpi::initialize(boot_info);
         cpuidle::probe_local(0);
         pstate::probe_local(0);

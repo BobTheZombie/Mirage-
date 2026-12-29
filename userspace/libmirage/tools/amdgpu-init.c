@@ -13,8 +13,15 @@ static int check(unsigned long r,const char *what){
     return 1;
 }
 int main(int argc,char **argv){
+    if(argc==2&&!strcmp(argv[1],"--psp-query")){
+        unsigned long response=mirage_gfx(MIRAGE_AMDGPU_PSP_QUERY,0,0,0,0,0);
+        if(!check(response,"AMDGPU PSP query (see /proc/graphics)"))return 1;
+        printf("AMDGPU PSP query response: 0x%lx\n",response);
+        puts("Ring initialization not attempted; hardware DMA NOT ACTIVE");
+        return 0;
+    }
     int test=argc==2&&!strcmp(argv[1],"--test");
-    if(argc>1&&!test){fputs("usage: amdgpu-init [--test]\n",stderr);return 2;}
+    if(argc>1&&!test){fputs("usage: amdgpu-init [--test|--psp-query]\n",stderr);return 2;}
     if(!test){
         unsigned char *data=malloc(MAX_BLOB+1);
         if(!data){perror("firmware buffer");return 1;}

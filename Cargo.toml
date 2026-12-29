@@ -121,6 +121,7 @@ hw-mtss-local-window = ["hw-mtss-clock"]
 emergency-boot = []
 seed-rs-qemu-emergency = ["emergency-boot"]
 hw-amdgpu = ["hw-graphics", "dep:mirage-amdgpu"]
+hw-amdgpu-stage3 = ["hw-amdgpu"]
 hw-apu-renoir = ["hw-amd64", "hw-ryzen", "hw-amd-chipset", "hw-acpi", "hw-pci"]
 hw-ryzen-4500u = ["hw-apu-renoir"]
 # Conservative laptop profile; experimental controller initialization is opt-in.

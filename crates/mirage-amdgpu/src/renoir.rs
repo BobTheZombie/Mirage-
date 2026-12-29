@@ -1,0 +1,223 @@
+//! Renoir (PCI 1002:1636) hardware bring-up protocol. Register numbers are
+//! dword offsets, not byte offsets. See docs/AMDGPU-STAGE3.md for sources.
+//! No raw register access or DMA ownership is granted by these helpers.
+use crate::memory::Extent;
+
+pub const DEVICE_ID: u32 = 0x1636_1002;
+pub const MP0: u32 = 0x16000;
+pub const MMHUB: u32 = 0x1a000;
+pub const GC: u32 = 0x2000;
+pub const SDMA0: u32 = 0x1260;
+pub const IH: u32 = 0x10a0;
+pub const PSP_BOOT: u32 = MP0 + 0x63;
+pub const PSP_STATUS: u32 = MP0 + 0x80;
+pub const PSP_RING_LO: u32 = MP0 + 0x85;
+pub const PSP_RING_HI: u32 = MP0 + 0x86;
+pub const PSP_RING_SIZE: u32 = MP0 + 0x87;
+pub const PSP_SOL: u32 = MP0 + 0x91;
+pub const PSP_READY: u32 = 1 << 31;
+pub const PSP_CAN_INIT_RINGS: u32 = 0x0004_0000;
+
+pub const REGISTERS: &[(&str, u32)] = &[
+    ("psp_boot", PSP_BOOT), ("psp_status", PSP_STATUS),
+    ("psp_ring_lo", PSP_RING_LO), ("psp_ring_hi", PSP_RING_HI),
+    ("psp_ring_size", PSP_RING_SIZE), ("psp_sol", PSP_SOL),
+    ("mmhub_fb_base", MMHUB + 0x082c), ("mmhub_fb_top", MMHUB + 0x082d),
+    ("mmhub_fb_offset", MMHUB + 0x0817), ("mmhub_vm0", MMHUB + 0x06c0),
+    ("gfxhub_fb_base", GC + 0x0980), ("gfxhub_fb_top", GC + 0x0981),
+    ("gfxhub_fb_offset", GC + 0x096b), ("gfxhub_vm0", GC + 0x0880),
+    ("sdma0_status", SDMA0 + 0x25), ("sdma0_f32_cntl", SDMA0 + 0x2a),
+    ("sdma0_ucode_checksum", SDMA0 + 0x29), ("sdma0_rb_cntl", SDMA0 + 0x80),
+    ("sdma0_rptr", SDMA0 + 0x83), ("sdma0_rptr_hi", SDMA0 + 0x84),
+    ("sdma0_wptr", SDMA0 + 0x85), ("sdma0_wptr_hi", SDMA0 + 0x86),
+    ("ih_rb_cntl", IH + 0x80), ("ih_rptr", IH + 0x83), ("ih_wptr", IH + 0x84),
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    Identity, Decode, BarType, BarMask, Restore, Range, Inconsistent,
+    Busy, Unavailable, Timeout, Rejected(u16),
+}
+pub trait Config {
+    fn read(&mut self, offset: u8) -> u32;
+    fn write(&mut self, offset: u8, value: u32);
+    fn command(&mut self, value: u16);
+}
+
+/// Only before other CPUs/drivers start, under exclusive PCI config access.
+/// Exactly restores BAR and command even if a size mask is invalid. Never
+/// writes the PCI status halfword (which contains W1C bits).
+pub fn size_bar5(c: &mut impl Config) -> Result<Extent, Error> {
+    if c.read(0) != DEVICE_ID || (c.read(0x0c) >> 16) & 0x7f != 0
+        || c.read(8) >> 24 != 3 { return Err(Error::Identity); }
+    // BAR5 must be a standalone register, not the upper half of BAR4.
+    let mut index=0;
+    while index<5 {
+        let bar=c.read(0x10+index*4);
+        if bar&1==0 && bar&6==4 { index+=2; } else { index+=1; }
+    }
+    if index!=5 { return Err(Error::BarType); }
+    let original = c.read(0x24);
+    let command = c.read(4) as u16;
+    if original & 15 != 0 || original == 0 { return Err(Error::BarType); }
+    if command & 2 == 0 { return Err(Error::Decode); }
+    // BAR sizing must not proceed with decoding enabled.
+    c.command(command & !3);
+    if c.read(4) as u16 != command & !3 {
+        c.command(command);
+        return Err(if c.read(4) as u16 == command { Error::Decode } else { Error::Restore });
+    }
+    c.write(0x24, u32::MAX);
+    let mask = c.read(0x24);
+    c.write(0x24, original);
+    let bar_restored = c.read(0x24) == original;
+    // If BAR restore failed, leave decoding stopped rather than enable an
+    // unknown aperture. Report this exceptional failure, do not map/read it.
+    if !bar_restored { return Err(Error::Restore); }
+    c.command(command);
+    if c.read(4) as u16 != command { return Err(Error::Restore); }
+    if mask & 15 != 0 { return Err(Error::BarMask); }
+    let bytes = u64::from((!mask).wrapping_add(1));
+    let base = u64::from(original);
+    if !bytes.is_power_of_two() || bytes > 2*1024*1024
+        || REGISTERS.iter().any(|&(_, r)| u64::from(r)*4+4 > bytes)
+        || base < 0x10_0000 || base % bytes != 0
+        || base + bytes > 1u64 << 32 { return Err(Error::BarMask); }
+    Ok(Extent { base, bytes })
+}
+
+/// Decode both hubs independently. The GPU MC address is not a CPU
+/// physical address; the APU framebuffer-offset register is the candidate.
+/// The caller must independently verify reservation of the physical range.
+pub fn uma_candidate(mm: [u32; 3], gfx: [u32; 3]) -> Result<(Extent, Extent), Error> {
+    let decode = |v: [u32; 3]| -> Result<(Extent, Extent), Error> {
+        if v.iter().any(|&x| x == u32::MAX) { return Err(Error::Unavailable); }
+        let [base, top, offset] = v.map(|x| u64::from(x & 0x00ff_ffff) << 24);
+        let bytes = top.checked_add(1<<24).and_then(|e| e.checked_sub(base)).ok_or(Error::Range)?;
+        if bytes > 64u64<<30 || offset == 0 || offset.checked_add(bytes).is_none() {
+            return Err(Error::Range);
+        }
+        Ok((Extent { base, bytes }, Extent { base: offset, bytes }))
+    };
+    let m = decode(mm)?;
+    if m != decode(gfx)? { return Err(Error::Inconsistent); }
+    Ok(m)
+}
+
+pub trait Mailbox {
+    fn read(&mut self, register: u32) -> u32;
+    fn send_query(&mut self);
+}
+/// One non-DMA query. Refuse an active/unknown firmware ring, failed PSP
+/// status, dead SOS, or inaccessible registers. The caller must serialize
+/// calls and quarantine the mailbox after timeout; never reissue blindly.
+pub fn can_init_rings(m: &mut impl Mailbox, polls: usize) -> Result<u32, Error> {
+    if polls == 0 { return Err(Error::Timeout); }
+    let boot = m.read(PSP_BOOT);
+    let sol = m.read(PSP_SOL);
+    let status = m.read(PSP_STATUS);
+    if boot == u32::MAX || sol == 0 || sol == u32::MAX || status == u32::MAX
+        || boot & PSP_READY == 0 { return Err(Error::Unavailable); }
+    if status & PSP_READY == 0 || status & 0xffff != 0
+        || [PSP_RING_LO, PSP_RING_HI, PSP_RING_SIZE].iter().any(|&r| m.read(r) != 0) {
+        return Err(Error::Busy);
+    }
+    m.send_query();
+    for _ in 0..polls {
+        let s = m.read(PSP_STATUS);
+        if s == u32::MAX { return Err(Error::Unavailable); }
+        if s & PSP_READY != 0 {
+            // Do not accept an unchanged stale response. The command field
+            // must still identify the submitted query.
+            if s & 0x7fff_0000 != PSP_CAN_INIT_RINGS { return Err(Error::Inconsistent); }
+            return if s & 0xffff == 0 { Ok(s) } else { Err(Error::Rejected(s as u16)) };
+        }
+        core::hint::spin_loop();
+    }
+    Err(Error::Timeout)
+}
+
+/// IH v4 vectors are 32 bytes. Only a matching SDMA0 trap can retire the
+/// dedicated ring's fence; other clients and VMIDs are not our interrupt.
+pub fn sdma0_trap(words: [u32; 8], ring: u8, vmid: u8) -> bool {
+    let h = u32::from_le(words[0]);
+    vmid < 16 && h as u8 == 0x08 && (h >> 8) as u8 == 0xe0
+        && (h >> 16) as u8 == ring && ((h >> 24) & 15) as u8 == vmid
+}
+
+/// Bound an IH drain to a validated ring geometry; overflow is loss of
+/// interrupt history, not a reason to synthesize completion.
+pub fn ih_pending(bytes: u32, rptr: u32, wptr: u32, overflow: bool) -> Result<u32, Error> {
+    if overflow || bytes < 64 || !bytes.is_power_of_two() || bytes > 1024*1024
+        || rptr >= bytes || wptr >= bytes || (rptr | wptr) & 31 != 0 {
+        return Err(Error::Range);
+    }
+    Ok((wptr.wrapping_sub(rptr) & (bytes-1)) / 32)
+}
+
+/// Test payload deliberately differs from its destination's initial fill.
+/// Called after the actual IRQ fence; does not copy any data.
+pub fn verify_copy(sequence: u32, retired: u32, source: &[u8], destination: &[u8]) -> bool {
+    sequence != 0 && sequence == retired && !source.is_empty()
+        && source.len() == destination.len()
+        && source.iter().enumerate().all(|(i, &b)| b == pattern(i))
+        && source == destination
+}
+pub fn pattern(i: usize) -> u8 { ((i.wrapping_mul(73) ^ (i >> 8)) as u8) ^ 0xa5 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    struct Pci { bar: u32, command: u16, mask: u32 }
+    impl Config for Pci {
+        fn read(&mut self, o: u8) -> u32 { match o {
+            0=>DEVICE_ID, 4=>self.command as u32, 8=>0x03000000,
+            0x24=>if self.bar == u32::MAX {self.mask}else{self.bar}, _=>0
+        }}
+        fn write(&mut self, o:u8,v:u32){assert_eq!(o,0x24);assert_eq!(self.command&3,0);self.bar=v;}
+        fn command(&mut self,v:u16){self.command=v;}
+    }
+    #[test]
+    fn bar_probe_restores_even_on_bad_mask() {
+        let mut p=Pci{bar:0xd0400000,command:7,mask:0xfff80000};
+        assert_eq!(size_bar5(&mut p),Ok(Extent{base:0xd0400000,bytes:0x80000}));
+        p.mask=0xffff0000;
+        assert_eq!(size_bar5(&mut p),Err(Error::BarMask));
+        assert_eq!((p.bar,p.command),(0xd0400000,7));
+        p.mask=0xfff85000;
+        assert_eq!(size_bar5(&mut p),Err(Error::BarMask));
+    }
+    #[test]
+    fn uma_requires_agreement() {
+        let hub=[0x400,0x41f,0x80];
+        assert_eq!(uma_candidate(hub,hub),Ok((Extent{base:0x4_0000_0000,bytes:0x20000000},Extent{base:0x80000000,bytes:0x20000000})));
+        assert_eq!(uma_candidate(hub,[0x400,0x41e,0x80]),Err(Error::Inconsistent));
+    }
+    struct Psp { sent:bool, busy:bool, response:u32 }
+    impl Mailbox for Psp {
+        fn read(&mut self,r:u32)->u32{match r{
+            PSP_BOOT=>PSP_READY, PSP_SOL=>1, PSP_STATUS=>if self.sent{self.response}else{PSP_READY},
+            PSP_RING_LO=>self.busy as u32,_=>0
+        }}
+        fn send_query(&mut self){assert!(!self.sent);self.sent=true;}
+    }
+    #[test]
+    fn mailbox_rejects_busy_stale_and_timeout() {
+        let mut p=Psp{sent:false,busy:true,response:PSP_READY|PSP_CAN_INIT_RINGS};
+        assert_eq!(can_init_rings(&mut p,3),Err(Error::Busy));assert!(!p.sent);
+        p.busy=false;assert_eq!(can_init_rings(&mut p,3),Ok(PSP_READY|PSP_CAN_INIT_RINGS));
+        p.sent=false;p.response=PSP_READY;assert_eq!(can_init_rings(&mut p,3),Err(Error::Inconsistent));
+        p.sent=false;p.response=0;assert_eq!(can_init_rings(&mut p,3),Err(Error::Timeout));
+    }
+    #[test]
+    fn interrupt_and_data_validation() {
+        let mut iv=[0;8];iv[0]=0x0000_e008u32.to_le();
+        assert!(sdma0_trap(iv,0,0));assert!(!sdma0_trap(iv,1,0));assert!(!sdma0_trap(iv,0,1));
+        assert_eq!(ih_pending(128,96,32,false),Ok(2));
+        assert!(ih_pending(128,96,32,true).is_err());
+        let source:[u8;512]=core::array::from_fn(pattern);
+        assert!(!verify_copy(1,0,&source,&source));
+        assert!(!verify_copy(1,1,&source,&[0;512]));
+        assert!(verify_copy(1,1,&source,&source));
+    }
+}

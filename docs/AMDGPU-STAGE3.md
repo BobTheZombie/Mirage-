@@ -1,0 +1,116 @@
+# Renoir hardware bring-up: Stage 3, first hardware checkpoint
+
+Target: AMD Renoir 1002:1636 (Ryzen 4500U). This is experimental, opt-in
+hardware probing, not a working accelerated display driver. The existing
+CPU-transfer framebuffer/QFS/USB configuration remains the default. No
+GPU reset, modeset, firmware upload, GPU-side allocation, DMA or MSI
+configuration is performed at this checkpoint.
+
+## Test on the existing bootable USB
+
+Identify the **whole removable device** with `lsblk -o NAME,PATH,SIZE,MODEL,TRAN,MOUNTPOINTS`.
+Do not assume the USB is /dev/sda. Unmount its mounted partitions and
+back up the boot partition before trying this experimental build. The
+kernel-only update preserves QFS and the installed firmware on the USB.
+It assumes the existing local USB QFS root image is still available.
+
+```sh
+make usb-qfs-esp AMDGPU_STAGE3=1
+make qfsflash
+# Set USB to the verified whole removable disk, not a partition:
+sudo build/qfsflash --esp build/usb-esp.img --device "$USB" --verify
+```
+
+After booting the Dell:
+
+```sh
+cat /proc/graphics
+graphics-smoke --display
+```
+
+Look for `amdgpu_stage3_probe: bar5-read-only-verified`, the BAR size
+and the boot-time register snapshot. Capture all PSP, MMHUB, GFXHUB,
+SDMA0 and IH values, plus the UMA candidate and reservation result.
+These are observations, not proof of exclusive ownership or readiness.
+If registers are inaccessible, all ones/zero or inconsistent, no
+GPU submission will be attempted. A BAR restore failure may require a
+cold boot; normal builds do not probe this BAR. Firmware may retain
+ownership even when Mirage has not bound a GPU driver.
+
+## Explicit PSP mailbox challenge
+
+The new `amdgpu-init --psp-query` command needs the updated userspace
+utility on QFS, not just an ESP update. Build a fresh image with the
+usual firmware directory and GNU port options plus `AMDGPU_STAGE3=1`,
+or install the rebuilt native utility into the existing QFS root.
+After the read-only checkpoint succeeds, run once as root:
+
+```sh
+amdgpu-init --psp-query
+cat /proc/graphics
+```
+
+This tests the documented CAN_INIT_RINGS mailbox command only. It
+requires a live PSP, ready boot/mailbox status, and empty ring
+configuration. It accepts a response only if it carries the command
+identity, ready bit and zero status. Some PSP versions may not echo
+the command; this conservative policy then reports inconsistency
+rather than success. There is a finite polling budget and one attempt
+per boot. Busy/unsupported/error/timeout results leave DMA disabled.
+The last observed status appears in /proc/graphics. This is not
+firmware authentication, a PSP ring, or a GPU DMA transfer.
+
+## Implementation and boundaries
+
+- Reads the PCI identity and standalone BAR5 format, disables BAR
+  decoding for a bounded sizing transaction, verifies that the original
+  BAR and command are restored before access. If BAR restore fails,
+  decoding stays disabled rather than activating an unknown range.
+  No PCI bus-master enabling. Verify the aperture's size, alignment,
+  address bounds, and non-overlap with RAM, boot structures or framebuffer.
+- Maps BAR5 as a supervisor-only, non-writable, NX, cache-disabled range
+  through the kernel MMIO mapper, verifies every PTE including the physical
+  address, and reads only an allowlist of Renoir registers. A private
+  writable mapping of just the mailbox page permits the single root query.
+- Derives a candidate memory-controller aperture and physical UMA range
+  independently from both hubs. Only a wholly firmware-reserved range is
+  quarantined in the VRAM allocator. No claimed available VRAM until the
+  physical carveout, scanout and PSP reservations are independently proven.
+- IH v4 decoding filters the SDMA0 trap client/source, ring and VMID;
+  ring geometry rejects overflow or misalignment. An unrelated interrupt
+  cannot retire a pending SDMA fence. A sequence and patterned byte
+  verifier rejects mismatched or incomplete copied data. These helpers
+  are tested on the host but not connected to a live GPU IRQ route.
+
+The next hardware checkpoint requires an established PSP ownership and
+authenticated firmware upload path, PCI/IOMMU bus address ownership,
+verified physical VRAM carveout, exclusive GMC/GART and GPUVM
+programming including invalidation acknowledgements, SDMA halted-ring
+configuration and GPU IH DMA ring/MSI routing. Only a real interrupt
+plus matching writeback sequence and byte-correct destination may
+produce SDMA COPY TEST [PASS]. No CPU-copy fallback is permitted for
+that test. Until those pieces are bound, the existing unbound/disabled
+fields in /proc/graphics are intentional.
+
+## Register/interface references
+
+Independently written using public register/interface definitions,
+not copied Linux driver routines:
+
+- https://codebrowser.dev/linux/linux/drivers/gpu/drm/amd/include/renoir_ip_offset.h.html
+- https://codebrowser.dev/linux/linux/drivers/gpu/drm/amd/include/asic_reg/mp/mp_12_0_0_offset.h.html
+- https://codebrowser.dev/linux/linux/drivers/gpu/drm/amd/amdgpu/psp_v12_0.c.html
+- https://codebrowser.dev/linux/linux/drivers/gpu/drm/amd/amdgpu/psp_gfx_if.h.html
+- https://codebrowser.dev/linux/linux/drivers/gpu/drm/amd/include/asic_reg/mmhub/mmhub_1_0_offset.h.html
+- https://codebrowser.dev/linux/linux/drivers/gpu/drm/amd/include/asic_reg/gc/gc_9_1_offset.h.html
+- https://codebrowser.dev/linux/linux/drivers/gpu/drm/amd/amdgpu/gmc_v9_0.c.html
+- https://codebrowser.dev/linux/linux/drivers/gpu/drm/amd/include/asic_reg/sdma0/sdma0_4_0_offset.h.html
+- https://codebrowser.dev/linux/linux/drivers/gpu/drm/amd/include/asic_reg/oss/osssys_4_0_offset.h.html
+- https://codebrowser.dev/linux/linux/drivers/gpu/drm/amd/amdgpu/ih_v4_0.c.html
+
+Host verification:
+```sh
+cargo test -p mirage-amdgpu --features hw-amdgpu
+cargo test --lib --features hw-amdgpu-stage3 graphics_
+make qemu-kernel MIRAGE_FEATURES='full-boot hw-framebuffer hw-ps2-keyboard bootdiag-serial hw-smp-next qfs-root-usb hw-amd-pstate hw-acpi hw-cpuidle hw-amdgpu-stage3'
+```

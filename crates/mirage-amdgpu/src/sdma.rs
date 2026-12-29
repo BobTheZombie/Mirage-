@@ -72,6 +72,13 @@ impl Ring {
         }
         self.pending=None;self.completed=seq;Some(seq)
     }
+    /// Dispatch a decoded IH v4 vector for the exclusively owned SDMA0
+    /// queue. The hardware ISR must read the vector from its DMA ring and
+    /// acknowledge the read pointer separately, even if unrelated.
+    pub fn on_ih_vector(&mut self,p:&impl Port,words:[u32;8],ring:u8,vmid:u8)->Option<u32>{
+        if !crate::renoir::sdma0_trap(words,ring,vmid){return None;}
+        self.on_trap(p)
+    }
     /// Timeout/fault quarantine: caller must keep DMA resources pinned until
     /// engine halt/reset and IOMMU teardown are independently confirmed.
     pub fn quarantine(&mut self){self.faulted=true;}
@@ -101,7 +108,11 @@ mod tests{
         assert_eq!(p.doorbell,64);
         assert_eq!(r.submit(&mut p,a,0,b,0,1),Err(Error::Busy));
         assert_eq!(r.on_trap(&p),None);p.fence=1;
-        assert_eq!(r.completed(),0);assert_eq!(r.on_trap(&p),Some(1));
+        assert_eq!(r.completed(),0);
+        assert_eq!(r.on_ih_vector(&p,[0;8],0,0),None);
+        assert_eq!(r.pending(),Some(1));
+        let mut iv=[0;8];iv[0]=0x0000_e008u32.to_le();
+        assert_eq!(r.on_ih_vector(&p,iv,0,0),Some(1));
         assert_eq!(r.on_trap(&p),None);
         for seq in 2..=3 {
             assert_eq!(r.submit(&mut p,a,0,b,0,1),Ok(seq));p.fence=seq;

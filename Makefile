@@ -481,7 +481,8 @@ USB_IMAGE ?= $(BUILD_DIR)/mirage-usb.img
 USB_QFS_ROOT := $(BUILD_DIR)/qfs-usb-root.img
 USB_ISO_ROOT := $(BUILD_DIR)/usb-iso_root
 USB_BOOT_ISO := $(BUILD_DIR)/mirage-usb-boot.iso
-USB_FEATURES ?= full-boot hw-framebuffer hw-ps2-keyboard bootdiag-serial hw-smp-next qfs-root-usb hw-amd-pstate hw-acpi hw-cpuidle hw-amdgpu
+AMDGPU_STAGE3 ?= 0
+USB_FEATURES ?= full-boot hw-framebuffer hw-ps2-keyboard bootdiag-serial hw-smp-next qfs-root-usb hw-amd-pstate hw-acpi hw-cpuidle hw-amdgpu $(if $(filter 1,$(AMDGPU_STAGE3)),hw-amdgpu-stage3)
 HOST_CC ?= cc
 .PHONY: usb-qfs-image usb-qfs-esp qfsflash usb-qfs-check
 usb-qfs-image:

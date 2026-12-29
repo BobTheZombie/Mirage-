@@ -91,6 +91,9 @@ make gnu-sysroot-check
 
 ## Hardware admission work remaining
 
+See [Stage 3 hardware checkpoint](AMDGPU-STAGE3.md) for the opt-in BAR5
+probe, register snapshot and explicit PSP mailbox query.
+
 Before publishing even one doorbell: validate BAR extents and exclusive
 ownership; establish Renoir PSP/SMU initialization and authenticated SDMA
 firmware loading; discover protected UMA/MC ranges without touching live

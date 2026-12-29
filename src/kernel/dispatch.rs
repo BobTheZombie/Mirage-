@@ -297,6 +297,7 @@ pub const fn feature_enabled(gate: &'static str) -> bool {
         b"hw-keyboard" => cfg!(feature = "hw-keyboard"),
         b"hw-framebuffer" => cfg!(feature = "hw-framebuffer"),
         b"hw-amdgpu" => cfg!(feature = "hw-amdgpu"),
+        b"hw-amdgpu-stage3" => cfg!(feature = "hw-amdgpu-stage3"),
         _ => false,
     }
 }

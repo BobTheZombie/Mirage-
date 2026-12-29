@@ -37,6 +37,8 @@ pub(super) fn control(args:[u64;6])->KernelResult<u64>{
             let fw=FIRMWARE.lock();
             Ok(fw.iter().enumerate().fold(0,|mask,(i,f)|mask|if f.is_some(){1<<i}else{0}))
         },
+        #[cfg(all(feature="hw-amdgpu-stage3",target_os="none",not(test),not(feature="emergency-boot")))]
+        10 if args[1..].iter().all(|&v|v==0)=>crate::arch::x86_64::renoir_stage3::query().map(u64::from).map_err(|_|K::Filesystem(V::Unsupported)),
         _=>Err(K::InvalidArgument)
     }
 }
@@ -81,6 +83,10 @@ pub(super) fn reset(){*FIRMWARE.lock()=[const {None};8];STAGING_TESTS.store(0,Or
 pub(super) fn diagnostics(out:&mut impl Write)->core::fmt::Result{
     let present=supported();
     writeln!(out,"amdgpu_renoir_detected: {present}\namdgpu_firmware_upload: not-started\namdgpu_gmc: not-programmed\namdgpu_gart: offline-builder\namdgpu_gpuvm: offline-builder\namdgpu_vram: no-verified-carveout\namdgpu_sdma: unbound\namdgpu_ih: unbound\namdgpu_staging_tests: {}",STAGING_TESTS.load(Ordering::Relaxed))?;
+    #[cfg(all(feature="hw-amdgpu-stage3",target_os="none",not(test),not(feature="emergency-boot")))]
+    crate::arch::x86_64::renoir_stage3::diagnostics(out)?;
+    #[cfg(not(all(feature="hw-amdgpu-stage3",target_os="none",not(test),not(feature="emergency-boot"))))]
+    writeln!(out,"amdgpu_stage3_probe: disabled")?;
     let fw=FIRMWARE.lock();
     writeln!(out,"amdgpu_firmware_staged: {}/{}",fw.iter().flatten().count(),firmware::NAMES.len())?;
     for (i,b) in fw.iter().enumerate(){

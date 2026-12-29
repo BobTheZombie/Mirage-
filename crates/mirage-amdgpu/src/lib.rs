@@ -1274,3 +1274,4 @@ pub mod offload_packets;
 pub mod firmware;
 pub mod memory;
 pub mod sdma;
+pub mod renoir;
