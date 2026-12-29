@@ -17,11 +17,15 @@ LIMINE_VERSION_NUMBER := $(patsubst v%,%,$(LIMINE_VERSION))
 LIMINE_URL := https://github.com/limine-bootloader/limine/releases/download/$(LIMINE_VERSION)/limine-binary.tar.xz
 BUILD_DIR := build
 CONFIG_SCHEMA := config/MirageConfig.toml
-CONFIG_FILE ?= mirage.conf
+DEFAULT_CONFIG_FILE := configs/accelerated.mirage.conf
+CONFIG_FILE ?= $(DEFAULT_CONFIG_FILE)
+export CONFIG_FILE
 CONFIG_OUT_DIR := target/mirage/config
 CONFIG_RS := $(CONFIG_OUT_DIR)/generated.rs
 CONFIG_CARGO_ENV := $(CONFIG_OUT_DIR)/cargo_features.env
 CONFIG_BUILD_ENV := $(CONFIG_OUT_DIR)/build_flags.env
+CONFIG_RESOLVED := $(CONFIG_OUT_DIR)/resolved.conf
+SELECT_KERNEL_FEATURES := python3 tools/select-kernel-features.py
 MIRAGECONFIG := $(CARGO) run -q -p mirageconfig --
 TARGET_JSON_SOURCE := targets/x86_64-mirage.json
 TARGET_JSON = $(BUILD_DIR)/targets/x86_64-mirage.json
@@ -35,7 +39,7 @@ SPIDER_RSD_ELF := target/x86_64-mirage-user/release/spider-rsd
 M1_TERMINAL_ELF := target/x86_64-mirage-user/release/m1-terminal
 TERMINATOR_RS_ELF := target/x86_64-mirage-user/release/terminator-rs
 SMP_TEST_ELF := target/x86_64-mirage-user/release/smp-test
-# Backward-compatible manual feature variables. Leave empty to use mirage.conf.
+# Backward-compatible manual feature variables. Leave empty to use CONFIG_FILE.
 KERNEL_FEATURES ?=
 QEMU_FEATURES ?=
 QEMU_MINIMAL_FEATURES ?= hw-framebuffer
@@ -144,7 +148,12 @@ nconfig: mirageconfig
 olddefconfig: oldconfig
 
 defconfig:
-	$(MIRAGECONFIG) --defconfig --config $(CONFIG_FILE) --generate
+	@mkdir -p "$(CONFIG_OUT_DIR)"
+	@if [ "$(CONFIG_FILE)" = "$(DEFAULT_CONFIG_FILE)" ]; then \
+		$(MIRAGECONFIG) --oldconfig --config "$(DEFAULT_CONFIG_FILE)" --output "$(CONFIG_RESOLVED)" --generate; \
+	else \
+		$(MIRAGECONFIG) --oldconfig --config "$(DEFAULT_CONFIG_FILE)" --output "$(CONFIG_FILE)" --generate; \
+	fi
 
 oldconfig:
 	$(MIRAGECONFIG) --oldconfig --config $(CONFIG_FILE) --generate
@@ -157,26 +166,27 @@ listconfig:
 
 checkconfig: config-check
 
-config-generate: $(CONFIG_RS) $(CONFIG_CARGO_ENV) $(CONFIG_BUILD_ENV)
-
-$(CONFIG_RS) $(CONFIG_CARGO_ENV) $(CONFIG_BUILD_ENV): $(CONFIG_SCHEMA) FORCE
+# Generate once per make invocation, without modifying a tracked input profile.
+# oldconfig merges new schema defaults and resolves selections into a scratch copy.
+config-generate:
 	@set -eu; \
-	if [ ! -f "$(CONFIG_FILE)" ]; then \
-		echo "$(CONFIG_FILE) is missing; creating default configuration"; \
-		$(MAKE) defconfig; \
-	else \
-		$(MIRAGECONFIG) --oldconfig --config $(CONFIG_FILE) --generate; \
-	fi
+	mkdir -p "$(CONFIG_OUT_DIR)"; \
+	test -f "$(CONFIG_FILE)" || { echo "Missing $(CONFIG_FILE); run make defconfig CONFIG_FILE=$(CONFIG_FILE)" >&2; exit 1; }; \
+	$(MIRAGECONFIG) --oldconfig --config "$(CONFIG_FILE)" --output "$(CONFIG_RESOLVED)" --generate
+
+# Keep direct artifact targets compatible with callers of the old rules.
+$(CONFIG_RS) $(CONFIG_CARGO_ENV) $(CONFIG_BUILD_ENV) $(CONFIG_RESOLVED): config-generate
+	@test -f "$@"
 
 config-check: config-generate
-	$(MIRAGECONFIG) --check --config $(CONFIG_FILE) --generate
+	$(MIRAGECONFIG) --check --config "$(CONFIG_RESOLVED)"
 
 config-print: config-generate
 	@set -eu; \
 	printf 'Config file: %s\n' "$(CONFIG_FILE)"; \
 	printf 'Generated artifacts: %s\n' "$(CONFIG_OUT_DIR)"; \
 	if [ -n "$${MIRAGE_FEATURES:-}" ]; then \
-		echo "Using manual MIRAGE_FEATURES override instead of mirage.conf"; \
+		echo "Using manual MIRAGE_FEATURES override instead of $(CONFIG_FILE)"; \
 		printf 'Cargo features: %s\n' "$$MIRAGE_FEATURES"; \
 	else \
 		. "$(CONFIG_CARGO_ENV)"; \
@@ -234,17 +244,17 @@ $(TARGET_JSON) $(USER_TARGET_JSON):
 kernel: config-generate rust-src check-rust-src $(TARGET_JSON)
 	+@set -eu; \
 	if [ -n "$${MIRAGE_FEATURES:-}" ]; then \
-		echo "Using manual MIRAGE_FEATURES override instead of mirage.conf"; \
+		echo "Using manual MIRAGE_FEATURES override instead of $(CONFIG_FILE)"; \
 		features="$$MIRAGE_FEATURES"; \
 	elif [ -n "$(KERNEL_FEATURES)" ]; then \
-		echo "Using legacy KERNEL_FEATURES override instead of mirage.conf"; \
+		echo "Using legacy KERNEL_FEATURES override instead of $(CONFIG_FILE)"; \
 		features="$(KERNEL_FEATURES)"; \
-	elif [ -f "$(CONFIG_CARGO_ENV)" ]; then \
+	else \
 		. "$(CONFIG_CARGO_ENV)"; \
 		features="$$MIRAGE_FEATURES"; \
-	else \
-		features=""; \
 	fi; \
+	features=$$($(SELECT_KERNEL_FEATURES) --features "$$features"); \
+	printf 'Kernel features: %s\n' "$$features"; \
 	RUSTC=$(RUSTC) RUSTC_BOOTSTRAP=$(RUSTC_BOOTSTRAP) $(CARGO) build --release --no-default-features --features "$$features" --bin mirage-kernel \
 		--target $(TARGET_JSON) \
 		$(CARGO_JSON_TARGET_SPEC_FLAG) \
@@ -258,17 +268,17 @@ qemu-kernel: config-generate rust-src check-rust-src $(TARGET_JSON)
 		features="$${MIRAGE_FEATURES:-full-boot hw-framebuffer hw-ahci hw-i8042 hw-ps2-keyboard bootdiag-serial}"; \
 		echo "Using explicit full-boot QEMU feature mode: $$features"; \
 	elif [ -n "$${MIRAGE_FEATURES:-}" ]; then \
-		echo "Using manual MIRAGE_FEATURES override instead of mirage.conf"; \
+		echo "Using manual MIRAGE_FEATURES override instead of $(CONFIG_FILE)"; \
 		features="$$MIRAGE_FEATURES"; \
 	elif [ -n "$(QEMU_FEATURES)" ]; then \
-		echo "Using legacy QEMU_FEATURES override instead of mirage.conf"; \
+		echo "Using legacy QEMU_FEATURES override instead of $(CONFIG_FILE)"; \
 		features="$(QEMU_FEATURES)"; \
-	elif [ -f "$(CONFIG_CARGO_ENV)" ]; then \
+	else \
 		. "$(CONFIG_CARGO_ENV)"; \
 		features="$$MIRAGE_FEATURES"; \
-	else \
-		features=""; \
 	fi; \
+	features=$$($(SELECT_KERNEL_FEATURES) --features "$$features"); \
+	printf 'Kernel features: %s\n' "$$features"; \
 	RUSTC=$(RUSTC) RUSTC_BOOTSTRAP=$(RUSTC_BOOTSTRAP) $(CARGO) build --release --no-default-features --features "$$features" --bin mirage-kernel \
 		--target $(TARGET_JSON) \
 		$(CARGO_JSON_TARGET_SPEC_FLAG) \
@@ -293,7 +303,8 @@ $(LIMINE_BIN):
 image: config-generate iso
 
 # Native QFS boots from the attached NVMe volume, not an ISO root module.
-MIRAGE_ROOT_MODE ?= $(if $(filter qfs-root-nvme qfs-root-usb,$(MIRAGE_FEATURES)),qfs,ext4)
+comma := ,
+MIRAGE_ROOT_MODE ?= $(if $(filter qfs-root-nvme qfs-root-usb,$(subst $(comma), ,$(if $(MIRAGE_FEATURES),$(MIRAGE_FEATURES),$(QEMU_FEATURES)))),qfs,ext4)
 export MIRAGE_ROOT_MODE
 ifeq ($(MIRAGE_ROOT_MODE),qfs)
 ISO_ROOTFS_DEP :=
@@ -446,8 +457,10 @@ clean:
 	rm -rf $(BUILD_DIR) $(CONFIG_OUT_DIR)
 
 distclean: clean
-	@if [ "$(CONFIG_CLEAN)" = "1" ]; then \
-		rm -f $(CONFIG_FILE); \
+	@if [ "$(abspath $(CONFIG_FILE))" = "$(abspath $(DEFAULT_CONFIG_FILE))" ]; then \
+		echo "Preserved the checked-in default kernel profile $(CONFIG_FILE)"; \
+	elif [ "$(CONFIG_CLEAN)" = "1" ]; then \
+		rm -f "$(CONFIG_FILE)"; \
 		echo "Removed $(CONFIG_FILE) because CONFIG_CLEAN=1"; \
 	else \
 		echo "Preserved $(CONFIG_FILE) (use CONFIG_CLEAN=1 to remove it)"; \
@@ -481,22 +494,39 @@ USB_IMAGE ?= $(BUILD_DIR)/mirage-usb.img
 USB_QFS_ROOT := $(BUILD_DIR)/qfs-usb-root.img
 USB_ISO_ROOT := $(BUILD_DIR)/usb-iso_root
 USB_BOOT_ISO := $(BUILD_DIR)/mirage-usb-boot.iso
-AMDGPU_STAGE3 ?= 0
-USB_FEATURES ?= full-boot hw-framebuffer hw-ps2-keyboard bootdiag-serial hw-smp-next qfs-root-usb hw-amd-pstate hw-acpi hw-cpuidle hw-amdgpu $(if $(filter 1,$(AMDGPU_STAGE3)),hw-amdgpu-stage3)
+# Empty overrides inherit the selected config, including AMDGPU stage 3.
+# AMDGPU_STAGE3=0/1 remains available as an explicit USB-only override.
+AMDGPU_STAGE3 ?=
+USB_FEATURES ?=
+
+# Shared by the actual image recipe and the print-only inspection target.
+define resolve_usb_features
+features="$(USB_FEATURES)"; \
+if [ -z "$$features" ]; then features="$${MIRAGE_FEATURES:-}"; fi; \
+if [ -z "$$features" ]; then . "$(CONFIG_CARGO_ENV)"; features="$$MIRAGE_FEATURES"; fi; \
+features=$$($(SELECT_KERNEL_FEATURES) --features "$$features" --root usb --amdgpu-stage3 "$(AMDGPU_STAGE3)")
+endef
+
+.PHONY: config-print-usb config-print-nvme
+config-print-usb: config-generate
+	@set -eu; $(resolve_usb_features); printf '%s\n' "$$features"
+
 HOST_CC ?= cc
 .PHONY: usb-qfs-image usb-qfs-esp qfsflash usb-qfs-check
-usb-qfs-image:
+usb-qfs-image: config-generate
+	@set -eu; $(resolve_usb_features); printf 'USB kernel features: %s\n' "$$features"
 	+$(MAKE) qfs-root-image QFS_ROOT_IMAGE="$(USB_QFS_ROOT)" QFS_ROOT_SECTORS=$(USB_ROOT_SECTORS) QFS_ROOT_DEVICE=usb0p2
 	+$(MAKE) usb-qfs-esp
 	python3 tools/build-qfs-usb.py --esp $(BUILD_DIR)/usb-esp.img --root "$(USB_QFS_ROOT)" --output "$(USB_IMAGE)" $(if $(strip $(USB_DISK_BYTES)),--disk-bytes $(USB_DISK_BYTES))
 
 # Rebuild only the boot partition for kernel/runtime iterations. The existing
 # offline QFS image must still exist for the normal ISO/runtime validators.
-usb-qfs-esp:
+usb-qfs-esp: config-generate
 	command -v mkfs.fat
 	command -v mcopy
 	test -f "$(USB_QFS_ROOT)"
-	+MIRAGE_ROOT_MODE=qfs MIRAGE_QFS_ROOT_IMAGE="$(abspath $(USB_QFS_ROOT))" MIRAGE_FEATURES="$(USB_FEATURES)" $(MAKE) iso ISO_ROOT="$(USB_ISO_ROOT)" ISO_IMAGE="$(USB_BOOT_ISO)"
+	+@set -eu; $(resolve_usb_features); \
+	$(MAKE) iso MIRAGE_ROOT_MODE=qfs MIRAGE_QFS_ROOT_IMAGE="$(abspath $(USB_QFS_ROOT))" MIRAGE_FEATURES="$$features" ISO_ROOT="$(USB_ISO_ROOT)" ISO_IMAGE="$(USB_BOOT_ISO)"
 	rm -f $(BUILD_DIR)/usb-esp.img.new
 	truncate -s 256M $(BUILD_DIR)/usb-esp.img.new
 	mkfs.fat -F 32 -n MIRAGEEFI $(BUILD_DIR)/usb-esp.img.new
@@ -517,7 +547,9 @@ USB_QEMU_CHECK_ARGS ?=
 usb-qfs-qemu-check:
 	python3 tools/check-qfs-usb-boot.py --image "$(USB_IMAGE)" $(USB_QEMU_CHECK_ARGS)
 
-qemu-smp-qfs: qfs-root-image
+qemu-smp-qfs: config-generate
+	@set -eu; $(resolve_nvme_features); printf 'NVMe kernel features: %s\n' "$$features"
+	+$(MAKE) qfs-root-image
 	+$(MAKE) qemu-smp-qfs-reuse
 
 # Build the real upstream Bash port together with GNU coreutils on QFS.
@@ -526,9 +558,28 @@ qemu-smp-qfs-bash:
 	+$(MAKE) qemu-smp-qfs GNU_FULL_PORTS="coreutils bash"
 
 
-qemu-smp-qfs-reuse:
+# Legacy benchmark switches select the old, intentionally staged baseline.
+# Without any such switch, NVMe QFS consumes the canonical CONFIG_FILE.
+QFS_QEMU_FEATURES ?=
+QFS_LEGACY_SWITCHES := SMP_AVX SMP_CLOCK SMP_KTHREADS SMP_SYSRET SMP_PMU SMP_LOCAL_WINDOW QFS_SMP_TRACE QFS_VERBOSE_TRACE QFS_WRITEBACK QFS_MTSS_WORKERS QFS_PERFORMANCE NVME_PARALLEL_IO NVME_DEEP_QUEUES QFS_LARGE_STAGING QFS_ASYNC_WRITEBACK NVME_MSIX SMP_X2APIC SMP_NUMA NVME_MULTIQUEUE
+QFS_QEMU_LEGACY ?= $(if $(strip $(foreach v,$(QFS_LEGACY_SWITCHES),$(filter command line environment,$(origin $(v))))),1,0)
+QFS_LEGACY_FEATURES = full-boot hw-framebuffer hw-ps2-keyboard bootdiag-serial hw-smp-next hw-acpi hw-cpuidle hw-graphics $(if $(filter 1,$(SMP_AVX)),hw-smp-avx) $(if $(filter 1,$(SMP_CLOCK)),hw-mtss-clock) $(if $(filter 1,$(SMP_KTHREADS)),hw-mtss-kthreads) $(if $(filter 1,$(SMP_SYSRET)),hw-mtss-sysret) $(if $(filter 1,$(SMP_PMU)),hw-mtss-pmu) $(if $(filter 1,$(SMP_LOCAL_WINDOW)),hw-mtss-local-window) $(if $(filter 1,$(QFS_SMP_TRACE)),qfs-smp-trace) $(if $(filter 1,$(QFS_VERBOSE_TRACE)),qfs-verbose-trace) $(if $(filter 1,$(QFS_WRITEBACK)),qfs-writeback) $(if $(filter 1,$(QFS_MTSS_WORKERS)),qfs-mtss-workers) $(if $(filter 1,$(QFS_PERFORMANCE)),qfs-performance) $(if $(filter 1,$(NVME_PARALLEL_IO)),nvme-parallel-io) $(if $(filter 1,$(NVME_DEEP_QUEUES)),nvme-deep-queues) $(if $(filter 1,$(QFS_LARGE_STAGING)),qfs-large-staging) $(if $(filter 1,$(QFS_ASYNC_WRITEBACK)),qfs-async-writeback) $(if $(filter 1,$(NVME_MSIX)),nvme-msix) $(if $(filter 1,$(SMP_X2APIC)),hw-x2apic) $(if $(filter 1,$(SMP_NUMA)),hw-numa) $(if $(filter 1,$(NVME_MULTIQUEUE)),nvme-multiqueue)
+
+define resolve_nvme_features
+features="$(QFS_QEMU_FEATURES)"; \
+if [ -z "$$features" ]; then features="$${MIRAGE_FEATURES:-}"; fi; \
+if [ -z "$$features" ] && [ "$(QFS_QEMU_LEGACY)" = 1 ]; then features="$(QFS_LEGACY_FEATURES)"; fi; \
+if [ -z "$$features" ]; then . "$(CONFIG_CARGO_ENV)"; features="$$MIRAGE_FEATURES"; fi; \
+features=$$($(SELECT_KERNEL_FEATURES) --features "$$features" --root nvme)
+endef
+
+config-print-nvme: config-generate
+	@set -eu; $(resolve_nvme_features); printf '%s\n' "$$features"
+
+qemu-smp-qfs-reuse: config-generate
 	test -f $(QFS_ROOT_IMAGE)
-	MIRAGE_ROOT_MODE=qfs MIRAGE_QFS_ROOT_IMAGE="$(abspath $(QFS_ROOT_IMAGE))" MIRAGE_REUSE_IMAGE=0 MIRAGE_FEATURES="full-boot hw-framebuffer hw-ps2-keyboard bootdiag-serial hw-smp-next qfs-root-nvme hw-acpi hw-cpuidle hw-graphics $(if $(filter 1,$(SMP_AVX)),hw-smp-avx) $(if $(filter 1,$(SMP_CLOCK)),hw-mtss-clock) $(if $(filter 1,$(SMP_KTHREADS)),hw-mtss-kthreads) $(if $(filter 1,$(SMP_SYSRET)),hw-mtss-sysret) $(if $(filter 1,$(SMP_PMU)),hw-mtss-pmu) $(if $(filter 1,$(SMP_LOCAL_WINDOW)),hw-mtss-local-window) $(if $(filter 1,$(QFS_SMP_TRACE)),qfs-smp-trace) $(if $(filter 1,$(QFS_VERBOSE_TRACE)),qfs-verbose-trace) $(if $(filter 1,$(QFS_WRITEBACK)),qfs-writeback) $(if $(filter 1,$(QFS_MTSS_WORKERS)),qfs-mtss-workers) $(if $(filter 1,$(QFS_PERFORMANCE)),qfs-performance) $(if $(filter 1,$(NVME_PARALLEL_IO)),nvme-parallel-io) $(if $(filter 1,$(NVME_DEEP_QUEUES)),nvme-deep-queues) $(if $(filter 1,$(QFS_LARGE_STAGING)),qfs-large-staging) $(if $(filter 1,$(QFS_ASYNC_WRITEBACK)),qfs-async-writeback) $(if $(filter 1,$(NVME_MSIX)),nvme-msix) $(if $(filter 1,$(SMP_X2APIC)),hw-x2apic) $(if $(filter 1,$(SMP_NUMA)),hw-numa) $(if $(filter 1,$(NVME_MULTIQUEUE)),nvme-multiqueue)" MIRAGE_QEMU_EXTRA_ARGS="-smp $(SMP_CPUS) -drive file=$(QFS_ROOT_IMAGE),if=none,id=qfsroot,format=raw -device nvme,drive=qfsroot,serial=mirage-qfs-root" tools/run-qemu.sh
+	@set -eu; $(resolve_nvme_features); \
+	MIRAGE_ROOT_MODE=qfs MIRAGE_QFS_ROOT_IMAGE="$(abspath $(QFS_ROOT_IMAGE))" MIRAGE_REUSE_IMAGE=0 MIRAGE_FEATURES="$$features" MIRAGE_QEMU_EXTRA_ARGS="-smp $(SMP_CPUS) -drive file=$(QFS_ROOT_IMAGE),if=none,id=qfsroot,format=raw -device nvme,drive=qfsroot,serial=mirage-qfs-root" tools/run-qemu.sh
 
 # Enable MTSS-serviced QFS writeback on an existing disposable root image.
 # Preserve guest data; the ordinary qemu-smp-qfs target creates a new image.

@@ -30,15 +30,23 @@ mode=${MIRAGE_BUILD_MODE:-full}
 case "$mode" in
     full)
         if [ -n "${MIRAGE_FEATURES:-}" ]; then
-            printf 'Using manual MIRAGE_FEATURES override instead of mirage.conf\n'
+            printf 'Building Mirage QEMU ISO with explicit features (mode: full)\n'
+            # Explicit arguments preserve target-specific resolution even if the
+            # caller's MAKEFLAGS carried an earlier MIRAGE_FEATURES assignment.
+            if [ -n "${MIRAGE_ROOT_MODE:-}" ]; then
+                make image MIRAGE_FEATURES="$MIRAGE_FEATURES" MIRAGE_ROOT_MODE="$MIRAGE_ROOT_MODE"
+            else
+                make image MIRAGE_FEATURES="$MIRAGE_FEATURES"
+            fi
+        else
+            printf 'Building Mirage QEMU ISO from %s (mode: full)\n' "${CONFIG_FILE:-configs/accelerated.mirage.conf}"
+            make image
         fi
-        printf 'Building Mirage QEMU ISO from mirage.conf (mode: full)\n'
-        make image
         ;;
     minimal)
         if [ -n "${MIRAGE_FEATURES:-}" ]; then
-            printf 'Using manual MIRAGE_FEATURES override instead of mirage.conf\n'
-            make image
+            printf 'Building Mirage QEMU ISO with explicit features (mode: minimal)\n'
+            make image MIRAGE_FEATURES="$MIRAGE_FEATURES"
         else
             printf 'Building Mirage QEMU ISO in minimal compatibility mode with features: %s\n' "${QEMU_MINIMAL_FEATURES:-hw-framebuffer}"
             make image QEMU_FEATURES="${QEMU_MINIMAL_FEATURES:-hw-framebuffer}"

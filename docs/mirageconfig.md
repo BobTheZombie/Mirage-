@@ -15,7 +15,7 @@ Each `[[options]]` entry defines:
 - `symbol` — Linux-style `CONFIG_...` symbol name.
 - `prompt` — menu/list display text.
 - `category` — one of the Mirage configuration categories such as Architecture, Boot, Hardware, Kernel Core, Memory, or Debug.
-- `default` — default value used by `make defconfig` and missing-option migration.
+- `default` — default value used by standalone `--defconfig` and missing-option migration.
 - `help` — human-readable explanation.
 - `depends_on` — symbols that must be enabled before this symbol may be enabled.
 - `selects` — symbols automatically enabled when this symbol is enabled.
@@ -25,24 +25,83 @@ Each `[[options]]` entry defines:
 
 The menu and generator load this schema at runtime. Configuration symbols are not hardcoded into the menu UI.
 
-## User configuration: `mirage.conf`
+## Default accelerated kernel profile
 
-The primary user config file is:
+The normal Make build now uses `configs/accelerated.mirage.conf` by
+default. It is the single feature profile shared by `make kernel`,
+`make iso`, `make usb-qfs-image`, `make usb-qfs-esp` and the ordinary
+`make qemu-smp-qfs[-reuse]` targets.
 
-```text
-mirage.conf
+The profile includes all normal kernel feature groups, including SMP,
+XSAVE/AVX, x2APIC, NUMA, MTSS hardware clocks/sysret/PMU/kernel workers,
+NVMe multiqueue/MSI-X/parallel/deep queues, QFS writeback/performance/
+asynchronous writeback, CPUidle, AMD P-state, Ryzen/Renoir, ACPI, xHCI,
+PS/2 and USB input, Intel Wi-Fi probe, the graphics subsystem and the
+AMDGPU stage-3 hardware probe. CPU instruction acceleration and the
+hardware RNG already use runtime capability checks; no additional
+Cargo switch is required. Enabling a feature is **not** evidence that
+hardware or firmware has admitted it. Several enabled performance
+features are experimental, and stage-3 PSP operations still require
+explicit privileged invocation. Verbose/raw tracing, emergency boot
+and host-only test/tooling features are deliberately not selected.
+
+USB and NVMe QFS root flags are mutually exclusive, so neither lives
+in the common profile. The respective image target adds
+`qfs-root-usb` or `qfs-root-nvme`; generic ISO builds keep the boot
+module root. Conflicting manual root choices fail before image
+creation. The USB stage-3 override remains available as
+`AMDGPU_STAGE3=0` or `AMDGPU_STAGE3=1`; otherwise the profile controls it.
+
+```sh
+make config-check
+make config-print
+make config-print-usb
+make config-print-nvme
+make kernel
 ```
 
-It uses Linux-style assignment syntax:
+The last two print commands show the same resolved feature lists used
+by the USB and NVMe image targets, including the root selector.
 
-```text
-CONFIG_MIRAGE_HW_FRAMEBUFFER=y
-CONFIG_MIRAGE_HW_PCI=n
+The build generates its resolved config under
+`target/mirage/config/resolved.conf` without rewriting the tracked
+input. To customize the profile without changing the checked-in file:
+
+```sh
+make defconfig CONFIG_FILE=mirage.local.conf
+make menuconfig CONFIG_FILE=mirage.local.conf
+make kernel CONFIG_FILE=mirage.local.conf
+make usb-qfs-image CONFIG_FILE=mirage.local.conf
 ```
 
-For bool values, `y` means enabled and `n` means disabled. Existing comments are preserved where practical when the tool rewrites a config.
+The old `mirage.conf` and other checked-in profiles are still available
+with an explicit `CONFIG_FILE=...`. A missing explicit file is an
+error; `make defconfig CONFIG_FILE=...` seeds it from the accelerated
+profile. The standalone mirageconfig CLI continues to use
+`mirage.conf` by default and its `--defconfig` writes schema defaults.
 
-If `mirage.conf` is missing, build-oriented Make targets automatically run `make defconfig` first and continue with a default configuration.
+For the conservative hardware bring-up profile, use
+`CONFIG_FILE=configs/usb-bringup.mirage.conf`. It retains USB/QFS,
+ACPI/CPUidle, AMD P-state, SMP and GPU probe support but excludes the
+new combined storage and scheduler experiments. A full feature-list
+override is still possible through `MIRAGE_FEATURES`, `USB_FEATURES`
+or `QFS_QEMU_FEATURES`. Named legacy QFS benchmark targets and explicit
+legacy SMP/QFS/NVMe switches retain their staged feature baseline;
+`QFS_QEMU_LEGACY=0` selects the configuration instead.
+
+Firmware blobs are external, not compiled into the kernel. For a USB
+image containing the locally installed Renoir firmware, keep
+`AMDGPU_FIRMWARE=1` (optionally set `FIRMWARE_DIR`). GNU userspace
+packages and the target USB disk capacity are also independent build
+inputs, not kernel features.
+
+```sh
+make usb-qfs-image GNU_FULL_PORTS="coreutils bash" AMDGPU_FIRMWARE=1
+make qfsflash
+```
+
+Set `USB_DISK_BYTES` to the capacity of the verified target USB if
+building an image intended for a specific real disk.
 
 ## CLI usage
 
@@ -72,7 +131,7 @@ Supported options:
 - `--config <file>` — choose the input/output config file.
 - `--output <file>` — choose the output file for write commands.
 
-The Makefile also passes `--generate` for build integration, which emits generated artifacts under `target/mirage/config/`.
+The Makefile also passes `--generate` for build integration, which emits generated artifacts under `target/mirage/config/`. Normal builds resolve selections into a separate scratch file.
 
 ## Validation and dependency handling
 
@@ -145,26 +204,27 @@ The root `Cargo.toml` preserves the existing Mirage feature names. The schema ma
 | `CONFIG_MIRAGE_HW_AHCI` | `hw-ahci` |
 | `CONFIG_MIRAGE_HW_XHCI` | `hw-xhci` |
 
-If `MIRAGE_FEATURES` is set in the environment, Make uses it instead of `mirage.conf` and prints:
+If `MIRAGE_FEATURES` is set, Make uses it instead of the selected configuration and prints (for the default profile):
 
 ```text
-Using manual MIRAGE_FEATURES override instead of mirage.conf
+Using manual MIRAGE_FEATURES override instead of configs/accelerated.mirage.conf
 ```
 
-`KERNEL_FEATURES` and `QEMU_FEATURES` remain as backward-compatible fallbacks, but `mirage.conf` is the primary path.
+`KERNEL_FEATURES` and `QEMU_FEATURES` remain as backward-compatible fallbacks, but `CONFIG_FILE` is the primary path.
 
 ## Make targets
 
 Configuration targets:
 
 - `make mirageconfig` — open the menu and regenerate artifacts.
-- `make defconfig` — create `mirage.conf` from defaults and regenerate artifacts.
-- `make oldconfig` — migrate/update `mirage.conf` and regenerate artifacts.
+- `make defconfig CONFIG_FILE=mirage.local.conf` — seed a custom config from the accelerated profile. With no override, regenerate the default profile artifacts.
+- `make oldconfig` — explicitly migrate/update the selected config and regenerate artifacts.
 - `make savedefconfig` — write `mirage.defconfig` with non-default values.
 - `make listconfig` — list all schema options.
 - `make checkconfig` or `make config-check` — validate and regenerate artifacts.
-- `make config-generate` — ensure `mirage.conf` exists, validate/update it, and emit generated artifacts.
+- `make config-generate` — validate the selected config and emit resolved artifacts without modifying the input.
 - `make config-print` — print derived Cargo and QEMU settings.
+- `make config-print-usb` / `make config-print-nvme` — print effective native-root kernel feature lists.
 
 Build targets that depend on validated/generated config artifacts include:
 
@@ -175,6 +235,8 @@ Build targets that depend on validated/generated config artifacts include:
 - `make qemu`
 - `make qemu-headless`
 - `make qemu-debug`
+- `make usb-qfs-image` / `make usb-qfs-esp`
+- `make qemu-smp-qfs` / `make qemu-smp-qfs-reuse`
 
 ## QEMU integration
 
@@ -201,26 +263,44 @@ Integrated scripts:
 
 Sample complete configs live under `configs/`:
 
+- `configs/accelerated.mirage.conf` — default all-enhancements development profile.
+- `configs/usb-bringup.mirage.conf` — conservative USB-QFS fallback.
 - `configs/qemu-minimal.mirage.conf` — minimal QEMU-oriented config with no framebuffer/full boot.
-- `configs/qemu-framebuffer.mirage.conf` — default QEMU framebuffer config.
+- `configs/qemu-framebuffer.mirage.conf` — QEMU framebuffer-only profile.
 - `configs/ryzen-dev.mirage.conf` — Ryzen/PCI/storage/debug development config.
 - `configs/full-boot.mirage.conf` — full boot with verbose debug intent.
 
-Use a sample by copying it to `mirage.conf`:
+Select a sample directly, or copy it first if you want to edit it:
 
 ```sh
-cp configs/ryzen-dev.mirage.conf mirage.conf
-make oldconfig
+make kernel CONFIG_FILE=configs/ryzen-dev.mirage.conf
 ```
 
 ## Clean behavior
 
-`make clean` removes build artifacts and generated config artifacts, but never removes `mirage.conf`.
+`make clean` removes build and generated config artifacts, but preserves input profiles.
 
-`make distclean` also preserves `mirage.conf` by default. To explicitly remove the user configuration:
+`make distclean` also preserves the selected config by default. The checked-in accelerated profile is protected even when CONFIG_CLEAN=1. To explicitly remove a custom configuration:
 
 ```sh
-make distclean CONFIG_CLEAN=1
+make distclean CONFIG_FILE=mirage.local.conf CONFIG_CLEAN=1
 ```
 
 The build system must never silently delete user configuration.
+
+
+## Verification
+
+The default, USB-QFS and NVMe-QFS accelerated kernel ELFs have been
+built with the native x86_64 Mirage target. Regression tests verify
+feature coverage against Cargo.toml, root exclusivity, legacy switches,
+config overrides and parallel config generation:
+
+```sh
+cargo test -p mirageconfig
+python3 -m unittest discover -s tools/tests -p test_kernel_config.py
+```
+
+These are build/configuration checks, not evidence of a successful
+combined-feature boot on real hardware. QEMU/image validation and
+bare-metal storage/MTSS/graphics stress testing are still required.

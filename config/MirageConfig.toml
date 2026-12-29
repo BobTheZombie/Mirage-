@@ -124,7 +124,7 @@ category = "Hardware"
 default = false
 help = "Enable AMD IOMMU support for Ryzen/PCI development configurations."
 depends_on = ["CONFIG_MIRAGE_HW_RYZEN", "CONFIG_MIRAGE_HW_PCI"]
-selects = []
+selects = ["CONFIG_MIRAGE_HW_ACPI"]
 visible_if = ["CONFIG_MIRAGE_HW_RYZEN"]
 type = "bool"
 cargo_feature = "hw-amd-iommu"
@@ -221,7 +221,7 @@ category = "Hardware"
 default = false
 help = "Enable generic ACPI Embedded Controller hardware probing."
 depends_on = ["CONFIG_MIRAGE_ARCH_X86_64"]
-selects = []
+selects = ["CONFIG_MIRAGE_HW_ACPI"]
 visible_if = []
 type = "bool"
 cargo_feature = "hw-acpi-ec"
@@ -392,7 +392,7 @@ category = "Hardware"
 default = false
 help = "Enable hardware-gated AMDGPU Renoir PCI/BAR discovery without GPU reset or modesetting."
 depends_on = ["CONFIG_MIRAGE_HW_PCI"]
-selects = ["CONFIG_MIRAGE_HW_RENOIR"]
+selects = ["CONFIG_MIRAGE_HW_RENOIR", "CONFIG_MIRAGE_HW_GRAPHICS"]
 visible_if = ["CONFIG_MIRAGE_HW_PCI"]
 type = "bool"
 cargo_feature = "hw-amdgpu"
@@ -487,7 +487,451 @@ category = "Hardware"
 default = false
 help = "Select the conservative Renoir laptop bring-up profile with PCI, ACPI, framebuffer, PS/2 input, Intel AX200 discovery, and AMDGPU inventory. Experimental storage, USB, APIC, and EC drivers remain opt-in."
 depends_on = ["CONFIG_MIRAGE_ARCH_X86_64"]
-selects = ["CONFIG_MIRAGE_HW_RYZEN_4500U", "CONFIG_MIRAGE_HW_AMD64", "CONFIG_MIRAGE_HW_RYZEN", "CONFIG_MIRAGE_HW_RENOIR", "CONFIG_MIRAGE_HW_AMD_SOC", "CONFIG_MIRAGE_HW_AMD_CHIPSET", "CONFIG_MIRAGE_HW_PCI", "CONFIG_MIRAGE_HW_ACPI", "CONFIG_MIRAGE_HW_AMD_IOMMU", "CONFIG_MIRAGE_HW_RENOIR_KERNEL_BOOT", "CONFIG_MIRAGE_HW_FRAMEBUFFER", "CONFIG_MIRAGE_HW_PS2_KEYBOARD", "CONFIG_MIRAGE_HW_INTEL_WIFI", "CONFIG_MIRAGE_HW_AMDGPU_RENOIR", "CONFIG_MIRAGE_MTSS_SCHEDULER_MODULES", "CONFIG_MIRAGE_MTSS_SCHED_AMD_ZEN2_RENOIR", "CONFIG_MIRAGE_SUPERVISOR_RENOIR_MTSS_POLICY"]
+selects = ["CONFIG_MIRAGE_HW_RYZEN_4500U", "CONFIG_MIRAGE_HW_AMD64", "CONFIG_MIRAGE_HW_RYZEN", "CONFIG_MIRAGE_HW_RENOIR", "CONFIG_MIRAGE_HW_AMD_SOC", "CONFIG_MIRAGE_HW_AMD_CHIPSET", "CONFIG_MIRAGE_HW_PCI", "CONFIG_MIRAGE_HW_ACPI", "CONFIG_MIRAGE_HW_AMD_IOMMU", "CONFIG_MIRAGE_HW_RENOIR_KERNEL_BOOT", "CONFIG_MIRAGE_HW_FRAMEBUFFER", "CONFIG_MIRAGE_HW_PS2_KEYBOARD", "CONFIG_MIRAGE_HW_INTEL_WIFI", "CONFIG_MIRAGE_HW_AMDGPU_RENOIR", "CONFIG_MIRAGE_MTSS_SCHEDULER_MODULES", "CONFIG_MIRAGE_MTSS_SCHED_AMD_ZEN2_RENOIR", "CONFIG_MIRAGE_SUPERVISOR_RENOIR_MTSS_POLICY", "CONFIG_MIRAGE_HW_AMD_TELEMETRY"]
 visible_if = []
 type = "bool"
 cargo_feature = "hw-dell-inspiron-5505"
+
+[[options]]
+symbol = "CONFIG_MIRAGE_HW_CPUIDLE"
+prompt = "CPU idle subsystem"
+category = "Hardware"
+default = false
+help = "Discover validated ACPI idle candidates and use supported idle mechanisms."
+depends_on = []
+selects = []
+visible_if = []
+type = "bool"
+cargo_feature = "hw-cpuidle"
+
+[[options]]
+symbol = "CONFIG_MIRAGE_HW_GRAPHICS"
+prompt = "Mirage graphics subsystem"
+category = "Graphics"
+default = false
+help = "Build the validated graphics memory, display and command interface."
+depends_on = []
+selects = ["CONFIG_MIRAGE_HW_PCI", "CONFIG_MIRAGE_HW_FRAMEBUFFER"]
+visible_if = []
+type = "bool"
+cargo_feature = "hw-graphics"
+
+[[options]]
+symbol = "CONFIG_MIRAGE_HW_AMD_TELEMETRY"
+prompt = "AMD Ryzen telemetry"
+category = "Hardware"
+default = false
+help = "Include supported AMD hardware telemetry; availability is checked at runtime."
+depends_on = []
+selects = ["CONFIG_MIRAGE_HW_RYZEN"]
+visible_if = []
+type = "bool"
+cargo_feature = "hw-amd-telemetry"
+
+[[options]]
+symbol = "CONFIG_MIRAGE_HW_AMD_PSTATE"
+prompt = "AMD P-state and CPU frequency scaling"
+category = "Hardware"
+default = false
+help = "Include CPPC and legacy P-state policy; firmware and CPU admission remain required."
+depends_on = []
+selects = []
+visible_if = []
+type = "bool"
+cargo_feature = "hw-amd-pstate"
+
+[[options]]
+symbol = "CONFIG_MIRAGE_HW_AMDGPU_STAGE3"
+prompt = "Renoir AMDGPU stage 3"
+category = "Graphics"
+default = false
+help = "Include guarded BAR5/PSP hardware probes and explicit root-only ring tests; does not enable DMA by itself."
+depends_on = []
+selects = ["CONFIG_MIRAGE_HW_AMDGPU_RENOIR"]
+visible_if = []
+type = "bool"
+cargo_feature = "hw-amdgpu-stage3"
+
+[[options]]
+symbol = "CONFIG_MIRAGE_HW_SMP_PROBE"
+prompt = "SMP AP handshake"
+category = "MTSS"
+default = false
+help = "Include the bounded application processor startup probe."
+depends_on = []
+selects = []
+visible_if = []
+type = "bool"
+cargo_feature = "hw-smp-probe"
+
+[[options]]
+symbol = "CONFIG_MIRAGE_HW_SMP_MTSS"
+prompt = "Hardware MTSS SMP"
+category = "MTSS"
+default = false
+help = "Enable hardware ring-3 scheduling on admitted application processors."
+depends_on = []
+selects = ["CONFIG_MIRAGE_HW_SMP_PROBE"]
+visible_if = []
+type = "bool"
+cargo_feature = "hw-smp-mtss"
+
+[[options]]
+symbol = "CONFIG_MIRAGE_HW_SMP_NEXT"
+prompt = "Next-generation SMP"
+category = "MTSS"
+default = false
+help = "Enable the parallel MTSS executor path."
+depends_on = []
+selects = ["CONFIG_MIRAGE_HW_SMP_MTSS"]
+visible_if = []
+type = "bool"
+cargo_feature = "hw-smp-next"
+
+[[options]]
+symbol = "CONFIG_MIRAGE_MTSS_LARGE"
+prompt = "Large MTSS capacity"
+category = "MTSS"
+default = false
+help = "Use large MTSS sizing; bare-metal target already uses large thread tables."
+depends_on = []
+selects = []
+visible_if = []
+type = "bool"
+cargo_feature = "mtss-large"
+
+[[options]]
+symbol = "CONFIG_MIRAGE_HW_X2APIC"
+prompt = "x2APIC"
+category = "MTSS"
+default = false
+help = "Request x2APIC with the supported xAPIC fallback."
+depends_on = []
+selects = ["CONFIG_MIRAGE_HW_SMP_NEXT"]
+visible_if = []
+type = "bool"
+cargo_feature = "hw-x2apic"
+
+[[options]]
+symbol = "CONFIG_MIRAGE_HW_NUMA"
+prompt = "NUMA topology"
+category = "MTSS"
+default = false
+help = "Use validated NUMA topology for scheduler placement."
+depends_on = []
+selects = ["CONFIG_MIRAGE_HW_SMP_NEXT"]
+visible_if = []
+type = "bool"
+cargo_feature = "hw-numa"
+
+[[options]]
+symbol = "CONFIG_MIRAGE_HW_SMP_AVX"
+prompt = "SMP extended CPU state"
+category = "MTSS"
+default = false
+help = "Enable capability-gated XSAVE/AVX context state."
+depends_on = []
+selects = ["CONFIG_MIRAGE_HW_SMP_NEXT"]
+visible_if = []
+type = "bool"
+cargo_feature = "hw-smp-avx"
+
+[[options]]
+symbol = "CONFIG_MIRAGE_HW_MTSS_CLOCK"
+prompt = "Hardware MTSS clock"
+category = "MTSS"
+default = false
+help = "Use invariant TSC and hardware one-shot timers when supported, retaining fallback."
+depends_on = []
+selects = ["CONFIG_MIRAGE_HW_SMP_NEXT"]
+visible_if = []
+type = "bool"
+cargo_feature = "hw-mtss-clock"
+
+[[options]]
+symbol = "CONFIG_MIRAGE_HW_MTSS_KTHREADS"
+prompt = "MTSS kernel workers"
+category = "MTSS"
+default = false
+help = "Include experimental restricted stackful kernel workers."
+depends_on = []
+selects = ["CONFIG_MIRAGE_HW_MTSS_CLOCK"]
+visible_if = []
+type = "bool"
+cargo_feature = "hw-mtss-kthreads"
+
+[[options]]
+symbol = "CONFIG_MIRAGE_HW_MTSS_SYSRET"
+prompt = "Fast syscall return"
+category = "MTSS"
+default = false
+help = "Include experimental checked SYSRET path."
+depends_on = []
+selects = ["CONFIG_MIRAGE_HW_SMP_NEXT"]
+visible_if = []
+type = "bool"
+cargo_feature = "hw-mtss-sysret"
+
+[[options]]
+symbol = "CONFIG_MIRAGE_HW_MTSS_PMU"
+prompt = "CPU performance monitoring"
+category = "MTSS"
+default = false
+help = "Include hardware PMU accounting with capability validation."
+depends_on = []
+selects = ["CONFIG_MIRAGE_HW_SMP_NEXT"]
+visible_if = []
+type = "bool"
+cargo_feature = "hw-mtss-pmu"
+
+[[options]]
+symbol = "CONFIG_MIRAGE_HW_MTSS_LOCAL_WINDOW"
+prompt = "Local dispatch windows"
+category = "MTSS"
+default = false
+help = "Include experimental independently scheduled local execution windows."
+depends_on = []
+selects = ["CONFIG_MIRAGE_HW_MTSS_CLOCK"]
+visible_if = []
+type = "bool"
+cargo_feature = "hw-mtss-local-window"
+
+[[options]]
+symbol = "CONFIG_MIRAGE_NVME_MULTIQUEUE"
+prompt = "NVMe multiple queues"
+category = "Storage"
+default = false
+help = "Include NVMe queue support with controller capability checks."
+depends_on = []
+selects = ["CONFIG_MIRAGE_HW_NVME"]
+visible_if = []
+type = "bool"
+cargo_feature = "nvme-multiqueue"
+
+[[options]]
+symbol = "CONFIG_MIRAGE_NVME_MSIX"
+prompt = "NVMe MSI-X"
+category = "Storage"
+default = false
+help = "Include experimental MSI-X completion notification."
+depends_on = []
+selects = ["CONFIG_MIRAGE_HW_NVME", "CONFIG_MIRAGE_HW_SMP_NEXT"]
+visible_if = []
+type = "bool"
+cargo_feature = "nvme-msix"
+
+[[options]]
+symbol = "CONFIG_MIRAGE_NVME_PARALLEL_IO"
+prompt = "NVMe parallel I/O"
+category = "Storage"
+default = false
+help = "Include independent I/O lanes and asynchronous completion retirement."
+depends_on = []
+selects = ["CONFIG_MIRAGE_NVME_MULTIQUEUE"]
+visible_if = []
+type = "bool"
+cargo_feature = "nvme-parallel-io"
+
+[[options]]
+symbol = "CONFIG_MIRAGE_NVME_DEEP_QUEUES"
+prompt = "NVMe deep queues"
+category = "Storage"
+default = false
+help = "Include experimental deeper queues with controller bounds."
+depends_on = []
+selects = ["CONFIG_MIRAGE_NVME_PARALLEL_IO"]
+visible_if = []
+type = "bool"
+cargo_feature = "nvme-deep-queues"
+
+[[options]]
+symbol = "CONFIG_MIRAGE_QFS_WRITEBACK"
+prompt = "QFS deferred writeback"
+category = "Storage"
+default = false
+help = "Enable experimental cooperative deferred overwrites and ordered allocation."
+depends_on = []
+selects = []
+visible_if = []
+type = "bool"
+cargo_feature = "qfs-writeback"
+
+[[options]]
+symbol = "CONFIG_MIRAGE_QFS_MTSS_WORKERS"
+prompt = "QFS MTSS workers"
+category = "Storage"
+default = false
+help = "Include AP storage jobs, inode gates and MTSS storage waiters."
+depends_on = []
+selects = ["CONFIG_MIRAGE_QFS_WRITEBACK", "CONFIG_MIRAGE_HW_SMP_NEXT"]
+visible_if = []
+type = "bool"
+cargo_feature = "qfs-mtss-workers"
+
+[[options]]
+symbol = "CONFIG_MIRAGE_QFS_PERFORMANCE"
+prompt = "QFS performance caches"
+category = "Storage"
+default = false
+help = "Enable clean page cache and bounded ordered journal batching."
+depends_on = []
+selects = ["CONFIG_MIRAGE_QFS_WRITEBACK"]
+visible_if = []
+type = "bool"
+cargo_feature = "qfs-performance"
+
+[[options]]
+symbol = "CONFIG_MIRAGE_QFS_LARGE_STAGING"
+prompt = "QFS large staging"
+category = "Storage"
+default = false
+help = "Enable experimental larger sequential staging."
+depends_on = []
+selects = ["CONFIG_MIRAGE_QFS_PERFORMANCE"]
+visible_if = []
+type = "bool"
+cargo_feature = "qfs-large-staging"
+
+[[options]]
+symbol = "CONFIG_MIRAGE_QFS_ASYNC_WRITEBACK"
+prompt = "QFS asynchronous writeback"
+category = "Storage"
+default = false
+help = "Include experimental asynchronous writeback and parallel NVMe I/O when eligible."
+depends_on = []
+selects = ["CONFIG_MIRAGE_QFS_PERFORMANCE", "CONFIG_MIRAGE_QFS_MTSS_WORKERS", "CONFIG_MIRAGE_NVME_PARALLEL_IO"]
+visible_if = []
+type = "bool"
+cargo_feature = "qfs-async-writeback"
+
+[[options]]
+symbol = "CONFIG_MIRAGE_QFS_SMP_TRACE"
+prompt = "QFS SMP tracing"
+category = "Debug"
+default = false
+help = "Enable concise QFS scheduler diagnostics."
+depends_on = []
+selects = []
+visible_if = []
+type = "bool"
+cargo_feature = "qfs-smp-trace"
+
+[[options]]
+symbol = "CONFIG_MIRAGE_QFS_VERBOSE_TRACE"
+prompt = "QFS verbose tracing"
+category = "Debug"
+default = false
+help = "Enable per-operation QFS tracing; may reduce throughput."
+depends_on = []
+selects = ["CONFIG_MIRAGE_QFS_SMP_TRACE"]
+visible_if = []
+type = "bool"
+cargo_feature = "qfs-verbose-trace"
+
+[[options]]
+symbol = "CONFIG_MIRAGE_HW_X86_64_APIC"
+prompt = "Local APIC support"
+category = "Hardware"
+default = false
+help = "Include ACPI-backed local APIC support."
+depends_on = []
+selects = ["CONFIG_MIRAGE_HW_ACPI"]
+visible_if = []
+type = "bool"
+cargo_feature = "hw-x86_64-apic"
+
+[[options]]
+symbol = "CONFIG_MIRAGE_HW_IOAPIC"
+prompt = "I/O APIC support"
+category = "Hardware"
+default = false
+help = "Include I/O APIC support."
+depends_on = []
+selects = ["CONFIG_MIRAGE_HW_X86_64_APIC"]
+visible_if = []
+type = "bool"
+cargo_feature = "hw-ioapic"
+
+[[options]]
+symbol = "CONFIG_MIRAGE_HW_RENOIR_BAREMETAL_INTERRUPTS"
+prompt = "Renoir bare-metal interrupt profile"
+category = "Hardware"
+default = false
+help = "Include the Renoir interrupt and scheduler policy feature group."
+depends_on = []
+selects = ["CONFIG_MIRAGE_HW_RENOIR_KERNEL_BOOT", "CONFIG_MIRAGE_HW_X86_64_APIC", "CONFIG_MIRAGE_HW_IOAPIC", "CONFIG_MIRAGE_MTSS_SCHED_AMD_ZEN2_RENOIR", "CONFIG_MIRAGE_SUPERVISOR_RENOIR_MTSS_POLICY"]
+visible_if = []
+type = "bool"
+cargo_feature = "hw-renoir-baremetal-interrupts"
+
+[[options]]
+symbol = "CONFIG_MIRAGE_BOOTDIAG"
+prompt = "Boot diagnostics"
+category = "Debug"
+default = false
+help = "Include boot-phase diagnostics."
+depends_on = []
+selects = []
+visible_if = []
+type = "bool"
+cargo_feature = "bootdiag"
+
+[[options]]
+symbol = "CONFIG_MIRAGE_BOOTDIAG_FRAMEBUFFER"
+prompt = "Framebuffer boot diagnostics"
+category = "Debug"
+default = false
+help = "Include framebuffer boot-phase diagnostics."
+depends_on = []
+selects = ["CONFIG_MIRAGE_BOOTDIAG", "CONFIG_MIRAGE_HW_FRAMEBUFFER"]
+visible_if = []
+type = "bool"
+cargo_feature = "bootdiag-framebuffer"
+
+[[options]]
+symbol = "CONFIG_MIRAGE_BOOTDIAG_SERIAL"
+prompt = "Serial boot diagnostics"
+category = "Debug"
+default = false
+help = "Include concise serial boot-phase diagnostics."
+depends_on = []
+selects = ["CONFIG_MIRAGE_BOOTDIAG"]
+visible_if = []
+type = "bool"
+cargo_feature = "bootdiag-serial"
+
+[[options]]
+symbol = "CONFIG_MIRAGE_BOOT_TRACE"
+prompt = "Boot trace"
+category = "Debug"
+default = false
+help = "Include detailed boot breadcrumbs; disabled in optimized profile."
+depends_on = []
+selects = ["CONFIG_MIRAGE_BOOTDIAG_SERIAL"]
+visible_if = []
+type = "bool"
+cargo_feature = "boot-trace"
+
+[[options]]
+symbol = "CONFIG_MIRAGE_BOOTDIAG_VERBOSE"
+prompt = "Verbose boot diagnostics"
+category = "Debug"
+default = false
+help = "Include verbose boot diagnostics."
+depends_on = []
+selects = ["CONFIG_MIRAGE_BOOT_TRACE"]
+visible_if = []
+type = "bool"
+cargo_feature = "bootdiag-verbose"
+
+[[options]]
+symbol = "CONFIG_MIRAGE_BOOTDIAG_RAW_HW"
+prompt = "Raw hardware diagnostics"
+category = "Debug"
+default = false
+help = "Include raw hardware diagnostic dumps; disabled in optimized profile."
+depends_on = []
+selects = ["CONFIG_MIRAGE_BOOTDIAG_VERBOSE"]
+visible_if = []
+type = "bool"
+cargo_feature = "bootdiag-raw-hw"
