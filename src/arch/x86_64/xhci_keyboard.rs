@@ -26,6 +26,7 @@ use mirage_platform::{
 
 const PCI_CONFIG_ADDRESS: u16 = 0xcf8;
 const PCI_CONFIG_DATA: u16 = 0xcfc;
+static XHCI_PCI_ACCESS:crate::kernel::sync::IrqTicketLock<()>=crate::kernel::sync::IrqTicketLock::new(());
 pub const PCI_CLASS_SERIAL_BUS: u8 = 0x0c;
 pub const PCI_SUBCLASS_USB: u8 = 0x03;
 pub const PCI_PROGIF_XHCI: u8 = 0x30;
@@ -47,7 +48,15 @@ const PORT_REGISTER_BASE: usize = 0x400;
 const WAIT_LIMIT: usize = 1_000_000;
 // Bound the early device mapping; typical PCI xHCI BARs are 16–64 KiB.
 const MAX_XHCI_BAR_BYTES: u64 = 16 * 1024 * 1024;
-const EVENT_POLL_LIMIT: usize = 250_000;
+// Command and control completion latency is hardware-dependent, unlike
+// a CPU-speed-dependent polling cap. MFINDEX ticks at 8 kHz;
+// retain a spin ceiling for a halted controller whose clock cannot advance.
+const CONTROL_POLL_LIMIT:usize=16_000_000;
+const CONTROL_TIMEOUT_FRAMES:u32=4000; // 500 ms, shorter than MFINDEX wrap
+fn control_deadline_elapsed(first:u32,now:u32)->bool{
+    now.wrapping_sub(first)&0x3fff>=CONTROL_TIMEOUT_FRAMES
+}
+fn background_event(typ:u32)->bool{matches!(typ,34|38|39)}
 const MAX_USB_DEVICES: usize = 32;
 const MAX_ROOT_PORTS: usize = 32;
 const XHCI_EVENT_TRBS: usize = 256;
@@ -281,6 +290,7 @@ struct XhciController {
     bank: usize,
     function: PciFunction,
     mmio_base: usize,
+    bar_len:usize,
     cap: usize,
     op: usize,
     runtime: usize,
@@ -293,6 +303,13 @@ struct XhciController {
     command_cycle: bool,
     // A missing/mismatched completion makes the command ring unsafe to reuse.
     command_failed: bool,
+    last_command_stage:&'static str,
+    last_command_error:Option<UsbKbdError>,
+    last_command_code:u8,
+    last_event_control:u32,
+    last_event_status:u32,
+    last_event_pointer:u64,
+    expected_command_pointer:u64,
     event_cycle: bool,
     event_index: usize,
     runtime_events: bool,
@@ -1798,6 +1815,7 @@ fn pci_mmio_bar_base(function: PciFunction, offset: u8) -> Option<u64> {
 }
 
 fn pci_read_u32(function: PciFunction, offset: u8) -> u32 {
+    let _access=XHCI_PCI_ACCESS.lock();
     let address = 0x8000_0000u32
         | ((function.bus as u32) << 16)
         | ((function.device as u32) << 11)
@@ -1810,6 +1828,7 @@ fn pci_read_u32(function: PciFunction, offset: u8) -> u32 {
 }
 
 fn pci_write_u32(function: PciFunction, offset: u8, value: u32) {
+    let _access=XHCI_PCI_ACCESS.lock();
     let address = 0x8000_0000u32
         | ((function.bus as u32) << 16)
         | ((function.device as u32) << 11)
@@ -2025,6 +2044,7 @@ unsafe fn bring_up_xhci(
         bank,
         function,
         mmio_base,
+        bar_len,
         cap: base as usize,
         op: op as usize,
         runtime: base as usize + rtsoff,
@@ -2036,6 +2056,8 @@ unsafe fn bring_up_xhci(
         command_index: 0,
         command_cycle: true,
         command_failed: false,
+        last_command_stage:"none",last_command_error:None,last_command_code:0,
+        last_event_control:0,last_event_status:0,last_event_pointer:0,expected_command_pointer:0,
         event_cycle: true,
         event_index: 0,
         runtime_events: false, deferred:[None;MAX_HID_DEVICES * 2], attempted:0, ep0_failed:0,
@@ -2526,8 +2548,13 @@ unsafe fn submit_command_and_wait_raw(
     stage: &'static str,
 ) -> Result<XhciCommandEvent, UsbKbdError> {
     if controller.command_failed { return Err(UsbKbdError::InvalidMmio("xHCI command ring unavailable")); }
+    controller.last_command_stage=stage;
+    controller.last_command_error=None;
+    controller.last_command_code=0;
+    controller.last_event_control=0;controller.last_event_status=0;controller.last_event_pointer=0;
     let index = controller.command_index.min(30);
     let expected_dma=dma_address(core::ptr::addr_of!(XHCI_COMMAND_RING[controller.bank].0[index*2]) as u64)?;
+    controller.expected_command_pointer=expected_dma;
     if index == 30 {
         XHCI_COMMAND_RING[controller.bank].0[63] = ((6u64) << 42) | (1u64 << 33) | (u64::from(controller.command_cycle) << 32);
     }
@@ -2538,7 +2565,14 @@ unsafe fn submit_command_and_wait_raw(
     mmio_write32(controller.doorbells as *mut u8, 0, 0);
     let event=match wait_command_completion(controller,expected_dma,stage) {
         Ok(event)=>event,
-        Err(error)=>{controller.command_failed=true;return Err(error);}
+        Err(error)=>{
+            controller.last_command_error=Some(error);
+            controller.command_failed=true;
+            crate::kprintln!("[xhci command] bank={} failed stage={} reason={} USBSTS={:#x} event={:#x}/{:#x} ptr={:#x} expected={:#x}",
+                controller.bank,stage,error.message(),mmio_read32(controller.op as *mut u8,4),
+                controller.last_event_control,controller.last_event_status,controller.last_event_pointer,expected_dma);
+            return Err(error);
+        }
     };
     // A completed failed command has still consumed its ring slot.
     controller.command_index += 1;
@@ -2546,8 +2580,10 @@ unsafe fn submit_command_and_wait_raw(
         controller.command_index = 0;
         controller.command_cycle = !controller.command_cycle;
     }
+    controller.last_command_code=event.completion_code;
     if event.completion_code!=1 {
-        crate::kprintln!("[xhci command] {} slot={} cc={}",stage,event.slot_id,event.completion_code);
+        controller.last_command_error=Some(UsbKbdError::InvalidMmio(stage));
+        crate::kprintln!("[xhci command] bank={} {} slot={} cc={}",controller.bank,stage,event.slot_id,event.completion_code);
         return Err(UsbKbdError::InvalidMmio(stage));
     }
     Ok(event)
@@ -2558,34 +2594,42 @@ unsafe fn wait_command_completion(
     expected_dma:u64,
     stage: &'static str,
 ) -> Result<XhciCommandEvent, UsbKbdError> {
-    let mut count = 0usize;
-    while count < EVENT_POLL_LIMIT {
-        let event1 = core::ptr::read_volatile(core::ptr::addr_of!(XHCI_EVENT_RING[controller.bank].0[controller.event_index * 2 + 1]));
-        let status = event1 as u32;
-        let control = (event1 >> 32) as u32;
-        if (control & 1) == controller.event_cycle as u32 && (control >> 10) & 0x3f == 34 {
-            acknowledge_event(controller)?;
-            count += 1;
-            continue;
-        }
-        if (control&1)==controller.event_cycle as u32 &&
-            ((control>>10)&0x3f) as u8==TRB_TYPE_TRANSFER_EVENT {
-            defer_transfer_event(controller,event1)?;
-            count+=1;continue;
-        }
-        if (control & 1) == controller.event_cycle as u32
-            && ((control >> 10) & 0x3f) as u8 == TRB_TYPE_COMMAND_COMPLETION_EVENT
-        {
+    let first=mmio_read32(controller.runtime as *mut u8,0)&0x3fff;
+    for count in 0..CONTROL_POLL_LIMIT {
+        let event=core::ptr::addr_of!(XHCI_EVENT_RING[controller.bank].0[controller.event_index*2]);
+        let event1=event.add(1).read_volatile();
+        let status=event1 as u32;
+        let control=(event1>>32) as u32;
+        if control&1==u32::from(controller.event_cycle){
             core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-            let pointer=core::ptr::read_volatile(core::ptr::addr_of!(XHCI_EVENT_RING[controller.bank].0[controller.event_index*2]));
-            let completion_code = ((status >> 24) & 0xff) as u8;
-            let slot_id = ((control >> 24) & 0xff) as u8;
-            acknowledge_event(controller)?;
-            if pointer!=expected_dma {return Err(UsbKbdError::InvalidMmio("unexpected xHCI command completion"));}
-            return Ok(XhciCommandEvent{completion_code,slot_id});
+            let typ=(control>>10)&63;
+            let pointer=event.read_volatile();
+            controller.last_event_control=control;
+            controller.last_event_status=status;
+            controller.last_event_pointer=pointer;
+            if background_event(typ){acknowledge_event(controller)?;continue;}
+            if typ==u32::from(TRB_TYPE_TRANSFER_EVENT){
+                defer_transfer_event(controller,event1)?;continue;
+            }
+            if typ==u32::from(TRB_TYPE_COMMAND_COMPLETION_EVENT){
+                let completion_code=(status>>24) as u8;
+                let slot_id=(control>>24) as u8;
+                acknowledge_event(controller)?;
+                if pointer!=expected_dma{return Err(UsbKbdError::InvalidMmio("unexpected xHCI command completion"));}
+                return Ok(XhciCommandEvent{completion_code,slot_id});
+            }
+            // A host-controller error or an unowned event must not silently
+            // sit at the head of the ring until a timeout.
+            return Err(UsbKbdError::InvalidMmio("unexpected xHCI event waiting for command"));
+        }
+        if count&127==0 {
+            let now=mmio_read32(controller.runtime as *mut u8,0)&0x3fff;
+            if control_deadline_elapsed(first,now){break;}
+            if mmio_read32(controller.op as *mut u8,4)&(USBSTS_HCH|(1<<2)|(1<<12))!=0{
+                return Err(UsbKbdError::InvalidMmio("xHCI halted or host controller error"));
+            }
         }
         core::hint::spin_loop();
-        count += 1;
     }
     Err(UsbKbdError::Timeout(stage))
 }
@@ -2794,19 +2838,30 @@ unsafe fn wait_transfer_completion(
     controller: &mut XhciController, slot_id: u8, expected:u64,
     stage: &'static str,
 ) -> Result<(), UsbKbdError> {
-    for _ in 0..EVENT_POLL_LIMIT {
+    let first=mmio_read32(controller.runtime as *mut u8,0)&0x3fff;
+    for count in 0..CONTROL_POLL_LIMIT {
         let event=core::ptr::addr_of!(XHCI_EVENT_RING[controller.bank].0[controller.event_index*2]);
         let word=event.add(1).read_volatile();
         let control=(word>>32) as u32;
-        if control&1!=u32::from(controller.event_cycle){core::hint::spin_loop();continue;}
+        if control&1!=u32::from(controller.event_cycle){
+            if count&127==0 {
+                if control_deadline_elapsed(first,mmio_read32(controller.runtime as *mut u8,0)&0x3fff){break;}
+                if mmio_read32(controller.op as *mut u8,4)&(USBSTS_HCH|(1<<2)|(1<<12))!=0 {
+                    return Err(UsbKbdError::InvalidMmio("xHCI halted during EP0"));
+                }
+            }
+            core::hint::spin_loop();continue;
+        }
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
         let typ=(control>>10)&63;
-        if typ==34{acknowledge_event(controller)?;continue;}
+        if background_event(typ){acknowledge_event(controller)?;continue;}
         if typ==32 {
             let slot=(control>>24) as u8;let ep=(control>>16)&31;
             if slot!=slot_id || ep!=1 {defer_transfer_event(controller,word)?;continue;}
             let pointer=event.read_volatile();acknowledge_event(controller)?;
             if pointer==expected && (word as u32)>>24==1 {return Ok(());}
+            crate::kprintln!("[usb EP0] bank={} slot={} stage={} cc={} ptr={:#x} expected={:#x}",
+                controller.bank,slot_id,stage,(word as u32)>>24,pointer,expected);
             return Err(UsbKbdError::InvalidMmio(stage));
         }
         if typ==33 && controller.command_failed {acknowledge_event(controller)?;continue;}
@@ -3024,7 +3079,7 @@ fn route_async_event(control:u32,command_failed:bool,active_storage:Option<(u8,u
     let typ=(control>>10)&63;
     let slot=(control>>24) as u8;
     let ep=((control>>16)&31) as u8;
-    if typ==34 || (typ==33 && command_failed){return AsyncEventRoute::Ignore;}
+    if background_event(typ) || (typ==33 && command_failed){return AsyncEventRoute::Ignore;}
     if typ!=32{return AsyncEventRoute::Unknown;}
     if active_storage==Some((slot,ep)){return AsyncEventRoute::Storage;}
     if let Some(i)=hids.iter().position(|h|h.is_some_and(|h|
@@ -3049,6 +3104,12 @@ unsafe fn service_async_event(c:&mut XhciController,hids:&mut[Option<HidDeviceRe
     let control=(word>>32) as u32;
     if control&1 != u32::from(c.event_cycle){return Ok(false);}
     core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+    if (control>>10)&63==37 {
+        c.last_event_control=control;c.last_event_status=word as u32;c.last_event_pointer=event.read_volatile();
+        c.command_failed=true;c.last_command_error=Some(UsbKbdError::InvalidMmio("xHCI host controller event"));
+        acknowledge_event(c)?;
+        return Err(UsbKbdError::InvalidMmio("xHCI host controller event"));
+    }
     match route_async_event(control,c.command_failed,active_storage,hids){
         AsyncEventRoute::Ignore=>{acknowledge_event(c)?;Ok(true)}
         AsyncEventRoute::Hid(i)=>{
@@ -3638,6 +3699,14 @@ mod tests {
         assert_eq!(choice,RootChoice::Ambiguous);
         choice.observe((2,8));
         assert_eq!(choice,RootChoice::Ambiguous);
+    }
+
+    #[test]
+    fn control_wait_handles_microframe_wrap_and_background_events(){
+        assert!(!control_deadline_elapsed(16000, (16000+3999)&0x3fff));
+        assert!(control_deadline_elapsed(16000, (16000+4000)&0x3fff));
+        for typ in [34,38,39]{assert!(background_event(typ));}
+        for typ in [32,33,37]{assert!(!background_event(typ));}
     }
 
     #[test]

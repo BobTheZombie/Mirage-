@@ -18,7 +18,11 @@ struct Hub {
 pub(super) struct Topology {
     started:bool,
     admission_blocked:bool,
-    connected:u32,pending:u32,protected:u32,
+    connected:u32,pending:u32,protected:u32,disconnect_pending:u32,
+    recovery_attempts:u8,recovery_error:Option<UsbKbdError>,
+    recovery_stage:&'static str,
+    last_hid_iface:u8,last_hid_error:Option<UsbKbdError>,
+    last_detach_port:u8,last_detach_status:u32,
     frame:u32,elapsed:u32,
     next_hid:usize,hub_cursor:usize,
     hubs:[Option<Hub>;HUBS],
@@ -26,7 +30,9 @@ pub(super) struct Topology {
 }
 impl Topology {
     pub(super) const fn new()->Self{
-        Self{started:false,admission_blocked:false,connected:0,pending:0,protected:0,frame:0,elapsed:0,
+        Self{started:false,admission_blocked:false,connected:0,pending:0,protected:0,disconnect_pending:0,
+            recovery_attempts:0,recovery_error:None,recovery_stage:"none",
+            last_hid_iface:u8::MAX,last_hid_error:None,last_detach_port:0,last_detach_status:0,frame:0,elapsed:0,
             next_hid:0,hub_cursor:0,hubs:[None;HUBS],attaches:0,detaches:0,failures:0}
     }
 }
@@ -129,7 +135,14 @@ fn start_runtime(stack:&mut UsbDriverStackState,c:&mut XhciController,primary:bo
     }
     for port in 0..c.max_ports{
         let status=unsafe{root_status(c,port)};
-        if status&PORTSC_CCS!=0{stack.topology.connected|=root_bit(port);}
+        let bit=root_bit(port);
+        let admitted=stack.devices.iter().flatten().any(|d|d.active&&d.port==port);
+        if admitted || status&PORTSC_CCS!=0{stack.topology.connected|=bit;}
+        // A device may have arrived between the initial scan and baseline.
+        // Don't suppress its first deferred attach solely because CCS is set.
+        if !admitted && status&PORTSC_CCS!=0 && stack.topology.protected&bit==0{
+            stack.topology.pending|=bit;
+        }
         unsafe{clear_root_change(c,port,status);}
     }
     stack.topology.frame=unsafe{mmio_read32(c.runtime as *mut u8,0)}&0x3fff;
@@ -160,26 +173,37 @@ fn attach_root(stack:&mut UsbDriverStackState,c:&mut XhciController,port:u8){
 fn admit_hids(stack:&mut UsbDriverStackState,c:&mut XhciController,d:UsbDeviceRecord){
     if d.is_mass_storage_bot_candidate{return;}
     let mut candidates=[None;MAX_HID_DEVICES+2];
+    // A composite wireless receiver must not lose its mouse because a
+    // separate optional keyboard interface failed. Boot mouse takes priority;
+    // when there is no boot mouse, probe relative report interfaces first.
+    let keyboard_index=if d.mouse_interrupt_in.is_some(){1}else{MAX_HID_DEVICES+1};
     if d.is_hid_boot_keyboard_candidate{
-        candidates[0]=Some((d.hid_interface_number,UsbEndpointDescriptor{
+        candidates[keyboard_index]=Some((d.hid_interface_number,UsbEndpointDescriptor{
             address:d.interrupt_in_endpoint,attributes:3,max_packet_size:d.interrupt_in_max_packet_size,
             interval:d.interrupt_in_interval,max_burst:d.interrupt_in_max_burst,
             bytes_per_interval:d.interrupt_in_bytes_per_interval},true,0));
     }
     if let (Some(iface),Some(ep))=(d.mouse_interface,d.mouse_interrupt_in){
-        candidates[1]=Some((iface.number,ep,false,0));
+        candidates[0]=Some((iface.number,ep,false,0));
     }
     for (i,h) in d.report_hids.iter().enumerate(){
         if let Some(h)=h{
             if let Some(ep)=h.endpoint{
-                if h.descriptor_len!=0{candidates[i+2]=Some((h.interface.number,ep,false,h.descriptor_len));}
+                if h.descriptor_len!=0{
+                    let index=if keyboard_index==1{i+2}else{i};
+                    candidates[index]=Some((h.interface.number,ep,false,h.descriptor_len));
+                }
             }
         }
     }
     if candidates.iter().all(Option::is_none) || stack.topology.next_hid>=MAX_HID_DEVICES{return;}
-    if unsafe{ep0_control_no_data(c,d.id,d.slot_id,0,9,u16::from(d.configuration_value),0,"USB HID Set Configuration")}.is_err(){
-        stack.topology.failures=stack.topology.failures.saturating_add(1);return;
+    if let Err(error)=unsafe{ep0_control_no_data(c,d.id,d.slot_id,0,9,u16::from(d.configuration_value),0,"USB HID Set Configuration")}{
+        stack.topology.last_hid_error=Some(error);
+        stack.topology.failures=stack.topology.failures.saturating_add(1);
+        crate::kprintln!("[usb HID] bank={} slot={} SetConfiguration failed: {}",c.bank,d.slot_id,error.message());
+        return;
     }
+    let mut ready=[false;MAX_HID_DEVICES];
     for (iface,ep,keyboard,descriptor_len) in candidates.into_iter().flatten(){
         let index=stack.topology.next_hid;
         if index>=MAX_HID_DEVICES || c.command_failed{break;}
@@ -194,15 +218,40 @@ fn admit_hids(stack:&mut UsbDriverStackState,c:&mut XhciController,d:UsbDeviceRe
             polling_live:false,previous_report:HidBootKeyboardReport::default(),keyboard_locks:0,
             boot_keyboard:keyboard,report_descriptor_len:descriptor_len,mouse_layout:None,
             reports_seen:0,reports_ignored:0};
-        let setup=unsafe{configure_hid_endpoint(c,&mut h)};
-        if setup==Ok(true) && unsafe{prime_interrupt_in_transfer(c,&h)}.is_ok(){
-            h.polling_live=true;
-            if keyboard{mark_source_online(InputRawSource::UsbHid);stack.keyboard_online=true;}
-            else{crate::kernel::input::mark_pointer_online(pointer_source(c.bank,index),true);}
-            crate::kprintln!("[usb HID] bank={} slot={} iface={} live",c.bank,d.slot_id,iface);
+        match unsafe{configure_hid_endpoint(c,&mut h)}{
+            Ok(true)=>ready[index]=true,
+            Ok(false)=>crate::kprintln!("[usb HID] bank={} slot={} iface={} unsupported descriptor",c.bank,d.slot_id,iface),
+            Err(error)=>{
+                stack.topology.last_hid_iface=iface;
+                stack.topology.last_hid_error=Some(error);
+                stack.topology.failures=stack.topology.failures.saturating_add(1);
+                crate::kprintln!("[usb HID] bank={} slot={} iface={} setup failed: {}",c.bank,d.slot_id,iface,error.message());
+            }
         }
         stack.hids[index]=Some(h);
-        if setup.is_err(){stack.topology.failures=stack.topology.failures.saturating_add(1);break;}
+        // Only failed EP0 or a poisoned command ring blocks the entire device.
+        // A completed, unsuccessful Configure Endpoint may be endpoint-local.
+        if c.command_failed || c.ep0_failed&(1u32<<(d.id-1))!=0{break;}
+    }
+    // No new endpoint on this device is primed until all sibling setup
+    // completes; this keeps extra interrupt completions out of control waits.
+    for index in 0..ready.len(){
+        if !ready[index] || unsafe{mmio_read32(c.op as *mut u8,4)}&(USBSTS_HCH|(1<<2)|(1<<12))!=0{continue;}
+        let Some(mut h)=stack.hids[index] else{continue;};
+        match unsafe{prime_interrupt_in_transfer(c,&h)}{
+            Ok(())=>{
+                h.polling_live=true;
+                if h.boot_keyboard{mark_source_online(InputRawSource::UsbHid);stack.keyboard_online=true;}
+                else{crate::kernel::input::mark_pointer_online(pointer_source(c.bank,index),true);}
+                crate::kprintln!("[usb HID] bank={} slot={} iface={} live",c.bank,d.slot_id,h.interface_number);
+            }
+            Err(error)=>{
+                stack.topology.last_hid_iface=h.interface_number;
+                stack.topology.last_hid_error=Some(error);
+                stack.topology.failures=stack.topology.failures.saturating_add(1);
+            }
+        }
+        stack.hids[index]=Some(h);
     }
     unsafe{retire_deferred(c,&mut stack.hids);}
 }
@@ -258,6 +307,12 @@ fn detach_root(stack:&mut UsbDriverStackState,c:&mut XhciController,port:u8){
         if h.is_some_and(|h|h.root==port){*h=None;}
     }
 }
+fn root_connection_lost(status:u32)->bool{
+    // On a USB2 reconnect, CCS may already be set but PED remains clear
+    // until the port is reset. A late CSC on a still-enabled live link is
+    // not itself proof that an admitted slot needs to be disabled.
+    status&(PORTSC_CCS|PORTSC_PED)!=(PORTSC_CCS|PORTSC_PED)
+}
 fn poll_roots(stack:&mut UsbDriverStackState,c:&mut XhciController){
     let mut attached=false;
     for port in 0..c.max_ports{
@@ -267,21 +322,35 @@ fn poll_roots(stack:&mut UsbDriverStackState,c:&mut XhciController){
         let previous=stack.topology.connected&bit!=0;
         let changed=status&CSC!=0;
         unsafe{clear_root_change(c,port,status);}
-        if stack.topology.protected&bit!=0{
-            // Root disk removal belongs to BOT. Do not reset its port,
-            // issue Disable Slot, or attach a replacement.
-            continue;
+        if stack.topology.protected&bit!=0{continue;}
+        let has_slot=stack.devices.iter().flatten().any(|d|d.active&&d.port==port);
+        if previous && has_slot{
+            if stack.topology.disconnect_pending&bit!=0{
+                // One full polling interval has elapsed. A link that did
+                // physically disappear must be re-addressed even if it has
+                // already reconnected.
+                stack.topology.disconnect_pending&=!bit;
+                stack.topology.last_detach_port=port+1;
+                stack.topology.last_detach_status=status;
+                crate::kprintln!("[usb hotplug] bank={} port={} detach PORTSC={:#x}",c.bank,port+1,status);
+                detach_root(stack,c,port);
+                stack.topology.pending&=!bit;
+                if connected{stack.topology.pending|=bit;}
+                else{stack.topology.connected&=!bit;}
+                continue;
+            }
+            if root_connection_lost(status){
+                stack.topology.disconnect_pending|=bit;
+                continue;
+            }
         }
         if connected{stack.topology.connected|=bit;}else{stack.topology.connected&=!bit;}
-        let (remove,add)=connection_edge(previous,connected,changed);
-        if remove{detach_root(stack,c,port);stack.topology.pending&=!bit;}
-        if add{stack.topology.pending|=bit;continue;} // debounce for next poll
         if !connected{stack.topology.pending&=!bit;continue;}
+        if !previous || (changed&&!has_slot){stack.topology.pending|=bit;continue;}
         if stack.topology.pending&bit!=0 && !attached{
             attached=true;
             stack.topology.pending&=!bit;
             attach_root(stack,c,port);
-            // A reset may leave an old CSC set; baseline after enumeration.
             unsafe{clear_root_change(c,port,root_status(c,port));}
         }
     }
@@ -446,10 +515,17 @@ fn poll_hub_port(stack:&mut UsbDriverStackState,c:&mut XhciController){
 }
 pub(super) fn poll_stack(stack:&mut UsbDriverStackState){
     let Some(mut c)=stack.xhci else{return;};
+    if unsafe{mmio_read32(c.op as *mut u8,4)}&(USBSTS_HCH|(1<<2)|(1<<12))!=0{
+        for h in stack.hids.iter_mut().flatten(){release_hid(c.bank,h);}
+        c.command_failed=true;
+        if c.last_command_error.is_none(){c.last_command_error=Some(UsbKbdError::InvalidMmio("xHCI halted or host controller error"));}
+        stack.xhci=Some(c);
+        return;
+    }
     // Before runtime admission the original boot path can call this poll.
     // Release held input promptly if the root port physically disappeared.
     for h in stack.hids.iter_mut().flatten(){
-        if h.polling_live && unsafe{root_status(&c,h.port)}&PORTSC_CCS==0{release_hid(c.bank,h);}
+        if !stack.topology.started && h.polling_live && unsafe{root_status(&c,h.port)}&PORTSC_CCS==0{release_hid(c.bank,h);}
     }
     unsafe{retire_deferred(&mut c,&mut stack.hids);}
     for _ in 0..64{
@@ -468,8 +544,80 @@ pub(super) fn poll_stack(stack:&mut UsbDriverStackState){
     }
     stack.xhci=Some(c);
 }
+fn peer_recovery_allowed(bank:usize,is_primary:bool,storage:bool,live_hid:bool,attempts:u8,failed:bool)->bool{
+    bank!=0 && !is_primary && !storage && !live_hid && attempts==0 && failed
+}
+fn recover_peer(stack:&mut UsbDriverStackState){
+    let Some(old)=stack.xhci else{return;};
+    // Runtime PCI ownership stays on the BSP, like other device service.
+    // Do not reset hardware from an AP input poll.
+    if crate::arch::x86_64::diagnostic_current_cpu()!=Some(0){return;}
+    if !peer_recovery_allowed(old.bank,Some(old.function)==selected_xhci_function(),
+        stack.topology.protected!=0 || stack.storage_devices.iter().any(Option::is_some),
+        stack.hids.iter().flatten().any(|h|h.polling_live),
+        stack.topology.recovery_attempts,old.command_failed||stack.topology.admission_blocked){return;}
+    stack.topology.recovery_attempts=1;
+    stack.topology.recovery_stage=old.last_command_stage;
+    stack.topology.recovery_error=old.last_command_error;
+    crate::kprintln!("[xhci recovery] bank={} failed stage={} restarting isolated peer",old.bank,old.last_command_stage);
+    // A failed stop leaves the old DMA reservation quarantined. Do not
+    // reinitialize any buffers until both halt AND bus-master disable are proven.
+    if !unsafe{halt_and_disable_dma(old.op as *mut u8,old.function)}{
+        stack.topology.recovery_error=Some(UsbKbdError::InvalidMmio("peer halt/DMA disable failed"));
+        stack.topology.admission_blocked=true;
+        stack.topology.failures=stack.topology.failures.saturating_add(1);
+        stack.xhci=None; // quarantine the bank; no further polling or reset
+        return;
+    }
+    for h in stack.hids.iter_mut().flatten(){release_hid(old.bank,h);}
+    let prior=stack.topology;
+    stack.xhci=None;
+    stack.devices.fill(None);
+    stack.hids.fill(None);
+    stack.storage_devices.fill(None);
+    stack.keyboard_online=false;
+    stack.topology=Topology::new();
+    stack.topology.recovery_attempts=prior.recovery_attempts;
+    stack.topology.recovery_stage=prior.recovery_stage;
+    stack.topology.recovery_error=prior.recovery_error;
+    stack.topology.last_hid_iface=prior.last_hid_iface;
+    stack.topology.last_hid_error=prior.last_hid_error;
+    stack.topology.last_detach_port=prior.last_detach_port;
+    stack.topology.last_detach_status=prior.last_detach_status;
+    stack.topology.attaches=prior.attaches;
+    stack.topology.detaches=prior.detaches;
+    stack.topology.failures=prior.failures;
+    let result=unsafe{bring_up_xhci(old.cap as *mut u8,old.function,old.mmio_base,old.bar_len,old.bank)};
+    let mut c=match result{
+        Ok(c)=>c,
+        Err(error)=>{
+            let _=unsafe{halt_and_disable_dma(old.op as *mut u8,old.function)};
+            stack.topology.recovery_error=Some(error);
+            stack.topology.failures=stack.topology.failures.saturating_add(1);
+            return;
+        }
+    };
+    if let Err(error)=unsafe{submit_noop_command_and_wait(&mut c)}{
+        let _=unsafe{halt_and_disable_dma(c.op as *mut u8,c.function)};
+        stack.topology.recovery_error=Some(error);
+        stack.topology.failures=stack.topology.failures.saturating_add(1);
+        return;
+    }
+    c.runtime_events=true;
+    for port in 0..c.max_ports{
+        if unsafe{port_connected(c,port)}==Ok(true){attach_root(stack,&mut c,port);}
+    }
+    start_runtime(stack,&mut c,false);
+    stack.xhci=Some(c);
+    crate::kprintln!("[xhci recovery] bank={} restarted, command_failed={}",old.bank,c.command_failed);
+}
 pub(super) fn poll_peers(){
-    if let Some(mut peers)=PEERS.try_lock(){for stack in peers.iter_mut(){poll_stack(stack);}}
+    if let Some(mut peers)=PEERS.try_lock(){
+        for stack in peers.iter_mut(){
+            poll_stack(stack);
+            recover_peer(stack);
+        }
+    }
 }
 pub(super) fn diagnostics(stack:&UsbDriverStackState,out:&mut impl core::fmt::Write)->core::fmt::Result{
     let Some(c)=stack.xhci else{return Ok(());};
@@ -477,14 +625,35 @@ pub(super) fn diagnostics(stack:&UsbDriverStackState,out:&mut impl core::fmt::Wr
     writeln!(out,"xhci_controller: bank={} pci={:02x}:{:02x}.{} root_ports={} command_failed={} admission_blocked={} attempted={} hid_dma_used={} hotplug_attaches={} detaches={} failures={} protected={:#x}",
         c.bank,c.function.bus,c.function.device,c.function.function,c.max_ports,c.command_failed,stack.topology.admission_blocked,c.attempted,
         stack.topology.next_hid,stack.topology.attaches,stack.topology.detaches,stack.topology.failures,stack.topology.protected)?;
+    writeln!(out,"xhci_command: bank={} stage={} error={:?} cc={} USBSTS={:#x} event_control={:#x} event_status={:#x} pointer={:#x} expected={:#x}",
+        c.bank,c.last_command_stage,c.last_command_error,c.last_command_code,unsafe{mmio_read32(c.op as *mut u8,4)},
+        c.last_event_control,c.last_event_status,c.last_event_pointer,c.expected_command_pointer)?;
+    writeln!(out,"xhci_recovery: bank={} attempts={} prior_stage={} error={:?} last_hid_iface={} last_hid_error={:?} detach_port={} detach_portsc={:#x}",
+        c.bank,stack.topology.recovery_attempts,stack.topology.recovery_stage,stack.topology.recovery_error,
+        stack.topology.last_hid_iface,stack.topology.last_hid_error,stack.topology.last_detach_port,stack.topology.last_detach_status)?;
     for port in 0..c.max_ports{
         let status=unsafe{root_status(&c,port)};
-        writeln!(out,"usb_port: bank={} port={} usb_major={} portsc={:#010x}",c.bank,port+1,c.protocols[port as usize].major,status)?;
+        writeln!(out,"usb_port: bank={} port={} usb_major={} portsc={:#010x} connected={} enabled={}",c.bank,port+1,c.protocols[port as usize].major,status,
+            status&PORTSC_CCS!=0,status&PORTSC_PED!=0)?;
     }
     for d in stack.devices.iter().flatten(){
         writeln!(out,"usb_device: bank={} slot={} port={} parent={} downstream={} id={:04x}:{:04x} class={} active={} report_ifaces={}",
             c.bank,d.slot_id,d.port+1,d.parent_slot,d.hub_port,d.vendor_id,d.product_id,d.class,d.active,
             d.report_hids.iter().flatten().filter(|h|h.descriptor_len!=0&&h.endpoint.is_some()).count())?;
+        if d.is_hid_boot_keyboard_candidate{
+            writeln!(out,"usb_iface: bank={} slot={} iface={} mode=boot-keyboard ep={:#04x} packet={} interval={}",
+                c.bank,d.slot_id,d.hid_interface_number,d.interrupt_in_endpoint,d.interrupt_in_max_packet_size,d.interrupt_in_interval)?;
+        }
+        if let (Some(iface),Some(ep))=(d.mouse_interface,d.mouse_interrupt_in){
+            writeln!(out,"usb_iface: bank={} slot={} iface={} mode=boot-mouse ep={:#04x} packet={} interval={}",
+                c.bank,d.slot_id,iface.number,ep.address,ep.max_packet_size,ep.interval)?;
+        }
+        for h in d.report_hids.iter().flatten(){
+            if let Some(ep)=h.endpoint{
+                writeln!(out,"usb_iface: bank={} slot={} iface={} mode=report ep={:#04x} packet={} interval={} descriptor_bytes={}",
+                    c.bank,d.slot_id,h.interface.number,ep.address,ep.max_packet_size,ep.interval,h.descriptor_len)?;
+            }
+        }
     }
     for h in stack.topology.hubs.iter().flatten(){
         writeln!(out,"usb_hub: bank={} slot={} ports={} active={} connected={:#x}",c.bank,h.slot,h.ports,h.active,h.connected)?;
@@ -511,7 +680,8 @@ pub(super) fn peer_diagnostics(out:&mut impl core::fmt::Write)->core::fmt::Resul
     writeln!(out,"xhci_peers_online: {}",peers.iter().filter(|s|s.xhci.is_some()).count())?;
     for (i,s) in peers.iter().enumerate(){
         if s.xhci.is_some(){diagnostics(s,out)?;}
-        else if s.topology.failures!=0{writeln!(out,"xhci_peer_failed: bank={}",i+1)?;}
+        else if s.topology.failures!=0{writeln!(out,"xhci_peer_failed: bank={} recovery_attempts={} stage={} error={:?}",i+1,
+            s.topology.recovery_attempts,s.topology.recovery_stage,s.topology.recovery_error)?;}
     }
     Ok(())
 }
@@ -524,6 +694,21 @@ mod tests{
         assert_eq!(connection_edge(true,false,true),(true,false));
         assert_eq!(connection_edge(true,true,true),(true,true));
         assert_eq!(connection_edge(true,true,false),(false,false));
+    }
+    #[test]fn peer_recovery_never_resets_storage_or_live_input(){
+        assert!(peer_recovery_allowed(1,false,false,false,0,true));
+        assert!(!peer_recovery_allowed(0,false,false,false,0,true));
+        assert!(!peer_recovery_allowed(1,true,false,false,0,true));
+        assert!(!peer_recovery_allowed(1,false,true,false,0,true));
+        assert!(!peer_recovery_allowed(1,false,false,true,0,true));
+        assert!(!peer_recovery_allowed(1,false,false,false,1,true));
+        assert!(!peer_recovery_allowed(1,false,false,false,0,false));
+    }
+    #[test]fn root_hotplug_ignores_late_csc_on_enabled_link(){
+        assert!(!root_connection_lost(PORTSC_CCS|PORTSC_PED|CSC));
+        assert!(root_connection_lost(CSC));
+        assert!(root_connection_lost(PORTSC_CCS|CSC));
+        assert!(!root_connection_lost(PORTSC_CCS|PORTSC_PED));
     }
     #[test]fn hub_route_and_tt(){
         let h=Hub{device:1,slot:3,root:2,ports:4,speed:UsbSpeed::High,multi_tt:true,connected:0,pending:0,active:true};

@@ -109,9 +109,16 @@ boot protocol path. This supports many composite wireless receivers but not
 vendor-specific pairing/protocols, split-report mice, or all receiver models.
 As before, the writable QFS root must not share a USB device with HID.
 The bounded multi-controller implementation supports up to four controllers,
-32 lifetime device admissions and four lifetime HID DMA endpoints per
-controller, and up to four first-tier hubs with 15 downstream ports each.
-Disconnected DMA storage is not recycled within a boot. Root-port changes
+32 device admissions and four HID DMA endpoints per
+controller generation, and up to four first-tier hubs with 15 downstream ports each.
+Disconnected endpoint DMA is not recycled during a controller generation.
+A failed secondary controller with no live HID or storage may be restarted
+once per boot, from the BSP only and only after verified halt plus PCI bus
+master disable. Bank zero is never restarted by hotplug recovery. A failed
+quiesce leaves the peer quarantined. Composite receiver admission prioritizes
+mouse interfaces and primes new inputs after sibling configuration. Commands
+and EP0 controls have a bounded hardware-microframe deadline in addition to
+a spin ceiling. Root-port changes
 are polled/debounced; downstream hub status is polled round-robin. Nested
 hubs, storage behind hubs, late writable USB storage, absolute touchpad/tablet,
 wheel/side-button events and I2C HID remain unsupported. No controller reset
@@ -122,6 +129,12 @@ interface/endpoint candidates, report ID and length, live state, transfers and
 ignored reports. If the receiver is absent, try another direct port or a first-tier hub;
 if present but not live, record the full input diagnostics and boot messages.
 A growing ignored count may indicate unsupported reports, not mouse movement.
+For a Logitech receiver on a secondary controller, record both the
+`xhci_command:` and `xhci_recovery:` lines, and `usb_iface:`/ `usb_hid:`
+entries for its bank. The first contains the last command, completion code,
+controller status and event pointer; the second records any bounded peer
+restart and the most recent HID setup failure. The root port status line
+also decodes connected and enabled flags.
 
 In /proc/input expect usb_mouse_online or ps2_mouse_online to be true for the
 admitted device, and its report count to increase during input-smoke --mouse.
