@@ -3,7 +3,7 @@ use crate::kernel::device::MirageInputEvent;
 
 pub(super) const MOUSE_EVENT: u16 = 4;
 const CAPACITY: usize = 64;
-const SOURCES: usize = 5; // PS/2 plus the four xHCI HID endpoint slots.
+const SOURCES: usize = 17; // PS/2 plus 4 controller banks x 4 HID slots.
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RelativePointer {

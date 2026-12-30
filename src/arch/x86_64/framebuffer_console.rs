@@ -260,20 +260,81 @@ pub(crate) fn graphics_geometry()->Option<(usize,usize,usize)>{
 
 /// Privileged, bounded BGRX8888 tile presentation to the existing console
 /// scanout. This is a software overlay, not an exclusive modeset or GPU flip.
-/// Integrate with the shadow buffer so subsequent terminal output is coherent.
-pub(crate) fn graphics_blit(x:usize,y:usize,w:usize,h:usize,bytes:&[u8])->bool{
+/// Foreground input owners preserve the terminal shadow until lease release.
+/// Non-foreground tiles retain the existing console overlay semantics.
+pub(crate) fn graphics_blit(owner:u64,x:usize,y:usize,w:usize,h:usize,bytes:&[u8])->bool{
     if !matches!(render_mode(),BootRenderMode::Terminal|BootRenderMode::FramebufferConsole){return false;}
+    // Input ownership is the authority for a foreground display lease.
+    // Take this snapshot before the console lock to avoid lock inversion.
+    let foreground=owner!=0 && crate::kernel::input::grab_owner()==owner;
     let Some(mut guard)=CONSOLE.try_lock() else{return false;};
     if !matches!(render_mode(),BootRenderMode::Terminal|BootRenderMode::FramebufferConsole){return false;}
     let Some(c)=guard.as_mut() else{return false;};
-    blit_graphics_tile(c,x,y,w,h,bytes)
+    if c.graphics_owner!=0 && c.graphics_owner!=owner{return false;}
+    if foreground{
+        if !graphics_overlay(c,x,y,w,h,bytes){return false;}
+        c.graphics_owner=owner;
+        true
+    }else if c.graphics_owner!=0{
+        false // this caller lost the foreground lease
+    }else{blit_graphics_tile(c,x,y,w,h,bytes)}
+}
+
+/// Restore the terminal on explicit input release, foreground loss, exec
+/// or process death. Never overwrite an emergency/debug renderer.
+pub(crate) fn restore_graphics_owner(owner:u64){
+    if owner==0{return;}
+    let mut guard=CONSOLE.lock();
+    if let Some(c)=guard.as_mut(){
+        if c.graphics_owner!=owner{return;}
+        c.graphics_owner=0;
+        if matches!(render_mode(),BootRenderMode::Terminal|BootRenderMode::FramebufferConsole){
+            restore_graphics_pixels(c);
+        }
+    }
+}
+fn restore_graphics_pixels(c:&mut FramebufferConsole){
+    if let Some(shadow)=c.shadow.as_mut(){
+        // The hardware contains the overlay, not the terminal. Force a
+        // single full refresh from the continually maintained text shadow.
+        shadow.valid=false;
+        shadow.mark(DirtyRect{x0:0,y0:0,x1:c.mode.width(),y1:c.mode.height()});
+    }else{
+        // Without RAM shadow there is no old text to recover. Clear stale
+        // game pixels rather than exposing the last game frame.
+        c.clear(DEFAULT_BACKGROUND);
+    }
+    c.present();
+}
+fn graphics_overlay(c:&mut FramebufferConsole,x:usize,y:usize,w:usize,h:usize,bytes:&[u8])->bool{
+    if !valid_graphics_tile(c,x,y,w,h,bytes){return false;}
+    let pitch=c.mode.pitch();
+    let stride=c.mode.width();
+    for yy in 0..h{for xx in 0..w{
+        let i=(yy*w+xx)*4;
+        let word=c.encode((bytes[i+2],bytes[i+1],bytes[i]));
+        let offset=(y+yy)*stride+x+xx;
+        // The displayed copy tracks real scanout, while shadow.pixels
+        // remains the terminal. Preserve differential framebuffer speed.
+        let changed=if let Some(shadow)=c.shadow.as_mut(){
+            if !shadow.displayed.is_empty(){
+                let old=shadow.displayed[offset];shadow.displayed[offset]=word;
+                !shadow.valid || old!=word
+            }else{true}
+        }else{true};
+        if changed{unsafe{write_mmio_pixel(c.base,(y+yy)*pitch+(x+xx)*4,word);}}
+    }}
+    true
+}
+fn valid_graphics_tile(c:&FramebufferConsole,x:usize,y:usize,w:usize,h:usize,bytes:&[u8])->bool{
+    w!=0 && h!=0 && x.checked_add(w).is_some_and(|v|v<=c.mode.width()) &&
+        y.checked_add(h).is_some_and(|v|v<=c.mode.height()) &&
+        w.checked_mul(h).and_then(|v|v.checked_mul(4))==Some(bytes.len()) &&
+        bytes.len()<=mirage_gpu::runtime::MAX_TRANSFER
 }
 
 fn blit_graphics_tile(c:&mut FramebufferConsole,x:usize,y:usize,w:usize,h:usize,bytes:&[u8])->bool{
-    if w==0 || h==0 || x.checked_add(w).is_none_or(|v|v>c.mode.width()) ||
-        y.checked_add(h).is_none_or(|v|v>c.mode.height()) ||
-        w.checked_mul(h).and_then(|v|v.checked_mul(4))!=Some(bytes.len()) ||
-        bytes.len()>mirage_gpu::runtime::MAX_TRANSFER{return false;}
+    if !valid_graphics_tile(c,x,y,w,h,bytes){return false;}
     let stride=c.mode.width();
     let pitch=c.mode.pitch();
     for yy in 0..h{
@@ -508,6 +569,7 @@ struct FramebufferConsole {
     background: (u8, u8, u8),
     shadow:Option<Shadow>,
     batch_depth:u32,
+    graphics_owner:u64,
 }
 
 // The framebuffer console is protected by `CONSOLE`; its raw pointer refers to
@@ -536,6 +598,7 @@ impl FramebufferConsole {
             background: DEFAULT_BACKGROUND,
             shadow:Shadow::new(mode.width(),mode.height()),
             batch_depth:0,
+            graphics_owner:0,
         })
     }
 
@@ -549,6 +612,11 @@ impl FramebufferConsole {
         // Failure/debug/terminal ownership takes priority over a pending
         // milestone batch, even if the old owner was interrupted.
         if self.batch_depth!=0 && milestone_ui_active(){return;}
+        if self.graphics_owner!=0 && matches!(render_mode(),BootRenderMode::Terminal|BootRenderMode::FramebufferConsole){
+            // Keep accumulating console text in RAM; do not paint it over a
+            // foreground game. The lease release repaints once.
+            return;
+        }
         let Some(shadow)=self.shadow.as_mut() else{return;};
         let Some(rect)=shadow.dirty.take() else{return;};
         let width=self.mode.width();
@@ -966,6 +1034,25 @@ mod tests {
             blue_mask_size: 8,
             blue_mask_shift: 0,
         }
+    }
+
+    #[test]
+    fn foreground_overlay_restores_terminal_shadow_and_pitch() {
+        let mut pixels=[0xa5a5a5a5u32;20*16];
+        let mut info=framebuffer_info();
+        info.width=16;info.height=16;info.pitch=80;
+        info.address=VirtualAddress(pixels.as_mut_ptr() as u64);
+        let mut c=FramebufferConsole::new(info).unwrap();
+        c.clear(DEFAULT_BACKGROUND);
+        c.draw_glyph(0,8,b'A');
+        c.present();
+        let terminal=pixels;
+        assert!(graphics_overlay(&mut c,0,8,2,1,&[0,0,255,0,0,255,0,0]));
+        assert_ne!(pixels[8*20],terminal[8*20]);
+        assert_eq!(c.shadow.as_ref().unwrap().pixels[8*16],terminal[8*20]);
+        assert!(!graphics_overlay(&mut c,15,8,2,1,&[0;8]));
+        restore_graphics_pixels(&mut c);
+        assert_eq!(pixels,terminal);
     }
 
     #[test]

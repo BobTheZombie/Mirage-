@@ -85,9 +85,10 @@ smaller than 640x400, the adapter rejects it rather than writing outside bounds.
 Terminal graphics are a software overlay, not a hardware modeset.
 `doom --mirage-smoke` does not prove playable WAD loading or game timing.
 ## Relative mouse verification
-Plug a wired USB mouse or wireless receiver directly into a root port
-**before boot**. The selected xHCI storage controller is retained: the mouse
-must be attached to that controller, not a different controller or hub.
+Plug a wired USB mouse or wireless receiver into a root port before boot,
+then repeat by plugging it in at the shell. The selected xHCI storage
+controller retains exclusive BOT root ownership, while other admitted
+xHCI controllers independently enumerate HID devices and first-tier hubs.
 PS/2 uses the auxiliary channel of an admitted i8042 controller. The keyboard
 initialization is preserved; the optional mouse command sequence disables
 reporting, requests defaults/ID, enables reporting and restores the keyboard
@@ -107,12 +108,18 @@ The parser rejects absolute axes and unrelated reports; boot mice retain the
 boot protocol path. This supports many composite wireless receivers but not
 vendor-specific pairing/protocols, split-report mice, or all receiver models.
 As before, the writable QFS root must not share a USB device with HID.
-Hotplug re-enumeration, USB hubs, additional xHCI controllers, absolute
-touchpad/tablet, wheel/side-button events and I2C HID are not implemented.
+The bounded multi-controller implementation supports up to four controllers,
+32 lifetime device admissions and four lifetime HID DMA endpoints per
+controller, and up to four first-tier hubs with 15 downstream ports each.
+Disconnected DMA storage is not recycled within a boot. Root-port changes
+are polled/debounced; downstream hub status is polled round-robin. Nested
+hubs, storage behind hubs, late writable USB storage, absolute touchpad/tablet,
+wheel/side-button events and I2C HID remain unsupported. No controller reset
+or slot disable is attempted on the protected primary BOT root port.
 
 `/proc/input` now reports the retained xHCI BDF, enumerated USB VID:PID,
 interface/endpoint candidates, report ID and length, live state, transfers and
-ignored reports. If the receiver is absent, try another direct port and reboot;
+ignored reports. If the receiver is absent, try another direct port or a first-tier hub;
 if present but not live, record the full input diagnostics and boot messages.
 A growing ignored count may indicate unsupported reports, not mouse movement.
 
@@ -120,9 +127,12 @@ In /proc/input expect usb_mouse_online or ps2_mouse_online to be true for the
 admitted device, and its report count to increase during input-smoke --mouse.
 The smoke requires both axes and left/right press/release pairs, then releases
 the foreground grab. Test both transports separately; use a PS/2 relative
-mouse on an available auxiliary port or a direct USB mouse/receiver. Reboot with
-the device already connected when changing ports. Verify keyboard input and
-QFS I/O still work after each test.
+mouse on an available auxiliary port or a direct USB mouse/receiver. Unplug/replug the receiver after boot, without removing the QFS root disk.
+Verify keyboard input and QFS I/O still work after each test. For Doom,
+quit normally and with Ctrl+Escape; verify that the terminal shadow is
+restored and no game pixels remain. Foreground graphics leases end on
+input release, foreground loss, exec or process exit. The fallback without
+a RAM shadow clears stale game pixels instead of recovering old text.
 
 Host regression: `make -C userspace/doom mouse-host-check keymap-host-check`. Rust tests cover the
 PS/2 parser, boot HID mouse reports, composite endpoint selection/event

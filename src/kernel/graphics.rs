@@ -129,7 +129,7 @@ fn present(owner:u64,handle:u64,offset:usize,xy:u64,wh:u64)->Result<u64,Error>{
     };
     // No graphics object lock while entering the display/console backend.
     #[cfg(feature="hw-framebuffer")]
-    if crate::arch::x86_64::framebuffer_console::graphics_blit(x,y,w,h,&pixels) {
+    if crate::arch::x86_64::framebuffer_console::graphics_blit(owner,x,y,w,h,&pixels) {
         PRESENTS.fetch_add(1,Ordering::Relaxed);
         PRESENT_BYTES.fetch_add(len as u64,Ordering::Relaxed);
         return Ok(0);

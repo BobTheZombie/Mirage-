@@ -78,7 +78,7 @@ fn bulk_packet_supported(speed: UsbSpeed, packet: u16, burst: Option<u8>) -> boo
     }
 }
 fn bot_candidate(d: &UsbDeviceRecord) -> bool {
-    d.is_mass_storage_bot_candidate && !d.is_hid_boot_keyboard_candidate && d.mouse_interrupt_in.is_none() && d.report_hids.iter().all(Option::is_none) &&
+    d.active && d.parent_slot==0 && d.hub_interface.is_none() && d.is_mass_storage_bot_candidate && !d.is_hid_boot_keyboard_candidate && d.mouse_interrupt_in.is_none() && d.report_hids.iter().all(Option::is_none) &&
         bulk_packet_supported(d.speed_class,d.bulk_in_max_packet_size,d.bulk_in_max_burst) &&
         bulk_packet_supported(d.speed_class,d.bulk_out_max_packet_size,d.bulk_out_max_burst) &&
         d.bulk_in_endpoint & 0x80 != 0 && d.bulk_out_endpoint & 0x80 == 0 &&
@@ -178,7 +178,7 @@ unsafe fn transfer(c: &mut XhciController, hids: &mut [Option<HidDeviceRecord>],
             no_progress=if delta==0 {no_progress+1024}else{0};
             if elapsed>=80_000 || no_progress>=BOT_EVENT_POLL_LIMIT {break;}
         }
-        let event = core::ptr::addr_of!(XHCI_EVENT_RING.0) .cast::<u64>().add(c.event_index*2);
+        let event = core::ptr::addr_of!(XHCI_EVENT_RING[c.bank].0) .cast::<u64>().add(c.event_index*2);
         let word = core::ptr::read_volatile(event.add(1));
         let control = (word >> 32) as u32;
         if control & 1 != u32::from(c.event_cycle) { core::hint::spin_loop(); continue; }
@@ -404,13 +404,14 @@ unsafe fn negotiate_cache(c:&mut XhciController,hids:&mut[Option<HidDeviceRecord
 }
 
 unsafe fn configure(c: &mut XhciController, dev: UsbDeviceRecord, disk: &Disk) -> Result<(), UsbKbdError> {
+    if c.bank!=0 {return Err(error());}
     ep0_control_no_data(c,dev.id,dev.slot_id,0,9,dev.configuration_value as u16,0,"USB BOT SET_CONFIGURATION")?;
     let index = (dev.id-1) as usize;
-    let context = &mut XHCI_INPUT_CONTEXTS[index];
+    let context = &mut XHCI_INPUT_CONTEXTS[c.bank][index];
     context.0.fill(0);
     let stride = c.context_size as usize / 8;
     for i in 0..stride {
-        context.0[stride+i] = core::ptr::read_volatile(core::ptr::addr_of!(XHCI_DEVICE_CONTEXTS[index].0[i]));
+        context.0[stride+i] = core::ptr::read_volatile(core::ptr::addr_of!(XHCI_DEVICE_CONTEXTS[c.bank][index].0[i]));
     }
     let entries = disk.in_dci.max(disk.out_dci);
     let slot_word = context.0[stride] as u32;

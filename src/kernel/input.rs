@@ -464,8 +464,18 @@ fn raw_key(event: KeyboardEvent) -> u16 {
 
 pub fn grab_owner() -> u64 { INPUT_QUEUE.lock().owner }
 pub fn release_owner(owner: u64) {
-    let mut q = INPUT_QUEUE.lock();
-    if owner != 0 && q.owner == owner { q.owner = 0; q.head = 0; q.len = 0; q.pointer.clear(); q.terminal_pos=0;q.terminal_len=0; }
+    let released={
+        let mut q=INPUT_QUEUE.lock();
+        if owner!=0 && q.owner==owner {
+            q.owner=0;q.head=0;q.len=0;q.pointer.clear();q.terminal_pos=0;q.terminal_len=0;
+            true
+        }else{false}
+    };
+    // Restore after dropping the input lock; console logging can itself
+    // occur while other subsystems hold the framebuffer lock.
+    #[cfg(all(feature="hw-framebuffer",target_os="none",not(test)))]
+    if released{crate::arch::x86_64::framebuffer_console::restore_graphics_owner(owner);}
+    let _=released;
 }
 pub fn grab(owner: u64) -> Result<(), crate::kernel::fs::VfsError> {
     let mut q = INPUT_QUEUE.lock();

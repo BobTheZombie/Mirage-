@@ -6,6 +6,7 @@
 //! driver-service ownership model and avoid the old fragile inline HID init path.
 
 mod usb_bot;
+mod topology;
 #[path = "hid_relative.rs"]
 mod hid_relative;
 use hid_relative::{MouseLayout, MAX_REPORT_BYTES, parse_mouse_descriptor};
@@ -51,6 +52,9 @@ const MAX_USB_DEVICES: usize = 32;
 const MAX_ROOT_PORTS: usize = 32;
 const XHCI_EVENT_TRBS: usize = 256;
 const MAX_HID_DEVICES: usize = 4;
+// Bank zero belongs to the selected storage/primary controller. Peers own
+// permanent, disjoint banks; never switch a live controller onto another bank.
+pub(crate) const MAX_XHCI_CONTROLLERS: usize = 4;
 const MAX_STORAGE_DEVICES: usize = MAX_USB_DEVICES;
 const XHCI_PAGE_SIZE: usize = crate::kernel::memory::PAGE_SIZE;
 const XHCI_MAX_SCRATCHPADS: usize = 1024;
@@ -274,6 +278,7 @@ fn extended_capabilities(
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct XhciController {
+    bank: usize,
     function: PciFunction,
     mmio_base: usize,
     cap: usize,
@@ -290,6 +295,10 @@ struct XhciController {
     command_failed: bool,
     event_cycle: bool,
     event_index: usize,
+    runtime_events: bool,
+    deferred: [Option<(u64,u64)>; MAX_HID_DEVICES * 2],
+    attempted: u8,
+    ep0_failed: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -297,6 +306,11 @@ struct UsbDeviceRecord {
     id: u8,
     slot_id: u8,
     port: u8,
+    parent_slot:u8,
+    hub_port:u8,
+    active:bool,
+    class:u8,
+    hub_interface:Option<UsbInterfaceDescriptor>,
     vendor_id:u16,
     product_id:u16,
     endpoint_count: u8,
@@ -368,6 +382,7 @@ struct UsbDriverStackState {
     hids: [Option<HidDeviceRecord>; MAX_HID_DEVICES],
     storage_devices: [Option<UsbStorageDeviceRecord>; MAX_STORAGE_DEVICES],
     keyboard_online: bool,
+    topology:topology::Topology,
 }
 
 impl UsbDriverStackState {
@@ -379,6 +394,7 @@ impl UsbDriverStackState {
             hids: [None; MAX_HID_DEVICES],
             storage_devices: [None; MAX_STORAGE_DEVICES],
             keyboard_online: false,
+            topology:topology::Topology::new(),
         }
     }
 
@@ -391,6 +407,7 @@ impl UsbDriverStackState {
         self.hids = [None; MAX_HID_DEVICES];
         self.storage_devices = [None; MAX_STORAGE_DEVICES];
         self.keyboard_online = false;
+        self.topology=topology::Topology::new();
     }
 
     fn add_device(&mut self, record: UsbDeviceRecord) -> bool {
@@ -560,7 +577,7 @@ impl DriverModule for XhciHostModule {
             .registry
             .set_status(XHCI_MODULE, DriverStatus::ProbeAttempted);
 
-        let controller = unsafe { bring_up_xhci(mmio as *mut u8, function, bar0 as usize, bar_len) }
+        let controller = unsafe { bring_up_xhci(mmio as *mut u8, function, bar0 as usize, bar_len, 0) }
             .map_err(|error| match error {
                 UsbKbdError::DmaAllocationFailed => {
                     crate::kprintln!("AMD XHCI RINGS [FAILED: DMA allocation failed]");
@@ -738,6 +755,7 @@ impl DriverModule for UsbCoreModule {
                     reset += 1;
                     crate::kprintln!("[usb] port {} reset complete", port + 1);
                     attempted += 1;
+                    controller.attempted=attempted as u8;
                     let device_id = attempted as u8;
                     match unsafe { enumerate_usb_device(&mut controller, device_id, port) } {
                         Ok(record) => {
@@ -1170,7 +1188,9 @@ pub fn initialize_usb_driver_stack_with_platform(
     #[cfg(not(feature="qfs-root-usb"))]
     {
         select_xhci_from_platform(platform);
-        initialize_usb_driver_stack(hhdm_offset)
+        initialize_usb_driver_stack(hhdm_offset);
+        topology::start_primary_and_peers(platform);
+        usb_stack_status()
     }
 }
 
@@ -1225,11 +1245,12 @@ fn usb_stack_status()->UsbStackBootStatus {
         }
         _ => XhciKeyboardStatus::SkippedNoKeyboard,
     };
+    let (peer_host,peer_core,peer_hid,peer_keyboard)=topology::peer_status();
     UsbStackBootStatus {
-        xhci: stack.registry.status(XHCI_MODULE),
-        core: stack.registry.status(USB_CORE_MODULE),
-        hid: stack.registry.status(USB_HID_MODULE),
-        keyboard,
+        xhci: if peer_host{DriverStatus::Online}else{stack.registry.status(XHCI_MODULE)},
+        core: if peer_core{DriverStatus::Online}else{stack.registry.status(USB_CORE_MODULE)},
+        hid: if peer_hid || stack.hids.iter().flatten().any(|h|h.polling_live){DriverStatus::Online}else{stack.registry.status(USB_HID_MODULE)},
+        keyboard: if peer_keyboard || stack.has_live_boot_keyboard_polling(){XhciKeyboardStatus::Online}else{keyboard},
     }
 }
 
@@ -1268,8 +1289,8 @@ fn discover_usb_root(hhdm_offset:Option<u64>,platform:&PlatformRegistry<MAX_PLAT
                 RootScan::Found(root)=>selected.observe((device,root)),
                 RootScan::Ambiguous=>selected=RootChoice::Ambiguous,
             }
-            // All controllers share fixed command/event and scratchpad DMA.
-            // Never clear/reassign them until the old controller is halted
+            // Root discovery intentionally reuses bank zero serially.
+            // Never clear/reassign it until the old controller is halted
             // and PCI bus mastering has been disabled and read back.
             if !quiesce_current_controller() {unsafe_dma=true;}
             usb_bot::clear_root_probe();
@@ -1294,11 +1315,12 @@ fn discover_usb_root(hhdm_offset:Option<u64>,platform:&PlatformRegistry<MAX_PLAT
                 let online=USB_DRIVER_STACK.lock().registry.status(XHCI_MODULE)==DriverStatus::Online;
                 let admission=if online {usb_bot::admit_root(expected,attempt)}else{RootAdmission::Unavailable};
                 if admission==RootAdmission::Ready {
-                    // Configure HID only on the selected storage controller,
-                    // after all cache and identity probes. The runtime event
-                    // demultiplexer separates HID and synchronous BOT traffic.
+                    // Finish primary HID setup after all cache and identity
+                    // probes. Additional controllers use their own DMA banks
+                    // and never participate in writable BOT admission.
                     crate::boot_trace_substep!("[usb root]", "configure keyboard alongside admitted storage");
                     run_dependency_gated_module(&USB_KEYBOARD_MODULE_INSTANCE,USB_KBD_MODULE);
+                    topology::start_primary_and_peers(platform);
                     return usb_stack_status();
                 }
                 unsafe_dma=!quiesce_current_controller();
@@ -1921,8 +1943,9 @@ unsafe fn bring_up_xhci(
     function: PciFunction,
     mmio_base: usize,
     bar_len: usize,
+    bank: usize,
 ) -> Result<XhciController, UsbKbdError> {
-    if base.is_null() {
+    if base.is_null() || bank>=MAX_XHCI_CONTROLLERS {
         return Err(UsbKbdError::InvalidMmio("invalid MMIO base"));
     }
     crate::boot_trace_substep!("[xhci 04]", "read controller capabilities");
@@ -1962,7 +1985,7 @@ unsafe fn bring_up_xhci(
     crate::boot_trace_substep!("[xhci 07]", "configure DMA command and event rings");
     let context_size = if hccparams1 & (1 << 2) != 0 { 64 } else { 32 };
     let max_scratchpads = decode_max_scratchpad_buffers(hcsparams2);
-    configure_static_xhci_rings(op, base.add(rtsoff), max_scratchpads, function)?;
+    configure_static_xhci_rings(op, base.add(rtsoff), max_scratchpads, function, bank)?;
     mmio_write32(op, 0x38, max_slots as u32);
 
     // The early transport polls the event ring; do not enable an unowned IRQ.
@@ -1999,6 +2022,7 @@ unsafe fn bring_up_xhci(
         }
     }
     Ok(XhciController {
+        bank,
         function,
         mmio_base,
         cap: base as usize,
@@ -2014,6 +2038,7 @@ unsafe fn bring_up_xhci(
         command_failed: false,
         event_cycle: true,
         event_index: 0,
+        runtime_events: false, deferred:[None;MAX_HID_DEVICES * 2], attempted:0, ep0_failed:0,
     })
 }
 
@@ -2029,31 +2054,22 @@ struct XhciAlignedPageU64<const N: usize>([u64; N]);
 #[repr(C, align(4096))]
 struct XhciPage([u8; XHCI_PAGE_SIZE]);
 
-static mut XHCI_DCBAA: XhciAlignedU64<256> = XhciAlignedU64([0; 256]);
-static mut XHCI_SCRATCHPAD_POINTERS: XhciAlignedPageU64<XHCI_MAX_SCRATCHPADS> =
-    XhciAlignedPageU64([0; XHCI_MAX_SCRATCHPADS]);
-static mut XHCI_SCRATCHPAD_BUFFERS: [XhciPage; XHCI_MAX_SCRATCHPADS] =
-    [const { XhciPage([0; XHCI_PAGE_SIZE]) }; XHCI_MAX_SCRATCHPADS];
-static mut XHCI_COMMAND_RING: XhciAlignedU64<64> = XhciAlignedU64([0; 64]);
-static mut XHCI_EVENT_RING: XhciAlignedPageU64<{ XHCI_EVENT_TRBS * 2 }> =
-    XhciAlignedPageU64([0; XHCI_EVENT_TRBS * 2]);
-static mut XHCI_ERST: XhciAlignedU64<2> = XhciAlignedU64([0; 2]);
-static mut XHCI_INPUT_CONTEXTS: [XhciAlignedPageU64<512>; MAX_USB_DEVICES] =
-    [const { XhciAlignedPageU64([0; 512]) }; MAX_USB_DEVICES];
-static mut XHCI_DEVICE_CONTEXTS: [XhciAlignedPageU64<512>; MAX_USB_DEVICES] =
-    [const { XhciAlignedPageU64([0; 512]) }; MAX_USB_DEVICES];
-static mut XHCI_EP0_TRANSFER_RINGS: [XhciAlignedU64<64>; MAX_USB_DEVICES] =
-    [const { XhciAlignedU64([0; 64]) }; MAX_USB_DEVICES];
-static mut XHCI_EP0_DEQUEUE_INDEX: [usize; MAX_USB_DEVICES] = [0; MAX_USB_DEVICES];
-static mut XHCI_EP0_CYCLE: [bool; MAX_USB_DEVICES] = [true; MAX_USB_DEVICES];
-static mut XHCI_INTERRUPT_IN_RINGS: [XhciAlignedU64<64>; MAX_USB_DEVICES] =
-    [const { XhciAlignedU64([0; 64]) }; MAX_USB_DEVICES];
-static mut XHCI_INTERRUPT_IN_DEQUEUE_INDEX: [usize; MAX_USB_DEVICES] = [0; MAX_USB_DEVICES];
-static mut XHCI_INTERRUPT_IN_CYCLE: [bool; MAX_USB_DEVICES] = [true; MAX_USB_DEVICES];
-static mut USB_DESCRIPTOR_BUFFER: [XhciAlignedU64<64>; MAX_USB_DEVICES] =
-    [const { XhciAlignedU64([0; 64]) }; MAX_USB_DEVICES];
-static mut USB_INTERRUPT_REPORT_BUFFER: [XhciAlignedU64<8>; MAX_USB_DEVICES] =
-    [const { XhciAlignedU64([0; 8]) }; MAX_USB_DEVICES];
+static mut XHCI_DCBAA: [XhciAlignedU64<256>; MAX_XHCI_CONTROLLERS] = [const { XhciAlignedU64([0; 256]) }; MAX_XHCI_CONTROLLERS];
+static mut XHCI_SCRATCHPAD_POINTERS: [XhciAlignedPageU64<XHCI_MAX_SCRATCHPADS>; MAX_XHCI_CONTROLLERS] = [const { XhciAlignedPageU64([0; XHCI_MAX_SCRATCHPADS]) }; MAX_XHCI_CONTROLLERS];
+static mut XHCI_SCRATCHPAD_BUFFERS: [[XhciPage; XHCI_MAX_SCRATCHPADS]; MAX_XHCI_CONTROLLERS] = [const { [const { XhciPage([0; XHCI_PAGE_SIZE]) }; XHCI_MAX_SCRATCHPADS] }; MAX_XHCI_CONTROLLERS];
+static mut XHCI_COMMAND_RING: [XhciAlignedU64<64>; MAX_XHCI_CONTROLLERS] = [const { XhciAlignedU64([0; 64]) }; MAX_XHCI_CONTROLLERS];
+static mut XHCI_EVENT_RING: [XhciAlignedPageU64<{ XHCI_EVENT_TRBS * 2 }>; MAX_XHCI_CONTROLLERS] = [const { XhciAlignedPageU64([0; XHCI_EVENT_TRBS * 2]) }; MAX_XHCI_CONTROLLERS];
+static mut XHCI_ERST: [XhciAlignedU64<2>; MAX_XHCI_CONTROLLERS] = [const { XhciAlignedU64([0; 2]) }; MAX_XHCI_CONTROLLERS];
+static mut XHCI_INPUT_CONTEXTS: [[XhciAlignedPageU64<512>; MAX_USB_DEVICES]; MAX_XHCI_CONTROLLERS] = [const { [const { XhciAlignedPageU64([0; 512]) }; MAX_USB_DEVICES] }; MAX_XHCI_CONTROLLERS];
+static mut XHCI_DEVICE_CONTEXTS: [[XhciAlignedPageU64<512>; MAX_USB_DEVICES]; MAX_XHCI_CONTROLLERS] = [const { [const { XhciAlignedPageU64([0; 512]) }; MAX_USB_DEVICES] }; MAX_XHCI_CONTROLLERS];
+static mut XHCI_EP0_TRANSFER_RINGS: [[XhciAlignedU64<64>; MAX_USB_DEVICES]; MAX_XHCI_CONTROLLERS] = [const { [const { XhciAlignedU64([0; 64]) }; MAX_USB_DEVICES] }; MAX_XHCI_CONTROLLERS];
+static mut XHCI_EP0_DEQUEUE_INDEX: [[usize; MAX_USB_DEVICES]; MAX_XHCI_CONTROLLERS] = [const { [0; MAX_USB_DEVICES] }; MAX_XHCI_CONTROLLERS];
+static mut XHCI_EP0_CYCLE: [[bool; MAX_USB_DEVICES]; MAX_XHCI_CONTROLLERS] = [const { [true; MAX_USB_DEVICES] }; MAX_XHCI_CONTROLLERS];
+static mut XHCI_INTERRUPT_IN_RINGS: [[XhciAlignedU64<64>; MAX_USB_DEVICES]; MAX_XHCI_CONTROLLERS] = [const { [const { XhciAlignedU64([0; 64]) }; MAX_USB_DEVICES] }; MAX_XHCI_CONTROLLERS];
+static mut XHCI_INTERRUPT_IN_DEQUEUE_INDEX: [[usize; MAX_USB_DEVICES]; MAX_XHCI_CONTROLLERS] = [const { [0; MAX_USB_DEVICES] }; MAX_XHCI_CONTROLLERS];
+static mut XHCI_INTERRUPT_IN_CYCLE: [[bool; MAX_USB_DEVICES]; MAX_XHCI_CONTROLLERS] = [const { [true; MAX_USB_DEVICES] }; MAX_XHCI_CONTROLLERS];
+static mut USB_DESCRIPTOR_BUFFER: [[XhciAlignedU64<64>; MAX_USB_DEVICES]; MAX_XHCI_CONTROLLERS] = [const { [const { XhciAlignedU64([0; 64]) }; MAX_USB_DEVICES] }; MAX_XHCI_CONTROLLERS];
+static mut USB_INTERRUPT_REPORT_BUFFER: [[XhciAlignedU64<8>; MAX_USB_DEVICES]; MAX_XHCI_CONTROLLERS] = [const { [const { XhciAlignedU64([0; 8]) }; MAX_USB_DEVICES] }; MAX_XHCI_CONTROLLERS];
 
 /// Bounded early-boot xHCI DMA reservation ledger.
 ///
@@ -2118,7 +2134,7 @@ impl XhciEarlyDmaArena {
     }
 }
 
-static mut XHCI_EARLY_DMA_ARENA: XhciEarlyDmaArena = XhciEarlyDmaArena::new();
+static mut XHCI_EARLY_DMA_ARENA: [XhciEarlyDmaArena;MAX_XHCI_CONTROLLERS] = [XhciEarlyDmaArena::new();MAX_XHCI_CONTROLLERS];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum UsbEnumerationError {
@@ -2138,41 +2154,42 @@ unsafe fn configure_static_xhci_rings(
     runtime: *mut u8,
     max_scratchpads: usize,
     function: PciFunction,
+    bank: usize,
 ) -> Result<(), UsbKbdError> {
-    XHCI_EARLY_DMA_ARENA.reset();
-    XHCI_DCBAA.0.fill(0);
-    configure_xhci_scratchpads(max_scratchpads)?;
-    XHCI_COMMAND_RING.0.fill(0);
-    XHCI_EVENT_RING.0.fill(0);
-    XHCI_ERST.0.fill(0);
-    let command_ring_virt = core::ptr::addr_of_mut!(XHCI_COMMAND_RING.0) as u64;
-    let command_ring_dma = xhci_dma_address(
+    XHCI_EARLY_DMA_ARENA[bank].reset();
+    XHCI_DCBAA[bank].0.fill(0);
+    configure_xhci_scratchpads(max_scratchpads,bank)?;
+    XHCI_COMMAND_RING[bank].0.fill(0);
+    XHCI_EVENT_RING[bank].0.fill(0);
+    XHCI_ERST[bank].0.fill(0);
+    let command_ring_virt = core::ptr::addr_of_mut!(XHCI_COMMAND_RING[bank].0) as u64;
+    let command_ring_dma = xhci_dma_address(bank,
         command_ring_virt,
         core::mem::size_of::<XhciAlignedU64<64>>(),
         64,
     )?;
-    XHCI_COMMAND_RING.0[62] = command_ring_dma;
-    XHCI_COMMAND_RING.0[63] = ((6u64) << 42) | (1 << 33) | (1 << 32);
+    XHCI_COMMAND_RING[bank].0[62] = command_ring_dma;
+    XHCI_COMMAND_RING[bank].0[63] = ((6u64) << 42) | (1 << 33) | (1 << 32);
 
-    let dcbaa = xhci_dma_address(
-        core::ptr::addr_of_mut!(XHCI_DCBAA.0) as u64,
+    let dcbaa = xhci_dma_address(bank,
+        core::ptr::addr_of_mut!(XHCI_DCBAA[bank].0) as u64,
         core::mem::size_of::<XhciAlignedU64<256>>(),
         64,
     )?;
     let command_ring = command_ring_dma | 1;
-    let event_ring = xhci_dma_address(
-        core::ptr::addr_of_mut!(XHCI_EVENT_RING.0) as u64,
+    let event_ring = xhci_dma_address(bank,
+        core::ptr::addr_of_mut!(XHCI_EVENT_RING[bank].0) as u64,
         core::mem::size_of::<XhciAlignedPageU64<{ XHCI_EVENT_TRBS * 2 }>>(),
         XHCI_PAGE_SIZE,
     )?;
-    let erst = xhci_dma_address(
-        core::ptr::addr_of_mut!(XHCI_ERST.0) as u64,
+    let erst = xhci_dma_address(bank,
+        core::ptr::addr_of_mut!(XHCI_ERST[bank].0) as u64,
         core::mem::size_of::<XhciAlignedU64<2>>(),
         64,
     )?;
 
-    XHCI_ERST.0[0] = event_ring;
-    XHCI_ERST.0[1] = XHCI_EVENT_TRBS as u64;
+    XHCI_ERST[bank].0[0] = event_ring;
+    XHCI_ERST[bank].0[1] = XHCI_EVENT_TRBS as u64;
 
     // The controller is halted and all DMA buffers are initialized.
     // ERSTBA programming may fetch the segment table immediately, even
@@ -2211,10 +2228,10 @@ unsafe fn configure_static_xhci_rings(
 /// physical addresses reachable by the controller before USBCMD.RUN is set.
 /// Once Mirage grows a supervised DMA/IOMMU allocator, this static reservation
 /// should move behind that capability-managed allocator.
-unsafe fn configure_xhci_scratchpads(max_scratchpads: usize) -> Result<(), UsbKbdError> {
-    XHCI_SCRATCHPAD_POINTERS.0.fill(0);
+unsafe fn configure_xhci_scratchpads(max_scratchpads: usize,bank:usize) -> Result<(), UsbKbdError> {
+    XHCI_SCRATCHPAD_POINTERS[bank].0.fill(0);
     if max_scratchpads == 0 {
-        XHCI_DCBAA.0[0] = 0;
+        XHCI_DCBAA[bank].0[0] = 0;
         return Ok(());
     }
     if max_scratchpads > XHCI_MAX_SCRATCHPADS {
@@ -2223,7 +2240,7 @@ unsafe fn configure_xhci_scratchpads(max_scratchpads: usize) -> Result<(), UsbKb
         ));
     }
 
-    let pointer_array_virt = core::ptr::addr_of_mut!(XHCI_SCRATCHPAD_POINTERS.0) as u64;
+    let pointer_array_virt = core::ptr::addr_of_mut!(XHCI_SCRATCHPAD_POINTERS[bank].0) as u64;
     if pointer_array_virt as usize & (XHCI_PAGE_SIZE - 1) != 0 {
         return Err(UsbKbdError::InvalidMmio(
             "xHCI scratchpad pointer array is not page aligned",
@@ -2231,32 +2248,33 @@ unsafe fn configure_xhci_scratchpads(max_scratchpads: usize) -> Result<(), UsbKb
     }
     let pointer_array_bytes = max_scratchpads * core::mem::size_of::<u64>();
     let pointer_array_dma =
-        xhci_dma_address(pointer_array_virt, pointer_array_bytes, XHCI_PAGE_SIZE)?;
+        xhci_dma_address(bank,pointer_array_virt, pointer_array_bytes, XHCI_PAGE_SIZE)?;
 
     let mut index = 0usize;
     while index < max_scratchpads {
-        XHCI_SCRATCHPAD_BUFFERS[index].0.fill(0);
-        let buffer_virt = core::ptr::addr_of_mut!(XHCI_SCRATCHPAD_BUFFERS[index].0) as u64;
+        XHCI_SCRATCHPAD_BUFFERS[bank][index].0.fill(0);
+        let buffer_virt = core::ptr::addr_of_mut!(XHCI_SCRATCHPAD_BUFFERS[bank][index].0) as u64;
         if buffer_virt as usize & (XHCI_PAGE_SIZE - 1) != 0 {
             return Err(UsbKbdError::InvalidMmio(
                 "xHCI scratchpad buffer is not page aligned",
             ));
         }
-        let buffer_dma = xhci_dma_address(buffer_virt, XHCI_PAGE_SIZE, XHCI_PAGE_SIZE)?;
-        XHCI_SCRATCHPAD_POINTERS.0[index] = buffer_dma;
+        let buffer_dma = xhci_dma_address(bank,buffer_virt, XHCI_PAGE_SIZE, XHCI_PAGE_SIZE)?;
+        XHCI_SCRATCHPAD_POINTERS[bank].0[index] = buffer_dma;
         index += 1;
     }
 
-    XHCI_DCBAA.0[0] = pointer_array_dma;
+    XHCI_DCBAA[bank].0[0] = pointer_array_dma;
     Ok(())
 }
 
 unsafe fn xhci_dma_address(
+    bank:usize,
     virtual_address: u64,
     bytes: usize,
     alignment: usize,
 ) -> Result<u64, UsbKbdError> {
-    XHCI_EARLY_DMA_ARENA.dma_for_static(virtual_address, bytes, alignment)
+    XHCI_EARLY_DMA_ARENA[bank].dma_for_static(virtual_address, bytes, alignment)
 }
 
 unsafe fn dma_address(virtual_address: u64) -> Result<u64, UsbKbdError> {
@@ -2280,20 +2298,29 @@ unsafe fn submit_noop_command_and_wait(controller: &mut XhciController) -> Resul
     .map(|_| ())
 }
 
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+struct DevicePath {root:u8, parent_slot:u8, downstream:u8, tt_slot:u8, tt_port:u8, multi_tt:bool}
+impl DevicePath {
+    fn direct(root:u8)->Self{Self{root,parent_slot:0,downstream:0,tt_slot:0,tt_port:0,multi_tt:false}}
+    fn route(self)->u32{u32::from(self.downstream)}
+}
 unsafe fn enumerate_usb_device(
-    controller: &mut XhciController,
-    device_id: u8,
-    port: u8,
+    controller: &mut XhciController, device_id: u8, port: u8,
 ) -> Result<UsbDeviceRecord, UsbEnumerationError> {
-    let port_speed = read_port_speed(*controller, port);
+    let port_speed=read_port_speed(*controller,port);
     let speed_class=controller.protocols[port as usize].speed(port_speed);
-    if speed_class==UsbSpeed::Unknown {return Err(UsbEnumerationError::AddressDeviceFailed);}
+    enumerate_usb_path(controller,device_id,DevicePath::direct(port),port_speed,speed_class)
+}
+unsafe fn enumerate_usb_path(controller:&mut XhciController,device_id:u8,path:DevicePath,
+    port_speed:u8,speed_class:UsbSpeed)->Result<UsbDeviceRecord,UsbEnumerationError>{
+    let port=path.root;
+    if speed_class==UsbSpeed::Unknown{return Err(UsbEnumerationError::AddressDeviceFailed);}
     let slot_id = enable_slot(controller,controller.protocols[port as usize].slot_type)
         .map_err(|err| {
             crate::kprintln!("[usb scan] port {} Enable Slot: {}",port+1,err.message());
             UsbEnumerationError::AddressDeviceFailed
         })?;
-    prepare_device_contexts(controller, device_id, slot_id, port, port_speed,speed_class)
+    prepare_device_contexts(controller, device_id, slot_id, path, port_speed,speed_class)
         .map_err(|_| UsbEnumerationError::EndpointSetupFailed)?;
     address_device(controller, device_id, slot_id)
         .map_err(|err| {
@@ -2352,6 +2379,8 @@ unsafe fn enumerate_usb_device(
         id: device_id,
         slot_id,
         port,
+        parent_slot:path.parent_slot,hub_port:path.downstream,active:true,class:parsed_device.class,
+        hub_interface:config.hub_interface,
         vendor_id:parsed_device.vendor_id,product_id:parsed_device.product_id,
         endpoint_count: 1
             + u8::from(config.interrupt_in.is_some())
@@ -2431,11 +2460,11 @@ unsafe fn evaluate_ep0_packet_size(
     c:&mut XhciController,device_id:u8,slot_id:u8,packet:u8
 )->Result<(),UsbKbdError> {
     let index=(device_id-1) as usize;
-    let input=&mut XHCI_INPUT_CONTEXTS[index];
+    let input=&mut XHCI_INPUT_CONTEXTS[c.bank][index];
     input.0.fill(0);
     let stride=c.context_size as usize/8;
     for i in 0..stride {
-        input.0[2*stride+i]=core::ptr::read_volatile(core::ptr::addr_of!(XHCI_DEVICE_CONTEXTS[index].0[stride+i]));
+        input.0[2*stride+i]=core::ptr::read_volatile(core::ptr::addr_of!(XHCI_DEVICE_CONTEXTS[c.bank][index].0[stride+i]));
     }
     // Evaluate Context accepts EP0's Add flag and new Max Packet Size.
     write_context_u32(c,input,0,1,1<<1);
@@ -2454,7 +2483,7 @@ unsafe fn address_device(
     slot_id: u8,
 ) -> Result<(), UsbKbdError> {
     let input_context = dma_address(core::ptr::addr_of_mut!(
-        XHCI_INPUT_CONTEXTS[(device_id - 1) as usize].0
+        XHCI_INPUT_CONTEXTS[controller.bank][(device_id - 1) as usize].0
     ) as u64)?;
     let control = ((slot_id as u64) << 24) | ((TRB_TYPE_ADDRESS_DEVICE_COMMAND as u64) << 10) | 1;
     submit_command_and_wait_raw(
@@ -2498,13 +2527,13 @@ unsafe fn submit_command_and_wait_raw(
 ) -> Result<XhciCommandEvent, UsbKbdError> {
     if controller.command_failed { return Err(UsbKbdError::InvalidMmio("xHCI command ring unavailable")); }
     let index = controller.command_index.min(30);
-    let expected_dma=dma_address(core::ptr::addr_of!(XHCI_COMMAND_RING.0[index*2]) as u64)?;
+    let expected_dma=dma_address(core::ptr::addr_of!(XHCI_COMMAND_RING[controller.bank].0[index*2]) as u64)?;
     if index == 30 {
-        XHCI_COMMAND_RING.0[63] = ((6u64) << 42) | (1u64 << 33) | (u64::from(controller.command_cycle) << 32);
+        XHCI_COMMAND_RING[controller.bank].0[63] = ((6u64) << 42) | (1u64 << 33) | (u64::from(controller.command_cycle) << 32);
     }
     let cycle_control = (control & !1) | u64::from(controller.command_cycle);
-    XHCI_COMMAND_RING.0[index * 2] = parameter;
-    XHCI_COMMAND_RING.0[index * 2 + 1] = ((status as u64) & 0xffff_ffff) | (cycle_control << 32);
+    XHCI_COMMAND_RING[controller.bank].0[index * 2] = parameter;
+    XHCI_COMMAND_RING[controller.bank].0[index * 2 + 1] = ((status as u64) & 0xffff_ffff) | (cycle_control << 32);
     core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
     mmio_write32(controller.doorbells as *mut u8, 0, 0);
     let event=match wait_command_completion(controller,expected_dma,stage) {
@@ -2531,7 +2560,7 @@ unsafe fn wait_command_completion(
 ) -> Result<XhciCommandEvent, UsbKbdError> {
     let mut count = 0usize;
     while count < EVENT_POLL_LIMIT {
-        let event1 = core::ptr::read_volatile(core::ptr::addr_of!(XHCI_EVENT_RING.0[controller.event_index * 2 + 1]));
+        let event1 = core::ptr::read_volatile(core::ptr::addr_of!(XHCI_EVENT_RING[controller.bank].0[controller.event_index * 2 + 1]));
         let status = event1 as u32;
         let control = (event1 >> 32) as u32;
         if (control & 1) == controller.event_cycle as u32 && (control >> 10) & 0x3f == 34 {
@@ -2539,15 +2568,16 @@ unsafe fn wait_command_completion(
             count += 1;
             continue;
         }
-        if cfg!(feature="qfs-root-usb") && (control&1)==controller.event_cycle as u32 &&
+        if (control&1)==controller.event_cycle as u32 &&
             ((control>>10)&0x3f) as u8==TRB_TYPE_TRANSFER_EVENT {
-            acknowledge_event(controller)?;count+=1;continue;
+            defer_transfer_event(controller,event1)?;
+            count+=1;continue;
         }
         if (control & 1) == controller.event_cycle as u32
             && ((control >> 10) & 0x3f) as u8 == TRB_TYPE_COMMAND_COMPLETION_EVENT
         {
             core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-            let pointer=core::ptr::read_volatile(core::ptr::addr_of!(XHCI_EVENT_RING.0[controller.event_index*2]));
+            let pointer=core::ptr::read_volatile(core::ptr::addr_of!(XHCI_EVENT_RING[controller.bank].0[controller.event_index*2]));
             let completion_code = ((status >> 24) & 0xff) as u8;
             let slot_id = ((control >> 24) & 0xff) as u8;
             acknowledge_event(controller)?;
@@ -2569,7 +2599,7 @@ unsafe fn acknowledge_event(
         controller.event_cycle = !controller.event_cycle;
     }
     let erdp =
-        dma_address(core::ptr::addr_of!(XHCI_EVENT_RING.0[controller.event_index * 2]) as u64)? | (1 << 3);
+        dma_address(core::ptr::addr_of!(XHCI_EVENT_RING[controller.bank].0[controller.event_index * 2]) as u64)? | (1 << 3);
     let interrupter = (controller.runtime as *mut u8).add(0x20);
     mmio_write32(interrupter, 0x18, erdp as u32);
     mmio_write32(interrupter, 0x1c, (erdp >> 32) as u32);
@@ -2583,71 +2613,69 @@ unsafe fn prepare_device_contexts(
     controller: &XhciController,
     device_id: u8,
     slot_id: u8,
-    port: u8,
+    path:DevicePath,
     port_speed: u8,
     speed_class:UsbSpeed,
 ) -> Result<(), UsbKbdError> {
-    if device_id == 0 || device_id as usize > MAX_USB_DEVICES || slot_id == 0 {
+    if device_id == 0 || device_id as usize > MAX_USB_DEVICES || slot_id == 0 || slot_id>controller.max_slots {
         return Err(UsbKbdError::InvalidMmio("invalid USB device slot"));
     }
     let index = (device_id - 1) as usize;
-    XHCI_INPUT_CONTEXTS[index].0.fill(0);
-    XHCI_DEVICE_CONTEXTS[index].0.fill(0);
-    XHCI_EP0_TRANSFER_RINGS[index].0.fill(0);
-    XHCI_EP0_DEQUEUE_INDEX[index] = 0;
-    XHCI_EP0_CYCLE[index] = true;
-    XHCI_INTERRUPT_IN_RINGS[index].0.fill(0);
-    XHCI_INTERRUPT_IN_DEQUEUE_INDEX[index] = 0;
-    XHCI_INTERRUPT_IN_CYCLE[index] = true;
-    USB_INTERRUPT_REPORT_BUFFER[index].0.fill(0);
+    XHCI_INPUT_CONTEXTS[controller.bank][index].0.fill(0);
+    XHCI_DEVICE_CONTEXTS[controller.bank][index].0.fill(0);
+    XHCI_EP0_TRANSFER_RINGS[controller.bank][index].0.fill(0);
+    XHCI_EP0_DEQUEUE_INDEX[controller.bank][index] = 0;
+    XHCI_EP0_CYCLE[controller.bank][index] = true;
 
     let device_context =
-        dma_address(core::ptr::addr_of_mut!(XHCI_DEVICE_CONTEXTS[index].0) as u64)?;
-    XHCI_DCBAA.0[slot_id as usize] = device_context;
+        dma_address(core::ptr::addr_of_mut!(XHCI_DEVICE_CONTEXTS[controller.bank][index].0) as u64)?;
+    XHCI_DCBAA[controller.bank].0[slot_id as usize] = device_context;
 
-    write_context_u32(controller, &mut XHCI_INPUT_CONTEXTS[index], 0, 0, 0);
-    write_context_u32(controller, &mut XHCI_INPUT_CONTEXTS[index], 0, 1, 0x3);
+    write_context_u32(controller, &mut XHCI_INPUT_CONTEXTS[controller.bank][index], 0, 0, 0);
+    write_context_u32(controller, &mut XHCI_INPUT_CONTEXTS[controller.bank][index], 0, 1, 0x3);
 
-    let route_string = 0u32;
-    let slot_info = route_string | ((port_speed as u32) << 20) | (1 << 27);
-    write_context_u32(controller, &mut XHCI_INPUT_CONTEXTS[index], 1, 0, slot_info);
+    let route_string = path.route();
+    let slot_info = route_string | ((port_speed as u32) << 20) | (u32::from(path.multi_tt)<<25) | (1 << 27);
+    write_context_u32(controller, &mut XHCI_INPUT_CONTEXTS[controller.bank][index], 1, 0, slot_info);
     write_context_u32(
         controller,
-        &mut XHCI_INPUT_CONTEXTS[index],
+        &mut XHCI_INPUT_CONTEXTS[controller.bank][index],
         1,
         1,
-        (port as u32 + 1) << 16,
+        (u32::from(path.root) + 1) << 16,
     );
+    write_context_u32(controller,&mut XHCI_INPUT_CONTEXTS[controller.bank][index],1,2,
+        u32::from(path.tt_slot)|(u32::from(path.tt_port)<<8));
 
     let ep0_ring_dma =
-        dma_address(core::ptr::addr_of_mut!(XHCI_EP0_TRANSFER_RINGS[index].0) as u64)?;
-    XHCI_EP0_TRANSFER_RINGS[index].0[62] = ep0_ring_dma;
-    XHCI_EP0_TRANSFER_RINGS[index].0[63] = ((6u64) << 42) | (1u64 << 33) | (1u64 << 32);
+        dma_address(core::ptr::addr_of_mut!(XHCI_EP0_TRANSFER_RINGS[controller.bank][index].0) as u64)?;
+    XHCI_EP0_TRANSFER_RINGS[controller.bank][index].0[62] = ep0_ring_dma;
+    XHCI_EP0_TRANSFER_RINGS[controller.bank][index].0[63] = ((6u64) << 42) | (1u64 << 33) | (1u64 << 32);
 
     let ep0_type_control = 4u32 << 3;
     let ep0_packet = match speed_class { UsbSpeed::High=>64,UsbSpeed::Super=>512,_=>8 };
     write_context_u32(
         controller,
-        &mut XHCI_INPUT_CONTEXTS[index],
+        &mut XHCI_INPUT_CONTEXTS[controller.bank][index],
         2,
         1,
         ep0_type_control | (3 << 1) | (ep0_packet << 16),
     );
     write_context_u32(
         controller,
-        &mut XHCI_INPUT_CONTEXTS[index],
+        &mut XHCI_INPUT_CONTEXTS[controller.bank][index],
         2,
         2,
         (ep0_ring_dma as u32) | 1,
     );
     write_context_u32(
         controller,
-        &mut XHCI_INPUT_CONTEXTS[index],
+        &mut XHCI_INPUT_CONTEXTS[controller.bank][index],
         2,
         3,
         (ep0_ring_dma >> 32) as u32,
     );
-    write_context_u32(controller, &mut XHCI_INPUT_CONTEXTS[index], 2, 4, ep0_packet);
+    write_context_u32(controller, &mut XHCI_INPUT_CONTEXTS[controller.bank][index], 2, 4, ep0_packet);
     Ok(())
 }
 
@@ -2684,24 +2712,23 @@ unsafe fn ep0_get_descriptor_recipient(
     controller:&mut XhciController,device_id:u8,slot_id:u8,descriptor_type:u8,descriptor_index:u8,
     interface:Option<u8>,out:&mut[u8]
 )->Result<(),UsbKbdError>{
-    if out.is_empty() || out.len() > 512 {
+    ep0_control_read(controller,device_id,slot_id,if interface.is_some(){0x81}else{0x80},6,
+        u16::from(descriptor_index)|(u16::from(descriptor_type)<<8),u16::from(interface.unwrap_or(0)),out)
+}
+
+unsafe fn ep0_control_read(controller:&mut XhciController,device_id:u8,slot_id:u8,
+    request_type:u8,request:u8,value:u16,index_value:u16,out:&mut[u8])->Result<(),UsbKbdError>{
+    if device_id==0 || device_id as usize>MAX_USB_DEVICES || out.is_empty() || out.len() > 512 {
         return Err(UsbKbdError::InvalidMmio("invalid descriptor buffer"));
     }
     let index = (device_id - 1) as usize;
-    let buffer = &mut USB_DESCRIPTOR_BUFFER[index].0;
+    let buffer = &mut USB_DESCRIPTOR_BUFFER[controller.bank][index].0;
     buffer.fill(0);
     let buffer_dma = dma_address(buffer.as_mut_ptr() as u64)?;
-    let ring = &mut XHCI_EP0_TRANSFER_RINGS[index].0;
-    // Early enumeration/recovery uses a bounded, one-pass EP0 ring.
-    // Refuse exhaustion rather than wrapping before hardware reaches Link.
-    let start = XHCI_EP0_DEQUEUE_INDEX[index];
-    if start+3>31{return Err(UsbKbdError::InvalidMmio("early USB EP0 ring exhausted"));}
-    let cycle = u64::from(XHCI_EP0_CYCLE[index]);
-    let setup = (if interface.is_some(){0x81u64}else{0x80u64})
-        | (u64::from(interface.unwrap_or(0))<<32)
-        | ((6u64) << 8)
-        | (((descriptor_index as u64) | ((descriptor_type as u64) << 8)) << 16)
-        | ((out.len() as u64) << 48);
+    let (start,cycle)=reserve_ep0(controller,index,3)?;
+    let ring = &mut XHCI_EP0_TRANSFER_RINGS[controller.bank][index].0;
+    let setup = u64::from(request_type) | (u64::from(request)<<8)
+        | (u64::from(value)<<16) | (u64::from(index_value)<<32) | ((out.len() as u64)<<48);
     ring[start * 2] = setup;
     ring[start * 2 + 1] = 8u64 | (((2u64 << 10) | (1u64 << 6) | (3u64 << 16) | cycle) << 32);
     ring[start * 2 + 2] = buffer_dma;
@@ -2714,45 +2741,76 @@ unsafe fn ep0_get_descriptor_recipient(
         0,
         1,
     );
-    wait_transfer_completion(controller, slot_id, "USB descriptor control transfer")?;
-    XHCI_EP0_DEQUEUE_INDEX[index] += 3;
+    finish_ep0(controller,index,slot_id,start,3,"USB input control transfer")?;
     let bytes = core::slice::from_raw_parts(buffer.as_ptr() as *const u8, out.len());
     out.copy_from_slice(bytes);
     Ok(())
 }
 
+// Endpoint-zero controls execute under the controller lock. A completed
+// status-stage TRB is required before ring reuse; unrelated HID completions
+// are copied into a bounded per-controller deferred queue, then retired by
+// the normal HID handler without acknowledging the event a second time.
+unsafe fn reserve_ep0(c:&mut XhciController,index:usize,n:usize)->Result<(usize,u64),UsbKbdError>{
+    if index>=MAX_USB_DEVICES || c.ep0_failed&(1u32<<index)!=0 || !(2..=3).contains(&n){
+        return Err(UsbKbdError::InvalidMmio("EP0 unavailable"));
+    }
+    let ring=&mut XHCI_EP0_TRANSFER_RINGS[c.bank][index].0;
+    let mut start=XHCI_EP0_DEQUEUE_INDEX[c.bank][index];
+    let mut cycle=XHCI_EP0_CYCLE[c.bank][index];
+    if start+n>31 {
+        // Pad the unused tail with No-op Transfer TRBs; a control TD never
+        // straddles the Link. There is no outstanding prior control TD.
+        for i in start..31 {ring[i*2]=0;ring[i*2+1]=(8u64<<42)|(u64::from(cycle)<<32);}
+        ring[63]=(6u64<<42)|(1<<33)|(u64::from(cycle)<<32);
+        start=0;cycle=!cycle;
+    }
+    if start+n==31 {ring[63]=(6u64<<42)|(1<<33)|(u64::from(cycle)<<32);}
+    XHCI_EP0_DEQUEUE_INDEX[c.bank][index]=start;
+    XHCI_EP0_CYCLE[c.bank][index]=cycle;
+    Ok((start,u64::from(cycle)))
+}
+unsafe fn finish_ep0(c:&mut XhciController,index:usize,slot:u8,start:usize,n:usize,stage:&'static str)->Result<(),UsbKbdError>{
+    let expected=dma_address(core::ptr::addr_of!(XHCI_EP0_TRANSFER_RINGS[c.bank][index].0[(start+n-1)*2]) as u64)?;
+    if let Err(e)=wait_transfer_completion(c,slot,expected,stage){
+        c.ep0_failed|=1u32<<index;return Err(e);
+    }
+    let next=start+n;
+    XHCI_EP0_DEQUEUE_INDEX[c.bank][index]=next%31;
+    if next==31{XHCI_EP0_CYCLE[c.bank][index]=!XHCI_EP0_CYCLE[c.bank][index];}
+    Ok(())
+}
+unsafe fn defer_transfer_event(c:&mut XhciController,word:u64)->Result<(),UsbKbdError>{
+    let ep=((word>>48)&31) as u8;
+    if c.runtime_events && ep>1 {
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        let pointer=core::ptr::read_volatile(core::ptr::addr_of!(XHCI_EVENT_RING[c.bank].0[c.event_index*2]));
+        let free=c.deferred.iter_mut().find(|p|p.is_none()).ok_or(UsbKbdError::InvalidMmio("xHCI deferred transfer queue full"))?;
+        *free=Some((pointer,word));
+    }
+    acknowledge_event(c)
+}
 unsafe fn wait_transfer_completion(
-    controller: &mut XhciController,
-    slot_id: u8,
+    controller: &mut XhciController, slot_id: u8, expected:u64,
     stage: &'static str,
 ) -> Result<(), UsbKbdError> {
-    let mut count = 0usize;
-    while count < EVENT_POLL_LIMIT {
-        let event1 = core::ptr::read_volatile(core::ptr::addr_of!(XHCI_EVENT_RING.0[controller.event_index * 2 + 1]));
-        let status = event1 as u32;
-        let control = (event1 >> 32) as u32;
-        if (control & 1) == controller.event_cycle as u32 && (control >> 10) & 0x3f == 34 {
-            acknowledge_event(controller)?;
-            count += 1;
-            continue;
-        }
-        if cfg!(feature="qfs-root-usb") && (control&1)==controller.event_cycle as u32 &&
-            ((control>>10)&0x3f) as u8==TRB_TYPE_TRANSFER_EVENT &&
-            ((control>>24)&0xff) as u8!=slot_id {
-            acknowledge_event(controller)?;count+=1;continue;
-        }
-        if (control & 1) == controller.event_cycle as u32
-            && ((control >> 10) & 0x3f) as u8 == TRB_TYPE_TRANSFER_EVENT
-            && ((control >> 24) & 0xff) as u8 == slot_id
-        {
-            acknowledge_event(controller)?;
-            if ((status >> 24) & 0xff) as u8 == 1 {
-                return Ok(());
-            }
+    for _ in 0..EVENT_POLL_LIMIT {
+        let event=core::ptr::addr_of!(XHCI_EVENT_RING[controller.bank].0[controller.event_index*2]);
+        let word=event.add(1).read_volatile();
+        let control=(word>>32) as u32;
+        if control&1!=u32::from(controller.event_cycle){core::hint::spin_loop();continue;}
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        let typ=(control>>10)&63;
+        if typ==34{acknowledge_event(controller)?;continue;}
+        if typ==32 {
+            let slot=(control>>24) as u8;let ep=(control>>16)&31;
+            if slot!=slot_id || ep!=1 {defer_transfer_event(controller,word)?;continue;}
+            let pointer=event.read_volatile();acknowledge_event(controller)?;
+            if pointer==expected && (word as u32)>>24==1 {return Ok(());}
             return Err(UsbKbdError::InvalidMmio(stage));
         }
-        core::hint::spin_loop();
-        count += 1;
+        if typ==33 && controller.command_failed {acknowledge_event(controller)?;continue;}
+        return Err(UsbKbdError::InvalidMmio("unexpected xHCI EP0 event"));
     }
     Err(UsbKbdError::Timeout(stage))
 }
@@ -2767,11 +2825,10 @@ unsafe fn ep0_control_no_data(
     index_value: u16,
     stage: &'static str,
 ) -> Result<(), UsbKbdError> {
+    if device_id==0 || device_id as usize>MAX_USB_DEVICES{return Err(UsbKbdError::InvalidMmio("EP0 device ID"));}
     let index = (device_id - 1) as usize;
-    let ring = &mut XHCI_EP0_TRANSFER_RINGS[index].0;
-    let start = XHCI_EP0_DEQUEUE_INDEX[index];
-    if start+2>31{return Err(UsbKbdError::InvalidMmio("early USB EP0 ring exhausted"));}
-    let cycle = u64::from(XHCI_EP0_CYCLE[index]);
+    let (start,cycle)=reserve_ep0(controller,index,2)?;
+    let ring = &mut XHCI_EP0_TRANSFER_RINGS[controller.bank][index].0;
     let setup = (request_type as u64)
         | ((request as u64) << 8)
         | ((value as u64) << 16)
@@ -2786,9 +2843,7 @@ unsafe fn ep0_control_no_data(
         0,
         1,
     );
-    wait_transfer_completion(controller, slot_id, stage)?;
-    XHCI_EP0_DEQUEUE_INDEX[index] += 2;
-    Ok(())
+    finish_ep0(controller,index,slot_id,start,2,stage)
 }
 
 unsafe fn configure_hid_endpoint(controller:&mut XhciController,hid:&mut HidDeviceRecord)
@@ -2850,31 +2905,31 @@ unsafe fn configure_interrupt_in_endpoint_context(
     let endpoint_context_index = endpoint_number * 2 + 1;
     // Input context has a control context before the slot and endpoint contexts.
     let input_endpoint_index = endpoint_context_index + 1;
-    XHCI_INPUT_CONTEXTS[device_index].0.fill(0);
+    XHCI_INPUT_CONTEXTS[controller.bank][device_index].0.fill(0);
     let stride = controller.context_size as usize / 8;
     for i in 0..stride {
-        XHCI_INPUT_CONTEXTS[device_index].0[stride+i] = core::ptr::read_volatile(core::ptr::addr_of!(XHCI_DEVICE_CONTEXTS[device_index].0[i]));
+        XHCI_INPUT_CONTEXTS[controller.bank][device_index].0[stride+i] = core::ptr::read_volatile(core::ptr::addr_of!(XHCI_DEVICE_CONTEXTS[controller.bank][device_index].0[i]));
     }
-    let slot_word = XHCI_INPUT_CONTEXTS[device_index].0[stride] as u32;
-    write_context_u32(controller, &mut XHCI_INPUT_CONTEXTS[device_index], 1, 0,
+    let slot_word = XHCI_INPUT_CONTEXTS[controller.bank][device_index].0[stride] as u32;
+    write_context_u32(controller, &mut XHCI_INPUT_CONTEXTS[controller.bank][device_index], 1, 0,
         (slot_word & !(31 << 27)) | (((endpoint_context_index as u32).max(slot_word >> 27)) << 27));
-    write_context_u32(controller, &mut XHCI_INPUT_CONTEXTS[device_index], 1, 3, 0);
+    write_context_u32(controller, &mut XHCI_INPUT_CONTEXTS[controller.bank][device_index], 1, 3, 0);
     write_context_u32(
         controller,
-        &mut XHCI_INPUT_CONTEXTS[device_index],
+        &mut XHCI_INPUT_CONTEXTS[controller.bank][device_index],
         0,
         1,
         1 | (1u32 << endpoint_context_index),
     );
     let dma_index=hid.dma_index;
-    XHCI_INTERRUPT_IN_RINGS[dma_index].0.fill(0);
-    XHCI_INTERRUPT_IN_DEQUEUE_INDEX[dma_index]=0;
-    XHCI_INTERRUPT_IN_CYCLE[dma_index]=true;
-    USB_INTERRUPT_REPORT_BUFFER[dma_index].0.fill(0);
+    XHCI_INTERRUPT_IN_RINGS[controller.bank][dma_index].0.fill(0);
+    XHCI_INTERRUPT_IN_DEQUEUE_INDEX[controller.bank][dma_index]=0;
+    XHCI_INTERRUPT_IN_CYCLE[controller.bank][dma_index]=true;
+    USB_INTERRUPT_REPORT_BUFFER[controller.bank][dma_index].0.fill(0);
     let ring_dma =
-        dma_address(core::ptr::addr_of_mut!(XHCI_INTERRUPT_IN_RINGS[dma_index].0) as u64)?;
-    XHCI_INTERRUPT_IN_RINGS[dma_index].0[62] = ring_dma;
-    XHCI_INTERRUPT_IN_RINGS[dma_index].0[63] = ((6u64) << 42) | (1u64 << 33) | (1u64 << 32);
+        dma_address(core::ptr::addr_of_mut!(XHCI_INTERRUPT_IN_RINGS[controller.bank][dma_index].0) as u64)?;
+    XHCI_INTERRUPT_IN_RINGS[controller.bank][dma_index].0[62] = ring_dma;
+    XHCI_INTERRUPT_IN_RINGS[controller.bank][dma_index].0[63] = ((6u64) << 42) | (1u64 << 33) | (1u64 << 32);
     let (interval,max_esit)=hid_interrupt_parameters(hid.speed_class,hid.max_packet_size,
         hid.interval,hid.max_burst,hid.bytes_per_interval,
         if hid.boot_keyboard{8}else{hid.mouse_layout.map_or(3,|l|u16::from(l.report_bytes))})
@@ -2882,41 +2937,41 @@ unsafe fn configure_interrupt_in_endpoint_context(
     let ep_type_interrupt_in = 7u32 << 3;
     write_context_u32(
         controller,
-        &mut XHCI_INPUT_CONTEXTS[device_index],
+        &mut XHCI_INPUT_CONTEXTS[controller.bank][device_index],
         input_endpoint_index,
         0,
         interval << 16,
     );
     write_context_u32(
         controller,
-        &mut XHCI_INPUT_CONTEXTS[device_index],
+        &mut XHCI_INPUT_CONTEXTS[controller.bank][device_index],
         input_endpoint_index,
         1,
         ep_type_interrupt_in | (3 << 1) | ((hid.max_packet_size as u32) << 16),
     );
     write_context_u32(
         controller,
-        &mut XHCI_INPUT_CONTEXTS[device_index],
+        &mut XHCI_INPUT_CONTEXTS[controller.bank][device_index],
         input_endpoint_index,
         2,
         (ring_dma as u32) | 1,
     );
     write_context_u32(
         controller,
-        &mut XHCI_INPUT_CONTEXTS[device_index],
+        &mut XHCI_INPUT_CONTEXTS[controller.bank][device_index],
         input_endpoint_index,
         3,
         (ring_dma >> 32) as u32,
     );
     write_context_u32(
         controller,
-        &mut XHCI_INPUT_CONTEXTS[device_index],
+        &mut XHCI_INPUT_CONTEXTS[controller.bank][device_index],
         input_endpoint_index,
         4,
         ((max_esit as u32)<<16)|(hid_report_length(hid) as u32),
     );
     let input_context =
-        dma_address(core::ptr::addr_of_mut!(XHCI_INPUT_CONTEXTS[device_index].0) as u64)?;
+        dma_address(core::ptr::addr_of_mut!(XHCI_INPUT_CONTEXTS[controller.bank][device_index].0) as u64)?;
     let control =
         ((hid.slot_id as u64) << 24) | ((TRB_TYPE_CONFIGURE_ENDPOINT_COMMAND as u64) << 10) | 1;
     let event=submit_command_and_wait_raw(
@@ -2943,10 +2998,10 @@ unsafe fn prime_interrupt_in_transfer(
     hid: &HidDeviceRecord,
 ) -> Result<(), UsbKbdError> {
     let index = hid.dma_index;
-    let ring = &mut XHCI_INTERRUPT_IN_RINGS[index].0;
-    let start = XHCI_INTERRUPT_IN_DEQUEUE_INDEX[index].min(30);
-    let cycle = u64::from(XHCI_INTERRUPT_IN_CYCLE[index]);
-    let report = &mut USB_INTERRUPT_REPORT_BUFFER[index].0;
+    let ring = &mut XHCI_INTERRUPT_IN_RINGS[controller.bank][index].0;
+    let start = XHCI_INTERRUPT_IN_DEQUEUE_INDEX[controller.bank][index].min(30);
+    let cycle = u64::from(XHCI_INTERRUPT_IN_CYCLE[controller.bank][index]);
+    let report = &mut USB_INTERRUPT_REPORT_BUFFER[controller.bank][index].0;
     report.fill(0);
     let report_dma = dma_address(report.as_mut_ptr() as u64)?;
     if start == 30 { ring[63] = (6u64 << 42) | (1 << 33) | (cycle << 32); }
@@ -2973,7 +3028,7 @@ fn route_async_event(control:u32,command_failed:bool,active_storage:Option<(u8,u
     if typ!=32{return AsyncEventRoute::Unknown;}
     if active_storage==Some((slot,ep)){return AsyncEventRoute::Storage;}
     if let Some(i)=hids.iter().position(|h|h.is_some_and(|h|
-        h.slot_id==slot && (h.interrupt_in_endpoint&15)*2+1==ep)){
+        h.polling_live && h.slot_id==slot && (h.interrupt_in_endpoint&15)*2+1==ep)){
         return AsyncEventRoute::Hid(i);
     }
     // No synchronous command/control waiter is active in this path.
@@ -2988,7 +3043,8 @@ fn route_async_event(control:u32,command_failed:bool,active_storage:Option<(u8,u
 /// can acknowledge a pending storage completion.
 unsafe fn service_async_event(c:&mut XhciController,hids:&mut[Option<HidDeviceRecord>],
     active_storage:Option<(u8,u8)>)->Result<bool,UsbKbdError>{
-    let event=core::ptr::addr_of!(XHCI_EVENT_RING.0).cast::<u64>().add(c.event_index*2);
+    retire_deferred(c,hids);
+    let event=core::ptr::addr_of!(XHCI_EVENT_RING[c.bank].0).cast::<u64>().add(c.event_index*2);
     let word=event.add(1).read_volatile();
     let control=(word>>32) as u32;
     if control&1 != u32::from(c.event_cycle){return Ok(false);}
@@ -2996,14 +3052,23 @@ unsafe fn service_async_event(c:&mut XhciController,hids:&mut[Option<HidDeviceRe
     match route_async_event(control,c.command_failed,active_storage,hids){
         AsyncEventRoute::Ignore=>{acknowledge_event(c)?;Ok(true)}
         AsyncEventRoute::Hid(i)=>{
-            let Some(hid)=hids[i].as_mut() else{return Ok(false);};
             let pointer=event.read_volatile();
             acknowledge_event(c)?;
-            if !hid.polling_live{return Ok(true);}
+            if let Some(hid)=hids[i].as_mut(){handle_hid_completion(c,hid,pointer,word)?;}
+            Ok(true)
+        }
+        _=>Ok(false),
+    }
+}
+
+fn pointer_source(bank:usize,index:usize)->usize{1+bank*MAX_HID_DEVICES+index}
+
+unsafe fn handle_hid_completion(c:&mut XhciController,hid:&mut HidDeviceRecord,pointer:u64,word:u64)->Result<(),UsbKbdError>{
+            if !hid.polling_live{return Ok(());}
             let index=hid.dma_index;
             let requested=hid_report_length(hid);
-            let head=XHCI_INTERRUPT_IN_DEQUEUE_INDEX[index];
-            let expected=dma_address(core::ptr::addr_of!(XHCI_INTERRUPT_IN_RINGS[index].0[head*2]) as u64);
+            let head=XHCI_INTERRUPT_IN_DEQUEUE_INDEX[c.bank][index];
+            let expected=dma_address(core::ptr::addr_of!(XHCI_INTERRUPT_IN_RINGS[c.bank][index].0[head*2]) as u64);
             let status=word as u32;
             let completion=(status>>24) as u8;
             let residual=(status&0x00ff_ffff) as usize;
@@ -3013,7 +3078,7 @@ unsafe fn service_async_event(c:&mut XhciController,hids:&mut[Option<HidDeviceRe
                 hid.polling_live=false;
                 crate::kprintln!("[usb] HID interrupt endpoint stopped: slot={} cc={} residue={}",hid.slot_id,completion,residual);
             }else{
-                let bytes=core::slice::from_raw_parts(USB_INTERRUPT_REPORT_BUFFER[index].0.as_ptr().cast::<u8>(),requested-residual);
+                let bytes=core::slice::from_raw_parts(USB_INTERRUPT_REPORT_BUFFER[c.bank][index].0.as_ptr().cast::<u8>(),requested-residual);
                 hid.reports_seen=hid.reports_seen.saturating_add(1);
                 if hid.boot_keyboard{
                     if residual==0 {
@@ -3029,11 +3094,11 @@ unsafe fn service_async_event(c:&mut XhciController,hids:&mut[Option<HidDeviceRe
                 }else{
                     let decoded=if let Some(layout)=hid.mouse_layout{layout.decode(bytes)}
                         else if hid.report_descriptor_len==0{decode_boot_mouse_report(bytes)}else{None};
-                    if let Some(sample)=decoded{crate::kernel::input::publish_pointer(index+1,sample,false);}
+                    if let Some(sample)=decoded{crate::kernel::input::publish_pointer(pointer_source(c.bank,index),sample,false);}
                     else{hid.reports_ignored=hid.reports_ignored.saturating_add(1);}
                 }
-                XHCI_INTERRUPT_IN_DEQUEUE_INDEX[index]=(head+1)%31;
-                if head==30{XHCI_INTERRUPT_IN_CYCLE[index]=!XHCI_INTERRUPT_IN_CYCLE[index];}
+                XHCI_INTERRUPT_IN_DEQUEUE_INDEX[c.bank][index]=(head+1)%31;
+                if head==30{XHCI_INTERRUPT_IN_CYCLE[c.bank][index]=!XHCI_INTERRUPT_IN_CYCLE[c.bank][index];}
                 if prime_interrupt_in_transfer(c,hid).is_err(){hid.polling_live=false;}
             }
             if !hid.polling_live{
@@ -3044,57 +3109,36 @@ unsafe fn service_async_event(c:&mut XhciController,hids:&mut[Option<HidDeviceRe
                 }
                 hid.previous_report=HidBootKeyboardReport::default();
                 hid.keyboard_locks=0;
-                if !hid.boot_keyboard {crate::kernel::input::mark_pointer_online(index+1,false);}
+                if !hid.boot_keyboard {crate::kernel::input::mark_pointer_online(pointer_source(c.bank,index),false);}
             }
-            Ok(true)
+    Ok(())
+}
+
+unsafe fn retire_deferred(c:&mut XhciController,hids:&mut[Option<HidDeviceRecord>]){
+    for i in 0..c.deferred.len(){
+        let Some((pointer,word))=c.deferred[i].take() else{continue;};
+        if let AsyncEventRoute::Hid(index)=route_async_event((word>>32) as u32,c.command_failed,None,hids){
+            if let Some(hid)=hids[index].as_mut(){
+                let head=XHCI_INTERRUPT_IN_DEQUEUE_INDEX[c.bank][hid.dma_index];
+                let expected=dma_address(core::ptr::addr_of!(XHCI_INTERRUPT_IN_RINGS[c.bank][hid.dma_index].0[head*2]) as u64);
+                // Deferred events from a disabled slot can never be routed
+                // to a newly admitted endpoint using a different DMA ring.
+                if expected==Ok(pointer){let _=handle_hid_completion(c,hid,pointer,word);}
+            }
         }
-        _=>Ok(false),
     }
 }
 
 pub(crate) fn hid_diagnostics(out:&mut impl core::fmt::Write)->core::fmt::Result{
-    let Some(stack)=USB_DRIVER_STACK.try_lock() else{return writeln!(out,"usb_hid_inventory: busy");};
-    if let Some(c)=stack.xhci{
-        writeln!(out,"xhci_selected: {:02x}:{:02x}.{} root_ports={}",c.function.bus,c.function.device,c.function.function,c.max_ports)?;
-    }
-    for d in stack.devices.iter().flatten(){
-        writeln!(out,"usb_device: slot={} port={} id={:04x}:{:04x} report_ifaces={}",d.slot_id,d.port+1,d.vendor_id,d.product_id,
-            d.report_hids.iter().flatten().filter(|h|h.descriptor_len!=0 && h.endpoint.is_some()).count())?;
-    }
-    writeln!(out,"usb_hid_candidates: {}",stack.hids.iter().flatten().count())?;
-    for h in stack.hids.iter().flatten(){
-        writeln!(out,"usb_hid: slot={} port={} iface={} ep={:#04x} mode={} live={} descriptor_bytes={} report_id={:?} report_bytes={:?} transfers={} ignored={}",
-            h.slot_id,h.port+1,h.interface_number,h.interrupt_in_endpoint,
-            if h.boot_keyboard{"boot-keyboard"}else if h.report_descriptor_len!=0{"report"}else{"boot-mouse"},
-            h.polling_live,h.report_descriptor_len,h.mouse_layout.map(|l|l.report_id),
-            h.mouse_layout.map(|l|l.report_bytes),h.reports_seen,h.reports_ignored)?;
-    }
-    Ok(())
+    if let Some(stack)=USB_DRIVER_STACK.try_lock(){
+        topology::diagnostics(&stack,out)?;
+    }else{writeln!(out,"usb_primary: busy")?;}
+    topology::peer_diagnostics(out)
 }
 
 pub fn poll_configured_hid_keyboards(){
-    let Some(mut stack)=USB_DRIVER_STACK.try_lock() else{return;};
-    let Some(mut c)=stack.xhci else{return;};
-    // An unplugged HID must not retain held keys or buttons. Its static
-    // ring remains reserved; re-enumeration/hotplug is not enabled.
-    for hid in stack.hids.iter_mut().flatten(){
-        if hid.polling_live &&
-            unsafe{mmio_read32(c.op as *mut u8,portsc_offset(hid.port))}&1==0 {
-            hid.polling_live=false;
-            if hid.boot_keyboard{
-                for event in diff_hid_boot_reports(hid.previous_report,HidBootKeyboardReport::default()).into_iter().flatten(){
-                    publish_keyboard_event(event);
-                }
-                hid.previous_report=HidBootKeyboardReport::default();hid.keyboard_locks=0;
-            }else{crate::kernel::input::mark_pointer_online(hid.dma_index+1,false);}
-        }
-    }
-    // Never wait for a device NAK or spin on an empty event ring. BOT polls
-    // use the same consumer while holding this lock.
-    for _ in 0..64 {
-        if !matches!(unsafe{service_async_event(&mut c,&mut stack.hids,None)},Ok(true)){break;}
-    }
-    stack.xhci=Some(c);
+    if let Some(mut stack)=USB_DRIVER_STACK.try_lock(){topology::poll_stack(&mut stack);}
+    topology::poll_peers();
 }
 
 fn decode_boot_mouse_report(bytes:&[u8])->Option<crate::kernel::input::RelativePointer>{
@@ -3398,6 +3442,7 @@ pub struct UsbConfigurationScan {
     pub hid_boot_mouse: Option<UsbInterfaceDescriptor>,
     pub mouse_interrupt_in: Option<UsbEndpointDescriptor>,
     pub report_hids: [Option<ReportHidCandidate>;MAX_HID_DEVICES],
+    pub hub_interface:Option<UsbInterfaceDescriptor>,
     pub mass_storage_bot: Option<UsbInterfaceDescriptor>,
     pub bulk_in: Option<UsbEndpointDescriptor>,
     pub bulk_out: Option<UsbEndpointDescriptor>,
@@ -3434,6 +3479,7 @@ pub fn scan_configuration_descriptor(bytes: &[u8]) -> Result<UsbConfigurationSca
         hid_boot_mouse: None,
         mouse_interrupt_in:None,
         report_hids:[None;MAX_HID_DEVICES],
+        hub_interface:None,
         mass_storage_bot: None,
         bulk_in: None,
         bulk_out: None,
@@ -3464,6 +3510,9 @@ pub fn scan_configuration_descriptor(bytes: &[u8]) -> Result<UsbConfigurationSca
                     subclass: bytes[offset + 6],
                     protocol: bytes[offset + 7],
                 };
+                if bytes[offset+3]==0 && interface.class==9 && scan.hub_interface.is_none(){
+                    scan.hub_interface=Some(interface);
+                }
                 if bytes[offset+3] == 0 && scan.hid_boot_keyboard.is_none() && interface.class == 0x03
                     && interface.subclass == 0x01
                     && interface.protocol == 0x01
@@ -3591,6 +3640,22 @@ mod tests {
         assert_eq!(choice,RootChoice::Ambiguous);
     }
 
+    #[test]
+    fn controller_dma_banks_are_disjoint_and_aligned(){
+        unsafe{
+            for i in 0..MAX_XHCI_CONTROLLERS{
+                let cmd=core::ptr::addr_of!(XHCI_COMMAND_RING[i].0) as usize;
+                let evt=core::ptr::addr_of!(XHCI_EVENT_RING[i].0) as usize;
+                let ctx=core::ptr::addr_of!(XHCI_DEVICE_CONTEXTS[i][0].0) as usize;
+                assert_eq!(cmd%64,0);assert_eq!(evt%4096,0);assert_eq!(ctx%4096,0);
+                for j in 0..i{
+                    assert_ne!(cmd,core::ptr::addr_of!(XHCI_COMMAND_RING[j].0) as usize);
+                    assert_ne!(evt,core::ptr::addr_of!(XHCI_EVENT_RING[j].0) as usize);
+                    assert_ne!(ctx,core::ptr::addr_of!(XHCI_DEVICE_CONTEXTS[j][0].0) as usize);
+                }
+            }
+        }
+    }
     fn test_hid(slot:u8,ep:u8)->HidDeviceRecord{
         HidDeviceRecord{device_id:slot,dma_index:usize::from(slot-1),port:0,slot_id:slot,interface_number:0,
             interrupt_in_endpoint:ep,max_packet_size:8,interval:10,speed_class:UsbSpeed::Full,
