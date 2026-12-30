@@ -103,9 +103,13 @@ AMDGPU_FIRMWARE ?= 0
 install-amdgpu-firmware:
 	python3 tools/stage-amdgpu-firmware.py "$(FIRMWARE_DIR)" "$(BUILD_DIR)/rootfs/usr/lib/firmware/amdgpu"
 
+DESKTOP ?= 0
 rootfs-stage: install-spider-rs install-gnu-programs
 ifeq ($(DOOM),1)
 	+$(MAKE) install-doom
+endif
+ifeq ($(DESKTOP),1)
+	+$(MAKE) install-desktop
 endif
 ifeq ($(AMDGPU_FIRMWARE),1)
 	+$(MAKE) install-amdgpu-firmware
@@ -942,3 +946,16 @@ install-doom: doom
 	git -C "$(DOOM_SOURCE)" show "$(DOOM_REVISION):LICENSE" > "$$license"; \
 	test -s "$$license"; install -Dm644 "$$license" "$(BUILD_DIR)/rootfs/usr/share/doc/doom/LICENSE"
 	@if test -n "$(DOOM_WAD)"; then install -Dm644 "$(DOOM_WAD)" "$(BUILD_DIR)/rootfs/usr/share/games/doom/game.wad"; fi
+
+
+# Native userspace graphical session (opt-in; terminal boot remains default).
+.PHONY: desktop desktop-host-check install-desktop
+desktop: gnu-sysroot
+	$(MAKE) -C userspace/desktop SYSROOT="$(abspath $(BUILD_DIR)/sysroot)" OBJDIR="$(abspath $(BUILD_DIR)/desktop)"
+	python3 tools/check-user-elf.py "$(BUILD_DIR)/desktop/mirage-dm"
+	python3 tools/check-user-elf.py "$(BUILD_DIR)/desktop/mirage-wm"
+desktop-host-check:
+	$(MAKE) -C userspace/desktop host-check
+install-desktop: desktop
+	install -Dm755 "$(BUILD_DIR)/desktop/mirage-dm" "$(BUILD_DIR)/rootfs/usr/bin/mirage-dm"
+	install -Dm755 "$(BUILD_DIR)/desktop/mirage-wm" "$(BUILD_DIR)/rootfs/usr/bin/mirage-wm"

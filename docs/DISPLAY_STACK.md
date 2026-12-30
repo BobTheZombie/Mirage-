@@ -106,3 +106,74 @@ Graphics components must receive only explicit authority:
 The supervisor remains responsible for policy, grants, revocation, restart, and
 session ownership. The kernel enforces low-level capability validity and IPC
 transport; it does not become a monolithic graphics stack.
+## Experimental local desktop (M1.1)
+
+This is an opt-in userspace milestone, **not** the completed `displayd` or
+Wayland compositor described above. The native Wayland architecture remains the
+target. The two static executables use Mirage's existing foreground input and
+graphics syscalls directly, and use CPU-rendered damage strips to present on the
+firmware framebuffer. They require the existing root graphics authority and a
+32-bit 640x400 through 4096x2160 display. No KMS, Linux fbdev, X11, Mesa, or GPU
+hardware acceleration is needed.
+
+* `mirage-dm`: a graphical session selector from an already authenticated root
+  console. Start desktop or return to the console with mouse or Enter/Escape.
+  Starting and exiting the desktop replaces the foreground process with the
+  appropriate session executable so the login shell retains job ownership.
+  `--start` bypasses the greeter and runs the desktop directly.
+* `mirage-wm`: compositing window manager with a visible cursor, click-to-focus,
+  drag, resize, minimize, maximize/restore, close, taskbar and Alt+Tab. Ctrl+Esc
+  or Exit ends the desktop; a session started in the greeter returns to it.
+* Built-in windows: up to six command consoles, file browsers or system views
+  in any combination. The command console uses bounded output capture and
+  executes real Bash commands; it is not an interactive terminal emulator
+  (no PTY, full-screen programs, shell completion or persistent shell state).
+  The file browser is read-only with bounded listings and previews. The system
+  view samples uptime, memory and QFS information when those proc nodes exist.
+* Optional Doom launcher hands off the display/input lease to the installed
+  executable and existing local IWAD at
+  `/usr/share/games/doom/game.wad`. On exit it reacquires the lease and redraws
+  the desktop. No game files are provided by the desktop.
+
+The desktop is not an authentication service, multiuser login, external GUI
+client protocol, or GPU-accelerated compositor. It does not change PID1, default
+boot target, or existing console ownership. Any writing done by a shell command
+is executed with the current root user's privileges. Closing a running command
+requests termination of its tracked process group; detached background tasks
+are not managed as desktop services.
+
+### Build and test
+
+```sh
+make desktop-host-check
+make desktop
+# When building the QFS USB image, include:
+make usb-qfs-image DESKTOP=1 GNU_FULL_PORTS="coreutils bash" \
+  USB_DISK_BYTES="$USB_DISK_BYTES"
+```
+
+Set `USB_DISK_BYTES` to the intended USB device's actual byte capacity, as for
+the standard QFS USB build. An existing flash needs a full rootfs update for
+these new executables; updating the ESP alone does not install them. Keep the
+usual full kernel configuration and optional firmware/Doom flags.
+
+On a booted Mirage root console:
+
+```sh
+mirage-wm --smoke
+mirage-dm
+```
+
+The smoke test acquires the real graphics/input lease, creates and composites
+three windows, reads the raw event queue, presents briefly, then restores the
+console. It does not establish physical mouse movement. For bare-metal acceptance
+move the USB mouse, open a second window, drag and resize it, minimize/restore
+via the taskbar, type `uname -a` in Terminal, open `/proc` in Files, and exit
+back to the greeter and console. Launch Doom if installed and confirm that
+quitting returns to the desktop. Test keyboard and QFS after returning to the
+console. The host regression checks window geometry, clipping, cursor bounds,
+key translation, shell output capture and bounded file enumeration. Both
+executables are checked for native static ELF layout. Physical input/scanout,
+foreground handoff and QEMU boot require runtime testing on a real Mirage
+system; host regression does not establish those behaviors.
+
