@@ -30,8 +30,15 @@
   has not yet been verified on physical silicon.
 * Native DoomGeneric GPL engine adapter: static ELF, 640x400 BGRX8888 centered
   CPU framebuffer tile, monotonic time, foreground raw input and exit cleanup.
-  Sound/music backend is **not active**. No OpenGL/SDL/X11, no game assets
-  included. Bare-metal gameplay rendering was observed on the Dell; native
+  Native digital sound effects are registered through Mirage's physical PCM
+  API, not SDL. The original userspace mixer parses bounded DMX SFX samples
+  from the locally supplied WAD, precaches up to 256 unique samples / 8 MiB
+  (or a smaller positive snd_cachesize), resamples to 48 kHz, and mixes
+  up to 32 voices with stereo panning and saturated S16LE output. The
+  nonblocking producer preserves short writes, bounds outstanding PCM to
+  20 KiB (~107 ms of audio), and starts short buffers via DRAIN. A hardware
+  open/stream failure disables effects without preventing gameplay. Music
+  remains disabled; no OpenGL/SDL/X11 or game assets included. Bare-metal gameplay rendering was observed on the Dell; native
   mouse gameplay remains to be validated.
   Upstream source: https://github.com/ozkl/doomgeneric/tree/e257a09527062bfb986b6e5e0780839b6cbd5b71
   License GPL-2.0-or-later, upstream LICENSE staged with the executable.
@@ -64,7 +71,7 @@ input-smoke                # press and release A; Escape aborts
 input-smoke --mouse        # move both axes, click/release left and right
 cat /proc/input            # verify mouse report counters advanced
 doom --mirage-smoke        # 300 ms original color tile; no WAD
-doom -iwad /usr/share/games/doom/game.wad -nosound -nomusic -nogui
+doom -iwad /usr/share/games/doom/game.wad -nomusic -nogui
 ```
 Arrow keys, Ctrl, Alt, Shift, Space and function keys use native events.
 Mouse motion turns/moves the player through the engine's relative pointer
@@ -135,9 +142,32 @@ requires the test to report hardware link retirement of exactly 192000 bytes.
 QEMU and VirtualBox are not installed in the development executor, so this
 test target is provided but not yet executed. Real AMD/Realtek codec routing,
 vendor-specific amplifier/GPIO quirks, CORB/RIRB fallback for controllers
-without working immediate verbs, MSI/interrupt-driven completion, and a
-Doom sound-effects mixer remain future hardware validation/extension work.
-The engine is still built with sound and music disabled.
+without working immediate verbs, and MSI/interrupt-driven completion remain
+future hardware validation/extension work.
+
+## Doom sound effects
+Run the physical tone test before launching the game. The startup message
+`DOOM audio: native HDA PCM open` confirms the PCM session opened, and the
+cache summary reports how many effects were admitted. Fire, open a door and
+move near a sound source; listen for stereo positioning. Exit normally and
+inspect `cat /proc/audio`: hardware-completed bytes should have increased
+beyond the tone test, with no HDA error. The application's accepted-byte
+counter is not proof of link retirement or audible output. A failed physical
+open/stream is not silently redirected to loopback. `-nosfx` or `-nosound`
+explicitly disables the effects module; `-nomusic` does not.
+If the test reports a hardware error or silence, record `/proc/audio` and
+whether speakers or wired headphones were used. The current driver is
+poll-driven, so long game stalls may cause audible gaps; pending mixed
+audio cannot be withdrawn on a channel stop. Close discards outstanding
+data. This is not a general audio server or a music synthesizer.
+
+Host regression: `make -C userspace/doom audio-host-check` tests synthetic
+samples, malformed DMX bounds, resampling, pan, saturation, channel limits,
+partial and zero writes, bounded queue lead and transport errors. The native
+adapter and patched pinned engine were compiled/linked against libmirage,
+and the static userspace ELF validator passed. No VM or physical playback
+was performed in the development executor. No WAD or game audio was
+downloaded or staged in the development executor.
 
 ## Register provenance
 * Intel High Definition Audio Specification, rev. 1.0a, chapters 3 and 7:

@@ -161,7 +161,7 @@ int main(int argc,char **argv) {
     for(int i=1;i<argc;i++)if(!strcmp(argv[i],"-nomouse"))mouse_enabled=0;
     extern int usemouse;
     usemouse=mouse_enabled;
-    /* The build intentionally has no sound/music backend or bundled WAD. */
+    /* Native HDA effects are registered in i_sound; music is disabled. */
     doomgeneric_Create(argc,argv);
     for (;;) doomgeneric_Tick();
 }
