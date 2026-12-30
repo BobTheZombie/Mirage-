@@ -13,6 +13,8 @@ use crate::kernel::sync::SpinLock;
 #[path = "input_pointer.rs"]
 mod pointer;
 pub use pointer::RelativePointer;
+#[path = "keymap_us.rs"]
+pub(crate) mod keymap_us;
 
 pub const INPUT_EVENT_TYPE_KEYBOARD: u16 = 1;
 pub const INPUT_EVENT_TYPE_VENDOR: u16 = 2;
@@ -170,6 +172,9 @@ struct InputQueue {
     observed_drops: u64,
     pointer: pointer::PointerQueue,
     prefer_pointer: bool,
+    terminal_pending: [u8;6],
+    terminal_pos: usize,
+    terminal_len: usize,
 }
 
 impl InputQueue {
@@ -192,6 +197,7 @@ impl InputQueue {
             observed_drops: 0,
             pointer: pointer::PointerQueue::new(),
             prefer_pointer: false,
+            terminal_pending:[0;6],terminal_pos:0,terminal_len:0,
         }
     }
 
@@ -343,22 +349,68 @@ pub(super) fn poll_hardware() {
     crate::arch::x86_64::ps2_keyboard::PS2_KEYBOARD_DRIVER.poll_hardware();
 }
 
+fn terminal_sequence(event:KeyboardEvent)->([u8;6],usize){
+    let mut out=[0;6];
+    if event.state!=KeyState::Pressed{return(out,0);}
+    let mut code=event.keycode;
+    // NumLock-off keypad emits normal navigation sequences, while raw
+    // applications retain the stable separate keypad identity.
+    if code==KeyCode::Char(0) && event.ascii.is_none(){
+        let (base,keypad)=match event.raw_source{
+            InputRawSource::Ps2=>(keymap_us::set1_base(event.raw_code),keymap_us::set1_keypad(event.raw_code)),
+            InputRawSource::UsbHid if event.raw_code<=255=>(keymap_us::hid_base(event.raw_code as u8),keymap_us::hid_keypad(event.raw_code as u8)),
+            _=>(None,false),
+        };
+        if keypad{
+            code=match base{
+                Some(b'0')=>KeyCode::Insert,Some(b'1')=>KeyCode::End,Some(b'2')=>KeyCode::ArrowDown,
+                Some(b'3')=>KeyCode::PageDown,Some(b'4')=>KeyCode::ArrowLeft,Some(b'6')=>KeyCode::ArrowRight,
+                Some(b'7')=>KeyCode::Home,Some(b'8')=>KeyCode::ArrowUp,Some(b'9')=>KeyCode::PageUp,
+                Some(b'.')=>KeyCode::Delete,_=>code,
+            };
+        }
+    }
+    let sequence:&[u8]=match code{
+        KeyCode::ArrowUp=>b"\x1b[A",KeyCode::ArrowDown=>b"\x1b[B",
+        KeyCode::ArrowRight=>b"\x1b[C",KeyCode::ArrowLeft=>b"\x1b[D",
+        KeyCode::Home=>b"\x1b[H",KeyCode::End=>b"\x1b[F",
+        KeyCode::Insert=>b"\x1b[2~",KeyCode::Delete=>b"\x1b[3~",
+        KeyCode::PageUp=>b"\x1b[5~",KeyCode::PageDown=>b"\x1b[6~",
+        KeyCode::Tab if event.modifiers.shift()=>b"\x1b[Z",
+        KeyCode::F(1)=>b"\x1bOP",KeyCode::F(2)=>b"\x1bOQ",KeyCode::F(3)=>b"\x1bOR",KeyCode::F(4)=>b"\x1bOS",
+        KeyCode::F(5)=>b"\x1b[15~",KeyCode::F(6)=>b"\x1b[17~",KeyCode::F(7)=>b"\x1b[18~",KeyCode::F(8)=>b"\x1b[19~",
+        KeyCode::F(9)=>b"\x1b[20~",KeyCode::F(10)=>b"\x1b[21~",KeyCode::F(11)=>b"\x1b[23~",KeyCode::F(12)=>b"\x1b[24~",
+        _=>{
+            let byte=match code{
+                KeyCode::Enter=>Some(b'\n'),KeyCode::Backspace=>Some(8),KeyCode::Tab=>Some(b'\t'),
+                KeyCode::Escape=>Some(27),KeyCode::Char(_)=>event.ascii,_=>None,
+            };
+            if let Some(byte)=byte{
+                if event.modifiers.alt && code!=KeyCode::Escape {out[0]=27;out[1]=byte;return(out,2);}
+                out[0]=byte;return(out,1);
+            }
+            return(out,0);
+        }
+    };
+    out[..sequence.len()].copy_from_slice(sequence);
+    (out,sequence.len())
+}
 pub fn read_terminal_input(buffer: &mut [u8]) -> usize {
     if buffer.is_empty() || grab_owner() != 0 { return 0; }
     poll_hardware();
     let mut count = 0;
-    while count < buffer.len() {
-        let Some(event) = pop_keyboard_event() else { break; };
-        if event.state != KeyState::Pressed { continue; }
-        let byte = match event.keycode {
-            KeyCode::Enter => Some(b'\n'),
-            KeyCode::Backspace => Some(8),
-            KeyCode::Tab => Some(b'\t'),
-            KeyCode::Char(c) if event.modifiers.ctrl && c.is_ascii_alphabetic() => Some(c.to_ascii_lowercase() - b'a' + 1),
-            KeyCode::Char(_) => event.ascii,
-            _ => None,
-        };
-        if let Some(byte) = byte { buffer[count] = byte; count += 1; }
+    {
+        let mut q=INPUT_QUEUE.lock();
+        if q.owner!=0{return 0;}
+        while count<buffer.len(){
+            if q.terminal_pos<q.terminal_len{
+                buffer[count]=q.terminal_pending[q.terminal_pos];
+                q.terminal_pos+=1;count+=1;continue;
+            }
+            let Some(event)=q.pop() else{break;};
+            let (pending,len)=terminal_sequence(event);
+            q.terminal_pending=pending;q.terminal_pos=0;q.terminal_len=len;
+        }
     }
     #[cfg(all(not(test), target_os = "none"))]
     while count < buffer.len() {
@@ -398,30 +450,28 @@ pub fn poll_debug_escape() -> bool {
 fn raw_key(event: KeyboardEvent) -> u16 {
     match event.keycode {
         KeyCode::Char(_) | KeyCode::Raw(_) => {
-            let ascii = match event.raw_source {
-                #[cfg(feature="hw-ps2-keyboard")]
-                InputRawSource::Ps2 if event.keycode == KeyCode::Char(0) =>
-                    crate::arch::x86_64::ps2_keyboard::ascii_for_set1_raw(event.raw_code, KeyModifiers::empty()),
-                #[cfg(feature="hw-usb-hid")]
+            let (base,keypad) = match event.raw_source {
+                InputRawSource::Ps2 => (keymap_us::set1_base(event.raw_code),keymap_us::set1_keypad(event.raw_code)),
                 InputRawSource::UsbHid if event.raw_code <= 0xff =>
-                    crate::arch::x86_64::xhci_keyboard::hid_usage_ascii(event.raw_code as u8, KeyModifiers::empty()),
-                _ => match event.keycode { KeyCode::Char(c) if c != 0 => Some(c.to_ascii_lowercase()), _ => None },
+                    (keymap_us::hid_base(event.raw_code as u8),keymap_us::hid_keypad(event.raw_code as u8)),
+                _ => (match event.keycode {KeyCode::Char(c) if c!=0=>Some(c.to_ascii_lowercase()),_=>None},false),
             };
-            ascii.filter(|c| *c >= 32 && *c < 127).map_or(0, |c| 0x200 | u16::from(c))
+            base.filter(|c| *c>=32 && *c<127).map_or(0,|c|(if keypad{0x600}else{0x200})|u16::from(c))
         }
-        _ => encode_keycode(event.keycode, None),
+        _ => encode_keycode(event.keycode,None),
     }
 }
+
 pub fn grab_owner() -> u64 { INPUT_QUEUE.lock().owner }
 pub fn release_owner(owner: u64) {
     let mut q = INPUT_QUEUE.lock();
-    if owner != 0 && q.owner == owner { q.owner = 0; q.head = 0; q.len = 0; q.pointer.clear(); }
+    if owner != 0 && q.owner == owner { q.owner = 0; q.head = 0; q.len = 0; q.pointer.clear(); q.terminal_pos=0;q.terminal_len=0; }
 }
 pub fn grab(owner: u64) -> Result<(), crate::kernel::fs::VfsError> {
     let mut q = INPUT_QUEUE.lock();
     if owner == 0 || (q.owner != 0 && q.owner != owner) { return Err(crate::kernel::fs::VfsError::Busy); }
     if q.owner == 0 {
-        q.owner = owner; q.head = 0; q.len = 0; q.pointer.clear();
+        q.owner = owner; q.head = 0; q.len = 0; q.pointer.clear(); q.terminal_pos=0;q.terminal_len=0;
         if q.pointer.buttons()!=0 {q.pointer.snapshot();}
         q.observed_drops = q.dropped.saturating_add(q.pointer.drops).saturating_add(INPUT_QUEUE_BUSY_DROPS.load(Ordering::Relaxed));
     }
@@ -458,12 +508,18 @@ pub fn read_grabbed(owner: u64, out: &mut [MirageInputEvent], now: u64) -> Resul
 pub fn diagnostics(out: &mut impl core::fmt::Write) -> core::fmt::Result {
     let q = INPUT_QUEUE.lock();
     let registry = INPUT_REGISTRY.lock();
-    writeln!(out, "interface: mirage-input-v1\nps2_online: {}\nusb_online: {}\nraw_owner: {}\nqueued: {}\ndropped: {}",
+    writeln!(out, "interface: mirage-input-v1\nkeymap: us-ansi\ncharmap: ascii-utf8-subset\nps2_online: {}\nusb_online: {}\nraw_owner: {}\nqueued: {}\ndropped: {}",
         registry.ps2_online, registry.usb_online, q.owner, q.len,
         q.dropped.saturating_add(INPUT_QUEUE_BUSY_DROPS.load(Ordering::Relaxed)))?;
     writeln!(out,"pointer_abi: relative-v1\nps2_mouse_online: {}\nusb_mouse_online: {}\nps2_mouse_reports: {}\nusb_mouse_reports: {}\nmouse_queued: {}\nmouse_dropped: {}\nmouse_buttons: {:#x}",
         q.pointer.ps2_online(),q.pointer.usb_online(),q.pointer.ps2_reports,q.pointer.usb_reports,
-        q.pointer.len(),q.pointer.drops,q.pointer.buttons())
+        q.pointer.len(),q.pointer.drops,q.pointer.buttons())?;
+    // xHCI poll publishes while holding the controller lock. Release input
+    // locks before acquiring any USB diagnostics (no inverted lock order).
+    drop(registry);drop(q);
+    #[cfg(all(feature="hw-usb-hid",not(test),target_os="none"))]
+    crate::arch::x86_64::xhci_keyboard::hid_diagnostics(out)?;
+    Ok(())
 }
 
 pub const fn encode_keycode(keycode: KeyCode, ascii: Option<u8>) -> u16 {
@@ -549,6 +605,17 @@ mod tests {
             let space=crate::arch::x86_64::xhci_keyboard::hid_usage_to_event(0x2c,KeyState::Released,KeyModifiers::empty()).unwrap();
             assert_eq!(raw_key(space),0x220);
         }
+    }
+
+    #[test]
+    fn terminal_sequence_navigation_and_control() {
+        let e=KeyboardEvent::new(KeyCode::ArrowLeft,KeyState::Pressed,KeyModifiers::empty(),None,InputRawSource::Ps2,0x14b);
+        let (bytes,n)=terminal_sequence(e);assert_eq!(&bytes[..n],b"\x1b[D");
+        let e=KeyboardEvent::new(KeyCode::Char(0),KeyState::Pressed,KeyModifiers{ctrl:true,..KeyModifiers::empty()},Some(3),InputRawSource::Ps2,0x2e);
+        let (bytes,n)=terminal_sequence(e);assert_eq!(&bytes[..n],&[3]);
+        let e=KeyboardEvent::new(KeyCode::Char(0),KeyState::Pressed,KeyModifiers::empty(),None,InputRawSource::UsbHid,0x60);
+        let (bytes,n)=terminal_sequence(e);assert_eq!(&bytes[..n],b"\x1b[A");
+        assert_eq!(raw_key(e),0x638);
     }
 
     #[test]

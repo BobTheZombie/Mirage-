@@ -294,6 +294,7 @@ pub struct Ps2Decoder {
     scan_set: Ps2ScanSet,
     extended: bool,
     break_pending: bool,
+    pause_remaining: u8,
     modifiers: KeyModifiers,
     key_down: [bool; 512],
 }
@@ -304,12 +305,14 @@ impl Ps2Decoder {
             scan_set,
             extended: false,
             break_pending: false,
+            pause_remaining: 0,
             modifiers: KeyModifiers::empty(),
             key_down: [false; 512],
         }
     }
 
     pub fn feed(&mut self, byte: u8) -> [Option<KeyboardEvent>; 2] {
+        if self.pause_remaining != 0 { self.pause_remaining -= 1; return [None,None]; }
         match self.scan_set {
             Ps2ScanSet::Set1Translated => self.feed_set1(byte),
             Ps2ScanSet::Set2 => self.feed_set2(byte),
@@ -322,6 +325,7 @@ impl Ps2Decoder {
             return [None, None];
         }
         if byte == 0xe1 {
+            self.pause_remaining = 5;
             self.extended = false;
             return [None, None];
         }
@@ -345,16 +349,18 @@ impl Ps2Decoder {
                 [None, None]
             }
             0xe1 => {
+                self.pause_remaining = 7;
                 self.extended = false;
                 self.break_pending = false;
                 [None, None]
             }
             _ => {
-                let raw =
-                    set2_to_set1(byte, self.extended) | if self.extended { 0x0100 } else { 0 };
+                let mapped = set2_to_set1(byte, self.extended);
+                let raw = mapped | if self.extended { 0x0100 } else { 0 };
                 let pressed = !self.break_pending;
                 self.extended = false;
                 self.break_pending = false;
+                if mapped == 0 {return [None,None];}
                 [
                     self.make_event(raw, pressed)
                         .map(Self::update_ascii_with_raw),
@@ -366,31 +372,21 @@ impl Ps2Decoder {
 
     fn make_event(&mut self, raw: u16, pressed: bool) -> Option<KeyboardEvent> {
         let keycode = map_set1_raw(raw)?;
+        let idx = (raw as usize) & 0x01ff;
+        let was_down = self.key_down[idx];
+        self.key_down[idx] = pressed;
         match keycode {
             KeyCode::LeftShift => self.modifiers.left_shift = pressed,
             KeyCode::RightShift => self.modifiers.right_shift = pressed,
-            KeyCode::LeftCtrl | KeyCode::RightCtrl => self.modifiers.ctrl = pressed,
-            KeyCode::LeftAlt | KeyCode::RightAlt => self.modifiers.alt = pressed,
-            KeyCode::CapsLock if pressed => self.modifiers.caps_lock = !self.modifiers.caps_lock,
-            KeyCode::NumLock if pressed => self.modifiers.num_lock = !self.modifiers.num_lock,
-            KeyCode::ScrollLock if pressed => {
-                self.modifiers.scroll_lock = !self.modifiers.scroll_lock
-            }
-            KeyCode::Meta => self.modifiers.meta = pressed,
+            KeyCode::LeftCtrl | KeyCode::RightCtrl => self.modifiers.ctrl = self.key_down[0x1d] || self.key_down[0x11d],
+            KeyCode::LeftAlt | KeyCode::RightAlt => self.modifiers.alt = self.key_down[0x38] || self.key_down[0x138],
+            KeyCode::CapsLock if pressed && !was_down => self.modifiers.caps_lock = !self.modifiers.caps_lock,
+            KeyCode::NumLock if pressed && !was_down => self.modifiers.num_lock = !self.modifiers.num_lock,
+            KeyCode::ScrollLock if pressed && !was_down => self.modifiers.scroll_lock = !self.modifiers.scroll_lock,
+            KeyCode::Meta => self.modifiers.meta = self.key_down[0x15b] || self.key_down[0x15c],
             _ => {}
         }
-        let idx = (raw as usize) & 0x01ff;
-        let was_down = self.key_down[idx];
-        if pressed {
-            self.key_down[idx] = true;
-        } else {
-            self.key_down[idx] = false;
-        }
-        let ascii = if pressed && !was_down {
-            ascii_for_key(keycode, self.modifiers)
-        } else {
-            None
-        };
+        let ascii = if pressed {ascii_for_key(keycode, self.modifiers)} else {None};
         Some(KeyboardEvent::new(
             keycode,
             if pressed {
@@ -411,7 +407,7 @@ pub fn map_set1_raw(raw: u16) -> Option<KeyCode> {
         0x01 => KeyCode::Escape,
         0x0e => KeyCode::Backspace,
         0x0f => KeyCode::Tab,
-        0x1c => KeyCode::Enter,
+        0x1c | 0x011c => KeyCode::Enter,
         0x2a => KeyCode::LeftShift,
         0x36 => KeyCode::RightShift,
         0x1d => KeyCode::LeftCtrl,
@@ -422,20 +418,20 @@ pub fn map_set1_raw(raw: u16) -> Option<KeyCode> {
         0x45 => KeyCode::NumLock,
         0x46 => KeyCode::ScrollLock,
         0x015b | 0x015c => KeyCode::Meta,
-        0x52 | 0x0152 => KeyCode::Insert,
-        0x53 | 0x0153 => KeyCode::Delete,
-        0x47 | 0x0147 => KeyCode::Home,
-        0x4f | 0x014f => KeyCode::End,
-        0x49 | 0x0149 => KeyCode::PageUp,
-        0x51 | 0x0151 => KeyCode::PageDown,
-        0x48 | 0x0148 => KeyCode::ArrowUp,
-        0x50 | 0x0150 => KeyCode::ArrowDown,
-        0x4b | 0x014b => KeyCode::ArrowLeft,
-        0x4d | 0x014d => KeyCode::ArrowRight,
+        0x0152 => KeyCode::Insert,
+        0x0153 => KeyCode::Delete,
+        0x0147 => KeyCode::Home,
+        0x014f => KeyCode::End,
+        0x0149 => KeyCode::PageUp,
+        0x0151 => KeyCode::PageDown,
+        0x0148 => KeyCode::ArrowUp,
+        0x0150 => KeyCode::ArrowDown,
+        0x014b => KeyCode::ArrowLeft,
+        0x014d => KeyCode::ArrowRight,
         0x3b..=0x44 => KeyCode::F((raw - 0x3a) as u8),
         0x57 => KeyCode::F(11),
         0x58 => KeyCode::F(12),
-        0x02..=0x0d | 0x10..=0x19 | 0x1e..=0x28 | 0x2b | 0x2c..=0x35 | 0x39 => KeyCode::Char(0),
+        _ if crate::kernel::input::keymap_us::set1_base(raw).is_some() => KeyCode::Char(0),
         _ => KeyCode::Raw(raw),
     })
 }
@@ -453,320 +449,7 @@ pub fn ascii_for_key(keycode: KeyCode, _modifiers: KeyModifiers) -> Option<u8> {
 }
 
 pub fn ascii_for_set1_raw(raw: u16, modifiers: KeyModifiers) -> Option<u8> {
-    let shifted = modifiers.shift();
-    let letter_shift = shifted ^ modifiers.caps_lock;
-    Some(match raw & 0x7f {
-        0x02 => {
-            if shifted {
-                b'!'
-            } else {
-                b'1'
-            }
-        }
-        0x03 => {
-            if shifted {
-                b'@'
-            } else {
-                b'2'
-            }
-        }
-        0x04 => {
-            if shifted {
-                b'#'
-            } else {
-                b'3'
-            }
-        }
-        0x05 => {
-            if shifted {
-                b'$'
-            } else {
-                b'4'
-            }
-        }
-        0x06 => {
-            if shifted {
-                b'%'
-            } else {
-                b'5'
-            }
-        }
-        0x07 => {
-            if shifted {
-                b'^'
-            } else {
-                b'6'
-            }
-        }
-        0x08 => {
-            if shifted {
-                b'&'
-            } else {
-                b'7'
-            }
-        }
-        0x09 => {
-            if shifted {
-                b'*'
-            } else {
-                b'8'
-            }
-        }
-        0x0a => {
-            if shifted {
-                b'('
-            } else {
-                b'9'
-            }
-        }
-        0x0b => {
-            if shifted {
-                b')'
-            } else {
-                b'0'
-            }
-        }
-        0x0c => {
-            if shifted {
-                b'_'
-            } else {
-                b'-'
-            }
-        }
-        0x0d => {
-            if shifted {
-                b'+'
-            } else {
-                b'='
-            }
-        }
-        0x10 => {
-            if letter_shift {
-                b'Q'
-            } else {
-                b'q'
-            }
-        }
-        0x11 => {
-            if letter_shift {
-                b'W'
-            } else {
-                b'w'
-            }
-        }
-        0x12 => {
-            if letter_shift {
-                b'E'
-            } else {
-                b'e'
-            }
-        }
-        0x13 => {
-            if letter_shift {
-                b'R'
-            } else {
-                b'r'
-            }
-        }
-        0x14 => {
-            if letter_shift {
-                b'T'
-            } else {
-                b't'
-            }
-        }
-        0x15 => {
-            if letter_shift {
-                b'Y'
-            } else {
-                b'y'
-            }
-        }
-        0x16 => {
-            if letter_shift {
-                b'U'
-            } else {
-                b'u'
-            }
-        }
-        0x17 => {
-            if letter_shift {
-                b'I'
-            } else {
-                b'i'
-            }
-        }
-        0x18 => {
-            if letter_shift {
-                b'O'
-            } else {
-                b'o'
-            }
-        }
-        0x19 => {
-            if letter_shift {
-                b'P'
-            } else {
-                b'p'
-            }
-        }
-        0x1e => {
-            if letter_shift {
-                b'A'
-            } else {
-                b'a'
-            }
-        }
-        0x1f => {
-            if letter_shift {
-                b'S'
-            } else {
-                b's'
-            }
-        }
-        0x20 => {
-            if letter_shift {
-                b'D'
-            } else {
-                b'd'
-            }
-        }
-        0x21 => {
-            if letter_shift {
-                b'F'
-            } else {
-                b'f'
-            }
-        }
-        0x22 => {
-            if letter_shift {
-                b'G'
-            } else {
-                b'g'
-            }
-        }
-        0x23 => {
-            if letter_shift {
-                b'H'
-            } else {
-                b'h'
-            }
-        }
-        0x24 => {
-            if letter_shift {
-                b'J'
-            } else {
-                b'j'
-            }
-        }
-        0x25 => {
-            if letter_shift {
-                b'K'
-            } else {
-                b'k'
-            }
-        }
-        0x26 => {
-            if letter_shift {
-                b'L'
-            } else {
-                b'l'
-            }
-        }
-        0x27 => {
-            if shifted {
-                b':'
-            } else {
-                b';'
-            }
-        }
-        0x28 => {
-            if shifted {
-                b'"'
-            } else {
-                b'\''
-            }
-        }
-        0x2b => {
-            if shifted {
-                b'|'
-            } else {
-                b'\\'
-            }
-        }
-        0x2c => {
-            if letter_shift {
-                b'Z'
-            } else {
-                b'z'
-            }
-        }
-        0x2d => {
-            if letter_shift {
-                b'X'
-            } else {
-                b'x'
-            }
-        }
-        0x2e => {
-            if letter_shift {
-                b'C'
-            } else {
-                b'c'
-            }
-        }
-        0x2f => {
-            if letter_shift {
-                b'V'
-            } else {
-                b'v'
-            }
-        }
-        0x30 => {
-            if letter_shift {
-                b'B'
-            } else {
-                b'b'
-            }
-        }
-        0x31 => {
-            if letter_shift {
-                b'N'
-            } else {
-                b'n'
-            }
-        }
-        0x32 => {
-            if letter_shift {
-                b'M'
-            } else {
-                b'm'
-            }
-        }
-        0x33 => {
-            if shifted {
-                b'<'
-            } else {
-                b','
-            }
-        }
-        0x34 => {
-            if shifted {
-                b'>'
-            } else {
-                b'.'
-            }
-        }
-        0x35 => {
-            if shifted {
-                b'?'
-            } else {
-                b'/'
-            }
-        }
-        0x39 => b' ',
-        _ => return None,
-    })
+    crate::kernel::input::keymap_us::set1_text(raw, modifiers)
 }
 
 fn set2_to_set1(byte: u8, extended: bool) -> u16 {
@@ -778,8 +461,10 @@ fn set2_to_set1(byte: u8, extended: bool) -> u16 {
             0x74 => 0x4d,
             0x14 => 0x1d,
             0x11 => 0x38,
-            0x5a => 0x1c,
-            _ => byte as u16,
+            0x5a => 0x1c, 0x4a => 0x35,
+            0x70 => 0x52, 0x71 => 0x53, 0x6c => 0x47, 0x69 => 0x4f,
+            0x7d => 0x49, 0x7a => 0x51, 0x1f => 0x5b, 0x27 => 0x5c,
+            _ => 0,
         };
     }
     match byte {
@@ -807,7 +492,7 @@ fn set2_to_set1(byte: u8, extended: bool) -> u16 {
         0x3c => 0x16,
         0x43 => 0x17,
         0x44 => 0x18,
-        0x4d => 0x19,
+        0x4d => 0x19, 0x54 => 0x1a, 0x5b => 0x1b,
         0x1c => 0x1e,
         0x1b => 0x1f,
         0x23 => 0x20,
@@ -818,7 +503,7 @@ fn set2_to_set1(byte: u8, extended: bool) -> u16 {
         0x42 => 0x25,
         0x4b => 0x26,
         0x4c => 0x27,
-        0x52 => 0x28,
+        0x52 => 0x28, 0x0e => 0x29,
         0x5d => 0x2b,
         0x1a => 0x2c,
         0x22 => 0x2d,
@@ -840,7 +525,6 @@ fn set2_to_set1(byte: u8, extended: bool) -> u16 {
             }
         }
         0x11 => 0x38,
-        0x1f if extended => 0x015b,
         0x58 => 0x3a,
         0x05 => 0x3b,
         0x06 => 0x3c,
@@ -855,8 +539,12 @@ fn set2_to_set1(byte: u8, extended: bool) -> u16 {
         0x78 => 0x57,
         0x07 => 0x58,
         0x5a => 0x1c,
-        0x29 => 0x39,
-        _ => byte as u16,
+        0x29 => 0x39, 0x77 => 0x45, 0x7e => 0x46,
+        0x7c => 0x37, 0x7b => 0x4a, 0x79 => 0x4e,
+        0x6c => 0x47, 0x75 => 0x48, 0x7d => 0x49,
+        0x6b => 0x4b, 0x73 => 0x4c, 0x74 => 0x4d,
+        0x69 => 0x4f, 0x72 => 0x50, 0x7a => 0x51, 0x70 => 0x52, 0x71 => 0x53,
+        _ => 0,
     }
 }
 
@@ -937,6 +625,23 @@ mod tests {
         assert_eq!(decoder.feed(0x76)[0].unwrap().keycode, KeyCode::Escape);
         assert_eq!(decoder.feed(0x5a)[0].unwrap().keycode, KeyCode::Enter);
         assert_eq!(decoder.feed(0x66)[0].unwrap().keycode, KeyCode::Backspace);
+    }
+
+    #[test]
+    fn set2_us_punctuation_and_modifier_ownership(){
+        let mut d=Ps2Decoder::new(Ps2ScanSet::Set2);
+        for (scan,ch) in [(0x54,b'['),(0x5b,b']'),(0x0e,b'`'),(0x5d,b'\\')]{
+            assert_eq!(d.feed(scan)[0].unwrap().ascii,Some(ch));
+            d.feed(0xf0);d.feed(scan);
+        }
+        d.feed(0x14);d.feed(0xe0);d.feed(0x14);
+        d.feed(0xf0);d.feed(0x14);
+        assert_eq!(d.feed(0x21)[0].unwrap().ascii,Some(3)); // right Ctrl remains held
+        d.feed(0xf0);d.feed(0x21);
+        d.feed(0xe0);d.feed(0xf0);d.feed(0x14);
+        assert_eq!(d.feed(0x21)[0].unwrap().ascii,Some(b'c'));
+        d.feed(0x58);d.feed(0x58); // typematic Caps cannot toggle twice
+        assert_eq!(d.feed(0x1c)[0].unwrap().ascii,Some(b'A'));
     }
 
     #[test]

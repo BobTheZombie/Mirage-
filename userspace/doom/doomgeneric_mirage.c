@@ -12,6 +12,7 @@
 #include "doomkeys.h"
 #include "d_event.h"
 #include "mouse_bridge.h"
+#include "key_bridge.h"
 
 #define FRAME_BYTES ((unsigned long)DOOMGENERIC_RESX * DOOMGENERIC_RESY * sizeof(pixel_t))
 static unsigned long surface;
@@ -71,24 +72,6 @@ uint32_t DG_GetTicksMs(void) {
     return (uint32_t)((uint64_t)t.tv_sec*1000+(uint64_t)t.tv_nsec/1000000);
 }
 void DG_SetWindowTitle(const char *title) { (void)title; }
-static unsigned char translate(uint16_t code) {
-    if ((code&0xff00)==0x0200) return (unsigned char)code;
-    static const unsigned char function_keys[]={0,KEY_F1,KEY_F2,KEY_F3,KEY_F4,KEY_F5,KEY_F6,KEY_F7,KEY_F8,KEY_F9,KEY_F10,KEY_F11,KEY_F12};
-    if ((code&0xff00)==0x0300 && (code&255)<sizeof(function_keys)) return function_keys[code&255];
-    switch(code) {
-        case 0x4800:return KEY_UPARROW; case 0x5000:return KEY_DOWNARROW;
-        case 0x4b00:return KEY_LEFTARROW; case 0x4d00:return KEY_RIGHTARROW;
-        case 0x01:return KEY_ESCAPE; case 0x1c:return KEY_ENTER;
-        case 0x0e:return KEY_BACKSPACE; case 0x0f:return KEY_TAB;
-        case 0x002a:case 0x0036:return KEY_RSHIFT;
-        case 0x001d:case 0x011d:return KEY_RCTRL;
-        case 0x0038:case 0x0138:return KEY_RALT;
-        case 0x4700:return KEY_HOME; case 0x4f00:return KEY_END;
-        case 0x4900:return KEY_PGUP; case 0x5100:return KEY_PGDN;
-        case 0x5200:return KEY_INS; case 0x5300:return KEY_DEL;
-        default:return 0;
-    }
-}
 static int next_input(struct mirage_key_event *e) {
     if(batch_pos==batch_len){
         unsigned long n=mirage_input(MIRAGE_INPUT_READ,(unsigned long)input_batch,64);
@@ -115,7 +98,7 @@ int DG_GetKey(int *pressed, unsigned char *key) {
             continue;
         }
         if (e.type!=MIRAGE_INPUT_KEY) continue;
-        unsigned char c=translate(e.code);
+        unsigned char c=doom_key(e.code);
         if (!c || physical_down[e.code]==(e.value!=0)) continue;
         physical_down[e.code]=(e.value!=0);
         /* Escape hatch if the engine is stuck in a menu; normal F10 quit works. */
@@ -126,12 +109,21 @@ int DG_GetKey(int *pressed, unsigned char *key) {
     }
     return 0;
 }
-/* DoomGeneric's keyboard callback is consumed by I_GetEvent. Keep that
- * code intact and emit one accumulated relative-pointer event per tic,
- * because multiple engine mouse events can overwrite earlier deltas. */
-extern void __real_I_GetEvent(void);
+/* Deliver native key events and a single coalesced pointer event per tic.
+ * The pinned engine's vanilla shift table has non-US punctuation and its
+ * event loop stops at the first key release. Keep actions unshifted and
+ * produce US menu/save-name text independently from the action code. */
 void __wrap_I_GetEvent(void) {
-    __real_I_GetEvent();
+    static int caps;
+    int pressed;unsigned char key;
+    for(int i=0;i<32 && DG_GetKey(&pressed,&key);++i){
+        if(pressed && key==KEY_CAPSLOCK)caps=!caps;
+        event_t e={0};
+        e.type=pressed?ev_keydown:ev_keyup;
+        e.data1=key;
+        if(pressed)e.data2=doom_typed(key,held[KEY_RSHIFT]!=0,caps);
+        D_PostEvent(&e);
+    }
     event_t e={0};e.type=ev_mouse;
     if(mouse_enabled && mouse_tick(&mouse,&e.data1,&e.data2,&e.data3))D_PostEvent(&e);
 }
@@ -159,9 +151,17 @@ int main(int argc,char **argv) {
     }
     /* Native pointer enabled by default; explicit -nomouse remains available. */
     for(int i=1;i<argc;i++)if(!strcmp(argv[i],"-nomouse"))mouse_enabled=0;
-    extern int usemouse;
+    extern int usemouse,key_fire,key_use,key_strafeleft,key_straferight;
     usemouse=mouse_enabled;
+    /* DoomGeneric defaults use abstract mobile action codes, while the
+     * config file's PC scan-code table uses real Ctrl/Space/A/D keys.
+     * Choose PC defaults before config loading; preserve custom bindings. */
+    if(key_fire==KEY_FIRE)key_fire=KEY_RCTRL;
+    if(key_use==KEY_USE)key_use=' ';
+    if(key_strafeleft==KEY_STRAFE_L)key_strafeleft='a';
+    if(key_straferight==KEY_STRAFE_R)key_straferight='d';
     /* Native HDA effects are registered in i_sound; music is disabled. */
     doomgeneric_Create(argc,argv);
+    usemouse=mouse_enabled;
     for (;;) doomgeneric_Tick();
 }

@@ -85,7 +85,7 @@ smaller than 640x400, the adapter rejects it rather than writing outside bounds.
 Terminal graphics are a software overlay, not a hardware modeset.
 `doom --mirage-smoke` does not prove playable WAD loading or game timing.
 ## Relative mouse verification
-Plug a conventional wired USB boot-protocol mouse directly into a root port
+Plug a wired USB mouse or wireless receiver directly into a root port
 **before boot**. The selected xHCI storage controller is retained: the mouse
 must be attached to that controller, not a different controller or hub.
 PS/2 uses the auxiliary channel of an admitted i8042 controller. The keyboard
@@ -99,21 +99,35 @@ USB HID boot keyboard and mouse interfaces retain separate DMA rings, even
 on the same device, with one SetConfiguration per admitted composite device.
 The existing shared xHCI event consumer routes by exact slot/DCI and verifies
 the completion report pointer and length. A disconnected or failed mouse
-releases held buttons without resetting the storage controller. No generic
-HID report-descriptor parsing, hotplug re-enumeration, USB hub, absolute
-touchpad/tablet or I2C HID support is claimed.
+releases held buttons without resetting the storage controller. Non-boot HID
+interfaces can now be admitted as relative mice by a bounded report-descriptor
+parser (alternate setting zero, descriptor up to 512 bytes, interrupt report
+up to 64 bytes, signed packed axes, three buttons, optional report ID).
+The parser rejects absolute axes and unrelated reports; boot mice retain the
+boot protocol path. This supports many composite wireless receivers but not
+vendor-specific pairing/protocols, split-report mice, or all receiver models.
+As before, the writable QFS root must not share a USB device with HID.
+Hotplug re-enumeration, USB hubs, additional xHCI controllers, absolute
+touchpad/tablet, wheel/side-button events and I2C HID are not implemented.
+
+`/proc/input` now reports the retained xHCI BDF, enumerated USB VID:PID,
+interface/endpoint candidates, report ID and length, live state, transfers and
+ignored reports. If the receiver is absent, try another direct port and reboot;
+if present but not live, record the full input diagnostics and boot messages.
+A growing ignored count may indicate unsupported reports, not mouse movement.
 
 In /proc/input expect usb_mouse_online or ps2_mouse_online to be true for the
 admitted device, and its report count to increase during input-smoke --mouse.
 The smoke requires both axes and left/right press/release pairs, then releases
 the foreground grab. Test both transports separately; use a PS/2 relative
-mouse on an available auxiliary port or a direct USB boot mouse. Reboot with
+mouse on an available auxiliary port or a direct USB mouse/receiver. Reboot with
 the device already connected when changing ports. Verify keyboard input and
 QFS I/O still work after each test.
 
-Host regression: make -C userspace/doom mouse-host-check. Rust tests cover the
+Host regression: `make -C userspace/doom mouse-host-check keymap-host-check`. Rust tests cover the
 PS/2 parser, boot HID mouse reports, composite endpoint selection/event
-routing, signed ABI packing, coalescing, button aggregation and resync.
+routing, packed HID report IDs, rejected descriptors, signed ABI packing,
+coalescing, button aggregation and resync.
 For VM validation use QEMU's default PS/2 mouse (no USB mouse device) or
 attach a USB mouse with -device qemu-xhci,id=xhci -device usb-mouse,bus=xhci.0
 to an accelerated guest using the default PS/2 keyboard; when booting from
@@ -121,6 +135,32 @@ USB place the mouse on the same xHCI controller as the QFS disk. In each
 guest run input-smoke --mouse and move/click inside the VM window. Use a
 disposable disk copy. QEMU and VirtualBox are unavailable in the development
 executor; neither VM nor physical mouse verification has been performed.
+
+## US keyboard and terminal character map
+PS/2 Set 1/Set 2 and USB boot keyboards use the same US ANSI/QWERTY
+translation: alphabetic case, punctuation, both shifts, CapsLock, NumLock,
+ASCII Ctrl sequences, keypad operators and digits. Terminal navigation and
+function keys produce ANSI escape sequences, including on single-byte reads;
+Alt prefixes a character with Escape. Raw input keeps stable unshifted key
+identities and separate modifiers/press/release, including keypad identities.
+The Doom port translates physical keys for actions and US shifted text for
+menu fields. Existing custom game bindings remain supported. This is a built-in
+ASCII subset of UTF-8, not a Unicode composition engine, configurable layout
+loader, or keyboard LED synchronization implementation.
+
+Run `cat /proc/input`, type punctuation and shifted numbers in Bash, toggle
+CapsLock and NumLock, try both shifts, Ctrl+C, arrow keys and Delete, then run
+`input-smoke`. Verify mouse movement and clicking independently before Doom.
+The Rust tests can be run on a complete checkout with its Rust toolchain:
+
+```sh
+RUST_MIN_STACK=16777216 cargo test --lib --target x86_64-unknown-linux-gnu --features 'hw-ps2-keyboard hw-usb-hid' keymap_us
+RUST_MIN_STACK=16777216 cargo test --lib --target x86_64-unknown-linux-gnu --features 'hw-ps2-keyboard hw-usb-hid' hid_relative
+```
+
+The native Doom static ELF and all three C host regression targets passed.
+Rust compiler and VM testing were unavailable in the development executor;
+the kernel changes and physical receiver still require validation.
 
 ## Physical audio verification
 The physical test must complete 192000 bytes of 48 kHz S16LE stereo and return

@@ -16,6 +16,10 @@ struct mirage_key_event {
     int32_t value;
     uint64_t timestamp_ns; /* dequeue timestamp, monotonic */
 };
+/* Type 1 reports raw press/release (value 1/0). Printable main keys have
+ * code 0x0200 | unshifted US ASCII, and printable keypad keys use 0x0600 |
+ * unshifted ASCII. These are physical identities, not typed characters;
+ * modifiers and locks are reported separately. */
 /* Type 4 uses code = full current button mask and value = two packed signed
  * 16-bit deltas (low X, high Y; right/down positive). One record is atomic.
  * Type 3 (resync) releases all held keys and buttons; a pointer snapshot may

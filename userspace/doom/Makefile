@@ -38,3 +38,9 @@ mouse-host-check:
 audio-host-check:
 	@set -eu; tmp=$$(mktemp); trap 'rm -f "$$tmp"' EXIT HUP INT TERM; \
 	$(CC) -std=c11 -Wall -Wextra -Werror pcm_mixer.c pcm_mixer_test.c -o "$$tmp"; "$$tmp"
+
+.PHONY: keymap-host-check
+keymap-host-check:
+	@set -eu; tmp=$$(mktemp); trap 'rm -f "$$tmp"' EXIT HUP INT TERM; \
+	$(CC) -std=c11 -Wall -Wextra -Werror -I$(SRC) key_bridge_test.c -o "$$tmp"; "$$tmp"; \
+	echo "Mirage Doom US key bridge: PASS"
