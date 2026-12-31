@@ -13,9 +13,13 @@ impl Gas {
     }
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct AcpiEnable { pub port:u16, pub value:u8 }
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct PowerInfo {
     pub dsdt:u64, pub facs:u64, pub profile:u8, pub sci:u16,
     pub flags:Option<u32>, pub boot_arch:Option<u16>,
+    pub acpi_enable:Option<AcpiEnable>,
     pub c2_latency_us:Option<u16>, pub c3_latency_us:Option<u16>,
     pub pm1a_control:Option<Gas>, pub pm1b_control:Option<Gas>,
     pub pm_timer:Option<Gas>, pub gpe0:Option<Gas>, pub gpe1:Option<Gas>,
@@ -45,10 +49,17 @@ pub fn parse_power_info(raw:&[u8])->Result<PowerInfo,AcpiError>{
     let reset=if flags.is_some_and(|v|v&(1<<10)!=0){
         gas(116).zip(b.get(128).copied())
     }else{None};
+    // SMI_CMD is a 32-bit I/O address; ACPI_ENABLE is its byte command.
+    // A zero command/address means no legacy-to-ACPI transition is available.
+    let acpi_enable=if !reduced{
+        le_u32(b,48).ok().filter(|&v|v!=0&&v<=u16::MAX as u32)
+            .zip(b.get(52).copied().filter(|&v|v!=0))
+            .map(|(port,value)|AcpiEnable{port:port as u16,value})
+    }else{None};
     Ok(PowerInfo{
         dsdt:extended(140).unwrap_or(le_u32(b,40)? as u64),
         facs:extended(132).unwrap_or(le_u32(b,36)? as u64),
-        profile:b[45],sci:le_u16(b,46)?,flags,boot_arch:le_u16(b,109).ok(),
+        profile:b[45],sci:le_u16(b,46)?,flags,boot_arch:le_u16(b,109).ok(),acpi_enable,
         c2_latency_us:if reduced{None}else{le_u16(b,96).ok()},
         c3_latency_us:if reduced{None}else{le_u16(b,98).ok()},
         pm1a_control:block(172,64,89),pm1b_control:block(184,68,89),
@@ -62,7 +73,7 @@ pub fn parse_power_info(raw:&[u8])->Result<PowerInfo,AcpiError>{
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum PowerPlan {
     Reset { port:u16, value:u8 },
-    S5 { a:u16, b:Option<u16>, type_a:u8, type_b:u8 },
+    S5 { a:u16, b:Option<u16>, type_a:u8, type_b:u8, enable:Option<AcpiEnable> },
 }
 fn io_port(g:Gas,width:u8)->Option<u16>{
     let access=if width==8{1}else{2};
@@ -83,7 +94,12 @@ pub fn s5_plan(power:PowerInfo,type_a:u64,type_b:u64)->Option<PowerPlan>{
     let a=io_port(power.pm1a_control?,16)?;
     let b=match power.pm1b_control{Some(g)=>Some(io_port(g,16)?),None=>None};
     if b==Some(a){return None;}
-    Some(PowerPlan::S5{a,b,type_a:type_a as u8,type_b:type_b as u8})
+    // Do not use a command address overlapping a PM1 control register.
+    let enable=power.acpi_enable.filter(|e|{
+        e.port!=a && e.port!=a+1 &&
+        b.map_or(true,|port|e.port!=port && e.port!=port+1)
+    });
+    Some(PowerPlan::S5{a,b,type_a:type_a as u8,type_b:type_b as u8,enable})
 }
 /// PM1 GBL_RLS and SLP_EN are write-only. Preserve readable unrelated bits,
 /// but never echo either write-only trigger during the preparatory write.
@@ -154,12 +170,26 @@ mod tests{
         seal(&mut b);
         let mut p=parse_power_info(&b).unwrap();
         assert_eq!(reset_plan(p),Some(PowerPlan::Reset{port:0xcf9,value:6}));
-        assert_eq!(s5_plan(p,5,5),Some(PowerPlan::S5{a:0x404,b:None,type_a:5,type_b:5}));
+        assert_eq!(s5_plan(p,5,5),Some(PowerPlan::S5{a:0x404,b:None,type_a:5,type_b:5,enable:None}));
         assert!(s5_plan(p,8,0).is_none());
         p.pm1b_control=p.pm1a_control;assert!(s5_plan(p,5,5).is_none());
         let (mut g,v)=p.reset.unwrap();g.space=0;p.reset=Some((g,v));assert!(reset_plan(p).is_none());
         assert_eq!(pm1_sleep_value(0x3c05,5,false),0x1401);
         assert_eq!(pm1_sleep_value(0x3c05,5,true),0x3401);
+    }
+    #[test]fn s5_enable_requires_valid_firmware_command(){
+        let mut b=table(b"FACP",276);
+        b[64..68].copy_from_slice(&0x404u32.to_le_bytes());b[89]=2;
+        b[48..52].copy_from_slice(&0xb2u32.to_le_bytes());b[52]=0xa1;
+        seal(&mut b);
+        let p=parse_power_info(&b).unwrap();
+        assert_eq!(s5_plan(p,5,0),Some(PowerPlan::S5{a:0x404,b:None,type_a:5,type_b:0,
+            enable:Some(AcpiEnable{port:0xb2,value:0xa1})}));
+        for bad in [0,0x404,0x405,0x1_0000]{
+            b[48..52].copy_from_slice(&(bad as u32).to_le_bytes());seal(&mut b);
+            let p=parse_power_info(&b).unwrap();
+            assert!(matches!(s5_plan(p,5,0),Some(PowerPlan::S5{enable:None,..})));
+        }
     }
     #[test]fn madt_x2apic_and_bad_entry(){
         let mut b=table(b"APIC",60);b[44]=9;b[45]=16;b[52]=1;seal(&mut b);
