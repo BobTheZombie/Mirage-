@@ -51,6 +51,7 @@ static void test_windows(void){
     Rect home=wm_menu_button(&s),power=wm_power_button(&s);
     assert(click(&s,home.x+5,home.y+5).type==ACT_LAUNCHER);
     assert(click(&s,power.x+5,power.y+5).type==ACT_EXIT);
+    Rect net=wm_network_button(&s);assert(click(&s,net.x+5,net.y+5).type==ACT_NETWORK);
     Rect wayland=wm_pin(&s,3);
     assert(click(&s,wayland.x+5,wayland.y+5).type==ACT_WAYLAND);
     wm_pointer(&s,32767,-32768,0);assert(s.px==1023&&s.py==0);
@@ -105,6 +106,19 @@ static void test_apps(void){
     assert(!app_busy(a));int found=0,exit_ok=0;
     for(unsigned i=0;i<t->count;++i){const char *l=t->lines[i];if(strstr(l,"mirage-command-test"))found=1;if(strstr(l,"[exit 0]"))exit_ok=1;}
     assert(found&&exit_ok);
+    assert(app_key(a,'a')&&app_key(a,'c'));
+    assert(app_special_key(a,0x4b00)&&app_key(a,'b')&&!strcmp(t->command,"abc"));
+    assert(app_special_key(a,0x4700)&&app_special_key(a,0x5300)&&!strcmp(t->command,"bc"));
+    assert(app_key(a,3)&&!t->command_len);
+    for(const char *cmd="clear";*cmd;++cmd)assert(app_key(a,*cmd));
+    assert(app_key(a,'\n')&&app_special_key(a,0x4800)&&!strcmp(t->command,"clear"));
+    assert(app_key(a,3));
+    assert(!terminal_run(t,"read line; printf 'stdin=%s\\n' \"$line\""));
+    assert(app_key(a,'o')&&app_key(a,'k')&&app_key(a,'\n'));
+    for(int i=0;i<300&&app_busy(a);++i){terminal_tick(t);struct timespec delay={0,10000000};nanosleep(&delay,0);}
+    assert(!app_busy(a));found=0;
+    for(unsigned i=0;i<t->count;++i)if(strstr(t->lines[(t->start+i)%TERM_LINES],"stdin=ok"))found=1;
+    assert(found);
     app_dispose(a);
     app_init(a,APP_FILES);assert(!strcmp(a->data.files.path,"/")&&a->data.files.count<=FILE_CAP);
     app_dispose(a);free(a);

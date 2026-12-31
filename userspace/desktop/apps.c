@@ -54,6 +54,22 @@ static void term_prompt(Terminal *t){
     term_puts(t,t->cwd);term_puts(t," # ");
 }
 static void term_error(Terminal *t,const char *s){term_puts(t,s);term_puts(t,"\n");}
+static void close_in(Terminal *t){
+    if(t->in_fd>=0){close(t->in_fd);t->in_fd=-1;}
+    t->stdin_len=t->stdin_sent=t->stdin_eof=0;
+}
+static void flush_in(Terminal *t){
+    if(t->in_fd<0)return;
+    if(t->stdin_sent<t->stdin_len){
+        ssize_t n=write(t->in_fd,t->stdin_pending+t->stdin_sent,t->stdin_len-t->stdin_sent);
+        if(n>0)t->stdin_sent+=(unsigned)n;
+        else if(n<0&&errno!=EAGAIN&&errno!=EWOULDBLOCK&&errno!=EINTR){close_in(t);return;}
+    }
+    if(t->stdin_sent==t->stdin_len){
+        t->stdin_sent=t->stdin_len=0;
+        if(t->stdin_eof)close_in(t);
+    }
+}
 static void close_out(Terminal *t){if(t->out_fd>=0){close(t->out_fd);t->out_fd=-1;}}
 static int terminal_cd(Terminal *t,const char *path){
     /* Update this window's working directory without changing the
@@ -83,11 +99,16 @@ int terminal_run(Terminal *t,const char *command){
         term_prompt(t);return 0;
     }
     if(!*command){term_prompt(t);return 0;}
-    int p[2];
+    int p[2],in[2];
     if(pipe2(p,O_CLOEXEC)<0){term_error(t,"Could not allocate command pipe");term_prompt(t);return -1;}
     int flags=fcntl(p[0],F_GETFL);
     if(flags<0||fcntl(p[0],F_SETFL,flags|O_NONBLOCK)<0){
         close(p[0]);close(p[1]);term_error(t,"Nonblocking pipe unavailable");term_prompt(t);return -1;
+    }
+    if(pipe2(in,O_CLOEXEC)<0){close(p[0]);close(p[1]);term_error(t,"Could not allocate stdin pipe");term_prompt(t);return -1;}
+    flags=fcntl(in[1],F_GETFL);
+    if(flags<0||fcntl(in[1],F_SETFL,flags|O_NONBLOCK)<0){
+        close(in[0]);close(in[1]);close(p[0]);close(p[1]);term_error(t,"Nonblocking stdin unavailable");term_prompt(t);return -1;
     }
     pid_t child=fork();
     if(child==0){
@@ -95,10 +116,9 @@ int terminal_run(Terminal *t,const char *command){
         /* Own a process group so Cancel/Close can target the command, not
          * the desktop or its original login shell. No console/PTY access. */
         (void)setpgid(0,0);
-        close(p[0]);
-        int nullfd=open("/dev/null",O_RDONLY);
-        if(nullfd<0||dup2(nullfd,0)<0||dup2(p[1],1)<0||dup2(p[1],2)<0)_exit(126);
-        if(nullfd>2)close(nullfd);
+        close(p[0]);close(in[1]);
+        if(dup2(in[0],0)<0||dup2(p[1],1)<0||dup2(p[1],2)<0)_exit(126);
+        if(in[0]>2)close(in[0]);
         if(p[1]>2)close(p[1]);
         if(chdir(t->cwd)<0){(void)write(2,"chdir failed\n",13);_exit(126);}
         (void)setenv("TERM","dumb",1);
@@ -106,14 +126,15 @@ int terminal_run(Terminal *t,const char *command){
         execv("/bin/bash",argv);argv[0]="sh";execv("/bin/sh",argv);
         (void)write(2,"shell unavailable\n",18);_exit(127);
     }
-    close(p[1]);
-    if(child<0){close(p[0]);term_error(t,"Could not start command");term_prompt(t);return -1;}
-    t->child=child;t->out_fd=p[0];t->exited=0;t->escape=0;
+    close(p[1]);close(in[0]);
+    if(child<0){close(p[0]);close(in[1]);term_error(t,"Could not start command");term_prompt(t);return -1;}
+    t->child=child;t->out_fd=p[0];t->in_fd=in[1];t->exited=0;t->escape=0;
     t->group=setpgid(child,child)==0||getpgid(child)==child;
     return 0;
 }
 int terminal_tick(Terminal *t){
     int changed=0,done=0;
+    flush_in(t);
     if(t->out_fd>=0){
         /* Bound output work so a noisy command cannot starve the pointer. */
         for(int i=0;i<4;++i){
@@ -137,7 +158,7 @@ int terminal_tick(Terminal *t){
     if(t->exited&&(t->out_fd<0||done)){
         /* A background descendant may still hold the pipe. Do not wait
          * forever after the tracked shell exits. */
-        close_out(t);t->exited=0;
+        close_out(t);close_in(t);t->exited=0;t->command_len=t->caret=0;t->command[0]=0;
         if(!t->closing){
             char result[48];int n=snprintf(result,sizeof result,"\n[exit %d]",t->exit_status);
             if(n>0)term_puts(t,result);
@@ -400,50 +421,82 @@ static void monitor_refresh(Monitor *m,uint64_t now){
     if(cpu&&snapshot("/proc/mtss",cpu,32768))cpu[0]=0;
     monitor_parse(m,cpu?cpu:"",mem,qfs,up,now);free(cpu);
 }
+void network_refresh(Network *n,uint64_t now){
+    n->updated=now;
+    n->present=snapshot("/proc/network",n->hardware,sizeof n->hardware)==0;
+    if(!n->present)copy_text(n->hardware,sizeof n->hardware,"Kernel network diagnostics unavailable.");
+    const char *fw="/usr/lib/firmware/iwlwifi-cc-a0-72.ucode";
+    int fd=open(fw,O_RDONLY|O_NOFOLLOW);
+    unsigned char header[88];struct stat st;
+    n->firmware_ready=fd>=0&&fstat(fd,&st)==0&&S_ISREG(st.st_mode)&&st.st_size>88&&st.st_size<=16*1024*1024&&
+        read(fd,header,sizeof header)==(ssize_t)sizeof header&&!memcmp(header,"\0\0\0\0IWL\n",8);
+    if(fd>=0)close(fd);
+    copy_text(n->firmware,sizeof n->firmware,n->firmware_ready?"AX200 ucode staged (header verified)":"AX200 ucode missing or invalid");
+    copy_text(n->supplicant,sizeof n->supplicant,
+        access("/usr/sbin/wpa_supplicant",X_OK)==0?"Supplicant file present; driver not ready":"Supplicant not installed; driver not ready");
+}
 void app_init(App *a,enum AppKind kind){
     memset(a,0,sizeof *a);a->kind=kind;
     if(kind==APP_TERMINAL){
-        Terminal *t=&a->data.terminal;t->out_fd=-1;
+        Terminal *t=&a->data.terminal;t->out_fd=t->in_fd=-1;
         if(!getcwd(t->cwd,sizeof t->cwd))copy_text(t->cwd,sizeof t->cwd,"/");
-        term_puts(t,"Mirage command console\nEnter a shell command. Ctrl+C cancels it.\n");term_prompt(t);
+        term_puts(t,"GNU/Mirage shell\n");term_prompt(t);
     }else if(kind==APP_FILES){
         a->data.files.srcfd=a->data.files.dstfd=-1;
         copy_text(a->data.files.path,sizeof a->data.files.path,"/");files_list(&a->data.files);
     }else if(kind==APP_SYSTEM)monitor_refresh(&a->data.monitor,0);
-    else {
+    else if(kind==APP_NETWORK)network_refresh(&a->data.network,0);
+    else if(kind==APP_DOOM){
+        DoomPeer *p=calloc(1,sizeof *p);a->data.doom=p;
+        if(p&&doom_peer_open(p,"/usr/bin/doom","/usr/share/games/doom/game.wad"))p->failed=1;
+    }else {
         WlPeer *p=calloc(1,sizeof *p);a->data.wayland=p;
         if(p&&peer_open(p,"/usr/bin/mirage-wayland-demo"))p->failed=1;
     }
 }
-static void draw_terminal(Canvas *c,Rect r,const Terminal *t){
-    canvas_rect(c,r,DARK);
-    int cols=(r.w-24)/8,rows=(r.h-42)/17;
-    if(cols<1||rows<1)return;
-    /* Display most recent wrapped text; the current command line is pinned
-     * to the bottom separately and remains visible during output. */
-    unsigned first=t->count,used=0;
-    while(first>0&&used<(unsigned)rows){
-        const char *line=t->lines[(t->start+first-1)%TERM_LINES];
-        unsigned len=(unsigned)strlen(line),need=len?(len+(unsigned)cols-1)/(unsigned)cols:1;
-        if(used+need>(unsigned)rows)break;
-        --first;used+=need;
+/* One inline prompt/output transcript, no separate input widget. Wrap
+ * at the actual monospace glyph advance, and clip by complete rows. */
+static unsigned term_line(const Terminal *t,unsigned i,char *line){
+    const char *src=t->lines[(t->start+i)%TERM_LINES];
+    unsigned len=(unsigned)strlen(src);memcpy(line,src,len);
+    if(i+1==t->count){
+        memcpy(line+len,t->command,t->command_len);len+=t->command_len;
     }
-    int y=r.y+10;
-    for(unsigned i=first;i<t->count;++i){
-        const char *line=t->lines[(t->start+i)%TERM_LINES];unsigned len=(unsigned)strlen(line);
-        for(unsigned off=0;off<len||off==0;off+=(unsigned)cols){
-            canvas_mono(c,(Rect){r.x+12,y,cols*8,16},line+off,TEXT);
-            y+=17;if(!len)break;
+    line[len]=0;return len;
+}
+static void draw_terminal(Canvas *c,Rect r,const Terminal *t){
+    canvas_rect(c,r,RGB(12,17,26));
+    int cols=(r.w-24)/8,rows=(r.h-20)/20;
+    if(cols<1||rows<1)return;
+    char line[TERM_COLS+sizeof t->command+1];
+    unsigned total=0;
+    for(unsigned i=0;i<t->count;++i){
+        unsigned len=term_line(t,i,line);
+        unsigned need=len?(len+(unsigned)cols-1)/(unsigned)cols:1;
+        if(i+1==t->count&&len&&(len%(unsigned)cols)==0&&t->caret==t->command_len)++need;
+        total+=need;
+    }
+    unsigned end=total>t->scroll?total-t->scroll:1;
+    unsigned first=end>(unsigned)rows?end-(unsigned)rows:0;
+    unsigned row=0;
+    for(unsigned i=0;i<t->count&&row<end;++i){
+        unsigned len=term_line(t,i,line);
+        unsigned caret=(unsigned)strlen(t->lines[(t->start+i)%TERM_LINES])+t->caret;
+        unsigned need=len?(len+(unsigned)cols-1)/(unsigned)cols:1;
+        if(i+1==t->count&&len&&(len%(unsigned)cols)==0&&t->caret==t->command_len)++need;
+        for(unsigned n=0;n<need&&row<end;++n,++row){
+            if(row<first)continue;
+            unsigned off=n*(unsigned)cols,amount=len>off?len-off:0;
+            if(amount>(unsigned)cols)amount=(unsigned)cols;
+            char saved=line[off+amount];line[off+amount]=0;
+            int y=r.y+10+(int)(row-first)*20;
+            canvas_mono(c,(Rect){r.x+12,y,cols*8,20},line+off,TEXT);
+            line[off+amount]=saved;
+            if(!t->scroll&&i+1==t->count&&caret>=off&&caret<off+(unsigned)cols)
+                canvas_rect(c,(Rect){r.x+12+(int)(caret-off)*8,y+2,2,15},ACCENT);
         }
     }
-    canvas_rect(c,(Rect){r.x+1,r.y+r.h-34,r.w-2,33},PANEL);
-    if(t->child>0||t->out_fd>=0)
-        canvas_text(c,(Rect){r.x+12,r.y+r.h-26,r.w-24,20},"Running... Ctrl+C to cancel",ACCENT,1);
-    else{
-        const char *cmd=t->command;unsigned skip=t->command_len>(unsigned)(cols-3)?t->command_len-(unsigned)(cols-3):0;
-        canvas_mono(c,(Rect){r.x+12,r.y+r.h-25,16,18},"> ",ACCENT);
-        canvas_mono(c,(Rect){r.x+28,r.y+r.h-25,r.w-40,18},cmd+skip,TEXT);
-    }
+    if(t->scroll)canvas_text(c,(Rect){r.x+r.w-94,r.y+4,90,20},"Scrollback",MUTED,1);
 }
 static Rect files_back(Rect r){return (Rect){r.x+10,r.y+8,66,30};}
 static Rect files_prev(Rect r){return (Rect){r.x+r.w-132,r.y+r.h-34,58,26};}
@@ -549,27 +602,97 @@ static void draw_wayland(Canvas *c,Rect r,const WlPeer *p){
     Rect image=wayland_frame(r,p);
     if(image.w>0&&image.h>0)canvas_image(c,image,p->core.frame,(int)p->core.fw,(int)p->core.fh,0);
 }
+static void draw_doom(Canvas *c,Rect r,const DoomPeer *p){
+    canvas_rect(c,r,0);
+    if(!p||!p->ready){
+        canvas_text(c,(Rect){r.x+12,r.y+12,r.w-24,r.h-24},!p||p->failed?"Doom launch failed":p->finished?"Game closed":"Starting Doom...",TEXT,1);return;
+    }
+    int w=r.w,h=w*DOOM_WIRE_H/DOOM_WIRE_W;
+    if(h>r.h){h=r.h;w=h*DOOM_WIRE_W/DOOM_WIRE_H;}
+    if(w>0&&h>0)canvas_image(c,(Rect){r.x+(r.w-w)/2,r.y+(r.h-h)/2,w,h},p->pixels,DOOM_WIRE_W,DOOM_WIRE_H,0);
+}
+static void draw_network(Canvas *c,Rect r,const Network *n){
+    canvas_rect(c,r,DARK);
+    canvas_text(c,(Rect){r.x+12,r.y+8,r.w-24,30},"Network & Wi-Fi",TEXT,2);
+    const char *adapter=!n->present?"PCI diagnostics unavailable":
+        strstr(n->hardware,"ax200_detected: true")?"Intel AX200 detected":"Intel AX200 not detected";
+    canvas_text(c,(Rect){r.x+12,r.y+43,r.w-24,24},adapter,ACCENT,1);
+    canvas_text(c,(Rect){r.x+12,r.y+69,r.w-24,42},n->firmware,n->firmware_ready?ACCENT:MUTED,1);
+    canvas_text(c,(Rect){r.x+12,r.y+111,r.w-24,42},n->supplicant,MUTED,1);
+    canvas_round(c,(Rect){r.x+10,r.y+158,r.w-20,34},8,CARD,240);
+    canvas_text(c,(Rect){r.x+18,r.y+165,r.w-36,23},"Offline - radio transport not initialized",TEXT,1);
+    if(r.h>220)canvas_mono(c,(Rect){r.x+12,r.y+205,r.w-24,r.h-217},n->hardware,TEXT);
+}
 void app_draw(Canvas *c,Rect r,const App *a){
     Rect prior=c->clip;c->clip=rect_intersect(prior,r);
     if(a->kind==APP_TERMINAL)draw_terminal(c,r,&a->data.terminal);
     else if(a->kind==APP_FILES)draw_files(c,r,&a->data.files);
     else if(a->kind==APP_SYSTEM)draw_monitor(c,r,&a->data.monitor);
+    else if(a->kind==APP_DOOM)draw_doom(c,r,a->data.doom);
+    else if(a->kind==APP_NETWORK)draw_network(c,r,&a->data.network);
     else draw_wayland(c,r,a->data.wayland);
     c->clip=prior;
+}
+static void history_add(Terminal *t){
+    if(!t->command_len)return;
+    if(t->history_count==TERM_HISTORY){
+        memmove(t->history,t->history+1,(TERM_HISTORY-1)*sizeof t->history[0]);--t->history_count;
+    }
+    copy_text(t->history[t->history_count++],sizeof t->history[0],t->command);
+    t->history_cursor=t->history_count;
+}
+int app_special_key(App *a,uint16_t code){
+    if(a->kind!=APP_TERMINAL)return 0;
+    Terminal *t=&a->data.terminal;
+    switch(code){
+    case 0x4900:t->scroll+=8;if(t->scroll>TERM_LINES)t->scroll=TERM_LINES;return 1;
+    case 0x5100:t->scroll=t->scroll>8?t->scroll-8:0;return 1;
+    case 0x4b00:if(t->caret)--t->caret;return 1;
+    case 0x4d00:if(t->caret<t->command_len)++t->caret;return 1;
+    case 0x4700:t->caret=0;return 1;
+    case 0x4f00:t->caret=t->command_len;return 1;
+    case 0x5300:if(t->caret<t->command_len){memmove(t->command+t->caret,t->command+t->caret+1,t->command_len-t->caret);--t->command_len;}return 1;
+    case 0x4800:case 0x5000:
+        if(t->child>0||t->out_fd>=0)return 0;
+        if(code==0x4800&&t->history_cursor)t->history_cursor--;
+        if(code==0x5000&&t->history_cursor<t->history_count)t->history_cursor++;
+        copy_text(t->command,sizeof t->command,t->history_cursor<t->history_count?t->history[t->history_cursor]:"");
+        t->caret=t->command_len=(unsigned)strlen(t->command);t->scroll=0;return 1;
+    default:return 0;
+    }
 }
 int app_key(App *a,int ch){
     if(a->kind==APP_FILES)return file_key(&a->data.files,ch);
     if(a->kind!=APP_TERMINAL)return 0;
-    Terminal *t=&a->data.terminal;
-    if(ch==3){terminal_signal(t,SIGINT);return 1;}
-    if(t->child>0||t->out_fd>=0)return 0;
-    if(ch=='\b'){if(t->command_len)t->command[--t->command_len]=0;return 1;}
+    Terminal *t=&a->data.terminal;t->scroll=0;
+    int busy=t->child>0||t->out_fd>=0;
+    if(ch==3){
+        if(busy)terminal_signal(t,SIGINT);
+        else {t->command[0]=0;t->command_len=t->caret=0;term_puts(t,"^C");term_prompt(t);}
+        return 1;
+    }
+    if(ch==4&&busy){t->stdin_eof=1;flush_in(t);return 1;}
+    if(ch=='\b'){
+        if(t->caret){memmove(t->command+t->caret-1,t->command+t->caret,t->command_len-t->caret+1);--t->caret;--t->command_len;}
+        return 1;
+    }
     if(ch=='\n'){
-        term_puts(t,t->command);term_puts(t,"\n");
-        (void)terminal_run(t,t->command);t->command_len=0;t->command[0]=0;return 1;
+        if(busy){
+            if(t->in_fd<0||t->stdin_eof||t->stdin_len)return 0;
+            memcpy(t->stdin_pending,t->command,t->command_len);
+            t->stdin_pending[t->command_len]='\n';
+            t->stdin_len=t->command_len+1;t->stdin_sent=0;
+            flush_in(t);
+            term_puts(t,t->command);term_puts(t,"\n");
+        }else{
+            history_add(t);term_puts(t,t->command);term_puts(t,"\n");
+            (void)terminal_run(t,t->command);
+        }
+        t->command_len=t->caret=0;t->command[0]=0;return 1;
     }
     if(ch>=32&&ch<127&&t->command_len<sizeof t->command-1){
-        t->command[t->command_len++]=(char)ch;t->command[t->command_len]=0;return 1;
+        memmove(t->command+t->caret+1,t->command+t->caret,t->command_len-t->caret+1);
+        t->command[t->caret++]=(char)ch;++t->command_len;return 1;
     }
     return 0;
 }
@@ -609,28 +732,33 @@ int app_tick(App *a,uint64_t now){
         monitor_refresh(&a->data.monitor,now);return 1;
     }
     if(a->kind==APP_WAYLAND&&a->data.wayland)return peer_tick(a->data.wayland);
+    if(a->kind==APP_DOOM&&a->data.doom)return doom_peer_tick(a->data.doom);
+    if(a->kind==APP_NETWORK&&(now-a->data.network.updated>=2000||!a->data.network.updated)){network_refresh(&a->data.network,now);return 1;}
     return 0;
 }
 int app_busy(const App *a){
+    if(a->kind==APP_DOOM)return a->data.doom&&a->data.doom->pid>0;
     if(a->kind==APP_WAYLAND)return a->data.wayland&&a->data.wayland->pid>0;
     if(a->kind==APP_FILES)return a->data.files.srcfd>=0;
     return a->kind==APP_TERMINAL&&(a->data.terminal.child>0||a->data.terminal.out_fd>=0||a->data.terminal.exited);
 }
-int app_closing(const App *a){return a->kind==APP_TERMINAL?a->data.terminal.closing:a->kind==APP_FILES?a->data.files.closing:a->kind==APP_WAYLAND&&a->data.wayland&&a->data.wayland->closing;}
+int app_closing(const App *a){if(a->kind==APP_DOOM)return a->data.doom&&a->data.doom->closing;return a->kind==APP_TERMINAL?a->data.terminal.closing:a->kind==APP_FILES?a->data.files.closing:a->kind==APP_WAYLAND&&a->data.wayland&&a->data.wayland->closing;}
 void app_presented(App *a,uint32_t ms){
     if(a->kind==APP_WAYLAND&&a->data.wayland&&a->data.wayland->core.ready_callbacks)
         (void)wl_presented(&a->data.wayland->core,ms);
 }
 void app_cancel(App *a,int force){
+    if(a->kind==APP_DOOM&&a->data.doom){doom_peer_cancel(a->data.doom);return;}
     if(a->kind==APP_FILES){a->data.files.closing=1;if(a->data.files.srcfd>=0)file_copy_end(&a->data.files,0);return;}
     if(a->kind==APP_WAYLAND&&a->data.wayland){peer_cancel(a->data.wayland);return;}
     if(a->kind==APP_TERMINAL){a->data.terminal.closing=1;terminal_signal(&a->data.terminal,force?SIGKILL:SIGTERM);}
 }
 void app_dispose(App *a){
+    if(a->kind==APP_DOOM&&a->data.doom){doom_peer_dispose(a->data.doom);free(a->data.doom);a->data.doom=0;return;}
     if(a->kind==APP_FILES){if(a->data.files.srcfd>=0)file_copy_end(&a->data.files,0);return;}
     if(a->kind==APP_WAYLAND&&a->data.wayland){peer_dispose(a->data.wayland);free(a->data.wayland);a->data.wayland=0;return;}
     if(a->kind==APP_TERMINAL){
-        terminal_signal(&a->data.terminal,SIGKILL);close_out(&a->data.terminal);
+        terminal_signal(&a->data.terminal,SIGKILL);close_in(&a->data.terminal);close_out(&a->data.terminal);
         if(a->data.terminal.child>0){
             int status;(void)waitpid(a->data.terminal.child,&status,WNOHANG);
         }

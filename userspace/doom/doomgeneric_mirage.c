@@ -6,6 +6,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <errno.h>
+#include "../desktop/doom_wire.h"
 #include <mirage/graphics.h>
 #include <mirage/input.h>
 #include "doomgeneric.h"
@@ -17,7 +21,10 @@
 #define FRAME_BYTES ((unsigned long)DOOMGENERIC_RESX * DOOMGENERIC_RESY * sizeof(pixel_t))
 static unsigned long surface;
 static uint32_t x, y;
-static int grabbed;
+static int grabbed,windowed;
+static uint16_t window_pixels[DOOM_WIRE_PIXELS];
+static unsigned char input_record[sizeof(DoomInput)];
+static size_t input_received;
 static unsigned char held[256], physical_down[65536];
 static int resync, release_cursor;
 static struct mouse_bridge mouse;
@@ -27,6 +34,7 @@ static unsigned batch_pos,batch_len;
 static int next_input(struct mirage_key_event *e);
 static int failed(unsigned long r) { return mirage_error_to_errno(r) != 0; }
 static void cleanup(void) {
+    if(windowed){close(DOOM_WIRE_FD);windowed=0;}
     if (grabbed) { mirage_input(MIRAGE_INPUT_RELEASE,0,0); grabbed=0; }
     if (surface) {
         mirage_gfx(MIRAGE_GFX_DESTROY,surface,0,0,0,0);
@@ -39,6 +47,13 @@ static void fatal(const char *message) {
     exit(1);
 }
 void DG_Init(void) {
+    if(windowed){
+        int f=fcntl(DOOM_WIRE_FD,F_GETFL);
+        if(f<0||fcntl(DOOM_WIRE_FD,F_SETFL,f|O_NONBLOCK)<0||!DG_ScreenBuffer)fatal("desktop transport unavailable");
+        memset(DG_ScreenBuffer,0,FRAME_BYTES);
+        if(atexit(cleanup))fatal("could not register cleanup");
+        return;
+    }
     struct mirage_gfx_info info;
     unsigned long r = mirage_gfx(MIRAGE_GFX_INFO,(unsigned long)&info,0,0,0,0);
     if (failed(r) || info.width < DOOMGENERIC_RESX || info.height < DOOMGENERIC_RESY
@@ -56,6 +71,23 @@ void DG_Init(void) {
     if (atexit(cleanup)) fatal("could not register cleanup");
 }
 void DG_DrawFrame(void) {
+    if(windowed){
+        /* Send one complete fixed-size RGB565 frame. 320x200 is the
+         * original logical raster; the compositor scales to its client. */
+        for(unsigned yy=0;yy<DOOM_WIRE_H;++yy)
+            for(unsigned xx=0;xx<DOOM_WIRE_W;++xx)
+                window_pixels[yy*DOOM_WIRE_W+xx]=doom_pack_pixel(DG_ScreenBuffer[(yy*DOOMGENERIC_RESY/DOOM_WIRE_H)*DOOMGENERIC_RESX+xx*DOOMGENERIC_RESX/DOOM_WIRE_W]);
+        size_t sent=0;unsigned stalls=0;
+        while(sent<DOOM_WIRE_BYTES){
+            size_t n=DOOM_WIRE_BYTES-sent;if(n>4096)n=4096;
+            ssize_t w=write(DOOM_WIRE_FD,(const unsigned char *)window_pixels+sent,n);
+            if(w>0){sent+=(size_t)w;stalls=0;continue;}
+            if(w<0&&errno==EINTR){if(++stalls>=3000)fatal("desktop frame interrupted");continue;}
+            if(w<0&&(errno==EAGAIN||errno==EWOULDBLOCK)&&++stalls<3000){DG_SleepMs(1);continue;}
+            fatal("desktop frame channel closed or stalled");
+        }
+        return;
+    }
     unsigned long r=mirage_gfx(MIRAGE_GFX_UPLOAD,surface,0,(unsigned long)DG_ScreenBuffer,FRAME_BYTES,0);
     if (failed(r) || r!=FRAME_BYTES) fatal("pixel upload failed");
     r=mirage_gfx(MIRAGE_GFX_PRESENT,surface,0,mirage_gfx_pair(x,y),
@@ -73,6 +105,19 @@ uint32_t DG_GetTicksMs(void) {
 }
 void DG_SetWindowTitle(const char *title) { (void)title; }
 static int next_input(struct mirage_key_event *e) {
+    if(windowed){
+        for(int n=0;n<8&&input_received<sizeof input_record;++n){
+            ssize_t got=read(DOOM_WIRE_FD,input_record+input_received,sizeof input_record-input_received);
+            if(got>0){input_received+=(size_t)got;continue;}
+            if(got<0&&errno==EINTR)continue;
+            if(got<0&&(errno==EAGAIN||errno==EWOULDBLOCK))return 0;
+            fatal("desktop input channel closed");
+        }
+        if(input_received!=sizeof input_record)return 0;
+        DoomInput event;memcpy(&event,input_record,sizeof event);input_received=0;
+        *e=(struct mirage_key_event){event.type,event.code,event.value,0};
+        return 1;
+    }
     if(batch_pos==batch_len){
         unsigned long n=mirage_input(MIRAGE_INPUT_READ,(unsigned long)input_batch,64);
         if(failed(n)||n>64)fatal("input ownership lost");
@@ -132,6 +177,10 @@ void __wrap_I_GetEvent(void) {
 extern void __real_I_Quit(void);
 void __wrap_I_Quit(void) { __real_I_Quit(); exit(0); }
 int main(int argc,char **argv) {
+    /* Strip the private compositor option before the upstream parser. */
+    if(argc>1&&!strcmp(argv[1],"--mirage-window")){
+        windowed=1;for(int i=1;i<argc;++i)argv[i]=argv[i+1];--argc;
+    }
     if(argc==2 && !strcmp(argv[1],"--mirage-smoke")){
         DG_ScreenBuffer=malloc(FRAME_BYTES);
         DG_Init();
@@ -146,7 +195,7 @@ int main(int argc,char **argv) {
             DG_SleepMs(20);
         }while((uint32_t)(DG_GetTicksMs()-start)<300);
         cleanup(); free(DG_ScreenBuffer);
-        puts("doom: PASS (native display, input grab, monotonic clock; no WAD)");
+        puts("doom: PASS (frame/input transport and monotonic clock; no WAD)");
         return 0;
     }
     /* Native pointer enabled by default; explicit -nomouse remains available. */

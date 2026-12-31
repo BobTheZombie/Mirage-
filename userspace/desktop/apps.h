@@ -2,8 +2,10 @@
 #define MIRAGE_DESKTOP_APPS_H
 #include "canvas.h"
 #include "peer.h"
+#include "doom_peer.h"
 #include <sys/types.h>
-#define TERM_LINES 64
+#define TERM_LINES 128
+#define TERM_HISTORY 16
 #define TERM_COLS 120
 #define FILE_CAP 64
 #define PATH_CAP 256
@@ -11,10 +13,13 @@ typedef struct {
     char lines[TERM_LINES][TERM_COLS+1];
     unsigned start,count,col;
     char command[256],cwd[PATH_CAP];
-    unsigned command_len;
+    unsigned command_len,caret,scroll,history_count,history_cursor;
+    char history[TERM_HISTORY][256];
     pid_t child;
-    int out_fd,group,exited,closing,exit_status;
+    int out_fd,in_fd,group,exited,closing,exit_status;
     unsigned escape;
+    char stdin_pending[256];
+    unsigned stdin_len,stdin_sent,stdin_eof;
 } Terminal;
 typedef struct { char name[128]; unsigned char type; } FileEntry;
 typedef struct {
@@ -35,12 +40,18 @@ typedef struct {
     int cpu_valid,mem_valid,qfs_valid;
 } Monitor;
 typedef struct {
+    uint64_t updated;
+    char hardware[2048],firmware[96],supplicant[96];
+    int present,firmware_ready;
+} Network;
+typedef struct {
     enum AppKind kind;
-    union { Terminal terminal; Files files; Monitor monitor; WlPeer *wayland; } data;
+    union { Terminal terminal; Files files; Monitor monitor; WlPeer *wayland; DoomPeer *doom; Network network; } data;
 } App;
 void app_init(App *a,enum AppKind kind);
 void app_draw(Canvas *c,Rect r,const App *a);
 int app_key(App *a,int ch);
+int app_special_key(App *a,uint16_t code);
 int app_click(App *a,Rect r,int x,int y);
 void app_pointer(App *a,Rect r,int admitted,int x,int y,unsigned buttons,uint32_t ms);
 int app_tick(App *a,uint64_t now);
@@ -51,6 +62,7 @@ int app_closing(const App *a);
 void app_presented(App *a,uint32_t ms);
 void monitor_parse(Monitor *m,const char *cpu,const char *mem,const char *qfs,const char *uptime,uint64_t now);
 /* Exposed for regression tests; terminal output is bounded, not a VT emulation. */
+void network_refresh(Network *n,uint64_t now);
 void terminal_append(Terminal *t,const char *data,unsigned len);
 int terminal_run(Terminal *t,const char *command);
 int terminal_tick(Terminal *t);

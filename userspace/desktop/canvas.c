@@ -102,8 +102,8 @@ void canvas_cursor(Canvas *c,int x,int y){
 }
 static Rect unit(Rect r,int x,int y,int w,int h){return (Rect){r.x+x*r.w/32,r.y+y*r.h/32,max(1,w*r.w/32),max(1,h*r.h/32)};}
 void canvas_icon(Canvas *c,Rect r,enum Icon icon){
-    static const uint32_t colors[]={RGB(72,190,177),RGB(246,179,87),RGB(127,150,252),RGB(232,113,103),RGB(197,125,150),RGB(121,219,208),RGB(120,155,249),RGB(178,146,244),RGB(139,162,194)};
-    uint32_t bg=colors[icon>=0&&icon<=ICON_FILE?icon:ICON_FILE];
+    static const uint32_t colors[]={RGB(72,190,177),RGB(246,179,87),RGB(127,150,252),RGB(232,113,103),RGB(197,125,150),RGB(121,219,208),RGB(120,155,249),RGB(178,146,244),RGB(139,162,194),RGB(112,203,233)};
+    uint32_t bg=colors[icon>=0&&icon<=ICON_NETWORK?icon:ICON_FILE];
     int rad=max(2,r.w/5);
     canvas_round(c,r,rad,bg,255);
     uint32_t ink=RGB(22,32,48),white=RGB(247,249,252);
@@ -115,6 +115,13 @@ void canvas_icon(Canvas *c,Rect r,enum Icon icon){
     else if(icon==ICON_DOOM){canvas_round(c,unit(r,6,11,20,14),3,ink,255);canvas_rect(c,unit(r,10,14,3,8),white);canvas_rect(c,unit(r,7,16,9,3),white);canvas_round(c,unit(r,20,15,4,4),2,white,255);}
     else if(icon==ICON_WALLPAPER){canvas_round(c,unit(r,5,6,22,20),2,ink,255);canvas_round(c,unit(r,18,9,5,5),3,white,255);for(int i=0;i<9;++i)canvas_rect(c,unit(r,7+i,23-i,16-i,1),bg);}
     else if(icon==ICON_WAYLAND){canvas_round(c,unit(r,5,5,22,18),2,ink,255);canvas_round(c,unit(r,8,8,16,12),2,white,220);canvas_rect(c,unit(r,14,23,4,4),ink);canvas_rect(c,unit(r,10,27,12,2),ink);}
+    else if(icon==ICON_NETWORK){
+        for(int n=0;n<3;++n){
+            int size=26-n*8;int x=(32-size)/2,y=5+n*5;
+            canvas_round(c,unit(r,x,y,size,4),2,ink,255);
+        }
+        canvas_round(c,unit(r,13,22,6,6),3,ink,255);
+    }
     else {canvas_round(c,unit(r,8,5,16,23),2,white,255);for(int i=0;i<3;++i)canvas_rect(c,unit(r,11,13+i*4,10,1),ink);}
 }
 void canvas_wallpaper(Canvas *c,int width,int height,unsigned theme){

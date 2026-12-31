@@ -128,3 +128,33 @@ const _: () = assert!(core::mem::size_of::<NetworkRecvmsgRequest>() <= 64);
 // Portable packet codec and firmware preparation; no hardware authority.
 pub mod wire;
 pub mod intel_wifi;
+
+
+// Boot-time read-only PCI inventory. Reuse the validated registry, never
+// scan PCI configuration on a procfs read or enable bus mastering here.
+use mirage_platform::{PlatformDevice,PlatformRegistry};
+use crate::kernel::sync::SpinLock;
+static NETWORK_PCI:SpinLock<[Option<PlatformDevice>;8]>=SpinLock::new([None;8]);
+static DISCOVERED:core::sync::atomic::AtomicBool=core::sync::atomic::AtomicBool::new(false);
+pub(crate) fn discover<const N:usize>(registry:&PlatformRegistry<N>){
+    let mut devices=NETWORK_PCI.lock();*devices=[None;8];
+    registry.platform_iter_pci(|d|{
+        if d.class_code==Some(2){
+            if let Some(slot)=devices.iter_mut().find(|v|v.is_none()){*slot=Some(d);}
+        }
+    });
+    DISCOVERED.store(true,core::sync::atomic::Ordering::Release);
+}
+pub(crate) fn diagnostics(out:&mut impl core::fmt::Write,registered:bool)->core::fmt::Result{
+    let devices=NETWORK_PCI.lock();
+    let ax200=devices.iter().flatten().any(|d|d.vendor_id==Some(intel_wifi::AX200_VENDOR)
+        &&d.device_id==Some(intel_wifi::AX200_DEVICE)&&d.subclass==Some(0x80));
+    writeln!(out,"interface: mirage-network-v1\npci_inventory_available: {}\nax200_detected: {ax200}\nintel_wifi_feature: {}\nnetworkd_registered: {registered}",
+        DISCOVERED.load(core::sync::atomic::Ordering::Acquire),cfg!(feature="hw-intel-wifi"))?;
+    writeln!(out,"wifi_transport: not-initialized\nfirmware_upload: not-started\nassociation: unavailable\nnetwork_sockets: unavailable\nwpa: unavailable")?;
+    for d in devices.iter().flatten(){
+        writeln!(out,"device: {} {:?} {:04x}:{:04x} subclass={:02x}",
+            d.name,d.location,d.vendor_id.unwrap_or(0),d.device_id.unwrap_or(0),d.subclass.unwrap_or(0))?;
+    }
+    Ok(())
+}

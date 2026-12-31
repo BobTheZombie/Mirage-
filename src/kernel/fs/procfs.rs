@@ -15,12 +15,12 @@ const MAX_SNAPSHOT: usize = 96 * 1024;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u64)]
 pub(crate) enum Node {
-    Root = 1, Meminfo, Uptime, Cpuinfo, Interrupts, Mtss, Qfs, Kernel, Restart, Rng, AmdPstate, CpuFreq, Acpi, AcpiNamespace, CpuIdle, Graphics, Audio, Input,
+    Root = 1, Meminfo, Uptime, Cpuinfo, Interrupts, Mtss, Qfs, Kernel, Restart, Rng, AmdPstate, CpuFreq, Acpi, AcpiNamespace, CpuIdle, Graphics, Audio, Input, Network,
 }
 const ROOT_CHILDREN: &[(Node, &str)] = &[
     (Node::Meminfo,"meminfo"), (Node::Uptime,"uptime"), (Node::Cpuinfo,"cpuinfo"),
     (Node::Interrupts,"interrupts"), (Node::Mtss,"mtss"), (Node::Qfs,"qfs"),
-    (Node::Kernel,"kernel"), (Node::Rng,"rng"), (Node::AmdPstate,"amd_pstate"), (Node::CpuFreq,"cpufreq"), (Node::Acpi,"acpi"), (Node::AcpiNamespace,"acpi_namespace"), (Node::CpuIdle,"cpuidle"), (Node::Graphics,"graphics"), (Node::Audio,"audio"), (Node::Input,"input"),
+    (Node::Kernel,"kernel"), (Node::Rng,"rng"), (Node::AmdPstate,"amd_pstate"), (Node::CpuFreq,"cpufreq"), (Node::Acpi,"acpi"), (Node::AcpiNamespace,"acpi_namespace"), (Node::CpuIdle,"cpuidle"), (Node::Graphics,"graphics"), (Node::Audio,"audio"), (Node::Input,"input"), (Node::Network,"network"),
 ];
 const KERNEL_CHILDREN: &[(Node, &str)] = &[(Node::Restart,"restart")];
 
@@ -46,6 +46,7 @@ impl Node {
             "/proc/graphics" => Ok(Self::Graphics),
             "/proc/audio" => Ok(Self::Audio),
             "/proc/input" => Ok(Self::Input),
+            "/proc/network" => Ok(Self::Network),
             "/proc/kernel" | "/proc/kernel/" => Ok(Self::Kernel),
             "/proc/kernel/restart" => Ok(Self::Restart),
             _ => {
@@ -53,7 +54,7 @@ impl Node {
                 let mut cursor=path;
                 while let Some((parent,_))=cursor.rsplit_once('/') {
                     if !contains(parent) {break;}
-                    if matches!(parent,"/proc/meminfo"|"/proc/uptime"|"/proc/cpuinfo"|"/proc/interrupts"|"/proc/mtss"|"/proc/qfs"|"/proc/rng"|"/proc/amd_pstate"|"/proc/cpufreq"|"/proc/acpi"|"/proc/acpi_namespace"|"/proc/cpuidle"|"/proc/graphics"|"/proc/audio"|"/proc/input"|"/proc/kernel/restart") {
+                    if matches!(parent,"/proc/meminfo"|"/proc/uptime"|"/proc/cpuinfo"|"/proc/interrupts"|"/proc/mtss"|"/proc/qfs"|"/proc/rng"|"/proc/amd_pstate"|"/proc/cpufreq"|"/proc/acpi"|"/proc/acpi_namespace"|"/proc/cpuidle"|"/proc/graphics"|"/proc/audio"|"/proc/input"|"/proc/network"|"/proc/kernel/restart") {
                         return Err(VfsError::NotDirectory);
                     }
                     cursor=parent;
@@ -66,7 +67,7 @@ impl Node {
     pub(crate) fn from_inode(id: InodeId) -> Option<Self> {
         Some(match id.raw().checked_sub(INODE_BASE)? {
             1=>Self::Root, 2=>Self::Meminfo, 3=>Self::Uptime, 4=>Self::Cpuinfo,
-            5=>Self::Interrupts, 6=>Self::Mtss, 7=>Self::Qfs, 8=>Self::Kernel, 9=>Self::Restart, 10=>Self::Rng, 11=>Self::AmdPstate, 12=>Self::CpuFreq, 13=>Self::Acpi, 14=>Self::AcpiNamespace, 15=>Self::CpuIdle, 16=>Self::Graphics, 17=>Self::Audio, 18=>Self::Input,
+            5=>Self::Interrupts, 6=>Self::Mtss, 7=>Self::Qfs, 8=>Self::Kernel, 9=>Self::Restart, 10=>Self::Rng, 11=>Self::AmdPstate, 12=>Self::CpuFreq, 13=>Self::Acpi, 14=>Self::AcpiNamespace, 15=>Self::CpuIdle, 16=>Self::Graphics, 17=>Self::Audio, 18=>Self::Input, 19=>Self::Network,
             _=>return None,
         })
     }
@@ -107,7 +108,7 @@ pub(crate) fn statvfs() -> crate::kernel::MirageStatvfsTyped {
     let mut basetype=[0u8;16]; basetype[..4].copy_from_slice(b"proc");
     MirageStatvfsTyped {
         usage: MirageStatvfs { bsize:4096,frsize:4096,blocks:0,bfree:0,bavail:0,
-            files:18,ffree:0,favail:0,fsid:DEVICE,flag:1,namemax:super::MAX_COMPONENT_BYTES as u64 },
+            files:19,ffree:0,favail:0,fsid:DEVICE,flag:1,namemax:super::MAX_COMPONENT_BYTES as u64 },
         fs_type:DEVICE,basetype,
     }
 }
@@ -375,6 +376,8 @@ fn render<const P:usize,const M:usize>(kernel:&Kernel<P,M>,node:Node,out:&mut Sn
         Node::Graphics=>crate::kernel::graphics::diagnostics(out),
         Node::Audio=>crate::kernel::audio::diagnostics(out),
         Node::Input=>crate::kernel::input::diagnostics(out),
+        Node::Network=>crate::kernel::services::network::diagnostics(out,
+            kernel.service_owner(crate::kernel::services::registry::ServiceId::Networkd).is_some()),
         Node::Restart=>{
             writeln!(out,"runtime_generation: {}",kernel.runtime_generation())?;
             writeln!(out,"restart_pending: {}",kernel.runtime_restart_pending())?;
@@ -404,7 +407,7 @@ mod tests {
         assert_eq!(Node::lookup("/proc/missing"),Err(VfsError::NotFound));
         let mut entries=[DirEntry::empty();16];
         assert_eq!(readdir(Node::Root,0,&mut entries).unwrap(),16);
-        for path in ["/proc/audio","/proc/input"] { let n=Node::lookup(path).unwrap(); assert_eq!(Node::from_inode(n.inode()),Some(n)); }
+        for path in ["/proc/audio","/proc/input","/proc/network"] { let n=Node::lookup(path).unwrap(); assert_eq!(Node::from_inode(n.inode()),Some(n)); }
         assert_eq!(readdir(Node::Kernel,0,&mut entries).unwrap(),1);
         assert_eq!(entries[0].name(),"restart");
     }

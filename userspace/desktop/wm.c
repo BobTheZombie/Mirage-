@@ -24,6 +24,7 @@ Rect wm_cursor(const Wm *s){return (Rect){s->px,s->py,15,21};}
 Rect wm_client(const Window *w){return (Rect){w->box.x+6,w->box.y+WM_TITLE+4,w->box.w-12,w->box.h-WM_TITLE-12};}
 Rect wm_menu_button(const Wm *s){(void)s;return (Rect){8,4,135,32};}
 Rect wm_power_button(const Wm *s){return (Rect){s->width-44,4,36,32};}
+Rect wm_network_button(const Wm *s){return (Rect){s->width-286,4,36,32};}
 Rect wm_clock(const Wm *s){return (Rect){s->width-248,4,200,32};}
 /* Center one floating dock for launch shortcuts and the open windows. The
  * same geometry drives drawing and input, with no clickable empty slots. */
@@ -52,7 +53,7 @@ int wm_launcher_match(const char *name,const char *query){
     }
     return 0;
 }
-const char *wm_title(enum AppKind k){switch(k){case APP_TERMINAL:return "Terminal";case APP_FILES:return "Files";case APP_SYSTEM:return "System";case APP_WAYLAND:return "Wayland";}return "?";}
+const char *wm_title(enum AppKind k){switch(k){case APP_TERMINAL:return "Terminal";case APP_FILES:return "Files";case APP_SYSTEM:return "System";case APP_WAYLAND:return "Wayland";case APP_DOOM:return "Doom";case APP_NETWORK:return "Network";}return "?";}
 static Rect fit(const Wm *s,Rect r){
     Rect a=workspace(s);
     r.w=clamp(r.w,min(a.w,WM_MIN_W),a.w);
@@ -81,7 +82,7 @@ void wm_focus(Wm *s,int i){
 int wm_create(Wm *s,enum AppKind kind){
     if(s->count>=WM_MAX)return -1;
     for(int i=0;i<WM_MAX;++i)if(!s->windows[i].used){
-        Rect box={24+i*34,WM_TOP+22+i*23,kind==APP_TERMINAL?600:kind==APP_SYSTEM?560:520,kind==APP_TERMINAL?360:kind==APP_SYSTEM?430:370};
+        Rect box={24+i*34,WM_TOP+22+i*23,kind==APP_DOOM?660:kind==APP_TERMINAL?720:kind==APP_SYSTEM?560:520,kind==APP_DOOM?460:kind==APP_TERMINAL?460:kind==APP_SYSTEM?430:370};
         s->windows[i]=(Window){.used=1,.kind=kind,.box=fit(s,box)};
         s->z[s->count++]=i;wm_focus(s,i);return i;
     }
@@ -123,6 +124,7 @@ static Action action(enum WmAction a,int i,int x,int y){return(Action){a,i,x,y};
 static Action click(Wm *s){
     const int x=s->px,y=s->py;
     if(rect_has(wm_menu_button(s),x,y))return action(ACT_LAUNCHER,-1,x,y);
+    if(rect_has(wm_network_button(s),x,y))return action(ACT_NETWORK,-1,x,y);
     if(rect_has(wm_power_button(s),x,y))return action(ACT_EXIT,-1,x,y);
     if(y<WM_TOP)return action(ACT_NONE,-1,x,y);
     if(y>=s->height-WM_BOTTOM){
@@ -140,14 +142,20 @@ static Action click(Wm *s){
         int i=s->z[n];Window *w=&s->windows[i];Rect r=w->box;
         if(w->minimized||!rect_has(r,x,y))continue;
         wm_focus(s,i);
-        if(y<r.y+WM_TITLE){
+        if(!w->maximized&&y<r.y+6){
+            s->capture=i;s->resize=4|(x<r.x+12?1:0)|(x>=r.x+r.w-12?2:0);
+        }else if(y<r.y+WM_TITLE){
             int right=r.x+r.w;
             if(x>=right-30)return action(ACT_CLOSE,i,x,y);
             if(x>=right-60){wm_maximize(s,i);return action(ACT_NONE,i,x,y);}
             if(x>=right-90){wm_minimize(s,i);return action(ACT_NONE,i,x,y);}
             if(!w->maximized){s->capture=i;s->resize=0;}
-        }else if(!w->maximized&&x>=r.x+r.w-15&&y>=r.y+r.h-15){s->capture=i;s->resize=1;}
-        else if(rect_has(wm_client(w),x,y))return action(ACT_CLIENT,i,x,y);
+        }else if(!w->maximized){
+            int edges=(x<r.x+6?1:0)|(x>=r.x+r.w-6?2:0)|(y>=r.y+r.h-6?8:0);
+            if(x>=r.x+r.w-15&&y>=r.y+r.h-15)edges=2|8;
+            if(edges){s->capture=i;s->resize=edges;}
+            else if(rect_has(wm_client(w),x,y))return action(ACT_CLIENT,i,x,y);
+        }else if(rect_has(wm_client(w),x,y))return action(ACT_CLIENT,i,x,y);
         if(s->capture==i){s->grab_x=x;s->grab_y=y;s->original=r;}
         return action(ACT_NONE,i,x,y);
     }
@@ -166,8 +174,10 @@ Action wm_pointer(Wm *s,int dx,int dy,unsigned buttons){
         Window *w=&s->windows[s->capture];Rect r=s->original;
         int mx=s->px-s->grab_x,my=s->py-s->grab_y;
         if(s->resize){
-            r.w=clamp(r.w+mx,WM_MIN_W,s->width-r.x);
-            r.h=clamp(r.h+my,WM_MIN_H,s->height-WM_BOTTOM-r.y);
+            if(s->resize&1){int x=clamp(r.x+mx,0,r.x+r.w-WM_MIN_W);r.w+=r.x-x;r.x=x;}
+            if(s->resize&2)r.w=clamp(r.w+mx,WM_MIN_W,s->width-r.x);
+            if(s->resize&4){int y=clamp(r.y+my,WM_TOP,r.y+r.h-WM_MIN_H);r.h+=r.y-y;r.y=y;}
+            if(s->resize&8)r.h=clamp(r.h+my,WM_MIN_H,s->height-WM_BOTTOM-r.y);
         }else{r.x+=mx;r.y+=my;}
         r=fit(s,r);
         if(r.x!=w->box.x||r.y!=w->box.y||r.w!=w->box.w||r.h!=w->box.h){

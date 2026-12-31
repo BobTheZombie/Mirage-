@@ -103,6 +103,7 @@ AMDGPU_FIRMWARE ?= 0
 install-amdgpu-firmware:
 	python3 tools/stage-amdgpu-firmware.py "$(FIRMWARE_DIR)" "$(BUILD_DIR)/rootfs/usr/lib/firmware/amdgpu"
 
+WIFI_FIRMWARE ?= 0
 DESKTOP ?= 0
 rootfs-stage: install-spider-rs install-gnu-programs
 ifeq ($(DOOM),1)
@@ -113,6 +114,9 @@ ifeq ($(DESKTOP),1)
 endif
 ifeq ($(AMDGPU_FIRMWARE),1)
 	+$(MAKE) install-amdgpu-firmware
+endif
+ifeq ($(WIFI_FIRMWARE),1)
+	+$(MAKE) install-intel-firmware
 endif
 	mkdir -p $(BUILD_DIR)/rootfs/etc $(BUILD_DIR)/rootfs/dev
 	@test -e $(BUILD_DIR)/rootfs/etc/passwd || printf '%s\n' 'root:x:0:0:root:/:/bin/sh' > $(BUILD_DIR)/rootfs/etc/passwd
@@ -483,6 +487,16 @@ qfs-root-image: rootfs-stage
 	rm -rf $(BUILD_DIR)/qfs-staging
 	mkdir -p $(BUILD_DIR)/qfs-staging
 	cp -a $(BUILD_DIR)/rootfs/. $(BUILD_DIR)/qfs-staging/
+ifeq ($(DESKTOP),1)
+	test -x $(BUILD_DIR)/qfs-staging/usr/bin/mirage-wm
+	test -x $(BUILD_DIR)/qfs-staging/usr/bin/mirage-dm
+endif
+ifeq ($(DOOM),1)
+	test -x $(BUILD_DIR)/qfs-staging/usr/bin/doom
+endif
+ifeq ($(WIFI_FIRMWARE),1)
+	test -s $(BUILD_DIR)/qfs-staging/usr/lib/firmware/iwlwifi-cc-a0-72.ucode
+endif
 	mkdir -p $(BUILD_DIR)/qfs-staging/tmp
 	chmod 0777 $(BUILD_DIR)/qfs-staging/tmp
 	printf '%s\n' '# Mirage native QFS root' '$(QFS_ROOT_DEVICE) / qfs rw 0 0' > $(BUILD_DIR)/qfs-staging/etc/mtab

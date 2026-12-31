@@ -16,7 +16,7 @@ typedef struct {
     Wm w;
     Keys keys;
     App *apps[WM_MAX];
-    int running,menu,restart;
+    int running,menu,restart,fullscreen,game_capture,doom_smoke;
     unsigned theme;
     const char *notice;
     char clock[40],search[24];
@@ -27,13 +27,15 @@ static void stop(int sig){(void)sig;stopping=1;}
 static Rect full(const Desktop *s){return (Rect){0,0,s->w.width,s->w.height};}
 static Rect toast(const Desktop *s){int width=s->w.width<550?s->w.width-24:526;return (Rect){s->w.width-width-12,WM_TOP+10,width,34};}
 static Rect menu_box(const Desktop *s){
-    if(s->menu==1)return (Rect){12,WM_TOP+6,350,280};
+    if(s->menu==1)return (Rect){12,WM_TOP+6,350,342};
+    if(s->menu==7)return (Rect){(s->w.width-350)/2,(s->w.height-190)/2,350,190};
     int height=s->menu==2?290:244;
     return (Rect){(s->w.width-350)/2,(s->w.height-height)/2,350,height};
 }
 static Rect launcher_item(Rect r,int n){return (Rect){r.x+12+(n%2)*163,r.y+83+(n/2)*62,158,58};}
-static const char *const launcher_names[]={"Terminal","Files","System","Doom","Wayland","Wallpaper"};
-static const enum Icon launcher_icons[]={ICON_TERMINAL,ICON_FOLDER,ICON_SYSTEM,ICON_DOOM,ICON_WAYLAND,ICON_WALLPAPER};
+static const char *const launcher_names[]={"Terminal","Files","System","Doom","Wayland","Wallpaper","Network"};
+static const enum Icon launcher_icons[]={ICON_TERMINAL,ICON_FOLDER,ICON_SYSTEM,ICON_DOOM,ICON_WAYLAND,ICON_WALLPAPER,ICON_NETWORK};
+enum { LAUNCHER_COUNT=sizeof launcher_names/sizeof launcher_names[0] };
 static int launcher_match(const Desktop *s,int index){return wm_launcher_match(launcher_names[index],s->search);}
 static void launcher_open(Desktop *s){s->search[0]=0;s->menu=1;wm_damage(&s->w,full(s));}
 static Rect power_item(Rect r,int n){return (Rect){r.x+18,r.y+48+n*46,r.w-36,38};}
@@ -41,7 +43,7 @@ static Rect confirm_item(Rect r,int yes){return (Rect){r.x+18+yes*160,r.y+r.h-60
 static void notice(Desktop *s,const char *message){
     s->notice=message;Rect r=toast(s);wm_damage(&s->w,(Rect){r.x-14,r.y-14,r.w+28,r.h+34});
 }
-static enum Icon app_icon(enum AppKind kind){return kind==APP_TERMINAL?ICON_TERMINAL:kind==APP_FILES?ICON_FOLDER:kind==APP_SYSTEM?ICON_SYSTEM:ICON_WAYLAND;}
+static enum Icon app_icon(enum AppKind kind){return kind==APP_TERMINAL?ICON_TERMINAL:kind==APP_FILES?ICON_FOLDER:kind==APP_SYSTEM?ICON_SYSTEM:kind==APP_DOOM?ICON_DOOM:kind==APP_NETWORK?ICON_NETWORK:ICON_WAYLAND;}
 static void dock_tile(Canvas *c,Rect r,enum Icon icon,int hover,int running,int focused){
     if(hover||focused)canvas_round(c,r,10,RGB(100,140,164),hover?110:75);
     canvas_icon(c,(Rect){r.x+6,r.y+3,34,34},icon);
@@ -108,13 +110,18 @@ static void paint_menu(Canvas *c,const Desktop *s){
         canvas_round(c,search,8,DARK,230);
         canvas_text(c,(Rect){search.x+10,search.y+6,search.w-20,21},s->search[0]?s->search:"Type to find an app",s->search[0]?TEXT:MUTED,1);
         int visible=0;
-        for(int n=0;n<6;++n)if(launcher_match(s,n)){
+        for(int n=0;n<LAUNCHER_COUNT;++n)if(launcher_match(s,n)){
             Rect b=launcher_item(r,visible++);
             canvas_round(c,b,10,rect_has(b,s->w.px,s->w.py)?RGB(70,104,127):CARD,230);
             canvas_icon(c,(Rect){b.x+10,b.y+13,32,32},launcher_icons[n]);
             canvas_text(c,(Rect){b.x+50,b.y+19,b.w-54,22},launcher_names[n],TEXT,1);
         }
         if(!visible)canvas_text(c,(Rect){r.x+20,r.y+98,r.w-40,24},"No matching applications",MUTED,1);
+    }else if(s->menu==7){
+        canvas_text(c,(Rect){r.x+18,r.y+12,r.w-36,30},"Play Doom",TEXT,2);
+        canvas_button(c,power_item(r,0),"Windowed",0);
+        canvas_button(c,power_item(r,1),"Fullscreen",0);
+        canvas_text(c,(Rect){r.x+18,r.y+144,r.w-36,40},"F11 toggles fullscreen; F12 releases mouse.",MUTED,1);
     }else if(s->menu==2){
         canvas_text(c,(Rect){r.x+18,r.y+12,r.w-36,30},"Session",TEXT,2);
         canvas_button(c,power_item(r,0),"Log out",0);
@@ -133,6 +140,11 @@ static void paint_menu(Canvas *c,const Desktop *s){
 }
 static void paint(Canvas *c,void *ctx){
     Desktop *s=ctx;Wm *w=&s->w;
+    if(s->fullscreen>=0&&s->apps[s->fullscreen]){
+        app_draw(c,full(s),s->apps[s->fullscreen]);
+        if(s->game_capture<0)canvas_cursor(c,w->px,w->py);
+        return;
+    }
     canvas_wallpaper(c,w->width,w->height,s->theme);
     for(int z=0;z<w->count;++z)draw_window(c,s,w->z[z]);
     canvas_alpha(c,(Rect){0,0,w->width,WM_TOP},DARK,230);
@@ -140,8 +152,9 @@ static void paint(Canvas *c,void *ctx){
     canvas_round(c,app,9,RGB(87,116,143),s->menu==1?125:60);
     canvas_icon(c,(Rect){app.x+6,app.y+5,22,22},ICON_APPS);
     canvas_text(c,(Rect){app.x+34,app.y+7,app.w-34,20},"Applications",TEXT,1);
-    if(w->focus>=0)canvas_text(c,(Rect){157,11,w->width-410,20},wm_title(w->windows[w->focus].kind),MUTED,1);
-    if(w->width>=900)canvas_text(c,(Rect){w->width-370,11,118,20},"CPU compositor",MUTED,1);
+    if(w->focus>=0)canvas_text(c,(Rect){157,11,w->width-448,20},wm_title(w->windows[w->focus].kind),MUTED,1);
+    if(w->width>=900)canvas_text(c,(Rect){w->width-406,11,118,20},"CPU compositor",MUTED,1);
+    Rect net=wm_network_button(w);canvas_round(c,net,9,CARD,190);canvas_icon(c,(Rect){net.x+7,net.y+5,22,22},ICON_NETWORK);
     Rect clock=wm_clock(w);
     int clock_x=clock.x+clock.w-canvas_text_width(s->clock,1)-8;
     canvas_text(c,(Rect){clock_x,clock.y+7,clock.x+clock.w-clock_x,20},s->clock,TEXT,1);
@@ -154,23 +167,32 @@ static void paint(Canvas *c,void *ctx){
         canvas_text(c,(Rect){r.x+12,r.y+7,r.w-24,21},s->notice,ACCENT,1);
     }
     if(s->menu)paint_menu(c,s);
-    canvas_cursor(c,w->px,w->py);
+    if(s->game_capture<0)canvas_cursor(c,w->px,w->py);
 }
 static void destroy_app(Desktop *s,int i){
+    if(s->fullscreen==i){s->fullscreen=-1;wm_damage(&s->w,full(s));}
+    if(s->game_capture==i){s->game_capture=-1;wm_damage(&s->w,wm_cursor(&s->w));}
     app_dispose(s->apps[i]);free(s->apps[i]);s->apps[i]=0;wm_close(&s->w,i);
 }
-static int open_app(Desktop *s,enum AppKind kind){
+static int open_app_ex(Desktop *s,enum AppKind kind,int smoke){
     if(s->w.count>=WM_MAX){notice(s,"Six windows are open. Close one first.");return -1;}
     App *a=malloc(sizeof *a);
     if(!a){notice(s,"Not enough memory to open a window.");return -1;}
     int i=wm_create(&s->w,kind);
     if(i<0){free(a);return -1;}
-    s->apps[i]=a;app_init(a,kind);
+    s->apps[i]=a;
+    if(kind==APP_DOOM&&smoke){
+        memset(a,0,sizeof *a);a->kind=kind;
+        a->data.doom=calloc(1,sizeof *a->data.doom);
+        if(a->data.doom&&doom_peer_open(a->data.doom,"/usr/bin/doom",0))a->data.doom->failed=1;
+    }else app_init(a,kind);
     if(kind==APP_WAYLAND&&a->data.wayland)wl_output_size(&a->data.wayland->core,(unsigned)s->w.width,(unsigned)s->w.height);
     return 0;
 }
+static int open_app(Desktop *s,enum AppKind kind){return open_app_ex(s,kind,0);}
 static void changed(Desktop *s,int i){
-    if(!s->w.windows[i].minimized)wm_damage(&s->w,wm_client(&s->w.windows[i]));
+    if(s->fullscreen==i)wm_damage(&s->w,full(s));
+    else if(!s->w.windows[i].minimized)wm_damage(&s->w,wm_client(&s->w.windows[i]));
 }
 static void close_app(Desktop *s,int i){
     App *a=s->apps[i];if(!a)return;
@@ -185,30 +207,36 @@ static int any_busy(const Desktop *s){
     for(int i=0;i<WM_MAX;++i)if(s->apps[i]&&app_busy(s->apps[i]))return 1;
     return 0;
 }
-/* Existing user-installed game and WAD only. Release the foreground raw
- * input/scanout lease before exec; reacquire only after the child exits. */
-static int launch_doom(Desktop *s){
+/* The compositor retains the display and input lease. Only the installed
+ * game receives the private frame/input socket. No framebuffer handoff. */
+static DoomPeer *game(Desktop *s,int i){
+    return i>=0&&i<WM_MAX&&s->apps[i]&&s->apps[i]->kind==APP_DOOM?s->apps[i]->data.doom:0;
+}
+static void game_reset(Desktop *s){
+    for(int i=0;i<WM_MAX;++i){DoomPeer *p=game(s,i);if(p)(void)doom_peer_input(p,(DoomInput){DOOM_WIRE_RESYNC,0,0});}
+    if(s->game_capture>=0)wm_resync(&s->w);
+    s->game_capture=-1;wm_damage(&s->w,wm_cursor(&s->w));
+}
+static void fullscreen_toggle(Desktop *s,int i){
+    if(!game(s,i))return;
+    game_reset(s);
+    if(s->fullscreen==i)s->fullscreen=-1;
+    else {wm_focus(&s->w,i);s->fullscreen=i;s->menu=0;}
+    wm_damage(&s->w,full(s));
+}
+static int launch_doom(Desktop *s,int fullscreen){
     const char *path="/usr/bin/doom",*wad="/usr/share/games/doom/game.wad";
-    if(any_busy(s)){notice(s,"Finish or cancel active work before launching Doom.");return 0;}
     if(access(path,X_OK)||access(wad,R_OK)){notice(s,"Doom or its installed WAD is missing.");return 0;}
-    display_close(&s->d);
-    pid_t pid=fork();int status=0,ok=0;
-    if(pid==0){
-        signal(SIGPIPE,SIG_DFL);
-        char *args[]={"doom","-iwad",(char *)wad,0};execv(path,args);_exit(127);
+    for(int i=0;i<WM_MAX;++i)if(game(s,i)&&!game(s,i)->finished){
+        wm_focus(&s->w,i);if(fullscreen&&s->fullscreen!=i)fullscreen_toggle(s,i);return 0;
     }
-    if(pid>0){
-        pid_t r;
-        do{r=waitpid(pid,&status,0);}while(r<0&&errno==EINTR);
-        ok=r==pid&&WIFEXITED(status)&&WEXITSTATUS(status)==0;
+    if(open_app(s,APP_DOOM)==0){
+        int i=s->w.focus;DoomPeer *p=game(s,i);
+        if(!p||p->failed)notice(s,"Doom desktop transport could not start.");
+        else if(fullscreen)fullscreen_toggle(s,i);
+        else notice(s,"Click game to capture mouse; F12 releases, F11 fullscreen.");
     }
-    if(stopping){s->running=0;return 1;}
-    if(display_open(&s->d)||s->d.width!=s->w.width||s->d.height!=s->w.height){
-        s->running=0;return -1;
-    }
-    wm_resync(&s->w);keys_resync(&s->keys);wm_damage(&s->w,full(s));
-    notice(s,ok?0:"Doom exited with an error.");
-    return 1;
+    return 0;
 }
 static int handle(Desktop *s,Action a){
     if(a.type!=ACT_NONE&&s->notice)notice(s,0);
@@ -217,11 +245,12 @@ static int handle(Desktop *s,Action a){
     case ACT_FILES:open_app(s,APP_FILES);break;
     case ACT_SYSTEM:open_app(s,APP_SYSTEM);break;
     case ACT_WAYLAND:open_app(s,APP_WAYLAND);break;
+    case ACT_NETWORK:open_app(s,APP_NETWORK);break;
     case ACT_EXIT:s->menu=2;wm_damage(&s->w,full(s));break;
     case ACT_LAUNCHER:launcher_open(s);break;
-    case ACT_DOOM:return launch_doom(s);
+    case ACT_DOOM:s->menu=7;wm_damage(&s->w,full(s));break;
     case ACT_CLOSE:close_app(s,a.slot);break;
-    case ACT_CLIENT:if(s->apps[a.slot]&&app_click(s->apps[a.slot],wm_client(&s->w.windows[a.slot]),a.x,a.y))changed(s,a.slot);break;
+    case ACT_CLIENT:if(game(s,a.slot)&&game(s,a.slot)->pid>0){game_reset(s);s->game_capture=a.slot;wm_damage(&s->w,wm_cursor(&s->w));break;}if(s->apps[a.slot]&&app_click(s->apps[a.slot],wm_client(&s->w.windows[a.slot]),a.x,a.y))changed(s,a.slot);break;
     default:break;
     }
     return 0;
@@ -232,9 +261,10 @@ static int launch_item(Desktop *s,int i){
     case 0:open_app(s,APP_TERMINAL);break;
     case 1:open_app(s,APP_FILES);break;
     case 2:open_app(s,APP_SYSTEM);break;
-    case 3:return launch_doom(s);
+    case 3:s->menu=7;break;
     case 4:open_app(s,APP_WAYLAND);break;
     case 5:s->theme=(s->theme+1)%3;break;
+    case 6:open_app(s,APP_NETWORK);break;
     }
     return 0;
 }
@@ -244,8 +274,11 @@ static int menu_click(Desktop *s){
     if(menu==1){
         if(rect_has((Rect){r.x+12,r.y+46,r.w-24,31},x,y)){s->menu=1;return 0;}
         int visible=0;
-        for(int i=0;i<6;++i)if(launcher_match(s,i)&&rect_has(launcher_item(r,visible++),x,y))
+        for(int i=0;i<LAUNCHER_COUNT;++i)if(launcher_match(s,i)&&rect_has(launcher_item(r,visible++),x,y))
             return launch_item(s,i);
+    }else if(menu==7){
+        if(rect_has(power_item(r,0),x,y))return launch_doom(s,0);
+        if(rect_has(power_item(r,1),x,y))return launch_doom(s,1);
     }else if(menu==2){
         for(int i=0;i<4;++i)if(rect_has(power_item(r,i),x,y)){s->menu=3+i;break;}
     }else if(menu>=3&&menu<=6){
@@ -290,6 +323,11 @@ static void tick(Desktop *s){
                 }
             }
         }
+        if(a->kind==APP_DOOM&&a->data.doom&&a->data.doom->finished){
+            if(s->fullscreen==i){s->fullscreen=-1;wm_damage(&s->w,full(s));}
+            if(s->game_capture==i)game_reset(s);
+            if(!a->data.doom->failed&&!s->doom_smoke){destroy_app(s,i);continue;}
+        }
         if(app_closing(a)&&!app_busy(a))destroy_app(s,i);
     }
 }
@@ -303,18 +341,19 @@ static void cleanup(Desktop *s){
 int main(int argc,char **argv){
     int smoke=argc==2&&!strcmp(argv[1],"--smoke");
     int wl_smoke=argc==2&&!strcmp(argv[1],"--wayland-smoke");
+    int doom_smoke=argc==2&&!strcmp(argv[1],"--doom-window-smoke");
     int session=argc==2&&!strcmp(argv[1],"--session");
     if(argc==2&&!strcmp(argv[1],"--help")){
-        puts("Usage: mirage-wm [--smoke|--wayland-smoke]\nCtrl+Esc exits, Alt+Tab switches windows, Ctrl+Space opens Applications.");return 0;
+        puts("Usage: mirage-wm [--smoke|--wayland-smoke|--doom-window-smoke]\nCtrl+Esc exits, Alt+Tab switches windows, Ctrl+Space opens Applications. F11 Doom fullscreen, F12 release game mouse.");return 0;
     }
-    if(argc!=1&&!smoke&&!session&&!wl_smoke){fprintf(stderr,"Usage: mirage-wm [--smoke|--wayland-smoke]\n");return 2;}
+    if(argc!=1&&!smoke&&!session&&!wl_smoke&&!doom_smoke){fprintf(stderr,"Usage: mirage-wm [--smoke|--wayland-smoke|--doom-window-smoke]\n");return 2;}
     if(geteuid()!=0){fprintf(stderr,"mirage-wm: native graphics currently requires root\n");return 1;}
     signal(SIGINT,stop);signal(SIGTERM,stop);signal(SIGPIPE,SIG_IGN);
-    Desktop s={0};s.running=1;
+    Desktop s={0};s.running=1;s.fullscreen=s.game_capture=-1;s.doom_smoke=doom_smoke;
     if(display_open(&s.d)){fprintf(stderr,"mirage-wm: cannot acquire native display/input\n");return 1;}
     wm_init(&s.w,s.d.width,s.d.height);
     int buffered=s.d.front!=0;
-    int err=(smoke||wl_smoke)?open_app(&s,wl_smoke?APP_WAYLAND:APP_TERMINAL)<0:0;
+    int err=doom_smoke?open_app_ex(&s,APP_DOOM,1)<0:(smoke||wl_smoke)?open_app(&s,wl_smoke?APP_WAYLAND:APP_TERMINAL)<0:0;
     unsigned smoke_loops=0;
     if(smoke&&!err)err=open_app(&s,APP_FILES)<0||open_app(&s,APP_SYSTEM)<0;
     while(!err&&s.running&&!stopping){
@@ -323,6 +362,12 @@ int main(int argc,char **argv){
         if(display_paint(&s.d,damage,paint,&s)){err=1;break;}
         if(damage.w&&damage.h&&!s.menu)for(int i=0;i<WM_MAX;++i)
             if(s.apps[i]&&!s.w.windows[i].minimized)app_presented(s.apps[i],(uint32_t)desktop_ticks());
+        if(doom_smoke){
+            DoomPeer *p=game(&s,0);
+            if(!p||p->failed||++smoke_loops>5000){err=1;break;}
+            if(p->finished){if(!p->frames)err=1;else desktop_sleep(200);break;}
+            desktop_sleep(1);continue;
+        }
         if(wl_smoke){
             WlPeer *p=s.apps[0]?s.apps[0]->data.wayland:0;
             if(!p||p->failed||++smoke_loops>1000){err=1;break;}
@@ -342,10 +387,23 @@ int main(int argc,char **argv){
         for(int i=0;i<n&&s.running;++i){
             struct mirage_key_event *e=&events[i];
             if(e->type==MIRAGE_INPUT_RESYNC){
-                keys_resync(&s.keys);wm_resync(&s.w);
+                keys_resync(&s.keys);wm_resync(&s.w);game_reset(&s);
                 for(int j=0;j<WM_MAX;++j)if(s.apps[j])app_pointer(s.apps[j],wm_client(&s.w.windows[j]),0,s.w.px,s.w.py,0,(uint32_t)desktop_ticks());
             }
             else if(e->type==MIRAGE_INPUT_MOUSE){
+                DoomPeer *captured=game(&s,s.game_capture);
+                if(captured&&s.game_capture==s.w.focus){
+                    (void)doom_peer_input(captured,(DoomInput){DOOM_WIRE_MOUSE,e->code,e->value});
+                    continue;
+                }
+                if(s.game_capture>=0)game_reset(&s);
+                if(s.fullscreen>=0){
+                    if(wm_pointer_modal(&s.w,mirage_mouse_dx(e),mirage_mouse_dy(e),e->code)){
+                        s.game_capture=s.fullscreen;wm_damage(&s.w,wm_cursor(&s.w));
+                    }
+                    continue;
+                }
+                int before_focus=s.w.focus;
                 int result=0;
                 int was_dock=s.w.py>=s.w.height-WM_BOTTOM;
 
@@ -355,22 +413,26 @@ int main(int argc,char **argv){
                 }else result=handle(&s,wm_pointer(&s.w,mirage_mouse_dx(e),mirage_mouse_dy(e),e->code));
                 if(was_dock||s.w.py>=s.w.height-WM_BOTTOM)
                     wm_damage(&s.w,(Rect){0,s.w.height-WM_BOTTOM-28,s.w.width,WM_BOTTOM+28});
+                if(before_focus!=s.w.focus&&s.game_capture<0)game_reset(&s);
                 if(result<0)err=1;
                 if(!result)for(int j=0;j<WM_MAX;++j)if(s.apps[j]){
                     int allowed=!s.menu&&s.w.focus==j&&!s.w.windows[j].minimized&&s.w.capture<0&&!s.w.suppress;
                     app_pointer(s.apps[j],wm_client(&s.w.windows[j]),allowed,s.w.px,s.w.py,s.w.buttons,(uint32_t)desktop_ticks());
                 }
-                if(result)break; /* Discard pre-handoff input after Doom. */
+                if(result)break;
             }else if(e->type==MIRAGE_INPUT_KEY){
                 int ch=keys_text(&s.keys,e->code,e->value!=0),focus=s.w.focus;
                 if(ch==27&&s.keys.ctrl)s.running=0;
-                else if(s.keys.ctrl&&ch==' '){if(s.menu){s.menu=0;wm_damage(&s.w,full(&s));}else launcher_open(&s);}
+                else if(e->code==0x030b){if(e->value&&game(&s,focus))fullscreen_toggle(&s,focus);}
+                else if(e->code==0x030c){if(e->value)game_reset(&s);}
+                else if(ch=='\t'&&s.keys.alt){if(s.fullscreen>=0)fullscreen_toggle(&s,s.fullscreen);game_reset(&s);wm_cycle(&s.w);}
+                else if(s.keys.ctrl&&ch==' '&&s.fullscreen<0){game_reset(&s);if(s.menu){s.menu=0;wm_damage(&s.w,full(&s));}else launcher_open(&s);}
                 else if(s.menu){
                     if(ch==27){s.menu=0;wm_damage(&s.w,full(&s));}
                     else if(s.menu==1){
                         size_t len=strlen(s.search);
                         if(ch=='\n'){
-                            for(int n=0;n<6;++n)if(launcher_match(&s,n)){
+                            for(int n=0;n<LAUNCHER_COUNT;++n)if(launcher_match(&s,n)){
                                 int result=launch_item(&s,n);if(result<0)err=1;break;
                             }
                         }else if(ch=='\b'&&len){s.search[len-1]=0;wm_damage(&s.w,menu_box(&s));}
@@ -379,14 +441,19 @@ int main(int argc,char **argv){
                         }
                     }
                 }
-                else if(ch=='\t'&&s.keys.alt)wm_cycle(&s.w);
-                else if(ch&&focus>=0&&s.apps[focus]&&app_key(s.apps[focus],ch))changed(&s,focus);
+                else if(game(&s,focus))(void)doom_peer_input(game(&s,focus),(DoomInput){DOOM_WIRE_KEY,e->code,e->value});
+                else if(focus>=0&&s.apps[focus]){
+                    if((e->value&&app_special_key(s.apps[focus],e->code))||(ch&&app_key(s.apps[focus],ch)))changed(&s,focus);
+                }
             }
         }
-        desktop_sleep(10);
+        int game_active=0;
+        for(int i=0;i<WM_MAX;++i)if(game(&s,i)&&game(&s,i)->pid>0)game_active=1;
+        desktop_sleep(game_active?1:10);
     }
     cleanup(&s);
     if(err){fprintf(stderr,"mirage-wm: session failed (display/input or allocation)\n");return 1;}
+    if(doom_smoke&&!stopping)puts("mirage-wm: PASS (native Doom frame channel, compositor scanout; no WAD)");
     if(wl_smoke&&!stopping)puts("mirage-wm: PASS (separate Wayland wire client, buffer commit, scanout frame callback)");
     if(smoke&&!stopping)printf("mirage-wm: PASS (native display/input lease, %s; physical input test still required)\n",buffered?"software double-buffer composition":"bounded strip fallback");
     if(s.restart&&!stopping){
