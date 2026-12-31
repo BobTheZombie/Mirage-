@@ -1,5 +1,7 @@
 #include "display.h"
+#ifndef AURORA_DISPLAY_TEST
 #include <mirage/graphics.h>
+#endif
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -12,6 +14,7 @@ void display_close(Display *d){
     if(d->grabbed){mirage_input(MIRAGE_INPUT_RELEASE,0,0);d->grabbed=0;}
     if(d->handle){mirage_gfx(MIRAGE_GFX_DESTROY,d->handle,0,0,0,0);d->handle=0;}
     free(d->pixels);d->pixels=0;
+    free(d->front);free(d->back);d->front=d->back=0;d->frame_valid=0;
 }
 int display_open(Display *d){
     struct mirage_gfx_info g;memset(d,0,sizeof *d);
@@ -23,7 +26,15 @@ int display_open(Display *d){
     if(failed(h)||!h){display_close(d);return -1;}
     d->handle=h;
     if(failed(mirage_input(MIRAGE_INPUT_GRAB,0,0))){display_close(d);return -1;}
-    d->grabbed=1;return 0;
+    d->grabbed=1;
+    /* Two complete software frames, capped at 16 MiB each. Large modes or
+     * memory pressure retain the original bounded strip renderer. */
+    size_t bytes=(size_t)d->width*d->height*4;
+    if(bytes<=16u*1024u*1024u){
+        d->front=calloc(1,bytes);d->back=calloc(1,bytes);
+        if(!d->front||!d->back){free(d->front);free(d->back);d->front=d->back=0;}
+    }
+    return 0;
 }
 int display_input(struct mirage_key_event *events,unsigned count){
     unsigned long n=mirage_input(MIRAGE_INPUT_READ,(unsigned long)events,count);
@@ -33,6 +44,15 @@ int display_paint(Display *d,Rect damage,Paint paint,void *ctx){
     Rect r=rect_intersect(damage,(Rect){0,0,d->width,d->height});
     if(!r.w||!r.h)return 0;
     if(!d->grabbed||!d->pixels||!d->handle)return -1;
+    if(d->back){
+        if(!d->frame_valid)r=(Rect){0,0,d->width,d->height};
+        else{
+            Rect p=d->previous;
+            for(int y=p.y;y<p.y+p.h;++y)memcpy(d->back+(size_t)y*d->width+p.x,d->front+(size_t)y*d->width+p.x,(size_t)p.w*4);
+        }
+        Canvas frame={{0,0,d->width,d->height},r,d->back};
+        canvas_rect(&frame,r,DESK_BG);paint(&frame,ctx);
+    }
     int rows=(int)(SCRATCH_BYTES/((unsigned)r.w*4u));
     if(rows<1)return -1;
     for(int y=r.y;y<r.y+r.h;){
@@ -41,7 +61,15 @@ int display_paint(Display *d,Rect damage,Paint paint,void *ctx){
         size_t bytes=(size_t)r.w*(size_t)h*4;
         /* Always initialize the damage strip, even when a paint callback
          * does not cover the entire screen. Never reveal heap contents. */
-        canvas_rect(&c,strip,DESK_BG);paint(&c,ctx);
+        if(d->back){
+            int equal=d->frame_valid;
+            for(int row=0;row<h;++row){
+                size_t off=(size_t)(y+row)*d->width+r.x;size_t span=(size_t)r.w*4;
+                if(equal&&memcmp(d->front+off,d->back+off,span))equal=0;
+                memcpy(d->pixels+(size_t)row*r.w,d->back+off,span);
+            }
+            if(equal){y+=h;continue;}
+        }else{canvas_rect(&c,strip,DESK_BG);paint(&c,ctx);}
         unsigned long v=mirage_gfx(MIRAGE_GFX_UPLOAD,d->handle,0,(unsigned long)d->pixels,bytes,0);
         if(failed(v)||v!=bytes)return -1;
         unsigned long ret=0;
@@ -55,5 +83,6 @@ int display_paint(Display *d,Rect damage,Paint paint,void *ctx){
         if(failed(ret))return -1;
         y+=h;
     }
+    if(d->back){uint32_t *old=d->front;d->front=d->back;d->back=old;d->previous=r;d->frame_valid=1;}
     return 0;
 }

@@ -177,3 +177,132 @@ executables are checked for native static ELF layout. Physical input/scanout,
 foreground handoff and QEMU boot require runtime testing on a real Mirage
 system; host regression does not establish those behaviors.
 
+## Aurora — Stage 2 (experimental)
+
+Stage 2 upgrades the opt-in local desktop in userspace; the kernel, default
+Bash boot and existing USB/QFS and Doom paths are unchanged. The Stage 1
+commit is still available as a known bare-metal recovery point. There are now
+three native static executables: `mirage-dm`, `mirage-wm`, and
+`mirage-wayland-demo`.
+
+### Visual and application changes
+
+* Inter UI and DM Mono terminal fonts are TrueType-derived antialiased coverage
+  atlases, not bitmap console glyphs. See `userspace/desktop/assets/README.md`.
+  No runtime font parser, arbitrary sizes, shaping, or full Unicode is claimed.
+* Original resolution-independent raster primitives draw rounded corners,
+  alpha-composited chrome, layered soft shadows, vector-style icons, and
+  three procedural aurora wallpapers. Click Aurora at the top left to open
+  the application launcher; Wallpaper cycles between the themes.
+* The file window provides icon rows, selection, path navigation, regular-file
+  previews, folder creation, rename, explicitly confirmed deletion of files
+  or empty directories, and incremental file copy/paste. Copies are capped at
+  64 MiB, use exclusive destination creation, and are synchronized on
+  completion. Esc cancels an in-progress copy; incomplete outputs are removed
+  when still identifiable as the file the job created. Rename checks whether
+  the destination exists, but atomic no-replace rename across concurrent
+  mutators is not available. No recursive deletion, recursive copy, or
+  cross-window clipboard is implemented. Operations use the existing root
+  user's authority; test writes in a disposable directory.
+* The System window plots up to 48 samples of **user CPU time** and physical
+  memory usage, once per second. CPU utilization is calculated from deltas of
+  the per-core `user_ns` counters in /proc/mtss divided by elapsed monotonic
+  wall time times the admitted CPU count; it is not total CPU busy time.
+  Memory uses MemTotal and MemAvailable. Missing, incomplete, reset or invalid
+  telemetry is displayed as unavailable, not guessed. QFS allocation and
+  uptime are read from the actual proc nodes.
+* Two complete software frame buffers (maximum 16 MiB each) maintain the
+  previous and next image. Damage strips are packed into the existing bounded
+  256 KiB staging object only after composition. Unchanged strips skip
+  upload/present; previous damage is synchronized before the next frame.
+  Allocation failure or a larger display falls back to the original bounded
+  strip renderer. This is software double buffering, **not** vblank-synchronized
+  hardware page flipping or GPU acceleration.
+* The Power menu has confirmed logout and soft reboot. Logout closes tracked
+  desktop work and restores the greeter (or console for a direct WM launch).
+  Soft reboot invokes the existing `kernel-restart --yes` utility, whose
+  privileged syscall preflights and synchronizes the QFS root and rebuilds the
+  same-image runtime. It is not firmware reset. Hardware ACPI S5 power-off
+  remains disabled: current ACPI discovery describes _S5 without enabling
+  register writes, and no safe quiesce-and-poweroff syscall is admitted.
+  The shutdown control explicitly reports this rather than issuing unsafe
+  direct I/O or claiming a sync-only operation powers off the machine.
+
+### Native Wayland foundation
+
+Aurora includes a working, restricted Wayland wire compositor for a **single
+trusted bundled client per Wayland demo window**. The client is a separate
+native process, launched with private inherited pipes (two directions).
+The server validates message headers, sizes, object IDs and versions; advertises
+`wl_compositor`, `xdg_wm_base` and the Mirage-specific
+`mirage_buffer_factory_v1` through the actual `wl_registry`; supports the
+`wl_display.sync` / delete_id flow, surface creation, a bounded
+xdg_toplevel configure/ack handshake, pending attach/damage/commit, buffer
+release after copying, and frame callbacks after the compositor actually
+presents. The trusted demo renders a client-owned 96x64 pixel picture in an
+ordinary movable window. It then exits after the frame callback, leaving the
+compositor-owned copy visible until the window closes. Object count, message
+size, outgoing events, buffer dimensions and callbacks are bounded. Invalid
+protocol input fails closed; no external listening endpoint is exposed.
+
+The protocol reference is the Wayland project documentation
+(https://wayland.freedesktop.org/docs/html/apa.html) and xdg-shell's published
+protocol definition. The C wire dispatch is original Mirage code; the
+Mirage-only inline buffer extension is defined in
+`userspace/desktop/protocol/mirage-buffer-v1.xml`.
+
+**Compatibility boundaries:** this does not run arbitrary libwayland/GTK/Qt
+clients yet. The version-1 object handlers implement the subset used by the
+demo; popup, positioner, interactive xdg_toplevel actions, live input seat,
+output globals and region behavior are not complete. The private transport
+has no Unix socket listener and transfers no FDs. The current POSIX socket
+header explicitly does not advertise usable socket operations; the existing
+network syscall forwarding is not a synchronous AF_UNIX stream backend.
+The file-backed shared mapping and SCM_RIGHTS import semantics required by
+standard wl_shm are also missing. The custom inline-buffer extension is
+not a drop-in wl_shm or a fake FD transfer mechanism.
+
+Production Wayland still requires kernel/service support for local stream
+endpoints (bind/listen/connect/accept, readiness, nonblocking I/O, lifecycle),
+capability-checked descriptor transfer with close-on-exec and cleanup,
+file-backed MAP_SHARED or a compatible shared-memory bridge, and a supervised
+display authority. Then add proper wl_shm, seat/input, output, complete
+xdg-shell and normal libwayland client discovery. None of these should be
+reported as online solely because the demo passes.
+
+### Verification and bare-metal acceptance
+
+Host tests: `make desktop-host-check`. Covers Stage 1 window/input tests,
+antialiased glyph and rounded/alpha clipping checks, wallpaper variants,
+telemetry deltas and missing counters, real temporary-directory file
+operations (including exclusive copy and cancelled removal), fragmented and
+malformed Wayland messages, an actual separate demo subprocess exchanging
+registry/xdg-surface/commit/frame callback traffic, and a mocked scanout
+backend verifying software front/back synchronization, unchanged strip
+skipping and release cleanup.
+
+`make desktop` builds and validates all three static Mirage ELFs. Rebuild
+the full QFS USB image with `DESKTOP=1`, not just its ESP. On Mirage run:
+
+```sh
+mirage-wm --smoke
+mirage-wm --wayland-smoke
+mirage-dm
+```
+
+The Wayland smoke runs the actual native child and requires committed pixels
+and a scanout frame callback before accepting the child's successful exit.
+In the desktop, open Aurora > Wayland, move and resize that window, and
+check the client image stays visible. Open System, wait for two samples and
+run a bounded CPU workload in Terminal. Use Files in a disposable directory
+to test creation, copy, rename and confirmed deletion; check results from
+Bash. Cycle wallpapers, launch/quit the already installed Doom, log out,
+and verify the framebuffer is restored. Test soft reboot only after saving
+work. Confirm the unavailable shutdown action does not power off unexpectedly.
+
+The development executor checked the host tests, AddressSanitizer and
+UndefinedBehaviorSanitizer (leak checking unavailable in the restricted
+executor), static native ELF layout and host-rendered desktop layouts at
+640x400 and 1024x768. It lacks QEMU and a Rust kernel toolchain. These are not
+claims of a new clean boot or successful bare-metal Stage 2 execution.
+

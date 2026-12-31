@@ -8,6 +8,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <signal.h>
+#include <sys/stat.h>
+#include <unistd.h>
 static Action pointer(Wm *s,int x,int y,unsigned buttons){
     return wm_pointer(s,x-s->px,y-s->py,buttons);
 }
@@ -95,8 +98,90 @@ static void test_apps(void){
     app_init(a,APP_FILES);assert(!strcmp(a->data.files.path,"/")&&a->data.files.count<=FILE_CAP);
     app_dispose(a);free(a);
 }
-int main(void){
-    test_windows();test_canvas();test_keys();test_apps();
-    puts("Mirage desktop host regression: PASS (window policy, clipping, US keys, command capture, file listing)");
+static int file_index(Files *f,const char *name){
+    for(unsigned i=0;i<f->count;++i)if(!strcmp(f->entries[i].name,name))return (int)i;
+    return -1;
+}
+static void type_text(App *a,const char *s){while(*s)assert(app_key(a,*s++));assert(app_key(a,'\n'));}
+static void test_file_actions(void){
+    char temp[]="/tmp/aurora-files-XXXXXX";assert(mkdtemp(temp));
+    char path[512];snprintf(path,sizeof path,"%s/source.txt",temp);
+    FILE *fp=fopen(path,"wb");assert(fp);assert(fwrite("copy-test",1,9,fp)==9&&!fclose(fp));
+    App *a=malloc(sizeof *a);assert(a);app_init(a,APP_FILES);Files *f=&a->data.files;
+    snprintf(f->path,sizeof f->path,"%s/child",temp);
+    Rect r={0,0,520,400};
+    assert(app_click(a,r,20,20)&&!strcmp(f->path,temp));
+    /* New folder, copy, browse and paste; no overwrite on second paste. */
+    assert(app_click(a,r,100,55));type_text(a,"destination");
+    int idx=file_index(f,"source.txt");assert(idx>=0);f->selected=idx;
+    assert(app_click(a,r,270,55)&&f->clipboard[0]);
+    idx=file_index(f,"destination");assert(idx>=0);f->selected=idx;assert(app_key(a,'\n'));
+    assert(app_click(a,r,350,55));for(int n=0;n<10&&app_busy(a);++n)app_tick(a,0);
+    assert(!app_busy(a));snprintf(path,sizeof path,"%s/destination/source.txt",temp);
+    fp=fopen(path,"rb");assert(fp);char bytes[16]={0};assert(fread(bytes,1,9,fp)==9&&!strcmp(bytes,"copy-test"));fclose(fp);
+    assert(app_click(a,r,350,55)&&!app_busy(a));
+    idx=file_index(f,"source.txt");assert(idx>=0);f->selected=idx;
+    assert(app_click(a,r,185,55));while(f->input_len)app_key(a,'\b');type_text(a,"renamed.txt");
+    idx=file_index(f,"renamed.txt");assert(idx>=0);f->selected=idx;
+    assert(app_click(a,r,435,55));assert(app_key(a,27));assert(file_index(f,"renamed.txt")>=0);
+    assert(app_click(a,r,435,55));assert(app_key(a,'\n'));assert(file_index(f,"renamed.txt")<0);
+    app_dispose(a);free(a);
+    snprintf(path,sizeof path,"%s/source.txt",temp);assert(unlink(path)==0);
+    snprintf(path,sizeof path,"%s/destination",temp);assert(rmdir(path)==0);assert(rmdir(temp)==0);
+}
+static void test_aurora(void){
+    uint32_t *p=calloc(160*100,sizeof *p);assert(p);
+    Canvas c={{0,0,160,100},{0,0,160,100},p};
+    canvas_rect(&c,c.bounds,RGB(10,20,30));canvas_alpha(&c,(Rect){0,0,1,1},RGB(210,120,80),128);
+    assert((p[0]>>16)>=108&&(p[0]>>16)<=111);
+    canvas_round(&c,(Rect){10,10,100,80},18,RGB(200,200,200),255);
+    assert(p[10+10*160]==RGB(10,20,30)&&p[60+50*160]==RGB(200,200,200));
+    canvas_rect(&c,c.bounds,0);canvas_text(&c,(Rect){12,12,140,35},"Aurora",TEXT,2);
+    unsigned intermediate=0,lit=0;
+    for(int i=0;i<16000;++i){if(p[i])++lit;if(p[i]&&p[i]!=TEXT)++intermediate;}
+    assert(lit>20&&intermediate>10);
+    canvas_wallpaper(&c,160,100,0);uint32_t first=p[55*160+50];
+    canvas_wallpaper(&c,160,100,1);assert(first!=p[55*160+50]);
+    free(p);
+    Wm w;wm_init(&w,640,400);wm_create(&w,APP_TERMINAL);
+    int focal=w.focus;assert(wm_pointer_modal(&w,-300,-300,1));assert(w.focus==focal);
+}
+static void test_monitor(void){
+    Monitor m={0};
+    const char *mem="MemTotal: 1000 kB\nMemAvailable: 750 kB\n";
+    const char *qfs="data_sectors: 1000\nfree_data_sectors: 800\n";
+    monitor_parse(&m,"online_cpus: 2\ncpu0: user_ns=100000000\ncpu1: user_ns=100000000\n",mem,qfs,"10.0",1000);
+    assert(!m.cpu_valid&&m.mem_valid&&m.memory[0]==25&&m.qfs_valid&&m.qfs_used==200);
+    monitor_parse(&m,"online_cpus: 2\ncpu0: user_ns=600000000\ncpu1: user_ns=600000000\n",mem,qfs,"11.0",2000);
+    assert(m.cpu_valid&&m.cpu[1]==50);
+    monitor_parse(&m,"online_cpus: 2\ncpu0: user_ns=0\n",mem,qfs,"12.0",3000);
+    assert(!m.cpu_valid&&m.cpu[2]==255);
+}
+static void test_wayland(const char *demo){
+    WlCore *w=calloc(1,sizeof *w);assert(w);wl_init(w);
+    uint8_t msg[64];uint32_t a=2;size_t n=wl_message(msg,sizeof msg,1,1,&a,1);
+    assert(n==12&&!wl_feed(w,msg,5)&&!w->tx_len&&!wl_feed(w,msg+5,n-5)&&w->tx_len>0);
+    /* Unknown ID, invalid length, duplicate object IDs, unsupported fd protocol. */
+    wl_init(w);wl_put32(msg,1);wl_put32(msg+4,7u<<16);assert(wl_feed(w,msg,8)<0);
+    wl_init(w);n=wl_message(msg,sizeof msg,1,1,&a,1);assert(!wl_feed(w,msg,n)&&wl_feed(w,msg,n)<0);
+    wl_init(w);n=wl_message(msg,sizeof msg,60,0,0,0);assert(wl_feed(w,msg,n)<0);
+    free(w);
+    if(!demo)return;
+    signal(SIGPIPE,SIG_IGN);
+    WlPeer *p=calloc(1,sizeof *p);assert(p&&!peer_open(p,demo));
+    int committed=0,callback=0;
+    for(int i=0;i<600&&p->pid>0;++i){
+        peer_tick(p);
+        if(p->core.fw){assert(p->core.fw==96&&p->core.fh==64);committed=1;}
+        if(p->core.ready_callbacks){assert(committed);assert(!wl_presented(&p->core,1234));callback=1;}
+        struct timespec delay={0,5000000};nanosleep(&delay,0);
+    }
+    assert(committed&&callback&&p->finished&&!p->failed&&!p->pid&&!p->core.failed);
+    assert(p->core.frame[0]&&p->core.frame[0]!=p->core.frame[32*96+48]);
+    peer_dispose(p);free(p);
+}
+int main(int argc,char **argv){
+    test_windows();test_canvas();test_keys();test_apps();test_file_actions();test_aurora();test_monitor();test_wayland(argc>1?argv[1]:0);
+    puts("Mirage Aurora host regression: PASS (window/input, alpha/fonts, wallpapers, real telemetry parser, terminal/files, Wayland wire and frame callback)");
     return 0;
 }

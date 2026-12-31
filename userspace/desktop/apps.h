@@ -1,6 +1,7 @@
 #ifndef MIRAGE_DESKTOP_APPS_H
 #define MIRAGE_DESKTOP_APPS_H
 #include "canvas.h"
+#include "peer.h"
 #include <sys/types.h>
 #define TERM_LINES 64
 #define TERM_COLS 120
@@ -20,11 +21,22 @@ typedef struct {
     char path[PATH_CAP],message[128],preview[1024];
     FileEntry entries[FILE_CAP];
     unsigned count,offset,show_preview,limited;
+    int selected,edit,closing,srcfd,dstfd;
+    char input[128],clipboard[PATH_CAP],copy_target[PATH_CAP];
+    unsigned input_len;
+    uint64_t copied,copy_size;
+    ino_t copy_inode;
 } Files;
-typedef struct { char text[1200]; uint64_t updated; } Monitor;
+#define HISTORY 48
+typedef struct {
+    uint64_t updated,prior_user,prior_time,total_kb,available_kb,uptime_s,qfs_used,qfs_total;
+    unsigned cpu_count,prior_cpus,used,cursor;
+    uint8_t cpu[HISTORY],memory[HISTORY];
+    int cpu_valid,mem_valid,qfs_valid;
+} Monitor;
 typedef struct {
     enum AppKind kind;
-    union { Terminal terminal; Files files; Monitor monitor; } data;
+    union { Terminal terminal; Files files; Monitor monitor; WlPeer *wayland; } data;
 } App;
 void app_init(App *a,enum AppKind kind);
 void app_draw(Canvas *c,Rect r,const App *a);
@@ -34,6 +46,9 @@ int app_tick(App *a,uint64_t now);
 int app_busy(const App *a);
 void app_cancel(App *a,int force);
 void app_dispose(App *a);
+int app_closing(const App *a);
+void app_presented(App *a,uint32_t ms);
+void monitor_parse(Monitor *m,const char *cpu,const char *mem,const char *qfs,const char *uptime,uint64_t now);
 /* Exposed for regression tests; terminal output is bounded, not a VT emulation. */
 void terminal_append(Terminal *t,const char *data,unsigned len);
 int terminal_run(Terminal *t,const char *command);

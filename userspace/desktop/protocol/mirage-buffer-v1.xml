@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="mirage_buffer_v1">
+  <interface name="mirage_buffer_factory_v1" version="1">
+    <description summary="Bounded, copied software buffer over a private Mirage stream">
+      Experimental Mirage-only transport extension. This is not wl_shm:
+      no file descriptors, shared memory, or GPU addresses are transferred.
+      A trusted bundled client may create one live buffer of width and height
+      1 through 96 pixels. The array contains exactly width*height*4 bytes
+      of little-endian XRGB8888 pixels, row-major, without padding. The
+      compositor copies the bytes, admits the new wl_buffer object, and
+      releases it only when its contents have been copied on surface commit.
+      The compositor retains its own committed pixels after buffer release.
+      The extension is not advertised on a public socket.
+    </description>
+    <request name="create_buffer">
+      <arg name="id" type="new_id" interface="wl_buffer"/>
+      <arg name="width" type="uint"/>
+      <arg name="height" type="uint"/>
+      <arg name="pixels" type="array"/>
+    </request>
+  </interface>
+</protocol>

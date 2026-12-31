@@ -16,21 +16,21 @@ Rect rect_union(Rect a,Rect b){
 int rect_has(Rect r,int x,int y){return r.w>0&&r.h>0&&x>=r.x&&y>=r.y&&x-r.x<r.w&&y-r.y<r.h;}
 static Rect screen(const Wm *s){return (Rect){0,0,s->width,s->height};}
 static Rect workspace(const Wm *s){return (Rect){0,WM_TOP,s->width,s->height-WM_TOP-WM_BOTTOM};}
-static Rect outer(Rect r){return (Rect){r.x-2,r.y-2,r.w+7,r.h+7};}
+static Rect outer(Rect r){return (Rect){r.x-14,r.y-14,r.w+28,r.h+34};}
 static Rect taskbar(const Wm *s){return (Rect){0,s->height-WM_BOTTOM,s->width,WM_BOTTOM};}
 void wm_damage(Wm *s,Rect r){s->damage=rect_union(s->damage,rect_intersect(r,screen(s)));}
 Rect wm_take_damage(Wm *s){Rect r=s->damage;s->damage=(Rect){0,0,0,0};return r;}
 Rect wm_cursor(const Wm *s){return (Rect){s->px,s->py,15,21};}
 Rect wm_client(const Window *w){return (Rect){w->box.x+6,w->box.y+WM_TITLE+4,w->box.w-12,w->box.h-WM_TITLE-12};}
 Rect wm_top_button(const Wm *s,int i){
-    static const int x[]={90,190,268,366};
-    static const int w[]={92,70,90,68};
-    if(i==4)return (Rect){s->width-80,6,72,28};
+    static const int x[]={106,216,306,412};
+    static const int w[]={104,84,100,86};
+    if(i==4)return (Rect){s->width-100,8,92,36};
     if(i<0||i>=4)return (Rect){0,0,0,0};
-    return (Rect){x[i],6,w[i],28};
+    return (Rect){x[i],8,w[i],36};
 }
-Rect wm_task(const Wm *s,int i){int step=(s->width-12)/WM_MAX;return (Rect){6+i*step,s->height-WM_BOTTOM+4,step-5,WM_BOTTOM-8};}
-const char *wm_title(enum AppKind k){switch(k){case APP_TERMINAL:return "Terminal";case APP_FILES:return "Files";case APP_SYSTEM:return "System";}return "?";}
+Rect wm_task(const Wm *s,int i){int step=(s->width-12)/WM_MAX;return (Rect){6+i*step,s->height-WM_BOTTOM+6,step-5,WM_BOTTOM-12};}
+const char *wm_title(enum AppKind k){switch(k){case APP_TERMINAL:return "Terminal";case APP_FILES:return "Files";case APP_SYSTEM:return "System";case APP_WAYLAND:return "Wayland";}return "?";}
 static Rect fit(const Wm *s,Rect r){
     Rect a=workspace(s);
     r.w=clamp(r.w,min(a.w,WM_MIN_W),a.w);
@@ -59,7 +59,7 @@ void wm_focus(Wm *s,int i){
 int wm_create(Wm *s,enum AppKind kind){
     if(s->count>=WM_MAX)return -1;
     for(int i=0;i<WM_MAX;++i)if(!s->windows[i].used){
-        Rect box={24+i*34,WM_TOP+22+i*23,kind==APP_TERMINAL?540:484,kind==APP_TERMINAL?340:354};
+        Rect box={24+i*34,WM_TOP+22+i*23,kind==APP_TERMINAL?600:kind==APP_SYSTEM?560:520,kind==APP_TERMINAL?360:kind==APP_SYSTEM?430:370};
         s->windows[i]=(Window){.used=1,.kind=kind,.box=fit(s,box)};
         s->z[s->count++]=i;wm_focus(s,i);return i;
     }
@@ -100,6 +100,7 @@ void wm_resync(Wm *s){s->capture=-1;s->buttons=0;s->suppress=1;}
 static Action action(enum WmAction a,int i,int x,int y){return(Action){a,i,x,y};}
 static Action click(Wm *s){
     const int x=s->px,y=s->py;
+    if(y<WM_TOP&&x<101)return action(ACT_LAUNCHER,-1,x,y);
     for(int b=0;b<5;++b)if(rect_has(wm_top_button(s,b),x,y)){
         static const enum WmAction acts[]={ACT_TERMINAL,ACT_FILES,ACT_SYSTEM,ACT_DOOM,ACT_EXIT};
         return action(acts[b],-1,x,y);
@@ -150,4 +151,14 @@ Action wm_pointer(Wm *s,int dx,int dy,unsigned buttons){
         }
     }
     return action(ACT_NONE,-1,0,0);
+}
+
+int wm_pointer_modal(Wm *s,int dx,int dy,unsigned buttons){
+    Rect before=wm_cursor(s);
+    s->px=clamp(s->px+clamp(dx,-32768,32767),0,s->width-1);
+    s->py=clamp(s->py+clamp(dy,-32768,32767),0,s->height-1);
+    if(dx||dy){wm_damage(s,before);wm_damage(s,wm_cursor(s));}
+    unsigned prev=s->buttons;s->buttons=buttons&7;s->capture=-1;
+    if(s->suppress){if(!(s->buttons&1))s->suppress=0;return 0;}
+    return !(prev&1)&&(s->buttons&1);
 }

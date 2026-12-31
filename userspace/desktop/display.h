@@ -1,11 +1,17 @@
 #ifndef MIRAGE_DESKTOP_DISPLAY_H
 #define MIRAGE_DESKTOP_DISPLAY_H
 #include "canvas.h"
+#ifdef AURORA_DISPLAY_TEST
+#include "display_test_abi.h"
+#else
 #include <mirage/input.h>
+#endif
 typedef struct {
     int width,height,grabbed;
     unsigned long handle;
-    uint32_t *pixels;
+    uint32_t *pixels,*front,*back;
+    Rect previous;
+    int frame_valid;
 } Display;
 typedef void (*Paint)(Canvas *,void *);
 int display_open(Display *d);

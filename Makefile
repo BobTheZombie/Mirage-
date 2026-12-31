@@ -954,8 +954,12 @@ desktop: gnu-sysroot
 	$(MAKE) -C userspace/desktop SYSROOT="$(abspath $(BUILD_DIR)/sysroot)" OBJDIR="$(abspath $(BUILD_DIR)/desktop)"
 	python3 tools/check-user-elf.py "$(BUILD_DIR)/desktop/mirage-dm"
 	python3 tools/check-user-elf.py "$(BUILD_DIR)/desktop/mirage-wm"
+	python3 tools/check-user-elf.py "$(BUILD_DIR)/desktop/mirage-wayland-demo"
 desktop-host-check:
 	$(MAKE) -C userspace/desktop host-check
 install-desktop: desktop
 	install -Dm755 "$(BUILD_DIR)/desktop/mirage-dm" "$(BUILD_DIR)/rootfs/usr/bin/mirage-dm"
 	install -Dm755 "$(BUILD_DIR)/desktop/mirage-wm" "$(BUILD_DIR)/rootfs/usr/bin/mirage-wm"
+	install -Dm755 "$(BUILD_DIR)/desktop/mirage-wayland-demo" "$(BUILD_DIR)/rootfs/usr/bin/mirage-wayland-demo"
+	mkdir -p "$(BUILD_DIR)/rootfs/usr/share/doc"
+	cat userspace/desktop/assets/Inter.OFL.txt userspace/desktop/assets/DMMono.OFL.txt > "$(BUILD_DIR)/rootfs/usr/share/doc/mirage-desktop-fonts.LICENSE"

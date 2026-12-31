@@ -8,20 +8,28 @@
 
 static volatile sig_atomic_t stopping;
 static void stop(int sig){(void)sig;stopping=1;}
-static Rect card(const Wm *w){return (Rect){(w->width-360)/2,(w->height-226)/2,360,226};}
-static Rect start_button(const Wm *w){Rect r=card(w);return (Rect){r.x+24,r.y+116,r.w-48,36};}
-static Rect exit_button(const Wm *w){Rect r=card(w);return (Rect){r.x+24,r.y+164,r.w-48,36};}
+static int confirm;
+static Rect card(const Wm *w){return (Rect){(w->width-386)/2,(w->height-286)/2,386,286};}
+static Rect start_button(const Wm *w){Rect r=card(w);return (Rect){r.x+28,r.y+128,r.w-56,40};}
+static Rect exit_button(const Wm *w){Rect r=card(w);return (Rect){r.x+28,r.y+180,r.w-56,36};}
+static Rect reboot_button(const Wm *w){Rect r=card(w);return (Rect){r.x+28,r.y+228,r.w-56,36};}
 static void paint(Canvas *c,void *ctx){
     Wm *w=ctx;Rect r=card(w);
-    canvas_rect(c,(Rect){0,0,w->width,w->height},DESK_BG);
-    canvas_rect(c,(Rect){0,0,w->width,w->height/3},RGB(21,43,59));
-    canvas_rect(c,(Rect){r.x+5,r.y+5,r.w,r.h},DARK);
-    canvas_rect(c,r,PANEL);canvas_outline(c,r,BORDER);
-    canvas_rect(c,(Rect){r.x,r.y,r.w,3},ACCENT);
-    canvas_text(c,(Rect){r.x+24,r.y+24,r.w-48,24},"MIRAGE",ACCENT,3);
-    canvas_text(c,(Rect){r.x+24,r.y+64,r.w-48,30},"Desktop session\nCurrent console user: root",TEXT,1);
-    canvas_button(c,start_button(w),"Start desktop",1);
-    canvas_button(c,exit_button(w),"Return to console",0);
+    canvas_wallpaper(c,w->width,w->height,0);
+    canvas_shadow(c,r,20);canvas_round(c,r,20,BORDER,220);
+    canvas_round(c,(Rect){r.x+1,r.y+1,r.w-2,r.h-2},19,PANEL,244);
+    canvas_icon(c,(Rect){r.x+28,r.y+26,46,46},ICON_APPS);
+    canvas_text(c,(Rect){r.x+88,r.y+20,r.w-112,48},confirm?"Restart?":"Aurora",TEXT,3);
+    if(confirm){
+        canvas_text(c,(Rect){r.x+28,r.y+83,r.w-56,44},"All running processes will terminate. QFS is synchronized.",MUTED,1);
+        canvas_button(c,start_button(w),"Confirm soft reboot",1);
+        canvas_button(c,exit_button(w),"Cancel",0);
+    }else{
+        canvas_text(c,(Rect){r.x+28,r.y+83,r.w-56,22},"GNU/Mirage  |  Root console session",MUTED,1);
+        canvas_button(c,start_button(w),"Start desktop",1);
+        canvas_button(c,exit_button(w),"Return to console",0);
+        canvas_button(c,reboot_button(w),"Soft reboot",0);
+    }
     canvas_cursor(c,w->px,w->py);
 }
 static int launch(int greeter){
@@ -49,13 +57,16 @@ int main(int argc,char **argv){
             if(e->type==MIRAGE_INPUT_RESYNC){wm_resync(&w);keys_resync(&keys);}
             else if(e->type==MIRAGE_INPUT_KEY){
                 int ch=keys_text(&keys,e->code,e->value!=0);
-                if(ch=='\n')choice=1;else if(ch==27)choice=2;
+                if(ch=='\n')choice=confirm?3:1;
+                else if(ch==27){if(confirm){confirm=0;wm_damage(&w,(Rect){0,0,w.width,w.height});}else choice=2;}
             }else if(e->type==MIRAGE_INPUT_MOUSE){
                 unsigned prev=w.buttons;int suppressed=w.suppress;
                 (void)wm_pointer(&w,mirage_mouse_dx(e),mirage_mouse_dy(e),e->code);
                 if(!suppressed&&!(prev&1)&&(w.buttons&1)){
-                    if(rect_has(start_button(&w),w.px,w.py))choice=1;
-                    if(rect_has(exit_button(&w),w.px,w.py))choice=2;
+                    if(rect_has(start_button(&w),w.px,w.py))choice=confirm?3:1;
+                    else if(rect_has(exit_button(&w),w.px,w.py)){
+                        if(confirm){confirm=0;wm_damage(&w,(Rect){0,0,w.width,w.height});}else choice=2;
+                    }else if(!confirm&&rect_has(reboot_button(&w),w.px,w.py)){confirm=1;wm_damage(&w,(Rect){0,0,w.width,w.height});}
                 }
             }
         }
@@ -64,5 +75,6 @@ int main(int argc,char **argv){
     display_close(&d);
     if(err){fprintf(stderr,"mirage-dm: display or input failed\n");return 1;}
     if(choice==1&&!stopping)return launch(1);
+    if(choice==3&&!stopping){char *args[]={"kernel-restart","--yes",0};execv("/usr/bin/kernel-restart",args);perror("mirage-dm: restart unavailable");return 1;}
     return 0;
 }
