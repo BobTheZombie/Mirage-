@@ -176,3 +176,49 @@ cargo test -p mirage-amdgpu --features hw-amdgpu
 cargo test --lib --features hw-amdgpu-stage3 graphics_
 make qemu-kernel MIRAGE_FEATURES='full-boot hw-framebuffer hw-ps2-keyboard bootdiag-serial hw-smp-next qfs-root-usb hw-amd-pstate hw-acpi hw-cpuidle hw-amdgpu-stage3'
 ```
+
+## Experimental PSP command transport checkpoint
+
+The empty-ring lifecycle is still a separate test and must be checked
+first on a fresh cold boot. Once that succeeds, cold boot again and run:
+
+```sh
+amdgpu-init --psp-query
+amdgpu-init --psp-command-test
+amdgpu-init --status
+```
+
+The command test requires three distinct 4 KiB pages wholly inside the
+ATOM driver reservation and outside firmware/scanout memory. Only those
+pages can be written; the rest of UMA remains quarantined. The test
+publishes one fixed, read-only GET_FW_ATTESTATION request (GPCOM command
+0x0f) in a 64-byte frame, with a 1024-byte command buffer and dedicated
+fence. It discards the returned attestation address, never dereferences
+it, and does not load firmware. Interface reference: AMD's published
+PSP GFX interface layout in `psp_gfx_if.h` and the Renoir PSP v12 access
+protocol in `psp_v12_0.c` (links above; Linux `amdgpu_psp.c` provides the
+DWORD-pointer convention). The implementation is original Mirage code.
+
+Completion requires the device-written unique fence and consumed read
+pointer (16 DWORDs); PASS also requires zero response status and the
+acknowledged ring destroy. A rejected or unsupported query can still
+prove transport if the fence and consumption are observed. Unknown
+completion, rejection during ring creation, or timeout never authorizes
+another attempt, reuse of the pages, VM programming or engine startup.
+Both lifecycle and command modes share the same once-per-boot guard.
+
+`--status` filters the existing procfs report without requiring grep.
+Keep the existing framebuffer path: no SDMA, firmware upload, GPU IRQ,
+GPUVM enable, rendering acceleration or general VRAM allocation is
+claimed. Rebuild the full USB image or separately deploy BOTH the new
+kernel and userspace utility; an ESP-only update will not install the
+new utility. Keep a known-good USB or image available. Back up QFS and
+verify the removable device before a full-image flash.
+
+New host tests cover page-span bounds, command/frame encoding, alias
+rejection, stale fence, completion timeout, nonzero response status and
+ring retirement. The C utility built with Mirage's freestanding flags
+and existing SDK and passed `check-user-elf.py` (static ELF at 0x400000).
+Rust tests, fresh image boot and physical-device verification remain
+pending: the editing environment lacks the Rust toolchain and target
+hardware. No hardware-ready claim is made.

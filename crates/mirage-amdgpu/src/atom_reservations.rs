@@ -109,23 +109,26 @@ pub fn framebuffer_offset(uma:Extent,bar0:Option<Extent>,fb:Extent)->Result<Exte
         _=>Err(Error::Range)
     }
 }
-/// Carve exactly one page out of the declared driver region. Retain the
-/// lower 16 MiB (legacy scanout/scratch) and the actual boot framebuffer.
+/// Carve a small contiguous page span from the explicitly designated
+/// driver region. Keep legacy scratch and the active scanout out of it.
 /// No general VRAM availability is inferred.
-pub fn ring_page(r:Reservations,fb:Extent,total:u64)->Result<Extent,Error>{
-    if end(fb)?>total||end(r.driver)?>total||end(r.firmware)?>total{return Err(Error::Range);}
+pub fn ring_span(r:Reservations,fb:Extent,total:u64,pages:u64)->Result<Extent,Error>{
+    if !(1..=3).contains(&pages)||end(fb)?>total||end(r.driver)?>total||end(r.firmware)?>total{return Err(Error::Range);}
     let mut at=r.driver.base.max(16*1024*1024).checked_add(4095).ok_or(Error::Range)?&!4095;
     let limit=end(r.driver)?;
     if overlap(r.driver,r.firmware)?{return Err(Error::Overlap);}
-    let mut page=Extent{base:at,bytes:4096};
-    if overlap(page,fb)?{
+    let mut span=Extent{base:at,bytes:pages*4096};
+    if overlap(span,fb)?{
         at=end(fb)?.checked_add(4095).ok_or(Error::Range)?&!4095;
-        page.base=at;
+        span.base=at;
     }
-    if at<r.driver.base||end(page)?>limit||overlap(page,fb)?||overlap(page,r.firmware)? {
+    if at<r.driver.base||end(span)?>limit||overlap(span,fb)?||overlap(span,r.firmware)? {
         return Err(Error::NoDriverRegion);
     }
-    Ok(page)
+    Ok(span)
+}
+pub fn ring_page(r:Reservations,fb:Extent,total:u64)->Result<Extent,Error>{
+    ring_span(r,fb,total,1)
 }
 
 #[cfg(test)]
@@ -147,6 +150,10 @@ mod tests{
         assert_eq!(r.driver,Extent{base:(512<<20)-(80<<10),bytes:16<<10});
         let fb=Extent{base:0,bytes:4<<20};
         assert_eq!(ring_page(r,fb,512<<20).unwrap().base,r.driver.base);
+        assert_eq!(ring_span(r,fb,512<<20,3),Ok(Extent{base:r.driver.base,bytes:12288}));
+        let scanout=Extent{base:r.driver.base,bytes:8192};
+        assert!(ring_span(r,scanout,512<<20,3).is_err());
+        assert!(ring_span(r,fb,512<<20,4).is_err());
         assert!(ring_page(r,r.driver,512<<20).is_err());
         let mut bad=rom();set32(&mut bad,0x104,0x80000000);
         assert!(reservations(&bad,512<<20).is_err());

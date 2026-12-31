@@ -40,6 +40,8 @@ pub(super) fn control(args:[u64;6])->KernelResult<u64>{
         #[cfg(all(feature="hw-amdgpu-stage3",target_os="none",not(test),not(feature="emergency-boot")))]
         10 if args[1..].iter().all(|&v|v==0)=>crate::arch::x86_64::renoir_stage3::query().map(u64::from).map_err(|_|K::Filesystem(V::Unsupported)),
         #[cfg(all(feature="hw-amdgpu-stage3",target_os="none",not(test),not(feature="emergency-boot")))]
+        11 if args[1]==1&&args[2..].iter().all(|&v|v==0)=>crate::arch::x86_64::renoir_stage3::command_test().map_err(|_|K::Filesystem(V::Unsupported)),
+        #[cfg(all(feature="hw-amdgpu-stage3",target_os="none",not(test),not(feature="emergency-boot")))]
         11 if args[1..].iter().all(|&v|v==0)=>crate::arch::x86_64::renoir_stage3::ring_test().map_err(|_|K::Filesystem(V::Unsupported)),
         _=>Err(K::InvalidArgument)
     }

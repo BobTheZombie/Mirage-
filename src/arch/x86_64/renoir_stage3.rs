@@ -1,7 +1,7 @@
 //! Experimental hardware probe, deliberately before SMP and PCI drivers.
-//! No GPU engine initialization, DMA, PCI bus-master enable, or display
-//! modesetting is performed. Explicit PSP query and empty-ring lifecycle
-//! operations require root authority and independent resource admission.
+//! No SDMA/GFX engine initialization, PCI bus-master enable, or display
+//! modesetting. Explicit PSP management-ring probes require root authority
+//! and independent resource admission; no userspace-supplied GPU addresses.
 use super::{boot::{BootInfo,MemoryMapEntry,MemoryRegionKind}, interrupts, io, paging,
     pci_config_address,pci_probe_read_u32,scan_pci_devices,PciProbeFunction};
 use crate::kernel::{mmio::{self,MmioFlags,MmioRegion,PhysAddr},sync::SpinLock};
@@ -49,6 +49,9 @@ struct State {
     ring_admission:&'static str,
     ring_attempt:bool,
     ring_report:Option<psp_ring::Report>,
+    command_memory:Option<[RingMemory;2]>,
+    command_admission:&'static str,
+    command_report:Option<psp_ring::CommandReport>,
 }
 static STATE:SpinLock<State>=SpinLock::new(State{
     status:"not-probed",pci:None,error:None,aperture:None,mapping:None,mailbox:None,
@@ -57,6 +60,7 @@ static STATE:SpinLock<State>=SpinLock::new(State{
     query_attempt:false,query_result:None,query_last_status:None,
     bar0:None,framebuffer:None,reservations:None,ring_memory:None,
     ring_admission:"not-probed",ring_attempt:false,ring_report:None,
+    command_memory:None,command_admission:"not-probed",command_report:None,
 });
 
 fn overlap(a:Extent,b:Extent)->bool {
@@ -146,7 +150,38 @@ fn boot_framebuffer(boot:&BootInfo)->Option<Extent>{
     if paging::kernel_mapped_phys(v.checked_add(bytes-1)?)!=Some(base.checked_add(bytes-1)?){return None;}
     Some(Extent{base,bytes})
 }
-/// Reserve a single driver-designated local VRAM page. No allocation from
+/// Map only an explicitly admitted local VRAM page, without introducing
+/// another memory type for an existing direct-map alias.
+fn map_local_page(boot:&BootInfo,phys:u64,gpu:u64)->Result<RingMemory,&'static str>{
+    let page=Extent{base:phys,bytes:4096};
+    let map=boot.memory_map.ok_or("missing-memory-map")?;
+    // The exact ring page must be wholly marked Reserved, never Framebuffer.
+    let mut contained=false;
+    for i in 0..map.len(){
+        let e=map.entry(i).ok_or("invalid-memory-map")?;
+        let r=Extent{base:e.base.0,bytes:e.length};
+        if overlap(page,r){
+            if e.kind!=MemoryRegionKind::Reserved{return Err("ring-page-not-reserved");}
+            if phys>=r.base&&phys+4096<=r.base.checked_add(r.bytes).ok_or("range-overflow")?{contained=true;}
+        }
+    }
+    if !contained{return Err("ring-page-not-reserved");}
+    // Prefer an existing supervisor direct-map alias to avoid conflicting
+    // cache types. Flush its cache lines before publishing to the device.
+    let hhdm=paging::hhdm_virt_for_phys(phys);
+    let (virt,flush_line)=if let Some(v)=hhdm.filter(|&v|paging::kernel_mapped_phys(v).is_some()){
+        if paging::verified_writable_hhdm_frame(phys)!=Some(v){return Err("ring-hhdm-not-writable");}
+        let id=unsafe{core::arch::x86_64::__cpuid(1)};
+        let line=((id.ebx>>8)&255)as usize*8;
+        if id.edx&(1<<19)==0||line==0||line>4096||!line.is_power_of_two(){return Err("ring-cache-flush-unavailable");}
+        (v,line)
+    }else{
+        let mapped=map_checked(page,true).ok_or("ring-page-map-failed")?;
+        (mapped.virt.0,0)
+    };
+    Ok(RingMemory{mc:gpu,phys,virt,flush_line})
+}
+/// Reserve up to three driver-designated local VRAM pages. No allocation from
 /// the rest of UMA; no mapping of firmware-owned or scanout memory.
 fn prepare_ring(boot:&BootInfo,f:PciProbeFunction,s:&mut State)->Result<(),&'static str>{
     if s.excluded.is_none(){return Err("uma-not-quarantined");}
@@ -176,38 +211,21 @@ fn prepare_ring(boot:&BootInfo,f:PciProbeFunction,s:&mut State)->Result<(),&'sta
         Some(bar)
     }else{None};
     let fb_offset=atom::framebuffer_offset(uma,bar0,fb).map_err(|_|"framebuffer-outside-vram")?;
-    let offset=atom::ring_page(reservations,fb_offset,uma.bytes).map_err(|_|"no-safe-driver-ring-page")?;
+    let span=atom::ring_span(reservations,fb_offset,uma.bytes,3).ok();
+    let offset=match span{Some(v)=>v,None=>atom::ring_page(reservations,fb_offset,uma.bytes).map_err(|_|"no-safe-driver-ring-page")?};
     let phys=uma.base.checked_add(offset.base).ok_or("ring-address-overflow")?;
     let gpu=mc.base.checked_add(offset.base).ok_or("ring-address-overflow")?;
-    let page=Extent{base:phys,bytes:4096};
-    let map=boot.memory_map.ok_or("missing-memory-map")?;
-    // The exact ring page must be wholly marked Reserved, never Framebuffer.
-    let mut contained=false;
-    for i in 0..map.len(){
-        let e=map.entry(i).ok_or("invalid-memory-map")?;
-        let r=Extent{base:e.base.0,bytes:e.length};
-        if overlap(page,r){
-            if e.kind!=MemoryRegionKind::Reserved{return Err("ring-page-not-reserved");}
-            if phys>=r.base&&phys+4096<=r.base.checked_add(r.bytes).ok_or("range-overflow")?{contained=true;}
-        }
-    }
-    if !contained{return Err("ring-page-not-reserved");}
-    // Prefer an existing supervisor direct-map alias to avoid conflicting
-    // cache types. Flush its cache lines before publishing to the device.
-    let hhdm=paging::hhdm_virt_for_phys(phys);
-    let (virt,flush_line)=if let Some(v)=hhdm.filter(|&v|paging::kernel_mapped_phys(v).is_some()){
-        if paging::verified_writable_hhdm_frame(phys)!=Some(v){return Err("ring-hhdm-not-writable");}
-        let id=unsafe{core::arch::x86_64::__cpuid(1)};
-        let line=((id.ebx>>8)&255)as usize*8;
-        if id.edx&(1<<19)==0||line==0||line>4096||!line.is_power_of_two(){return Err("ring-cache-flush-unavailable");}
-        (v,line)
-    }else{
-        let mapped=map_checked(page,true).ok_or("ring-page-map-failed")?;
-        (mapped.virt.0,0)
-    };
     // Confirm direct local MC geometry is unchanged. Do not modify GMC.
     if !local_path_idle(mmio,mc,uma){return Err("local-path-not-idle");}
-    s.ring_memory=Some(RingMemory{mc:gpu,phys,virt,flush_line});
+    s.ring_memory=Some(map_local_page(boot,phys,gpu)?);
+    s.command_admission="no-safe-three-page-span";
+    if span.is_some(){
+        let map_extra=|off:u64|map_local_page(boot,phys.checked_add(off).ok_or("ring-address-overflow")?,gpu.checked_add(off).ok_or("ring-address-overflow")?);
+        match (map_extra(4096),map_extra(8192)){
+            (Ok(cmd),Ok(fence))=>{s.command_memory=Some([cmd,fence]);s.command_admission="driver-pages-verified";}
+            (Err(reason),_)|(_,Err(reason))=>s.command_admission=reason,
+        }
+    }
     Ok(())
 }
 fn local_path_idle(m:MmioRegion,mc:Extent,uma:Extent)->bool{
@@ -280,6 +298,7 @@ pub(crate) fn probe(boot:&BootInfo){
         s.mailbox=map_checked(Extent{base:a.base+page,bytes:4096},true);
     }
     s.ring_admission=match prepare_ring(boot,f,&mut s){Ok(())=>"driver-page-verified",Err(reason)=>reason};
+    if s.ring_memory.is_none(){s.command_admission=s.ring_admission;}
     if s.ring_admission=="bar0-restore-failed"{
         s.status="bar0-restore-failed";s.mailbox=None;s.mapping=None;
     }
@@ -346,24 +365,92 @@ pub(crate) fn ring_test()->Result<u64,hw::Error>{
         ||read(read_map,psp_ring::GPCOM_WPTR)!=0||read(read_map,psp_ring::GPCOM_RPTR)!=0{
         return Err(hw::Error::Busy);
     }
-    // Zero the one dedicated page; this is CPU initialization, not a DMA
-    // transfer. Flush all cache lines if using the existing RAM alias.
-    unsafe{
-        for i in 0..1024{core::ptr::write_volatile((mem.virt as *mut u32).add(i),0);}
-        if mem.flush_line!=0{
-            for i in (0..4096).step_by(mem.flush_line){
-                core::arch::asm!("clflush [{}]",in(reg)mem.virt+i as u64,options(nostack,preserves_flags));
-            }
-        }
-        core::arch::asm!("mfence",options(nostack,preserves_flags));
-        for i in 0..1024{
-            if core::ptr::read_volatile((mem.virt as *const u32).add(i))!=0{return Err(hw::Error::Inconsistent);}
-        }
-    }
+    mem.clear()?;
     let report=psp_ring::exercise(&mut port,mem.mc,100_000);
     s.ring_report=Some(report);
     if report.stage==psp_ring::Stage::Retired{Ok(1)}
     else{Err(report.error.unwrap_or(hw::Error::Inconsistent))}
+}
+impl RingMemory{
+    fn flush(&self){unsafe{
+        if self.flush_line!=0{
+            for i in (0..4096).step_by(self.flush_line){
+                core::arch::asm!("clflush [{}]",in(reg)self.virt+i as u64,options(nostack,preserves_flags));
+            }
+        }
+        core::arch::asm!("mfence",options(nostack,preserves_flags));
+    }}
+    fn write_words(&self,words:&[u32]){
+        assert!(words.len()<=1024);
+        for (i,&v) in words.iter().enumerate(){unsafe{core::ptr::write_volatile((self.virt as *mut u32).add(i),v.to_le());}}
+    }
+    fn clear(&self)->Result<(),hw::Error>{
+        for i in 0..1024{unsafe{core::ptr::write_volatile((self.virt as *mut u32).add(i),0);}}
+        self.flush();
+        for i in 0..1024{
+            if unsafe{core::ptr::read_volatile((self.virt as *const u32).add(i))}!=0{return Err(hw::Error::Inconsistent);}
+        }
+        Ok(())
+    }
+    fn read_device_word(&self,i:usize)->u32{
+        assert!(i<1024);
+        unsafe{
+            let addr=self.virt+i as u64*4;
+            if self.flush_line!=0{
+                let line=addr&!((self.flush_line as u64)-1);
+                core::arch::asm!("clflush [{}]",in(reg)line,options(nostack,preserves_flags));
+            }
+            core::arch::asm!("mfence",options(nostack,preserves_flags));
+            u32::from_le(core::ptr::read_volatile(addr as *const u32))
+        }
+    }
+}
+struct CommandRingPort{port:RingPort,ring:RingMemory,command:RingMemory,fence:RingMemory}
+impl psp_ring::Port for CommandRingPort{
+    fn read(&mut self,r:u32)->u32{psp_ring::Port::read(&mut self.port,r)}
+    fn set_ring(&mut self,mc:u64){psp_ring::Port::set_ring(&mut self.port,mc);}
+    fn issue_init(&mut self){psp_ring::Port::issue_init(&mut self.port);}
+    fn issue_destroy(&mut self){psp_ring::Port::issue_destroy(&mut self.port);}
+}
+impl psp_ring::CommandPort for CommandRingPort{
+    fn prepare(&mut self,frame:&[u32;psp_ring::FRAME_WORDS],command:&[u32;psp_ring::COMMAND_WORDS])->Result<(),hw::Error>{
+        self.command.write_words(command);
+        self.fence.write_words(&[0]);
+        self.ring.write_words(frame);
+        self.command.flush();self.fence.flush();self.ring.flush();
+        Ok(())
+    }
+    fn publish(&mut self,wptr_dwords:u32){self.port.write_register(psp_ring::GPCOM_WPTR,wptr_dwords);}
+    fn completion(&mut self)->(u32,u32){
+        (self.fence.read_device_word(0),self.command.read_device_word(psp_ring::RESPONSE_STATUS_WORD))
+    }
+}
+/// Explicit, once-per-boot PSP transport test. Preserve the UMA quarantine
+/// on both success and failure; never program SDMA, GMC, or the display.
+pub(crate) fn command_test()->Result<u64,hw::Error>{
+    let mut s=STATE.lock();
+    if s.ring_attempt||s.query_result!=Some(Ok(hw::PSP_READY|hw::PSP_CAN_INIT_RINGS)){
+        return Err(hw::Error::Unavailable);
+    }
+    let (Some(ring),Some([command,fence]),Some(read_map),Some(write),Some(mc),Some(uma))=
+        (s.ring_memory,s.command_memory,s.mapping,s.mailbox,s.mc,s.uma)
+        else{return Err(hw::Error::Unavailable);};
+    if !local_path_idle(read_map,mc,uma){s.command_admission="live-local-path-changed";return Err(hw::Error::Busy);}
+    s.ring_attempt=true;
+    let pages=psp_ring::Pages{ring:ring.mc,command:command.mc,fence:fence.mc};
+    if !pages.valid(){s.command_admission="invalid-command-pages";return Err(hw::Error::Range);}
+    let status=read(read_map,hw::PSP_STATUS);
+    if hw::psp_admission(read(read_map,hw::PSP_SOL),status,[read(read_map,hw::PSP_RING_LO),read(read_map,hw::PSP_RING_HI),read(read_map,hw::PSP_RING_SIZE)]).is_err()
+        ||status!=(hw::PSP_READY|hw::PSP_CAN_INIT_RINGS)||read(read_map,psp_ring::GPCOM_WPTR)!=0||read(read_map,psp_ring::GPCOM_RPTR)!=0{
+        s.command_admission="live-mailbox-not-idle";return Err(hw::Error::Busy);
+    }
+    for page in [ring,command,fence]{
+        if let Err(e)=page.clear(){s.command_admission="page-clear-readback-failed";return Err(e);}
+    }
+    let mut port=CommandRingPort{port:RingPort{read:read_map,write},ring,command,fence};
+    let report=psp_ring::exercise_command(&mut port,pages,100_000);
+    s.command_report=Some(report);
+    if report.passed(){Ok(1)}else{Err(report.lifecycle.error.unwrap_or(hw::Error::Inconsistent))}
 }
 pub(crate) fn diagnostics(out:&mut impl Write)->core::fmt::Result{
     let s=STATE.lock();
@@ -389,6 +476,12 @@ pub(crate) fn diagnostics(out:&mut impl Write)->core::fmt::Result{
     }
     writeln!(out,"amdgpu_psp_ring_admission: {}\namdgpu_psp_ring_attempted: {}\namdgpu_psp_ring_result: {:?}",
         s.ring_admission,s.ring_attempt,s.ring_report)?;
+    writeln!(out,"amdgpu_psp_command_admission: {}",s.command_admission)?;
+    if let Some(r)=s.command_report{
+        writeln!(out,"amdgpu_psp_transport: {}",if r.completed{"fence-and-rptr-observed"}else{"not-verified"})?;
+        writeln!(out,"amdgpu_psp_command_result: stage={:?} error={:?} init={:?} destroy={:?}",r.lifecycle.stage,r.lifecycle.error,r.lifecycle.init,r.lifecycle.destroy)?;
+        writeln!(out,"amdgpu_psp_command_fence: {:#010x} rptr={} status={:#010x} published={} completed={}",r.fence,r.rptr,r.status,r.published,r.completed)?;
+    }else{writeln!(out,"amdgpu_psp_transport: not-tested")?;}
     if let Some(a)=s.bar0{writeln!(out,"amdgpu_bar0: {:#x}+{:#x}",a.base,a.bytes)?;}
     if let Some(a)=s.framebuffer{writeln!(out,"amdgpu_boot_framebuffer_phys: {:#x}+{:#x}",a.base,a.bytes)?;}
     if let Some(r)=s.reservations{

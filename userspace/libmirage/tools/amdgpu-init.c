@@ -12,7 +12,28 @@ static int check(unsigned long r,const char *what){
     if(e){errno=e;perror(what);return 0;}
     return 1;
 }
+static int status(void){
+    FILE *f=fopen("/proc/graphics","r");
+    if(!f){perror("/proc/graphics");return 1;}
+    const char *const keys[]={"hardware_acceleration:","amdgpu_stage3_probe:","amdgpu_psp_query:","amdgpu_uma_status:","amdgpu_sdma0_halted:","amdgpu_psp_ring_admission:","amdgpu_psp_ring_result:","amdgpu_psp_command_","amdgpu_psp_transport:"};
+    char line[512];
+    while(fgets(line,sizeof line,f)){
+        for(unsigned i=0;i<sizeof keys/sizeof keys[0];i++){
+            if(!strncmp(line,keys[i],strlen(keys[i]))){fputs(line,stdout);break;}
+        }
+    }
+    int failed=ferror(f);
+    return fclose(f)||failed?1:0;
+}
 int main(int argc,char **argv){
+    if(argc==2&&!strcmp(argv[1],"--status"))return status();
+    if(argc==2&&!strcmp(argv[1],"--psp-command-test")){
+        unsigned long result=mirage_gfx(MIRAGE_AMDGPU_PSP_RING_TEST,MIRAGE_AMDGPU_PSP_COMMAND_TEST_SELECTOR,0,0,0,0);
+        if(!check(result,"AMDGPU PSP command (run --status)")||result!=1)return 1;
+        puts("AMDGPU PSP COMMAND [PASS: firmware response, device fence, consumed ring]");
+        puts("SDMA and graphics acceleration NOT ACTIVE");
+        return 0;
+    }
     if(argc==2&&!strcmp(argv[1],"--psp-query")){
         unsigned long response=mirage_gfx(MIRAGE_AMDGPU_PSP_QUERY,0,0,0,0,0);
         if(!check(response,"AMDGPU PSP query (see /proc/graphics)"))return 1;
@@ -28,7 +49,7 @@ int main(int argc,char **argv){
         return 0;
     }
     int test=argc==2&&!strcmp(argv[1],"--test");
-    if(argc>1&&!test){fputs("usage: amdgpu-init [--test|--psp-query|--psp-ring-test]\n",stderr);return 2;}
+    if(argc>1&&!test){fputs("usage: amdgpu-init [--test|--psp-query|--psp-ring-test|--psp-command-test|--status]\n",stderr);return 2;}
     if(!test){
         unsigned char *data=malloc(MAX_BLOB+1);
         if(!data){perror("firmware buffer");return 1;}
