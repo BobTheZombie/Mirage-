@@ -213,6 +213,13 @@ pub fn can_init_rings(m: &mut impl Mailbox, polls: usize) -> Result<u32, Error> 
         if s & PSP_READY != 0 {
             // Do not accept an unchanged stale response. The command field
             // must still identify the submitted query.
+            // A posted mailbox write can initially read back the exact
+            // pre-write status. Never accept it as completion; allow the
+            // bounded poll budget for the device to observe the command.
+            if !saw_busy && s==status {
+                core::hint::spin_loop();
+                continue;
+            }
             if s & 0x7fff_0000 != PSP_CAN_INIT_RINGS || (stale && !saw_busy) { return Err(Error::Inconsistent); }
             return if s & 0xffff == 0 { Ok(s) } else { Err(Error::Rejected(s as u16)) };
         }
@@ -313,10 +320,31 @@ mod tests {
         let mut p=Psp{sent:false,busy:true,initial:PSP_READY,response:PSP_READY|PSP_CAN_INIT_RINGS};
         assert_eq!(can_init_rings(&mut p,3),Err(Error::Busy));assert!(!p.sent);
         p.busy=false;assert_eq!(can_init_rings(&mut p,3),Ok(PSP_READY|PSP_CAN_INIT_RINGS));
-        p.sent=false;p.response=PSP_READY;assert_eq!(can_init_rings(&mut p,3),Err(Error::Inconsistent));
+        p.sent=false;p.response=PSP_READY;assert_eq!(can_init_rings(&mut p,3),Err(Error::Timeout));
         p.sent=false;p.response=0;assert_eq!(can_init_rings(&mut p,3),Err(Error::Timeout));
         p.sent=false;p.initial=PSP_READY|PSP_CAN_INIT_RINGS;p.response=p.initial;
-        assert_eq!(can_init_rings(&mut p,3),Err(Error::Inconsistent));
+        assert_eq!(can_init_rings(&mut p,3),Err(Error::Timeout));
+    }
+    #[test]
+    fn mailbox_tolerates_delayed_posted_write_but_not_stale_completion(){
+        struct Delayed { initial:u32, seq:[u32;4], n:usize, sent:bool }
+        impl Mailbox for Delayed{
+            fn read(&mut self,r:u32)->u32{match r{
+                PSP_SOL=>1,PSP_STATUS=>if !self.sent{self.initial}else{
+                    let v=self.seq[self.n.min(3)]; self.n+=1;v
+                },_=>0
+            }}
+            fn send_query(&mut self){assert!(!self.sent);self.sent=true;}
+        }
+        let ack=PSP_READY|PSP_CAN_INIT_RINGS;
+        let mut p=Delayed{initial:PSP_READY,seq:[PSP_READY,0,ack,ack],n:0,sent:false};
+        assert_eq!(can_init_rings(&mut p,4),Ok(ack));
+        let mut p=Delayed{initial:ack,seq:[ack,ack,0,ack],n:0,sent:false};
+        assert_eq!(can_init_rings(&mut p,4),Ok(ack));
+        let mut p=Delayed{initial:ack,seq:[ack;4],n:0,sent:false};
+        assert_eq!(can_init_rings(&mut p,4),Err(Error::Timeout));
+        let mut p=Delayed{initial:PSP_READY,seq:[PSP_READY|0x20000;4],n:0,sent:false};
+        assert_eq!(can_init_rings(&mut p,4),Err(Error::Inconsistent));
     }
     #[test]
     fn dell_live_snapshot_boot_mailbox_unavailable(){

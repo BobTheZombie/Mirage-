@@ -341,9 +341,13 @@ pub(crate) fn ring_test()->Result<u64,hw::Error>{
     let mut port=RingPort{read:read_map,write};
     let sol=read(read_map,hw::PSP_SOL);
     let status=read(read_map,hw::PSP_STATUS);
-    hw::psp_admission(sol,status,[read(read_map,hw::PSP_RING_LO),read(read_map,hw::PSP_RING_HI),read(read_map,hw::PSP_RING_SIZE)])?;
+    if let Err(e)=hw::psp_admission(sol,status,[read(read_map,hw::PSP_RING_LO),read(read_map,hw::PSP_RING_HI),read(read_map,hw::PSP_RING_SIZE)]){
+        s.ring_report=Some(psp_ring::Report{stage:psp_ring::Stage::Admission,init:None,destroy:None,error:Some(e)});
+        return Err(e);
+    }
     if status!=(hw::PSP_READY|hw::PSP_CAN_INIT_RINGS)
         ||read(read_map,psp_ring::GPCOM_WPTR)!=0||read(read_map,psp_ring::GPCOM_RPTR)!=0{
+        s.ring_report=Some(psp_ring::Report{stage:psp_ring::Stage::Admission,init:None,destroy:None,error:Some(hw::Error::Busy)});
         return Err(hw::Error::Busy);
     }
     // Zero the one dedicated page; this is CPU initialization, not a DMA
@@ -357,7 +361,10 @@ pub(crate) fn ring_test()->Result<u64,hw::Error>{
         }
         core::arch::asm!("mfence",options(nostack,preserves_flags));
         for i in 0..1024{
-            if core::ptr::read_volatile((mem.virt as *const u32).add(i))!=0{return Err(hw::Error::Inconsistent);}
+            if core::ptr::read_volatile((mem.virt as *const u32).add(i))!=0{
+                s.ring_report=Some(psp_ring::Report{stage:psp_ring::Stage::Address,init:None,destroy:None,error:Some(hw::Error::Inconsistent)});
+                return Err(hw::Error::Inconsistent);
+            }
         }
     }
     let report=psp_ring::exercise(&mut port,mem.mc,100_000);

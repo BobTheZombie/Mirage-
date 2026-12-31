@@ -16,16 +16,22 @@ pub trait Port {
 pub enum Stage { Admission, Address, Init, Destroy, Retired }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct Report {pub stage:Stage,pub init:Option<u32>,pub destroy:Option<u32>,pub error:Option<Error>}
-fn wait(p:&mut impl Port,cmd:u32,polls:usize)->Result<u32,(Error,u32)>{
+fn wait(p:&mut impl Port,cmd:u32,prior:u32,polls:usize)->Result<u32,(Error,u32)>{
     let mut last=0;
+    let mut saw_busy=false;
     for _ in 0..polls{
         last=p.read(PSP_STATUS);
         if last==u32::MAX{return Err((Error::Unavailable,last));}
         if last&PSP_READY!=0{
+            // The previous command's exact ready status can still be
+            // visible while a posted MMIO write reaches the device.
+            // It never proves progress; a different ready response fails.
+            if !saw_busy&&last==prior{core::hint::spin_loop();continue;}
             if last&0x7fff_0000!=cmd{return Err((Error::Inconsistent,last));}
             if last&0xffff!=0{return Err((Error::Rejected(last as u16),last));}
             return Ok(last);
         }
+        saw_busy=true;
         core::hint::spin_loop();
     }
     Err((Error::Timeout,last))
@@ -53,7 +59,7 @@ pub fn exercise(p:&mut impl Port,mc:u64,polls:usize)->Report{
     }
     r.stage=Stage::Init;
     p.issue_init();
-    match wait(p,INIT_GPCOM,polls){
+    match wait(p,INIT_GPCOM,status,polls){
         Ok(v)=>r.init=Some(v),
         Err((e,v))=>{r.init=Some(v);r.error=Some(e);return r;}
     }
@@ -61,7 +67,7 @@ pub fn exercise(p:&mut impl Port,mc:u64,polls:usize)->Report{
     // acknowledged ring; timeout leaves all memory permanently quarantined.
     r.stage=Stage::Destroy;
     p.issue_destroy();
-    match wait(p,DESTROY,polls){
+    match wait(p,DESTROY,PSP_READY|INIT_GPCOM,polls){
         Ok(v)=>r.destroy=Some(v),
         Err((e,v))=>{r.destroy=Some(v);r.error=Some(e);return r;}
     }
@@ -93,6 +99,29 @@ mod tests{
         assert_eq!(r.stage,Stage::Init);assert_eq!(r.error,Some(Error::Timeout));assert_eq!(p.events,[1,2,0]);
         let mut p=fake();p.ring[2]=4096;
         assert_eq!(exercise(&mut p,0xf400000000,2).stage,Stage::Admission);assert_eq!(p.n,0);
+    }
+    #[test] fn delayed_prior_response_does_not_fake_completion(){
+        struct Delayed{inner:Fake,prior:Option<u32>,stale:bool}
+        impl Port for Delayed{
+            fn read(&mut self,r:u32)->u32{
+                if r==PSP_STATUS{
+                    if let Some(v)=self.prior{
+                        if !self.stale{self.prior=None;}
+                        return v;
+                    }
+                }
+                self.inner.read(r)
+            }
+            fn set_ring(&mut self,mc:u64){self.inner.set_ring(mc);}
+            fn issue_init(&mut self){self.prior=Some(self.inner.status);self.inner.issue_init();}
+            fn issue_destroy(&mut self){self.prior=Some(self.inner.status);self.inner.issue_destroy();}
+        }
+        let mut p=Delayed{inner:fake(),prior:None,stale:false};
+        assert_eq!(exercise(&mut p,0xf400000000,4).stage,Stage::Retired);
+        let mut p=Delayed{inner:fake(),prior:None,stale:true};
+        let r=exercise(&mut p,0xf400000000,4);
+        assert_eq!(r.stage,Stage::Init);assert_eq!(r.error,Some(Error::Timeout));
+        assert_eq!(p.inner.events,[1,2,0]);
     }
     #[test] fn reject_failed_destroy(){
         let mut p=fake();p.destroy=PSP_READY|DESTROY|5;

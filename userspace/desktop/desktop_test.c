@@ -18,6 +18,8 @@ static Action click(Wm *s,int x,int y){
     (void)pointer(s,x,y,0);Action a=pointer(s,x,y,1);(void)pointer(s,x,y,0);return a;
 }
 static void test_windows(void){
+    assert(wm_launcher_match("Wayland","WAY")&&wm_launcher_match("Terminal","min"));
+    assert(!wm_launcher_match("Files","system")&&wm_launcher_match("Files",""));
     Wm s;wm_init(&s,1024,768);
     int a=wm_create(&s,APP_TERMINAL),b=wm_create(&s,APP_FILES);
     assert(a==0&&b==1&&s.focus==b);
@@ -42,10 +44,15 @@ static void test_windows(void){
     Rect client=wm_client(&s.windows[b]);assert(click(&s,client.x+4,client.y+4).type==ACT_CLIENT);
     r=s.windows[b].box;assert(click(&s,r.x+r.w-10,r.y+12).type==ACT_CLOSE);
     wm_close(&s,b);assert(!s.windows[b].used&&s.count==1&&s.focus==a);
-    Rect button=wm_top_button(&s,0);wm_resync(&s);
+    Rect button=wm_pin(&s,0);wm_resync(&s);
     assert(pointer(&s,button.x+5,button.y+5,1).type==ACT_NONE);
     pointer(&s,button.x+5,button.y+5,0);
     assert(click(&s,button.x+5,button.y+5).type==ACT_TERMINAL);
+    Rect home=wm_menu_button(&s),power=wm_power_button(&s);
+    assert(click(&s,home.x+5,home.y+5).type==ACT_LAUNCHER);
+    assert(click(&s,power.x+5,power.y+5).type==ACT_EXIT);
+    Rect wayland=wm_pin(&s,3);
+    assert(click(&s,wayland.x+5,wayland.y+5).type==ACT_WAYLAND);
     wm_pointer(&s,32767,-32768,0);assert(s.px==1023&&s.py==0);
     Rect d=wm_take_damage(&s);assert(d.x>=0&&d.y>=0&&d.x+d.w<=s.width&&d.y+d.h<=s.height);
     wm_init(&s,640,400);
@@ -56,6 +63,10 @@ static void test_windows(void){
         task=wm_task(&s,i);assert(task.x+task.w<=640);
     }
     assert(wm_create(&s,APP_FILES)<0);
+    Rect dock=wm_dock(&s);assert(dock.x>=0&&dock.x+dock.w<=640);
+    for(int i=0;i<WM_MAX;++i){task=wm_task(&s,i);assert(rect_has(dock,task.x,task.y)&&rect_has(dock,task.x+task.w-1,task.y+task.h-1));}
+    wm_close(&s,2);assert(wm_task(&s,2).w==0);assert(wm_dock(&s).w<dock.w);
+    task=wm_task(&s,4);click(&s,task.x+5,task.y+5);assert(s.focus==4);
 }
 static void test_canvas(void){
     uint32_t buf[66];for(int i=0;i<66;++i)buf[i]=0xdeadbeef;

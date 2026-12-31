@@ -58,29 +58,46 @@ int display_paint(Display *d,Rect damage,Paint paint,void *ctx){
     for(int y=r.y;y<r.y+r.h;){
         int h=r.y+r.h-y;if(h>rows)h=rows;
         Rect strip={r.x,y,r.w,h};Canvas c={strip,strip,d->pixels};
-        size_t bytes=(size_t)r.w*(size_t)h*4;
-        /* Always initialize the damage strip, even when a paint callback
-         * does not cover the entire screen. Never reveal heap contents. */
+        Rect send=strip;
+        /* A large bounding damage rectangle (e.g. a cursor jumping from
+         * one edge of the screen to another) often contains unchanged
+         * pixels. Send only the actual changed bounding box in each strip,
+         * keeping upload pitch tightly packed for the native present ABI. */
         if(d->back){
-            int equal=d->frame_valid;
-            for(int row=0;row<h;++row){
-                size_t off=(size_t)(y+row)*d->width+r.x;size_t span=(size_t)r.w*4;
-                if(equal&&memcmp(d->front+off,d->back+off,span))equal=0;
-                memcpy(d->pixels+(size_t)row*r.w,d->back+off,span);
+            if(d->frame_valid){
+                int x0=r.w,x1=0,y0=h,y1=0;
+                for(int row=0;row<h;++row){
+                    size_t off=(size_t)(y+row)*d->width+r.x;
+                    const uint32_t *old=d->front+off,*next=d->back+off;
+                    if(!memcmp(old,next,(size_t)r.w*4))continue;
+                    int lo=0,hi=r.w;
+                    while(lo<hi&&old[lo]==next[lo])++lo;
+                    while(hi>lo&&old[hi-1]==next[hi-1])--hi;
+                    if(lo<x0)x0=lo;
+                    if(hi>x1)x1=hi;
+                    if(row<y0)y0=row;
+                    y1=row+1;
+                }
+                if(y1<=y0){y+=h;continue;}
+                send=(Rect){r.x+x0,y+y0,x1-x0,y1-y0};
             }
-            if(equal){y+=h;continue;}
+            for(int row=0;row<send.h;++row){
+                size_t off=(size_t)(send.y+row)*d->width+send.x;
+                memcpy(d->pixels+(size_t)row*send.w,d->back+off,(size_t)send.w*4);
+            }
         }else{canvas_rect(&c,strip,DESK_BG);paint(&c,ctx);}
+        size_t bytes=(size_t)send.w*(size_t)send.h*4;
         unsigned long v=mirage_gfx(MIRAGE_GFX_UPLOAD,d->handle,0,(unsigned long)d->pixels,bytes,0);
-        if(failed(v)||v!=bytes)return -1;
+        if(failed(v)||v!=bytes){d->frame_valid=0;return -1;}
         unsigned long ret=0;
         for(int attempt=0;attempt<4;++attempt){
-            ret=mirage_gfx(MIRAGE_GFX_PRESENT,d->handle,0,mirage_gfx_pair((uint32_t)r.x,(uint32_t)y),
-                          mirage_gfx_pair((uint32_t)r.w,(uint32_t)h),0);
+            ret=mirage_gfx(MIRAGE_GFX_PRESENT,d->handle,0,mirage_gfx_pair((uint32_t)send.x,(uint32_t)send.y),
+                          mirage_gfx_pair((uint32_t)send.w,(uint32_t)send.h),0);
             if(!failed(ret))break;
-            if(mirage_error_to_errno(ret)!=EBUSY)return -1;
+            if(mirage_error_to_errno(ret)!=EBUSY){d->frame_valid=0;return -1;}
             desktop_sleep(2);
         }
-        if(failed(ret))return -1;
+        if(failed(ret)){d->frame_valid=0;return -1;}
         y+=h;
     }
     if(d->back){uint32_t *old=d->front;d->front=d->back;d->back=old;d->previous=r;d->frame_valid=1;}

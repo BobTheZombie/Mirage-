@@ -314,3 +314,30 @@ unavailable hardware power. On the native platform development branch see
 [native IPC, ACPI power and Wayland integration](platform/native-ipc-power-wayland.md)
 for the socketpair transport, pointer/output subset, power confirmation,
 new smoke test and remaining compatibility limitations.
+
+## Aurora floating dock refresh
+
+The normal desktop now starts at an empty workspace (smoke modes still open
+their fixture windows). Its original Aurora shell has a compact Applications
+panel, a date/time display in **UTC** (Mirage libc currently has no timezone
+database), a floating centered dock and a separate power button. Five dock
+shortcuts launch Terminal, Files, System, Wayland demo and an existing Doom
+installation. Running windows have separate tiles with active/minimized
+indicators; select a tile to raise/restore it, or minimize the active window.
+The Applications menu includes a case-insensitive search: type to filter,
+Enter launches the first result; Escape dismisses it. Ctrl+Space opens or
+closes the menu. Existing confirmation paths for logout, soft reboot, ACPI
+restart and shutdown are retained. This is Mirage's own shell, not a copy
+of another operating system.
+
+Only actual changed pixels in each bounded damage strip are now uploaded
+and presented, with the full-frame fallback retained for first paint or
+recovery after a failed present. The CPU compositor remains in use; reducing
+framebuffer copies does not imply GPU DMA or hardware rendering.
+
+Host validation: desktop-host-check passed, including dock geometry at
+640x400, action hit tests, launcher filtering, one 100-byte upload for a
+changed 5x5 tile despite whole-screen invalidation and recovery after a failed
+present. All three native desktop ELF files and amdgpu-init passed static
+ELF entry/layout checks using the Mirage SDK. Full clean-image boot,
+physical scanout/pointer/clock and ACPI tests remain pending on target hardware.

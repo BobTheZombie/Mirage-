@@ -17,19 +17,41 @@ int rect_has(Rect r,int x,int y){return r.w>0&&r.h>0&&x>=r.x&&y>=r.y&&x-r.x<r.w&
 static Rect screen(const Wm *s){return (Rect){0,0,s->width,s->height};}
 static Rect workspace(const Wm *s){return (Rect){0,WM_TOP,s->width,s->height-WM_TOP-WM_BOTTOM};}
 static Rect outer(Rect r){return (Rect){r.x-14,r.y-14,r.w+28,r.h+34};}
-static Rect taskbar(const Wm *s){return (Rect){0,s->height-WM_BOTTOM,s->width,WM_BOTTOM};}
+static Rect taskbar(const Wm *s){return (Rect){0,s->height-WM_BOTTOM-28,s->width,WM_BOTTOM+28};}
 void wm_damage(Wm *s,Rect r){s->damage=rect_union(s->damage,rect_intersect(r,screen(s)));}
 Rect wm_take_damage(Wm *s){Rect r=s->damage;s->damage=(Rect){0,0,0,0};return r;}
 Rect wm_cursor(const Wm *s){return (Rect){s->px,s->py,15,21};}
 Rect wm_client(const Window *w){return (Rect){w->box.x+6,w->box.y+WM_TITLE+4,w->box.w-12,w->box.h-WM_TITLE-12};}
-Rect wm_top_button(const Wm *s,int i){
-    static const int x[]={106,216,306,412};
-    static const int w[]={104,84,100,86};
-    if(i==4)return (Rect){s->width-100,8,92,36};
-    if(i<0||i>=4)return (Rect){0,0,0,0};
-    return (Rect){x[i],8,w[i],36};
+Rect wm_menu_button(const Wm *s){(void)s;return (Rect){8,4,135,32};}
+Rect wm_power_button(const Wm *s){return (Rect){s->width-44,4,36,32};}
+Rect wm_clock(const Wm *s){return (Rect){s->width-248,4,200,32};}
+/* Center one floating dock for launch shortcuts and the open windows. The
+ * same geometry drives drawing and input, with no clickable empty slots. */
+Rect wm_dock(const Wm *s){
+    int width=16+(WM_PINNED+s->count)*50+(s->count?10:0);
+    return (Rect){(s->width-width)/2,s->height-WM_BOTTOM+8,width,56};
 }
-Rect wm_task(const Wm *s,int i){int step=(s->width-12)/WM_MAX;return (Rect){6+i*step,s->height-WM_BOTTOM+6,step-5,WM_BOTTOM-12};}
+Rect wm_pin(const Wm *s,int i){
+    Rect r=wm_dock(s);
+    if(i<0||i>=WM_PINNED)return (Rect){0};
+    return (Rect){r.x+8+i*50,r.y+3,46,50};
+}
+Rect wm_task(const Wm *s,int i){
+    if(i<0||i>=WM_MAX||!s->windows[i].used)return (Rect){0};
+    int n=0;for(int k=0;k<i;++k)if(s->windows[k].used)++n;
+    Rect r=wm_dock(s);
+    return (Rect){r.x+8+WM_PINNED*50+10+n*50,r.y+3,46,50};
+}
+static char lower(char c){return c>='A'&&c<='Z'?(char)(c+'a'-'A'):c;}
+int wm_launcher_match(const char *name,const char *query){
+    if(!*query)return 1;
+    for(;*name;++name){
+        const char *n=name,*q=query;
+        while(*n&&*q&&lower(*n)==lower(*q)){++n;++q;}
+        if(!*q)return 1;
+    }
+    return 0;
+}
 const char *wm_title(enum AppKind k){switch(k){case APP_TERMINAL:return "Terminal";case APP_FILES:return "Files";case APP_SYSTEM:return "System";case APP_WAYLAND:return "Wayland";}return "?";}
 static Rect fit(const Wm *s,Rect r){
     Rect a=workspace(s);
@@ -54,7 +76,7 @@ void wm_focus(Wm *s,int i){
         s->z[s->count-1]=i;break;
     }
     s->windows[i].minimized=0;s->focus=i;
-    wm_damage(s,outer(s->windows[i].box));wm_damage(s,taskbar(s));
+    wm_damage(s,outer(s->windows[i].box));wm_damage(s,taskbar(s));wm_damage(s,(Rect){0,0,s->width,WM_TOP});
 }
 int wm_create(Wm *s,enum AppKind kind){
     if(s->count>=WM_MAX)return -1;
@@ -74,14 +96,14 @@ void wm_close(Wm *s,int i){
     }
     memset(&s->windows[i],0,sizeof s->windows[i]);if(s->capture==i)s->capture=-1;
     if(s->focus==i)choose_focus(s);
-    wm_damage(s,taskbar(s));
+    wm_damage(s,taskbar(s));wm_damage(s,(Rect){0,0,s->width,WM_TOP});
 }
 void wm_minimize(Wm *s,int i){
     if(i<0||i>=WM_MAX||!s->windows[i].used)return;
     wm_damage(s,outer(s->windows[i].box));s->windows[i].minimized=1;
     if(s->capture==i)s->capture=-1;
     if(s->focus==i)choose_focus(s);
-    wm_damage(s,taskbar(s));
+    wm_damage(s,taskbar(s));wm_damage(s,(Rect){0,0,s->width,WM_TOP});
 }
 void wm_maximize(Wm *s,int i){
     if(i<0||i>=WM_MAX||!s->windows[i].used)return;
@@ -100,12 +122,14 @@ void wm_resync(Wm *s){s->capture=-1;s->buttons=0;s->suppress=1;}
 static Action action(enum WmAction a,int i,int x,int y){return(Action){a,i,x,y};}
 static Action click(Wm *s){
     const int x=s->px,y=s->py;
-    if(y<WM_TOP&&x<101)return action(ACT_LAUNCHER,-1,x,y);
-    for(int b=0;b<5;++b)if(rect_has(wm_top_button(s,b),x,y)){
-        static const enum WmAction acts[]={ACT_TERMINAL,ACT_FILES,ACT_SYSTEM,ACT_DOOM,ACT_EXIT};
-        return action(acts[b],-1,x,y);
-    }
+    if(rect_has(wm_menu_button(s),x,y))return action(ACT_LAUNCHER,-1,x,y);
+    if(rect_has(wm_power_button(s),x,y))return action(ACT_EXIT,-1,x,y);
+    if(y<WM_TOP)return action(ACT_NONE,-1,x,y);
     if(y>=s->height-WM_BOTTOM){
+        for(int i=0;i<WM_PINNED;++i)if(rect_has(wm_pin(s,i),x,y)){
+            static const enum WmAction acts[]={ACT_TERMINAL,ACT_FILES,ACT_SYSTEM,ACT_WAYLAND,ACT_DOOM};
+            return action(acts[i],-1,x,y);
+        }
         for(int i=0;i<WM_MAX;++i)if(s->windows[i].used&&rect_has(wm_task(s,i),x,y)){
             if(s->focus==i&&!s->windows[i].minimized)wm_minimize(s,i);else wm_focus(s,i);
             break;

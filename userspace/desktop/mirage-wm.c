@@ -8,6 +8,7 @@
 #include <unistd.h>
 #include <sys/wait.h>
 #include <errno.h>
+#include <time.h>
 #include <mirage/syscall.h>
 
 typedef struct {
@@ -18,30 +19,59 @@ typedef struct {
     int running,menu,restart;
     unsigned theme;
     const char *notice;
+    char clock[40],search[24];
+    uint64_t clock_checked;
 } Desktop;
 static volatile sig_atomic_t stopping;
 static void stop(int sig){(void)sig;stopping=1;}
 static Rect full(const Desktop *s){return (Rect){0,0,s->w.width,s->w.height};}
 static Rect toast(const Desktop *s){int width=s->w.width<550?s->w.width-24:526;return (Rect){s->w.width-width-12,WM_TOP+10,width,34};}
 static Rect menu_box(const Desktop *s){
-    if(s->menu==1)return (Rect){12,WM_TOP+6,350,286};
+    if(s->menu==1)return (Rect){12,WM_TOP+6,350,280};
     int height=s->menu==2?290:244;
     return (Rect){(s->w.width-350)/2,(s->w.height-height)/2,350,height};
 }
-static Rect launcher_item(Rect r,int n){return (Rect){r.x+12+(n%2)*163,r.y+48+(n/2)*73,158,66};}
+static Rect launcher_item(Rect r,int n){return (Rect){r.x+12+(n%2)*163,r.y+83+(n/2)*62,158,58};}
+static const char *const launcher_names[]={"Terminal","Files","System","Doom","Wayland","Wallpaper"};
+static const enum Icon launcher_icons[]={ICON_TERMINAL,ICON_FOLDER,ICON_SYSTEM,ICON_DOOM,ICON_WAYLAND,ICON_WALLPAPER};
+static int launcher_match(const Desktop *s,int index){return wm_launcher_match(launcher_names[index],s->search);}
+static void launcher_open(Desktop *s){s->search[0]=0;s->menu=1;wm_damage(&s->w,full(s));}
 static Rect power_item(Rect r,int n){return (Rect){r.x+18,r.y+48+n*46,r.w-36,38};}
 static Rect confirm_item(Rect r,int yes){return (Rect){r.x+18+yes*160,r.y+r.h-60,154,38};}
 static void notice(Desktop *s,const char *message){
     s->notice=message;Rect r=toast(s);wm_damage(&s->w,(Rect){r.x-14,r.y-14,r.w+28,r.h+34});
 }
 static enum Icon app_icon(enum AppKind kind){return kind==APP_TERMINAL?ICON_TERMINAL:kind==APP_FILES?ICON_FOLDER:kind==APP_SYSTEM?ICON_SYSTEM:ICON_WAYLAND;}
-static void chrome_icon(Canvas *c,Rect r,const char *label,enum Icon icon,int selected){
-    canvas_round(c,r,10,selected?RGB(64,91,104):CARD,selected?250:165);
-    int size=r.h-12;if(size>26)size=26;
-    if(r.w<canvas_text_width(label,1)+size+20)size=20;
-    canvas_icon(c,(Rect){r.x+7,r.y+(r.h-size)/2,size,size},icon);
-    int left=r.x+size+12;
-    canvas_text(c,(Rect){left,r.y+(r.h-18)/2,r.x+r.w-left-4,19},label,selected?ACCENT:TEXT,1);
+static void dock_tile(Canvas *c,Rect r,enum Icon icon,int hover,int running,int focused){
+    if(hover||focused)canvas_round(c,r,10,RGB(100,140,164),hover?110:75);
+    canvas_icon(c,(Rect){r.x+6,r.y+3,34,34},icon);
+    if(running)canvas_round(c,(Rect){r.x+19,r.y+43,8,4},2,focused?ACCENT:MUTED,255);
+}
+static void draw_dock(Canvas *c,const Desktop *s){
+    const Wm *w=&s->w;Rect r=wm_dock(w);
+    canvas_shadow(c,r,18);canvas_round(c,r,18,RGB(132,160,187),155);
+    canvas_round(c,(Rect){r.x+1,r.y+1,r.w-2,r.h-2},17,RGB(25,36,55),238);
+    static const enum Icon icons[]={ICON_TERMINAL,ICON_FOLDER,ICON_SYSTEM,ICON_WAYLAND,ICON_DOOM};
+    static const char *labels[]={"Terminal","Files","System","Wayland","Doom"};
+    const char *hint=0;Rect anchor={0};
+    for(int i=0;i<WM_PINNED;++i){
+        Rect b=wm_pin(w,i);int hover=rect_has(b,w->px,w->py);
+        dock_tile(c,b,icons[i],hover,0,0);
+        if(hover){hint=labels[i];anchor=b;}
+    }
+    if(w->count)canvas_alpha(c,(Rect){r.x+258,r.y+11,1,r.h-22},MUTED,125);
+    for(int i=0;i<WM_MAX;++i)if(w->windows[i].used){
+        Rect b=wm_task(w,i);int hover=rect_has(b,w->px,w->py);
+        dock_tile(c,b,app_icon(w->windows[i].kind),hover,1,w->focus==i);
+        if(w->windows[i].minimized)canvas_round(c,(Rect){b.x+6,b.y+3,34,34},7,DARK,100);
+        if(hover){hint=wm_title(w->windows[i].kind);anchor=b;}
+    }
+    if(hint&&!s->menu){
+        int width=canvas_text_width(hint,1)+22;
+        Rect b={anchor.x+(anchor.w-width)/2,r.y-30,width,25};
+        canvas_round(c,b,7,DARK,250);
+        canvas_text(c,(Rect){b.x+11,b.y+3,width-18,20},hint,TEXT,1);
+    }
 }
 static void draw_window(Canvas *c,const Desktop *s,int i){
     const Window *w=&s->w.windows[i];Rect r=w->box;
@@ -74,14 +104,17 @@ static void paint_menu(Canvas *c,const Desktop *s){
     canvas_round(c,(Rect){r.x+1,r.y+1,r.w-2,r.h-2},15,PANEL,249);
     if(s->menu==1){
         canvas_text(c,(Rect){r.x+16,r.y+12,r.w-32,30},"Applications",TEXT,2);
-        static const char *names[]={"Terminal","Files","System","Doom","Wayland","Wallpaper"};
-        static const enum Icon icons[]={ICON_TERMINAL,ICON_FOLDER,ICON_SYSTEM,ICON_DOOM,ICON_WAYLAND,ICON_WALLPAPER};
-        for(int n=0;n<6;++n){
-            Rect b=launcher_item(r,n);
-            canvas_round(c,b,10,CARD,230);
-            canvas_icon(c,(Rect){b.x+10,b.y+17,32,32},icons[n]);
-            canvas_text(c,(Rect){b.x+50,b.y+23,b.w-54,22},names[n],TEXT,1);
+        Rect search={r.x+12,r.y+46,r.w-24,31};
+        canvas_round(c,search,8,DARK,230);
+        canvas_text(c,(Rect){search.x+10,search.y+6,search.w-20,21},s->search[0]?s->search:"Type to find an app",s->search[0]?TEXT:MUTED,1);
+        int visible=0;
+        for(int n=0;n<6;++n)if(launcher_match(s,n)){
+            Rect b=launcher_item(r,visible++);
+            canvas_round(c,b,10,rect_has(b,s->w.px,s->w.py)?RGB(70,104,127):CARD,230);
+            canvas_icon(c,(Rect){b.x+10,b.y+13,32,32},launcher_icons[n]);
+            canvas_text(c,(Rect){b.x+50,b.y+19,b.w-54,22},launcher_names[n],TEXT,1);
         }
+        if(!visible)canvas_text(c,(Rect){r.x+20,r.y+98,r.w-40,24},"No matching applications",MUTED,1);
     }else if(s->menu==2){
         canvas_text(c,(Rect){r.x+18,r.y+12,r.w-36,30},"Session",TEXT,2);
         canvas_button(c,power_item(r,0),"Log out",0);
@@ -102,15 +135,20 @@ static void paint(Canvas *c,void *ctx){
     Desktop *s=ctx;Wm *w=&s->w;
     canvas_wallpaper(c,w->width,w->height,s->theme);
     for(int z=0;z<w->count;++z)draw_window(c,s,w->z[z]);
-    canvas_alpha(c,(Rect){0,0,w->width,WM_TOP},DARK,223);
-    canvas_icon(c,(Rect){12,11,30,30},ICON_APPS);
-    canvas_text(c,(Rect){49,17,53,22},"Aurora",TEXT,1);
-    static const char *labels[]={"Terminal","Files","System","Doom","Power"};
-    static const enum Icon icons[]={ICON_TERMINAL,ICON_FOLDER,ICON_SYSTEM,ICON_DOOM,ICON_POWER};
-    for(int b=0;b<5;++b)chrome_icon(c,wm_top_button(w,b),labels[b],icons[b],0);
-    canvas_alpha(c,(Rect){0,w->height-WM_BOTTOM,w->width,WM_BOTTOM},DARK,218);
-    for(int i=0;i<WM_MAX;++i)if(w->windows[i].used)
-        chrome_icon(c,wm_task(w,i),wm_title(w->windows[i].kind),app_icon(w->windows[i].kind),w->focus==i);
+    canvas_alpha(c,(Rect){0,0,w->width,WM_TOP},DARK,230);
+    Rect app=wm_menu_button(w);
+    canvas_round(c,app,9,RGB(87,116,143),s->menu==1?125:60);
+    canvas_icon(c,(Rect){app.x+6,app.y+5,22,22},ICON_APPS);
+    canvas_text(c,(Rect){app.x+34,app.y+7,app.w-34,20},"Applications",TEXT,1);
+    if(w->focus>=0)canvas_text(c,(Rect){157,11,w->width-410,20},wm_title(w->windows[w->focus].kind),MUTED,1);
+    if(w->width>=900)canvas_text(c,(Rect){w->width-370,11,118,20},"CPU compositor",MUTED,1);
+    Rect clock=wm_clock(w);
+    int clock_x=clock.x+clock.w-canvas_text_width(s->clock,1)-8;
+    canvas_text(c,(Rect){clock_x,clock.y+7,clock.x+clock.w-clock_x,20},s->clock,TEXT,1);
+    Rect power=wm_power_button(w);
+    canvas_round(c,power,9,CARD,190);
+    canvas_icon(c,(Rect){power.x+7,power.y+5,22,22},ICON_POWER);
+    draw_dock(c,s);
     if(s->notice){
         Rect r=toast(s);canvas_shadow(c,r,9);canvas_round(c,r,9,PANEL,250);
         canvas_text(c,(Rect){r.x+12,r.y+7,r.w-24,21},s->notice,ACCENT,1);
@@ -178,8 +216,9 @@ static int handle(Desktop *s,Action a){
     case ACT_TERMINAL:open_app(s,APP_TERMINAL);break;
     case ACT_FILES:open_app(s,APP_FILES);break;
     case ACT_SYSTEM:open_app(s,APP_SYSTEM);break;
+    case ACT_WAYLAND:open_app(s,APP_WAYLAND);break;
     case ACT_EXIT:s->menu=2;wm_damage(&s->w,full(s));break;
-    case ACT_LAUNCHER:s->menu=1;wm_damage(&s->w,full(s));break;
+    case ACT_LAUNCHER:launcher_open(s);break;
     case ACT_DOOM:return launch_doom(s);
     case ACT_CLOSE:close_app(s,a.slot);break;
     case ACT_CLIENT:if(s->apps[a.slot]&&app_click(s->apps[a.slot],wm_client(&s->w.windows[a.slot]),a.x,a.y))changed(s,a.slot);break;
@@ -187,19 +226,26 @@ static int handle(Desktop *s,Action a){
     }
     return 0;
 }
+static int launch_item(Desktop *s,int i){
+    s->menu=0;wm_damage(&s->w,full(s));
+    switch(i){
+    case 0:open_app(s,APP_TERMINAL);break;
+    case 1:open_app(s,APP_FILES);break;
+    case 2:open_app(s,APP_SYSTEM);break;
+    case 3:return launch_doom(s);
+    case 4:open_app(s,APP_WAYLAND);break;
+    case 5:s->theme=(s->theme+1)%3;break;
+    }
+    return 0;
+}
 static int menu_click(Desktop *s){
     Rect r=menu_box(s);int x=s->w.px,y=s->w.py,menu=s->menu;
     s->menu=0;wm_damage(&s->w,full(s));
     if(menu==1){
-        for(int i=0;i<6;++i)if(rect_has(launcher_item(r,i),x,y)){
-            if(i==0)open_app(s,APP_TERMINAL);
-            else if(i==1)open_app(s,APP_FILES);
-            else if(i==2)open_app(s,APP_SYSTEM);
-            else if(i==3)return launch_doom(s);
-            else if(i==4)open_app(s,APP_WAYLAND);
-            else s->theme=(s->theme+1)%3;
-            break;
-        }
+        if(rect_has((Rect){r.x+12,r.y+46,r.w-24,31},x,y)){s->menu=1;return 0;}
+        int visible=0;
+        for(int i=0;i<6;++i)if(launcher_match(s,i)&&rect_has(launcher_item(r,visible++),x,y))
+            return launch_item(s,i);
     }else if(menu==2){
         for(int i=0;i<4;++i)if(rect_has(power_item(r,i),x,y)){s->menu=3+i;break;}
     }else if(menu>=3&&menu<=6){
@@ -214,6 +260,19 @@ static int menu_click(Desktop *s){
 }
 static void tick(Desktop *s){
     uint64_t now=desktop_ticks();
+    if(!s->clock[0]||now-s->clock_checked>=1000){
+        char value[40]="Clock unavailable";
+        struct timespec ts;struct tm tm;
+        if(!clock_gettime(CLOCK_REALTIME,&ts)&&gmtime_r(&ts.tv_sec,&tm)){
+            if(!strftime(value,sizeof value,"%a %b %d  %H:%M UTC",&tm))
+                strcpy(value,"Clock unavailable");
+        }
+        s->clock_checked=now;
+        if(strcmp(value,s->clock)){
+            strcpy(s->clock,value);wm_damage(&s->w,wm_clock(&s->w));
+        }
+    }
+
     for(int i=0;i<WM_MAX;++i){
         App *a=s->apps[i];if(!a)continue;
         if(app_tick(a,now))changed(s,i);
@@ -246,7 +305,7 @@ int main(int argc,char **argv){
     int wl_smoke=argc==2&&!strcmp(argv[1],"--wayland-smoke");
     int session=argc==2&&!strcmp(argv[1],"--session");
     if(argc==2&&!strcmp(argv[1],"--help")){
-        puts("Usage: mirage-wm [--smoke|--wayland-smoke]\nCtrl+Esc exits, Alt+Tab switches windows.");return 0;
+        puts("Usage: mirage-wm [--smoke|--wayland-smoke]\nCtrl+Esc exits, Alt+Tab switches windows, Ctrl+Space opens Applications.");return 0;
     }
     if(argc!=1&&!smoke&&!session&&!wl_smoke){fprintf(stderr,"Usage: mirage-wm [--smoke|--wayland-smoke]\n");return 2;}
     if(geteuid()!=0){fprintf(stderr,"mirage-wm: native graphics currently requires root\n");return 1;}
@@ -255,7 +314,7 @@ int main(int argc,char **argv){
     if(display_open(&s.d)){fprintf(stderr,"mirage-wm: cannot acquire native display/input\n");return 1;}
     wm_init(&s.w,s.d.width,s.d.height);
     int buffered=s.d.front!=0;
-    int err=open_app(&s,wl_smoke?APP_WAYLAND:APP_TERMINAL)<0;
+    int err=(smoke||wl_smoke)?open_app(&s,wl_smoke?APP_WAYLAND:APP_TERMINAL)<0:0;
     unsigned smoke_loops=0;
     if(smoke&&!err)err=open_app(&s,APP_FILES)<0||open_app(&s,APP_SYSTEM)<0;
     while(!err&&s.running&&!stopping){
@@ -288,9 +347,14 @@ int main(int argc,char **argv){
             }
             else if(e->type==MIRAGE_INPUT_MOUSE){
                 int result=0;
+                int was_dock=s.w.py>=s.w.height-WM_BOTTOM;
+
                 if(s.menu){
                     if(wm_pointer_modal(&s.w,mirage_mouse_dx(e),mirage_mouse_dy(e),e->code))result=menu_click(&s);
+                    else if(s.menu==1&&(mirage_mouse_dx(e)||mirage_mouse_dy(e)))wm_damage(&s.w,menu_box(&s));
                 }else result=handle(&s,wm_pointer(&s.w,mirage_mouse_dx(e),mirage_mouse_dy(e),e->code));
+                if(was_dock||s.w.py>=s.w.height-WM_BOTTOM)
+                    wm_damage(&s.w,(Rect){0,s.w.height-WM_BOTTOM-28,s.w.width,WM_BOTTOM+28});
                 if(result<0)err=1;
                 if(!result)for(int j=0;j<WM_MAX;++j)if(s.apps[j]){
                     int allowed=!s.menu&&s.w.focus==j&&!s.w.windows[j].minimized&&s.w.capture<0&&!s.w.suppress;
@@ -300,7 +364,21 @@ int main(int argc,char **argv){
             }else if(e->type==MIRAGE_INPUT_KEY){
                 int ch=keys_text(&s.keys,e->code,e->value!=0),focus=s.w.focus;
                 if(ch==27&&s.keys.ctrl)s.running=0;
-                else if(s.menu){if(ch==27){s.menu=0;wm_damage(&s.w,full(&s));}}
+                else if(s.keys.ctrl&&ch==' '){if(s.menu){s.menu=0;wm_damage(&s.w,full(&s));}else launcher_open(&s);}
+                else if(s.menu){
+                    if(ch==27){s.menu=0;wm_damage(&s.w,full(&s));}
+                    else if(s.menu==1){
+                        size_t len=strlen(s.search);
+                        if(ch=='\n'){
+                            for(int n=0;n<6;++n)if(launcher_match(&s,n)){
+                                int result=launch_item(&s,n);if(result<0)err=1;break;
+                            }
+                        }else if(ch=='\b'&&len){s.search[len-1]=0;wm_damage(&s.w,menu_box(&s));}
+                        else if(ch>=32&&ch<=126&&len<sizeof s.search-1){
+                            s.search[len]=(char)ch;s.search[len+1]=0;wm_damage(&s.w,menu_box(&s));
+                        }
+                    }
+                }
                 else if(ch=='\t'&&s.keys.alt)wm_cycle(&s.w);
                 else if(ch&&focus>=0&&s.apps[focus]&&app_key(s.apps[focus],ch))changed(&s,focus);
             }
