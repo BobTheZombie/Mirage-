@@ -79,9 +79,18 @@ pub(crate) fn diagnostics(out:&mut impl Write)->core::fmt::Result{
         let ready=power_plan(action).is_some_and(power_preflight);
         writeln!(out,"{}: {}",name,if ready{"candidate-explicit-test-only"}else{"unavailable"})?;
     }
+    // Compact diagnostics first so they are visible in the desktop terminal.
+    match s5_plan_detailed(){
+        Ok(plan)=>writeln!(out,"s5_admission: {}",power_readiness(plan))?,
+        Err(reason)=>writeln!(out,"s5_admission: {}",reason)?,
+    }
     let guard=FIRMWARE.lock();
     let Some(f)=guard.as_ref() else{return Ok(());};
     let c=&f.catalog;
+    writeln!(out,"s5_aml: {:?}",f.namespace.s5_types())?;
+    if let Some((table,offset,opcode,error))=f.namespace.root_failure{
+        writeln!(out,"aml_root_stop: table={:#x} offset={:#x} opcode={:#x} {:?}",table,offset,opcode,error)?;
+    }else{writeln!(out,"aml_root_stop: none")?;}
     writeln!(out,"rsdp_revision: {}\nroot_table: {}\ntables: {}\nunavailable_tables: {}\nduplicate_addresses: {}\ncatalog_limited: {}",c.rsdp.revision,core::str::from_utf8(&c.root.header.signature).unwrap_or("????"),c.tables.len(),c.unavailable,c.duplicates,c.limited)?;
     if let Some(p)=c.power {
         writeln!(out,"fadt: dsdt={:#x} facs={:#x} sci={} profile={} hardware_reduced={} low_power_s0={}",p.dsdt,p.facs,p.sci,p.profile,p.hardware_reduced(),p.low_power_s0())?;
@@ -153,45 +162,62 @@ pub(super) fn dma_remapping_tables()->Option<[Option<&'static [u8]>;2]> {
     Some(tables)
 }
 
-/// Only unique checksum-valid FADT registers and a root static _S5 object
-/// are accepted. No guessed chipset ports, SMI commands, or AML evaluation.
+/// Only unique checksum-valid firmware descriptions are accepted.
 pub(crate) fn power_plan(action:u64)->Option<mirage_acpi::power::PowerPlan>{
-    use mirage_acpi::power::{reset_plan,s5_plan};
-    if !cfg!(all(feature="hw-acpi",target_os="none",not(test),not(feature="emergency-boot"))){return None;}
+    use mirage_acpi::power::reset_plan;
+    if action==2{return s5_plan_detailed().ok();}
+    if action!=1||!cfg!(all(feature="hw-acpi",target_os="none",not(test),not(feature="emergency-boot"))){return None;}
     let guard=FIRMWARE.lock();
-    let f=guard.as_ref()?;
-    let c=&f.catalog;
+    let c=&guard.as_ref()?.catalog;
     if c.unavailable!=0 || c.limited || c.duplicates!=0 ||
         c.tables.iter().filter(|t|&t.header.signature==b"FACP").count()!=1 {return None;}
-    let p=c.power?;
-    if action==1{return reset_plan(p);}
-    if action!=2{return None;}
-    let mut objects=f.namespace.objects.iter().filter(|o|
-        o.path.leaf()==Some(*b"_S5_") && o.path.parent()==mirage_acpi::aml::Path::root());
-    let object=objects.next()?;
-    if objects.next().is_some() || object.ambiguous{return None;}
-    let Value::Package(values)=f.namespace.constant(object).ok()? else{return None;};
-    let [Value::Integer(a),Value::Integer(b),..]=values.as_slice() else{return None;};
-    s5_plan(p,*a,*b)
+    reset_plan(c.power?)
 }
 
-/// Check ACPI mode before admitting a shutdown. Never attempt to enable it
-/// through an unverified SMI command. 0xffff means an unresponsive port.
-pub(crate) fn power_preflight(plan:mirage_acpi::power::PowerPlan)->bool{
+fn s5_plan_detailed()->Result<mirage_acpi::power::PowerPlan,&'static str>{
+    use mirage_acpi::{aml::Error,power::s5_plan};
+    if !cfg!(all(feature="hw-acpi",target_os="none",not(test),not(feature="emergency-boot"))){return Err("disabled");}
+    let guard=FIRMWARE.lock();
+    let f=guard.as_ref().ok_or("no-acpi-catalog")?;
+    let c=&f.catalog;
+    if c.unavailable!=0||c.limited||c.duplicates!=0{return Err("incomplete-acpi-catalog");}
+    if c.tables.iter().filter(|t|&t.header.signature==b"FACP").count()!=1{return Err("missing-or-duplicate-fadt");}
+    let p=c.power.ok_or("invalid-fadt")?;
+    if p.hardware_reduced(){return Err("hardware-reduced-not-supported");}
+    let (a,b)=f.namespace.s5_types().map_err(|error|match error{
+        Error::NotFound=>"s5-aml-not-found-or-unresolved",
+        Error::Ambiguous=>"s5-aml-ambiguous",
+        Error::Malformed=>"s5-aml-malformed-or-invalid-types",
+        Error::Truncated=>"s5-aml-truncated",
+        Error::Unsupported=>"s5-aml-unsupported",
+        Error::Limit=>"s5-aml-limit",
+    })?;
+    s5_plan(p,a as u64,b as u64).ok_or("invalid-pm1-control-registers")
+}
+
+/// Read-only preflight. A firmware-described ACPI-enable operation may be
+/// admitted, but is never performed by a check or during the live runtime.
+fn power_readiness(plan:mirage_acpi::power::PowerPlan)->&'static str{
     #[cfg(all(feature="hw-acpi",target_os="none",not(test),not(feature="emergency-boot")))]
     {
         use mirage_acpi::power::PowerPlan;
         match plan{
-            PowerPlan::Reset{..}=>true,
-            PowerPlan::S5{a,b,..}=>{
+            PowerPlan::Reset{..}=>"ready",
+            PowerPlan::S5{a,b,enable,..}=>{
                 let va=unsafe{super::io::inw(a)};
                 let vb=b.map(|port|unsafe{super::io::inw(port)});
-                va!=0xffff && va&1!=0 && vb!=Some(0xffff)
+                if va==0xffff||vb==Some(0xffff){"pm1-unresponsive"}
+                else if va&1!=0{"ready"}
+                else if enable.is_some(){"ready-enable-at-shutdown"}
+                else{"sci-disabled-no-valid-enable-command"}
             }
         }
     }
     #[cfg(not(all(feature="hw-acpi",target_os="none",not(test),not(feature="emergency-boot"))))]
-    {let _=plan;false}
+    {let _=plan;"disabled"}
+}
+pub(crate) fn power_preflight(plan:mirage_acpi::power::PowerPlan)->bool{
+    matches!(power_readiness(plan),"ready"|"ready-enable-at-shutdown")
 }
 
 /// Call solely at the joined BSP boundary after descriptor close and QFS sync.
@@ -207,9 +233,30 @@ pub(crate) fn execute_power(plan:mirage_acpi::power::PowerPlan){
             core::arch::asm!("cli",options(nomem,nostack));
             match plan{
                 PowerPlan::Reset{port,value}=>outb(port,value),
-                PowerPlan::S5{a,b,type_a,type_b}=>{
-                    let va=pm1_sleep_value(inw(a),type_a,false);
-                    let vb=b.map(|port|(port,pm1_sleep_value(inw(port),type_b,false)));
+                PowerPlan::S5{a,b,type_a,type_b,enable}=>{
+                    // Only after descriptors/QFS have been finalized and
+                    // interrupts disabled. Do not enable SCI in a live session.
+                    let before=inw(a);
+                    if before==0xffff{return;}
+                    if before&1==0{
+                        let Some(command)=enable else{return;};
+                        outb(command.port,command.value);
+                        let mut acknowledged=false;
+                        for _ in 0..1_000_000{
+                            let mode=inw(a);
+                            if mode==0xffff{break;}
+                            if mode&1!=0{acknowledged=true;break;}
+                            core::hint::spin_loop();
+                        }
+                        if !acknowledged{return;}
+                    }
+                    let current=inw(a);
+                    if current==0xffff||current&1==0{return;}
+                    let va=pm1_sleep_value(current,type_a,false);
+                    let vb=if let Some(port)=b{
+                        let value=inw(port);if value==0xffff{return;}
+                        Some((port,pm1_sleep_value(value,type_b,false)))
+                    }else{None};
                     outw(a,va);
                     if let Some((port,value))=vb{outw(port,value);}
                     outw(a,va|(1<<13));
