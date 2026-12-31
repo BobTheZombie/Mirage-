@@ -15,16 +15,40 @@ Only euid 0 can submit or check these requests.
 
 - `kernel-restart --yes` — unchanged same-image soft restart.
 - `kernel-restart --check-hardware` — validate reset candidate, no writes.
-- `kernel-restart --check-shutdown` — validate S5 and SCI_EN, no writes.
+- `kernel-restart --check-shutdown` — validate S5 and SCI_EN or an eligible enable command, no writes.
 - `kernel-restart --hardware --yes` — physical firmware-described reset.
 - `kernel-restart --shutdown --yes` — physical fixed-register S5 attempt.
 
 The fixed-register path accepts only a unique validated FADT, nonoverlapping
-16-bit System I/O PM1 control GAS, static root `\_S5` with valid 3-bit sleep types,
-and ACPI mode already enabled. Reset accepts only an 8-bit System I/O GAS
-from FADT with RESET_REG_SUP asserted. No guessed I/O ports, PCI or MMIO GAS,
-SMI-mode enabling or AML methods are executed. Hardware-reduced ACPI S5,
+16-bit System I/O PM1 control GAS and a statically resolvable root `\_S5`
+with two valid 3-bit sleep types. Reset still accepts only an 8-bit System
+I/O GAS from FADT with RESET_REG_SUP asserted. No guessed I/O ports, PCI or
+MMIO GAS or arbitrary AML methods are executed. Hardware-reduced ACPI S5,
 dynamic _S5, _PTS/_TTS and platform-specific EC sequencing remain unsupported.
+
+Dell S5 follow-up: the verified physical reset is unchanged. The reported
+PM1a (16-bit System I/O at 0x404) passes the original register checks;
+this does not establish SCI_EN or a valid sleep type. AML discovery now
+structurally recognizes FieldList and Create*Field declarations and
+OperationRegion arithmetic operands, follows bounded static aliases, and decodes fixed/variable
+packages with implicit uninitialized trailing entries. No raw AML signature
+scanning or arbitrary expression evaluation is used. The first root parser
+stop and the precise S5 admission reason appear near the top of /proc/acpi
+(`head -n 11 /proc/acpi`).
+
+If PM1 is responsive but SCI_EN is clear, a valid firmware-described
+SMI_CMD/ACPI_ENABLE pair can now admit a shutdown candidate. The check is
+still read-only. Only after joined runtime teardown and QFS sync, with
+interrupts disabled, does the kernel issue the enable byte and poll SCI_EN
+with a finite I/O budget. A timeout or unresponsive register returns to the
+existing failed-transition halt path rather than programming SLP_EN.
+No mode transition is performed during ordinary boot or checks.
+
+Regression fixtures cover malformed S5 packages, duplicate declarations,
+alias/VarPackage handling, root parse stops, recognized field/region
+operands, and invalid or overlapping SMI command ports. These changes
+require Rust compilation and a physical shutdown test; the development
+environment has no Rust toolchain or complete repository checkout.
 A platform needing AML hooks may fail even though its static register
 candidate passes admission.
 
