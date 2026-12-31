@@ -8,6 +8,7 @@
 #include <unistd.h>
 #include <sys/wait.h>
 #include <errno.h>
+#include <mirage/syscall.h>
 
 typedef struct {
     Display d;
@@ -24,7 +25,8 @@ static Rect full(const Desktop *s){return (Rect){0,0,s->w.width,s->w.height};}
 static Rect toast(const Desktop *s){int width=s->w.width<550?s->w.width-24:526;return (Rect){s->w.width-width-12,WM_TOP+10,width,34};}
 static Rect menu_box(const Desktop *s){
     if(s->menu==1)return (Rect){12,WM_TOP+6,350,286};
-    return (Rect){(s->w.width-350)/2,(s->w.height-244)/2,350,244};
+    int height=s->menu==2?290:244;
+    return (Rect){(s->w.width-350)/2,(s->w.height-height)/2,350,height};
 }
 static Rect launcher_item(Rect r,int n){return (Rect){r.x+12+(n%2)*163,r.y+48+(n/2)*73,158,66};}
 static Rect power_item(Rect r,int n){return (Rect){r.x+18,r.y+48+n*46,r.w-36,38};}
@@ -84,19 +86,16 @@ static void paint_menu(Canvas *c,const Desktop *s){
         canvas_text(c,(Rect){r.x+18,r.y+12,r.w-36,30},"Session",TEXT,2);
         canvas_button(c,power_item(r,0),"Log out",0);
         canvas_button(c,power_item(r,1),"Soft reboot",0);
-        Rect b=power_item(r,2);canvas_round(c,b,8,CARD,120);
-        canvas_text(c,(Rect){b.x+12,b.y+9,b.w-24,20},"Shut down  -  unavailable",MUTED,1);
-        canvas_button(c,power_item(r,3),"Cancel",0);
+        canvas_button(c,power_item(r,2),"Hardware restart",0);
+        canvas_button(c,power_item(r,3),"Shut down",0);
+        canvas_button(c,power_item(r,4),"Cancel",0);
     }else {
-        const char *title=s->menu==3?"Log out?":s->menu==4?"Restart Mirage?":"Shutdown unavailable";
+        const char *title=s->menu==3?"Log out?":s->menu==4?"Soft reboot?":s->menu==5?"Hardware restart?":"Shut down?";
         canvas_text(c,(Rect){r.x+18,r.y+14,r.w-36,32},title,TEXT,2);
-        const char *body=s->menu==3?"This closes the desktop and its tracked commands.":s->menu==4?"This performs a same-image runtime restart. All running processes will terminate. QFS is synchronized by the kernel.":"Hardware ACPI power-off is not admitted by the kernel. Return to the console instead.";
+        const char *body=s->menu==3?"This closes the desktop and its tracked commands.":s->menu==4?"This performs a same-image runtime restart. All running processes will terminate. QFS is synchronized by the kernel.":"Experimental ACPI power. All processes terminate and QFS is synchronized. Save your work; failed firmware transition halts.";
         canvas_text(c,(Rect){r.x+18,r.y+61,r.w-36,103},body,MUTED,1);
-        if(s->menu==5)canvas_button(c,confirm_item(r,0),"Back",1);
-        else{
-            canvas_button(c,confirm_item(r,0),"Cancel",0);
-            canvas_button(c,confirm_item(r,1),s->menu==3?"Log out":"Restart",1);
-        }
+        canvas_button(c,confirm_item(r,0),"Cancel",0);
+        canvas_button(c,confirm_item(r,1),s->menu==3?"Log out":s->menu==6?"Shut down":"Restart",1);
     }
 }
 static void paint(Canvas *c,void *ctx){
@@ -128,14 +127,20 @@ static int open_app(Desktop *s,enum AppKind kind){
     if(!a){notice(s,"Not enough memory to open a window.");return -1;}
     int i=wm_create(&s->w,kind);
     if(i<0){free(a);return -1;}
-    s->apps[i]=a;app_init(a,kind);return 0;
+    s->apps[i]=a;app_init(a,kind);
+    if(kind==APP_WAYLAND&&a->data.wayland)wl_output_size(&a->data.wayland->core,(unsigned)s->w.width,(unsigned)s->w.height);
+    return 0;
 }
 static void changed(Desktop *s,int i){
     if(!s->w.windows[i].minimized)wm_damage(&s->w,wm_client(&s->w.windows[i]));
 }
 static void close_app(Desktop *s,int i){
     App *a=s->apps[i];if(!a)return;
-    if(app_busy(a)){app_cancel(a,1);notice(s,"Stopping active work before closing window.");changed(s,i);}
+    if(app_busy(a)){
+        if(a->kind==APP_WAYLAND&&a->data.wayland){peer_request_close(a->data.wayland);notice(s,"Closing client window.");}
+        else{app_cancel(a,1);notice(s,"Stopping active work before closing window.");}
+        changed(s,i);
+    }
     else destroy_app(s,i);
 }
 static int any_busy(const Desktop *s){
@@ -196,13 +201,15 @@ static int menu_click(Desktop *s){
             break;
         }
     }else if(menu==2){
-        for(int i=0;i<3;++i)if(rect_has(power_item(r,i),x,y)){s->menu=3+i;break;}
-    }else if(menu==3||menu==4){
+        for(int i=0;i<4;++i)if(rect_has(power_item(r,i),x,y)){s->menu=3+i;break;}
+    }else if(menu>=3&&menu<=6){
         if(rect_has(confirm_item(r,1),x,y)){
-            if(menu==4&&access("/usr/bin/kernel-restart",X_OK))notice(s,"Kernel restart utility unavailable.");
-            else {s->restart=menu==4;s->running=0;}
+            if(menu>=4&&access("/usr/bin/kernel-restart",X_OK))notice(s,"Kernel restart utility unavailable.");
+            else if(menu>=5&&mirage_error_to_errno(mirage_syscall6(MIRAGE_SYS_KERNEL_RESTART,0x4d49524147455253UL,(unsigned long)(menu-4),1,0,0,0)))
+                notice(s,"ACPI hardware power transition unavailable on this firmware.");
+            else {s->restart=menu-3;s->running=0;}
         }
-    }else if(menu==5)s->menu=2;
+    }
     return 0;
 }
 static void tick(Desktop *s){
@@ -210,6 +217,20 @@ static void tick(Desktop *s){
     for(int i=0;i<WM_MAX;++i){
         App *a=s->apps[i];if(!a)continue;
         if(app_tick(a,now))changed(s,i);
+        if(a->kind==APP_WAYLAND&&a->data.wayland){
+            WlCore *w=&a->data.wayland->core;Window *win=&s->w.windows[i];
+            if(w->state_dirty){
+                w->state_dirty=0;
+                if(w->want_state==16)wm_minimize(&s->w,i);
+                else if(w->want_state!=2&&win->maximized!=(w->want_state==1))wm_maximize(&s->w,i);
+                /* Fullscreen is denied by this desktop policy, rather than
+                   misreporting a maximized window as fullscreen. */
+                if(w->toplevel&&w->configured){
+                    unsigned state=(win->maximized?1u:0u)|(s->w.focus==i&&!win->minimized?8u:0u);
+                    Rect r=wm_client(win);(void)wl_toplevel_configure(w,(unsigned)r.w,(unsigned)r.h,state);
+                }
+            }
+        }
         if(app_closing(a)&&!app_busy(a))destroy_app(s,i);
     }
 }
@@ -261,13 +282,20 @@ int main(int argc,char **argv){
         if(n<0){err=1;break;}
         for(int i=0;i<n&&s.running;++i){
             struct mirage_key_event *e=&events[i];
-            if(e->type==MIRAGE_INPUT_RESYNC){keys_resync(&s.keys);wm_resync(&s.w);}
+            if(e->type==MIRAGE_INPUT_RESYNC){
+                keys_resync(&s.keys);wm_resync(&s.w);
+                for(int j=0;j<WM_MAX;++j)if(s.apps[j])app_pointer(s.apps[j],wm_client(&s.w.windows[j]),0,s.w.px,s.w.py,0,(uint32_t)desktop_ticks());
+            }
             else if(e->type==MIRAGE_INPUT_MOUSE){
                 int result=0;
                 if(s.menu){
                     if(wm_pointer_modal(&s.w,mirage_mouse_dx(e),mirage_mouse_dy(e),e->code))result=menu_click(&s);
                 }else result=handle(&s,wm_pointer(&s.w,mirage_mouse_dx(e),mirage_mouse_dy(e),e->code));
                 if(result<0)err=1;
+                if(!result)for(int j=0;j<WM_MAX;++j)if(s.apps[j]){
+                    int allowed=!s.menu&&s.w.focus==j&&!s.w.windows[j].minimized&&s.w.capture<0&&!s.w.suppress;
+                    app_pointer(s.apps[j],wm_client(&s.w.windows[j]),allowed,s.w.px,s.w.py,s.w.buttons,(uint32_t)desktop_ticks());
+                }
                 if(result)break; /* Discard pre-handoff input after Doom. */
             }else if(e->type==MIRAGE_INPUT_KEY){
                 int ch=keys_text(&s.keys,e->code,e->value!=0),focus=s.w.focus;
@@ -284,8 +312,10 @@ int main(int argc,char **argv){
     if(wl_smoke&&!stopping)puts("mirage-wm: PASS (separate Wayland wire client, buffer commit, scanout frame callback)");
     if(smoke&&!stopping)printf("mirage-wm: PASS (native display/input lease, %s; physical input test still required)\n",buffered?"software double-buffer composition":"bounded strip fallback");
     if(s.restart&&!stopping){
-        char *args[]={"kernel-restart","--yes",0};execv("/usr/bin/kernel-restart",args);
-        perror("mirage-wm: soft reboot unavailable");return 1;
+        char *args[]={"kernel-restart","--yes",0,0};
+        if(s.restart>=2){args[1]=s.restart==2?"--hardware":"--shutdown";args[2]="--yes";}
+        execv("/usr/bin/kernel-restart",args);
+        perror("mirage-wm: power operation unavailable");return 1;
     }
     if(session&&!stopping){
         /* Replace, rather than detach, the session process. The original

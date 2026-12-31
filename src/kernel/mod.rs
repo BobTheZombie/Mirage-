@@ -34,6 +34,7 @@ pub mod thread;
 pub mod time;
 pub mod timer;
 mod tty_line;
+mod local_socket;
 pub mod userspace;
 
 use crate::arch::x86_64::{
@@ -1105,6 +1106,7 @@ pub struct Kernel<const MAX_PROC: usize, const MSG_DEPTH: usize> {
     boot_m1_pid: Option<ProcessId>,
     pid1_syscall_seen: bool,
     runtime_restart_requested: bool,
+    runtime_power_action: u64,
     runtime_generation: u64,
     open_files: FileTable<MAX_OPEN_FILES>,
     core_states: [CpuCoreState; cpu::MAX_CORES],
@@ -1112,6 +1114,7 @@ pub struct Kernel<const MAX_PROC: usize, const MSG_DEPTH: usize> {
     timers: TimerManager<MAX_SLEEP_ENTRIES, MAX_PROCESS_TIMERS>,
     pipes: [Option<PipeObject>; MAX_KERNEL_PIPES],
     eventfds: [Option<EventFdObject>; MAX_KERNEL_EVENTFDS],
+    local_sockets: local_socket::LocalSockets,
     futexes: FutexTable<MAX_FUTEX_WAITERS>,
     next_pid: u64,
     next_thread: u64,
@@ -1292,6 +1295,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             boot_m1_pid: None,
             pid1_syscall_seen: false,
             runtime_restart_requested: false,
+            runtime_power_action: 0,
             runtime_generation: 0,
             open_files: FileTable::new(),
             core_states: [CpuCoreState::new(); cpu::MAX_CORES],
@@ -1299,6 +1303,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             timers: TimerManager::new(),
             pipes: [None; MAX_KERNEL_PIPES],
             eventfds: [None; MAX_KERNEL_EVENTFDS],
+            local_sockets: local_socket::LocalSockets::new(),
             futexes: FutexTable::new(),
             next_pid: 1,
             next_thread: 1,
@@ -1337,6 +1342,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         self.boot_m1_pid = None;
         self.pid1_syscall_seen = false;
         self.runtime_restart_requested = false;
+        self.runtime_power_action = 0;
         self.runtime_generation = 0;
         self.service_registry.reset();
         self.open_files.clear();
@@ -1346,6 +1352,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         {self.storage_wait_slots=WaitSlots::new();}
         self.pipes = [None; MAX_KERNEL_PIPES];
         self.eventfds = [None; MAX_KERNEL_EVENTFDS];
+        self.local_sockets=local_socket::LocalSockets::new();
         self.futexes.reset();
         self.next_pid = 1;
         self.next_thread = 1;
@@ -1419,10 +1426,21 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             return Err(KernelError::Filesystem(VfsError::PermissionDenied));
         }
         // Explicit confirmation protects against accidental ABI invocation.
-        if context.arg(0)!=0x4d49524147455253 || (1..6).any(|i|context.arg(i)!=0){
+        let action=context.arg(1);
+        let check=context.arg(2);
+        if context.arg(0)!=0x4d49524147455253 || action>2 || check>1 ||
+            (3..6).any(|i|context.arg(i)!=0) || (action==0 && check!=0){
             return Err(KernelError::InvalidArgument);
         }
+        if action!=0{
+            let plan=x86_64::acpi::power_plan(action)
+                .filter(|plan|x86_64::acpi::power_preflight(*plan))
+                .ok_or(KernelError::Filesystem(VfsError::Unsupported))?;
+            let _=plan;
+            if check==1{return Ok(0);}
+        }
         self.request_runtime_restart()?;
+        self.runtime_power_action=action;
         Ok(0)
     }
 
@@ -1507,6 +1525,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         self.futexes.reset();
         self.pipes=[None;MAX_KERNEL_PIPES];
         self.eventfds=[None;MAX_KERNEL_EVENTFDS];
+        self.local_sockets=local_socket::LocalSockets::new();
         self.thread_table.fill(None);
         self.terminal_owner=None;
         self.terminal_foreground=None;
@@ -1539,6 +1558,13 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
     pub fn service_runtime_restart(&mut self,supervisor:&crate::supervisor::Supervisor)->KernelResult<bool>{
         if !self.runtime_restart_requested{return Ok(false);}
         self.runtime_restart_requested=false;
+        let action=core::mem::replace(&mut self.runtime_power_action,0);
+        let plan=if action==0{None}else{
+            match x86_64::acpi::power_plan(action).filter(|plan|x86_64::acpi::power_preflight(*plan)){
+                Some(plan)=>Some(plan),
+                None=>{crate::kprintln!("[power] cancelled: firmware transition unavailable");return Ok(false);}
+            }
+        };
         let image=match self.runtime_restart_image().and_then(|image|{
             self.sync_runtime_restart_root()?;Ok(image)
         }){
@@ -1553,8 +1579,15 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             crate::kprintln!("[restart] cancelled: kernel address space unavailable");
             return Ok(false);
         }
-        crate::kprintln!("[restart] rebuilding kernel runtime; hardware retained");
+        if plan.is_some(){crate::kprintln!("[power] closing runtime and synchronizing QFS");}
+        else{crate::kprintln!("[restart] rebuilding kernel runtime; hardware retained");}
         self.reset_runtime_state()?;
+        if let Some(plan)=plan{
+            crate::kprintln!("[power] issuing experimental ACPI transition: {:?}",plan);
+            x86_64::acpi::execute_power(plan);
+            crate::kprintln!("[power] transition returned: HALT, hardware power operation failed");
+            return Err(KernelError::Filesystem(VfsError::Unsupported));
+        }
         self.reserve_boot_pid1()?;
         if !supervisor.bootstrap_services(self).all_running(){
             return Err(KernelError::InvalidArgument);
@@ -3768,6 +3801,13 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
     }
 
     fn syscall_socket(&mut self, context: SyscallContext) -> KernelResult<u64> {
+        if context.arg(0)==1{
+            return match (context.arg(3),context.arg(4),context.arg(5)){
+                (0,0,0)=>self.local_socket(context),
+                (1,_,0)=>self.local_socketpair(context),
+                _=>Err(KernelError::InvalidArgument),
+            };
+        }
         let domain = i32::try_from(context.arg(0)).map_err(|_| KernelError::InvalidArgument)?;
         let socket_type =
             i32::try_from(context.arg(1)).map_err(|_| KernelError::InvalidArgument)?;
@@ -3822,6 +3862,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
 
     fn syscall_bind(&mut self, context: SyscallContext) -> KernelResult<u64> {
         let handle = self.socket_handle_for_fd(context.caller, context.arg(0) as usize)?;
+        if local_socket::is_local(handle){return self.local_bind(context,handle);}
         let addr_ptr = context.arg(1);
         let addr_len = u32::try_from(context.arg(2)).map_err(|_| KernelError::InvalidArgument)?;
         validate_user_range(addr_ptr, addr_len as usize)?;
@@ -3840,6 +3881,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
 
     fn syscall_listen(&mut self, context: SyscallContext) -> KernelResult<u64> {
         let handle = self.socket_handle_for_fd(context.caller, context.arg(0) as usize)?;
+        if local_socket::is_local(handle){return self.local_listen(context,handle);}
         let backlog = i32::try_from(context.arg(1)).map_err(|_| KernelError::InvalidArgument)?;
         if backlog < 0 {
             return Err(KernelError::InvalidArgument);
@@ -3859,6 +3901,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
 
     fn syscall_accept(&mut self, context: SyscallContext) -> KernelResult<u64> {
         let listener = self.socket_handle_for_fd(context.caller, context.arg(0) as usize)?;
+        if local_socket::is_local(listener){return self.local_accept(context,listener);}
         let addr_ptr = context.arg(1);
         let addr_len_ptr = context.arg(2);
         if addr_ptr != 0 {
@@ -3909,6 +3952,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
 
     fn syscall_connect(&mut self, context: SyscallContext) -> KernelResult<u64> {
         let handle = self.socket_handle_for_fd(context.caller, context.arg(0) as usize)?;
+        if local_socket::is_local(handle){return self.local_connect(context,handle);}
         let addr_ptr = context.arg(1);
         let addr_len = u32::try_from(context.arg(2)).map_err(|_| KernelError::InvalidArgument)?;
         validate_user_range(addr_ptr, addr_len as usize)?;
@@ -3927,6 +3971,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
 
     fn syscall_sendmsg(&mut self, context: SyscallContext) -> KernelResult<u64> {
         let handle = self.socket_handle_for_fd(context.caller, context.arg(0) as usize)?;
+        if local_socket::is_local(handle){return self.local_sendmsg(context,handle);}
         let message_ptr = context.arg(1);
         validate_user_range(message_ptr, 1)?;
         let request = NetworkSendmsgRequest {
@@ -3942,6 +3987,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
 
     fn syscall_recvmsg(&mut self, context: SyscallContext) -> KernelResult<u64> {
         let handle = self.socket_handle_for_fd(context.caller, context.arg(0) as usize)?;
+        if local_socket::is_local(handle){return self.local_recvmsg(context,handle);}
         let message_ptr = context.arg(1);
         validate_user_range(message_ptr, 1)?;
         let request = NetworkRecvmsgRequest {
@@ -4370,14 +4416,17 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
     }
 
     fn syscall_user_map(&self, context: SyscallContext) -> KernelResult<u64> {
-        if !matches!(context.arg(1), 1 | 3) { return Err(KernelError::InvalidArgument); }
+        if !matches!(context.arg(1), 1 | 3) || context.arg(2)>1 ||
+            (3..6).any(|i|context.arg(i)!=0) { return Err(KernelError::InvalidArgument); }
         let protection = MemoryProtection::from_bits(context.arg(1) as u32);
         self.security.authorize_memory_mapping(context.caller, protection)
             .map_err(KernelError::SecurityViolation)?;
         let root = self.process_table[self.locate_process(context.caller)?]
             .as_ref().ok_or(KernelError::UnknownProcess)?.address_space_root;
-        memory::map_user_anonymous(context.caller, root, context.arg(0) as usize, protection)
-            .ok_or(KernelError::AllocationFailed)
+        let mapped=if context.arg(2)==1{
+            memory::map_user_shared(context.caller,root,context.arg(0) as usize,protection)
+        }else{memory::map_user_anonymous(context.caller,root,context.arg(0) as usize,protection)};
+        mapped.ok_or(KernelError::AllocationFailed)
     }
 
     fn syscall_user_unmap(&self, context: SyscallContext) -> KernelResult<u64> {
@@ -4643,6 +4692,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                 if waitable || self.open_files.status_flags(description).map_err(map_file_table_error)? as u64 & O_NONBLOCK_RAW !=0 {Err(KernelError::MessageQueueEmpty)} else {Ok(0)}
             }
             DescriptorObject::Console(ConsoleDescriptor::Stdin | ConsoleDescriptor::ReadWrite)=>self.background_terminal_signal(context,21),
+            DescriptorObject::Socket(h) if local_socket::is_local(h)=>self.local_read(h,buffer),
             DescriptorObject::Socket(_) | DescriptorObject::Console(_) => {
                 Err(KernelError::InvalidArgument)
             }
@@ -4758,6 +4808,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                 }
                 Ok(data.len() as u64)
             }
+            DescriptorObject::Socket(h) if local_socket::is_local(h)=>self.local_write(context,h,data),
             DescriptorObject::Socket(_) => Err(KernelError::InvalidArgument),
         }
     }
@@ -6332,6 +6383,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                 }
                 DescriptorObject::Pipe(endpoint) => self.release_pipe_endpoint(endpoint),
                 DescriptorObject::EventFd(id) => self.release_eventfd(id),
+                DescriptorObject::Socket(h) if local_socket::is_local(h)=>self.local_close(h)?,
                 DescriptorObject::Device(_)
                 | DescriptorObject::Socket(_)
                 | DescriptorObject::Console(_) => {}
@@ -6356,7 +6408,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
 
     fn allocate_socket_handle(&mut self) -> KernelResult<SocketHandle> {
         let raw = self.next_socket_handle;
-        if raw == 0 {
+        if raw == 0 || raw >= 1u64<<63 {
             return Err(KernelError::FileTableFull);
         }
         self.next_socket_handle = self
@@ -6507,6 +6559,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             DescriptorObject::Device(h) if h.is_pseudo() => {revents|=events&(POLLIN|POLLOUT);}
             // No device/socket readiness contract yet. Do not report readiness
             // just because an asynchronous service handle exists.
+            DescriptorObject::Socket(h) if local_socket::is_local(h)=>{revents|=self.local_poll(h,events);}
             DescriptorObject::Device(_) | DescriptorObject::Socket(_) => {revents|=POLLERR;}
         }
         revents
@@ -6646,7 +6699,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         let id=self.fd_description(ctx.caller,ctx.arg(0) as usize)?;
         if self.open_files.status_flags(id).map_err(map_file_table_error)? as u64 & O_NONBLOCK_RAW!=0{return Ok(());}
         let object=self.open_files.get_object(id).map_err(map_file_table_error)?;
-        if !matches!(object,DescriptorObject::Pipe(_)|DescriptorObject::EventFd(_)|DescriptorObject::Device(_)|DescriptorObject::Console(ConsoleDescriptor::Stdin | ConsoleDescriptor::ReadWrite)){return Ok(());}
+        if !matches!(object,DescriptorObject::Pipe(_)|DescriptorObject::EventFd(_)|DescriptorObject::Device(_)|DescriptorObject::Console(ConsoleDescriptor::Stdin | ConsoleDescriptor::ReadWrite)) && !matches!(object,DescriptorObject::Socket(h) if local_socket::is_local(h)){return Ok(());}
         let i=self.locate_thread(thread)?;
         let t=self.thread_table[i].ok_or(KernelError::UnknownThread)?;
         let p=self.process_table[self.locate_process(ctx.caller)?].ok_or(KernelError::UnknownProcess)?;
@@ -6677,6 +6730,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
                         if write {p.readers==0 || (PIPE_BUFFER_BYTES-p.len)>=core::cmp::min(n,PIPE_BUFFER_BYTES) || (n>PIPE_BUFFER_BYTES && p.len<PIPE_BUFFER_BYTES)}
                         else {p.is_readable()}
                     }).unwrap_or(true),
+                    Ok(DescriptorObject::Socket(h)) if local_socket::is_local(h)=>self.local_poll(h,if write{POLLOUT}else{POLLIN})!=0,
                     Ok(DescriptorObject::EventFd(e))=>self.eventfds.get(e.raw()).and_then(|p|*p).map(|p|if write{p.counter.checked_add(wait.event_increment).is_some_and(|v|v!=u64::MAX)}else{p.is_readable()}).unwrap_or(true),
                     // Input is buffered on the tick; no runnable console
                     // waiter until data, EOF, timeout or foreground change.
@@ -8875,6 +8929,31 @@ mod tests {
         assert!(matches!(k.handle_syscall(SyscallNumber::CpuFreqControl.raw(),ctx([4,1,0,0,0,0])),Err(KernelError::InvalidArgument)));
         for op in [4,5]{
             assert!(matches!(k.handle_syscall(SyscallNumber::CpuFreqControl.raw(),ctx([op,0,0,0,0,0])),Err(KernelError::Filesystem(VfsError::Unsupported))));
+        }
+    }
+
+    #[test]
+    fn local_socketpair_transfers_bytes_and_reclaims_slots(){
+        let mut kernel=boot_kernel();
+        let pid=kernel.spawn_initial_process(Credentials::system()).unwrap();
+        let mut fds=[-1i32;2];
+        for _ in 0..40{
+            assert_eq!(kernel.handle_syscall(SyscallNumber::Socket.raw(),SyscallContext::new(pid,None,
+                [1,1|O_NONBLOCK_RAW,0,1,fds.as_mut_ptr() as u64,0])).unwrap(),0);
+            let mut data=[0u8;3];
+            assert!(matches!(kernel.handle_syscall(SyscallNumber::Read.raw(),SyscallContext::new(pid,None,
+                [fds[1] as u64,data.as_mut_ptr() as u64,3,0,0,0])),Err(KernelError::MessageQueueEmpty)));
+            assert_eq!(kernel.handle_syscall(SyscallNumber::Write.raw(),SyscallContext::new(pid,None,
+                [fds[0] as u64,b"ipc".as_ptr() as u64,3,0,0,0])).unwrap(),3);
+            assert_eq!(kernel.handle_syscall(SyscallNumber::Read.raw(),SyscallContext::new(pid,None,
+                [fds[1] as u64,data.as_mut_ptr() as u64,3,0,0,0])).unwrap(),3);
+            assert_eq!(&data,b"ipc");
+            assert_eq!(kernel.handle_syscall(SyscallNumber::Close.raw(),SyscallContext::new(pid,None,
+                [fds[0] as u64,0,0,0,0,0])).unwrap(),0);
+            assert_eq!(kernel.handle_syscall(SyscallNumber::Read.raw(),SyscallContext::new(pid,None,
+                [fds[1] as u64,data.as_mut_ptr() as u64,3,0,0,0])).unwrap(),0);
+            assert_eq!(kernel.handle_syscall(SyscallNumber::Close.raw(),SyscallContext::new(pid,None,
+                [fds[1] as u64,0,0,0,0,0])).unwrap(),0);
         }
     }
 

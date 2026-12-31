@@ -306,3 +306,11 @@ executor), static native ELF layout and host-rendered desktop layouts at
 640x400 and 1024x768. It lacks QEMU and a Rust kernel toolchain. These are not
 claims of a new clean boot or successful bare-metal Stage 2 execution.
 
+
+## Experimental native-platform integration
+
+The initial Stage 2 description above records the original pipe demo and
+unavailable hardware power. On the native platform development branch see
+[native IPC, ACPI power and Wayland integration](platform/native-ipc-power-wayland.md)
+for the socketpair transport, pointer/output subset, power confirmation,
+new smoke test and remaining compatibility limitations.

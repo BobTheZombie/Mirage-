@@ -157,6 +157,44 @@ static void test_monitor(void){
     monitor_parse(&m,"online_cpus: 2\ncpu0: user_ns=0\n",mem,qfs,"12.0",3000);
     assert(!m.cpu_valid&&m.cpu[2]==255);
 }
+static void wire(WlCore *w,uint32_t id,uint16_t op,const uint32_t *a,size_t n){
+    uint8_t data[64];size_t bytes=wl_message(data,sizeof data,id,op,a,n);assert(bytes&&!wl_feed(w,data,bytes));
+}
+static int has_event(WlCore *w,uint32_t object,uint16_t opcode){
+    for(size_t off=0;off<w->tx_len;){
+        uint32_t header=wl_u32(w->tx+off+4);size_t n=header>>16;
+        assert(n>=8&&n<=w->tx_len-off);
+        if(wl_u32(w->tx+off)==object&&(header&0xffff)==opcode)return 1;
+        off+=n;
+    }
+    return 0;
+}
+static void test_wayland_output_pointer(void){
+    WlCore *w=calloc(1,sizeof *w);assert(w);wl_init(w);wl_output_size(w,1024,768);
+    uint32_t id=2;wire(w,1,1,&id,1);
+    uint8_t msg[128];size_t n=wl_bind(msg,sizeof msg,2,4,"wl_output",3);
+    assert(n&&!wl_feed(w,msg,n)&&has_event(w,3,0)&&has_event(w,3,1));
+    n=wl_bind(msg,sizeof msg,2,5,"wl_seat",4);assert(n&&!wl_feed(w,msg,n)&&has_event(w,4,0));
+    id=5;wire(w,4,0,&id,1);
+    n=wl_bind(msg,sizeof msg,2,1,"wl_compositor",6);assert(n&&!wl_feed(w,msg,n));
+    id=7;wire(w,6,0,&id,1);
+    n=wl_bind(msg,sizeof msg,2,3,"xdg_wm_base",8);assert(n&&!wl_feed(w,msg,n));
+    uint32_t role[]={9,7};wire(w,8,2,role,2);id=10;wire(w,9,1,&id,1);wire(w,7,6,0,0);
+    assert(w->configure&&has_event(w,10,0)&&has_event(w,9,0));id=w->configure;wire(w,9,4,&id,1);
+    /* A real inline buffer, mapped after configure acknowledgement. */
+    n=wl_bind(msg,sizeof msg,2,2,"mirage_buffer_factory_v1",11);assert(n&&!wl_feed(w,msg,n));
+    uint32_t pixels[]={12,1,1,4,0x123456};wire(w,11,0,pixels,5);
+    uint32_t attach[]={12,0,0};wire(w,7,1,attach,3);wire(w,7,6,0,0);
+    assert(w->fw==1&&has_event(w,7,0));
+    wl_consume(w,w->tx_len);
+    assert(!wl_pointer_update(w,1,10,20,0,1)&&has_event(w,5,0));
+    assert(!wl_pointer_update(w,1,12,23,1,2)&&has_event(w,5,2)&&has_event(w,5,3));
+    assert(!wl_pointer_update(w,0,50,50,0,3)&&has_event(w,5,1)&&!w->pointer_buttons);
+    wire(w,10,9,0,0);assert(w->state_dirty&&w->want_state==1);
+    assert(!wl_toplevel_configure(w,1024,700,9)&&has_event(w,10,0));
+    assert(!wl_toplevel_close(w)&&has_event(w,10,1));
+    free(w);
+}
 static void test_wayland(const char *demo){
     WlCore *w=calloc(1,sizeof *w);assert(w);wl_init(w);
     uint8_t msg[64];uint32_t a=2;size_t n=wl_message(msg,sizeof msg,1,1,&a,1);
@@ -168,7 +206,7 @@ static void test_wayland(const char *demo){
     free(w);
     if(!demo)return;
     signal(SIGPIPE,SIG_IGN);
-    WlPeer *p=calloc(1,sizeof *p);assert(p&&!peer_open(p,demo));
+    WlPeer *p=calloc(1,sizeof *p);assert(p&&!peer_open(p,demo));wl_output_size(&p->core,1024,768);
     int committed=0,callback=0;
     for(int i=0;i<600&&p->pid>0;++i){
         peer_tick(p);
@@ -181,7 +219,7 @@ static void test_wayland(const char *demo){
     peer_dispose(p);free(p);
 }
 int main(int argc,char **argv){
-    test_windows();test_canvas();test_keys();test_apps();test_file_actions();test_aurora();test_monitor();test_wayland(argc>1?argv[1]:0);
+    test_windows();test_canvas();test_keys();test_apps();test_file_actions();test_aurora();test_monitor();test_wayland_output_pointer();test_wayland(argc>1?argv[1]:0);
     puts("Mirage Aurora host regression: PASS (window/input, alpha/fonts, wallpapers, real telemetry parser, terminal/files, Wayland wire and frame callback)");
     return 0;
 }

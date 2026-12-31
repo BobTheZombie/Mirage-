@@ -63,3 +63,23 @@ pub unsafe fn outl(port: u16, value: u32) {
         let _ = (port, value);
     }
 }
+
+/// Word-sized port access for validated ACPI PM1 control registers.
+#[inline(always)]
+pub unsafe fn inw(port:u16)->u16{
+    #[cfg(not(any(test,feature="qfs-std")))]
+    {
+        let value:u16;
+        core::arch::asm!("in ax, dx",out("ax") value,in("dx") port,options(nomem,nostack,preserves_flags));
+        value
+    }
+    #[cfg(any(test,feature="qfs-std"))]
+    {let _=port;0xffff}
+}
+#[inline(always)]
+pub unsafe fn outw(port:u16,value:u16){
+    #[cfg(not(any(test,feature="qfs-std")))]
+    core::arch::asm!("out dx, ax",in("dx") port,in("ax") value,options(nomem,nostack,preserves_flags));
+    #[cfg(any(test,feature="qfs-std"))]
+    {let _=(port,value);}
+}

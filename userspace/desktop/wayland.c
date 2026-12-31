@@ -1,6 +1,6 @@
 #include "wayland.h"
 #include <string.h>
-enum { O_NONE,O_DISPLAY,O_REGISTRY,O_COMPOSITOR,O_FACTORY,O_SURFACE,O_REGION,O_BUFFER,O_CALLBACK,O_XDG_BASE,O_XDG_SURFACE,O_TOPLEVEL };
+enum { O_NONE,O_DISPLAY,O_REGISTRY,O_COMPOSITOR,O_FACTORY,O_SURFACE,O_REGION,O_BUFFER,O_CALLBACK,O_XDG_BASE,O_XDG_SURFACE,O_TOPLEVEL,O_OUTPUT,O_SEAT,O_POINTER };
 uint32_t wl_u32(const uint8_t *p){return (uint32_t)p[0]|(uint32_t)p[1]<<8|(uint32_t)p[2]<<16|(uint32_t)p[3]<<24;}
 void wl_put32(uint8_t *p,uint32_t n){p[0]=(uint8_t)n;p[1]=(uint8_t)(n>>8);p[2]=(uint8_t)(n>>16);p[3]=(uint8_t)(n>>24);}
 size_t wl_message(uint8_t *out,size_t cap,uint32_t obj,uint16_t op,const uint32_t *words,size_t count){
@@ -37,6 +37,70 @@ static int global(WlCore *w,uint32_t registry,uint32_t id,const char *name){
     wl_put32(out+12,(uint32_t)n);memcpy(out+16,name,n);wl_put32(out+16+pad,1);
     w->tx_len+=total;return 0;
 }
+void wl_output_size(WlCore *w,unsigned width,unsigned height){
+    if(width&&height&&width<=32768&&height<=32768){w->output_width=width;w->output_height=height;}
+}
+static int output_info(WlCore *w,uint32_t id){
+    /* geometry(x,y,physical mm unknown,subpixel unknown,make,model,transform).
+     * Unknown physical dimensions and refresh are represented as zero. */
+    uint8_t body[56]={0};
+    const char make[]="Mirage",model[]="Firmware";
+    size_t off=20;
+    wl_put32(body+off,sizeof make);off+=4;memcpy(body+off,make,sizeof make);off+=8;
+    wl_put32(body+off,sizeof model);off+=4;memcpy(body+off,model,sizeof model);off+=12;
+    off+=4;
+    size_t total=8+off;
+    if(total>sizeof w->tx-w->tx_len)return fail(w);
+    uint8_t *out=w->tx+w->tx_len;wl_put32(out,id);wl_put32(out+4,(uint32_t)total<<16);
+    memcpy(out+8,body,off);w->tx_len+=total;
+    uint32_t mode[]={3,w->output_width,w->output_height,0};
+    if(event(w,id,1,mode,4))return -1;
+    if(w->fw&&w->surface)return event(w,w->surface,0,&id,1);
+    return 0;
+}
+static uint32_t serial(WlCore *w){if(++w->serial==0)++w->serial;return w->serial;}
+int wl_pointer_update(WlCore *w,int inside,int32_t x,int32_t y,unsigned buttons,uint32_t ms){
+    if(w->failed)return -1;
+    if(!w->pointer||!w->surface||!w->fw){w->pointer_focused=0;w->pointer_buttons=0;return 0;}
+    buttons&=7;
+    if(!w->pointer_focused){
+        if(!inside||buttons)return 0; /* do not inherit a click from another surface */
+        uint32_t a[]={serial(w),w->surface,(uint32_t)x,(uint32_t)y};
+        w->pointer_serial=a[0];
+        if(event(w,w->pointer,0,a,4))return -1;
+        w->pointer_focused=1;w->pointer_x=x;w->pointer_y=y;
+    }
+    if(inside||w->pointer_buttons){
+        if(x!=w->pointer_x||y!=w->pointer_y){
+            uint32_t a[]={ms,(uint32_t)x,(uint32_t)y};if(event(w,w->pointer,2,a,3))return -1;
+            w->pointer_x=x;w->pointer_y=y;
+        }
+        unsigned changes=buttons^w->pointer_buttons;
+        for(unsigned i=0;i<3;++i)if(changes&(1u<<i)){
+            /* Linux input-event BTN_LEFT/RIGHT/MIDDLE values in Wayland ABI. */
+            uint32_t a[]={serial(w),ms,0x110u+i,(buttons>>i)&1};
+            if(event(w,w->pointer,3,a,4))return -1;
+        }
+        w->pointer_buttons=buttons;
+    }
+    if(!inside&&!w->pointer_buttons){
+        uint32_t a[]={serial(w),w->surface};
+        if(event(w,w->pointer,1,a,2))return -1;
+        w->pointer_focused=0;
+    }
+    return 0;
+}
+int wl_toplevel_configure(WlCore *w,unsigned width,unsigned height,unsigned state){
+    if(w->failed||!w->toplevel||!w->xdg_surface)return -1;
+    uint32_t a[7]={width,height,0};size_t n=3;
+    /* state bit 0=maximized, bit 1=fullscreen, bit 2=resizing, bit 3=activated */
+    for(unsigned i=0;i<4;++i)if(state&(1u<<i)){a[n++]=i+1;a[2]+=4;}
+    if(w->configure_count==8)return fail(w);
+    w->configure=serial(w);w->configure_queue[w->configure_count++]=w->configure;w->have_state=state;
+    return event(w,w->toplevel,0,a,n)||event(w,w->xdg_surface,0,&w->configure,1)?-1:0;
+}
+int wl_toplevel_close(WlCore *w){return w->toplevel?event(w,w->toplevel,1,0,0):0;}
+
 static int request(WlCore *w,uint32_t id,uint16_t op,const uint8_t *p,size_t n){
     if(!id||id>=WL_OBJ_MAX||!w->type[id])return fail(w);
     uint32_t a=n>=4?wl_u32(p):0;
@@ -48,15 +112,19 @@ static int request(WlCore *w,uint32_t id,uint16_t op,const uint8_t *p,size_t n){
             return remove_id(w,a);
         }
         if(op==1){if(add(w,a,O_REGISTRY))return -1;
-            return global(w,a,1,"wl_compositor")||global(w,a,2,"mirage_buffer_factory_v1")||global(w,a,3,"xdg_wm_base")?-1:0;}
+            if(global(w,a,1,"wl_compositor")||global(w,a,2,"mirage_buffer_factory_v1")||global(w,a,3,"xdg_wm_base")||global(w,a,5,"wl_seat"))return -1;
+            return w->output_width?global(w,a,4,"wl_output"):0;}
         break;
     case O_REGISTRY:{
         if(op||n<20)return fail(w);
         uint32_t len=wl_u32(p+4);if(!len||len>128)return fail(w);
         size_t pad=(len+3)&~(size_t)3;if(n!=16+pad||p[8+len-1]!=0)return fail(w);
-        const char *name=a==1?"wl_compositor":a==2?"mirage_buffer_factory_v1":a==3?"xdg_wm_base":0;
+        const char *name=a==1?"wl_compositor":a==2?"mirage_buffer_factory_v1":a==3?"xdg_wm_base":a==4&&w->output_width?"wl_output":a==5?"wl_seat":0;
         if(!name||strlen(name)+1!=len||memcmp(p+8,name,len)||wl_u32(p+8+pad)!=1)return fail(w);
-        return add(w,wl_u32(p+12+pad),a==1?O_COMPOSITOR:a==2?O_FACTORY:O_XDG_BASE);
+        uint32_t object=wl_u32(p+12+pad);
+        if(a==4){if(w->output||add(w,object,O_OUTPUT))return fail(w);w->output=object;return output_info(w,object);}
+        if(a==5){if(w->seat||add(w,object,O_SEAT))return fail(w);w->seat=object;uint32_t caps=1;return event(w,object,0,&caps,1);}
+        return add(w,object,a==1?O_COMPOSITOR:a==2?O_FACTORY:O_XDG_BASE);
     }
     case O_COMPOSITOR:
         if(n!=4)return fail(w);
@@ -73,10 +141,18 @@ static int request(WlCore *w,uint32_t id,uint16_t op,const uint8_t *p,size_t n){
         for(unsigned i=0;i<width*height;++i)w->buffer[i]=wl_u32(p+16+i*4)&0xffffffu;
         w->bw=width;w->bh=height;w->buffer_id=a;return 0;
     }
+    case O_OUTPUT:break; /* version 1 has no release request */
+    case O_SEAT:
+        if(op==0&&n==4&&!w->pointer){if(add(w,a,O_POINTER))return -1;w->pointer=a;return 0;}
+        break;
+    case O_POINTER:
+        /* The shell owns the visible cursor; no cursor surface role yet. */
+        if(op==0&&n==16&&wl_u32(p+4)==0)return 0;
+        break;
     case O_REGION:
         if(op==0&&!n)return remove_id(w,id);
         /* Region geometry validated; opacity/input hints not used by the
-         * single-surface demonstration (no input seat advertised). */
+         * single-surface demonstration (rectangular pointer input). */
         if((op==1||op==2)&&n==16)return 0;
         break;
     case O_BUFFER:
@@ -94,19 +170,38 @@ static int request(WlCore *w,uint32_t id,uint16_t op,const uint8_t *p,size_t n){
         if(op==3&&n==4)return 0; /* pong: server does not send pings yet */
         break;
     case O_XDG_SURFACE:
-        if(op==0&&!n&&!w->toplevel){w->xdg_surface=w->configure=w->configured=0;return remove_id(w,id);}
+        if(op==0&&!n&&!w->toplevel){w->xdg_surface=w->configure=w->configured=w->configure_count=0;return remove_id(w,id);}
         if(op==1&&n==4&&!w->toplevel){
             if(add(w,a,O_TOPLEVEL))return -1;
             w->toplevel=a;return 0;
         }
         if(op==3&&n==16&&(int32_t)wl_u32(p+8)>0&&(int32_t)wl_u32(p+12)>0)return 0;
-        if(op==4&&n==4&&w->configure&&a==w->configure){w->configured=1;return 0;}
+        if(op==4&&n==4){
+            for(unsigned i=0;i<w->configure_count;++i)if(w->configure_queue[i]==a){
+                unsigned remaining=w->configure_count-i-1;
+                memmove(w->configure_queue,w->configure_queue+i+1,remaining*sizeof(uint32_t));
+                w->configure_count=remaining;w->configured=1;return 0;
+            }
+            return fail(w);
+        }
         break;
     case O_TOPLEVEL:
-        if(op==0&&!n){w->toplevel=w->configure=w->configured=0;w->fw=w->fh=0;w->dirty=1;return remove_id(w,id);}
+        if(op==0&&!n){w->toplevel=w->configure=w->configured=w->configure_count=0;w->fw=w->fh=0;w->dirty=1;return remove_id(w,id);}
         /* Title/app_id strings: validate the wire format. This fixed trusted
          * demo uses WM-owned labels, never untrusted strings as executable paths. */
-        if((op==2||op==3)&&n>=8&&a>0&&a<=256&&n==4+((a+3)&~3u)&&p[4+a-1]==0)return 0;
+        if((op==2||op==3)&&n>=8&&a>0&&a<=256&&n==4+((a+3)&~3u)&&p[4+a-1]==0){
+            char *dst=op==2?w->title:w->app_id;memcpy(dst,p+4,a);return 0;
+        }
+        if(op==1&&n==4&&!a)return 0; /* only one toplevel, no parent */
+        if((op==7||op==8)&&n==8&&(int32_t)a>=0&&(int32_t)wl_u32(p+4)>=0){
+            int32_t width=(int32_t)a,height=(int32_t)wl_u32(p+4);
+            if(op==7){if((width&&width<w->min_width)||(height&&height<w->min_height))return fail(w);w->max_width=width;w->max_height=height;}
+            else{if((w->max_width&&width>w->max_width)||(w->max_height&&height>w->max_height))return fail(w);w->min_width=width;w->min_height=height;}
+            return 0;
+        }
+        if((op==9||op==10||op==13)&&n==0){w->want_state=op==9?1:op==13?16:0;w->state_dirty=1;return 0;}
+        if(op==11&&n==4&&(!a||a==w->output)){w->want_state=2;w->state_dirty=1;return 0;}
+        if(op==12&&n==0){w->want_state=0;w->state_dirty=1;return 0;}
         break;
     case O_SURFACE:
         switch(op){
@@ -130,19 +225,21 @@ static int request(WlCore *w,uint32_t id,uint16_t op,const uint8_t *p,size_t n){
                 if(!w->configured){
                     if(w->attach_set&&w->pending)return fail(w);
                     if(!w->configure){
-                        uint32_t args[]={0,0,0}; /* width, height, empty states array */
-                        w->configure=++w->serial;
-                        if(event(w,w->toplevel,0,args,3)||event(w,w->xdg_surface,0,&w->configure,1))return -1;
+                        if(wl_toplevel_configure(w,0,0,0))return -1;
                     }
                 }
             }
             if(w->attach_set){
+                unsigned mapped=w->fw!=0;
                 if(w->pending){
                     if(w->pending!=w->buffer_id)return fail(w);
                     memcpy(w->frame,w->buffer,(size_t)w->bw*w->bh*4);
                     w->fw=w->bw;w->fh=w->bh;
                     if(event(w,w->pending,0,0,0))return -1;
                 }else w->fw=w->fh=0;
+                if(w->output&&mapped!=(w->fw!=0)){
+                    if(event(w,w->surface,w->fw?0:1,&w->output,1))return -1;
+                }
                 w->attach_set=0;w->dirty=1;
             }
             w->ready_callbacks=w->callbacks;

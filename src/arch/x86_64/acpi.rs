@@ -1,4 +1,4 @@
-//! Read-only ACPI firmware service. No AML side effects or interrupt routing.
+//! ACPI firmware discovery and explicitly requested fixed-register power transitions. No AML execution.
 use crate::arch::x86_64::boot::BootInfo;
 use crate::kernel::sync::SpinLock;
 use mirage_acpi::{aml::{Namespace,Value,decode_cst},catalog::Catalog,power::summarize_madt};
@@ -74,7 +74,11 @@ pub(super) fn vfct()->Option<&'static [u8]>{
 }
 pub(super) fn status()->&'static str{*STATUS.lock()}
 pub(crate) fn diagnostics(out:&mut impl Write)->core::fmt::Result{
-    writeln!(out,"interface: mirage-acpi\nstatus: {}\nmode: bounded-read-only\nregister_access: disabled\naml_execution: disabled",status())?;
+    writeln!(out,"interface: mirage-acpi\nstatus: {}\nmode: bounded-discovery\nregister_access: explicit-power-only\naml_execution: disabled",status())?;
+    for (action,name) in [(1,"hardware_reset"),(2,"hardware_s5")] {
+        let ready=power_plan(action).is_some_and(power_preflight);
+        writeln!(out,"{}: {}",name,if ready{"candidate-explicit-test-only"}else{"unavailable"})?;
+    }
     let guard=FIRMWARE.lock();
     let Some(f)=guard.as_ref() else{return Ok(());};
     let c=&f.catalog;
@@ -105,7 +109,7 @@ pub(crate) fn diagnostics(out:&mut impl Write)->core::fmt::Result{
             },
             Some(k) if &k==b"_S5_"&&s5<8=>{s5+=1;if let Ok(Value::Package(v))=f.namespace.constant(o){
                 if let [Value::Integer(a),Value::Integer(b),..]=v.as_slice(){
-                    writeln!(out,"s5_description: {} type_a={} type_b={} enabled=false",o.path,a,b)?;
+                    writeln!(out,"s5_description: {} type_a={} type_b={} static-description=true",o.path,a,b)?;
                 }
             }},
             Some(k) if &k==b"_HID"=>hid+=1,
@@ -147,4 +151,75 @@ pub(super) fn dma_remapping_tables()->Option<[Option<&'static [u8]>;2]> {
         tables[i]=Some(t.bytes);
     }
     Some(tables)
+}
+
+/// Only unique checksum-valid FADT registers and a root static _S5 object
+/// are accepted. No guessed chipset ports, SMI commands, or AML evaluation.
+pub(crate) fn power_plan(action:u64)->Option<mirage_acpi::power::PowerPlan>{
+    use mirage_acpi::power::{reset_plan,s5_plan};
+    if !cfg!(all(feature="hw-acpi",target_os="none",not(test),not(feature="emergency-boot"))){return None;}
+    let guard=FIRMWARE.lock();
+    let f=guard.as_ref()?;
+    let c=&f.catalog;
+    if c.unavailable!=0 || c.limited || c.duplicates!=0 ||
+        c.tables.iter().filter(|t|&t.header.signature==b"FACP").count()!=1 {return None;}
+    let p=c.power?;
+    if action==1{return reset_plan(p);}
+    if action!=2{return None;}
+    let mut objects=f.namespace.objects.iter().filter(|o|
+        o.path.leaf()==Some(*b"_S5_") && o.path.parent()==mirage_acpi::aml::Path::root());
+    let object=objects.next()?;
+    if objects.next().is_some() || object.ambiguous{return None;}
+    let Value::Package(values)=f.namespace.constant(object).ok()? else{return None;};
+    let [Value::Integer(a),Value::Integer(b),..]=values.as_slice() else{return None;};
+    s5_plan(p,*a,*b)
+}
+
+/// Check ACPI mode before admitting a shutdown. Never attempt to enable it
+/// through an unverified SMI command. 0xffff means an unresponsive port.
+pub(crate) fn power_preflight(plan:mirage_acpi::power::PowerPlan)->bool{
+    #[cfg(all(feature="hw-acpi",target_os="none",not(test),not(feature="emergency-boot")))]
+    {
+        use mirage_acpi::power::PowerPlan;
+        match plan{
+            PowerPlan::Reset{..}=>true,
+            PowerPlan::S5{a,b,..}=>{
+                let va=unsafe{super::io::inw(a)};
+                let vb=b.map(|port|unsafe{super::io::inw(port)});
+                va!=0xffff && va&1!=0 && vb!=Some(0xffff)
+            }
+        }
+    }
+    #[cfg(not(all(feature="hw-acpi",target_os="none",not(test),not(feature="emergency-boot"))))]
+    {let _=plan;false}
+}
+
+/// Call solely at the joined BSP boundary after descriptor close and QFS sync.
+/// A physical transition should never return; if it does, the caller must
+/// report failure and halt (not pretend that shutdown succeeded).
+pub(crate) fn execute_power(plan:mirage_acpi::power::PowerPlan){
+    #[cfg(all(feature="hw-acpi",target_os="none",not(test),not(feature="emergency-boot")))]
+    {
+        use mirage_acpi::power::{PowerPlan,pm1_sleep_value};
+        use super::io::{inw,outw,outb};
+        if !power_preflight(plan){return;}
+        unsafe{
+            core::arch::asm!("cli",options(nomem,nostack));
+            match plan{
+                PowerPlan::Reset{port,value}=>outb(port,value),
+                PowerPlan::S5{a,b,type_a,type_b}=>{
+                    let va=pm1_sleep_value(inw(a),type_a,false);
+                    let vb=b.map(|port|(port,pm1_sleep_value(inw(port),type_b,false)));
+                    outw(a,va);
+                    if let Some((port,value))=vb{outw(port,value);}
+                    outw(a,va|(1<<13));
+                    if let Some((port,value))=vb{outw(port,value|(1<<13));}
+                }
+            }
+        }
+        // Allow posted writes to take effect; bounded even with broken timers.
+        for _ in 0..10_000_000{core::hint::spin_loop();}
+    }
+    #[cfg(not(all(feature="hw-acpi",target_os="none",not(test),not(feature="emergency-boot"))))]
+    let _=plan;
 }

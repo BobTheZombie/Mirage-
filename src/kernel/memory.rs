@@ -931,6 +931,7 @@ struct UserMappingRecord {
     length: usize,
     protection: MemoryProtection,
     dynamic: bool,
+    shared: bool,
 }
 
 impl UserMappingRecord {
@@ -1139,6 +1140,12 @@ pub fn clone_user_address_space(owner: ProcessId, parent_root: u64) -> Option<u6
         let mapping = { ADDRESS_SPACES.lock().mappings[idx] };
         if let Some(mapping) = mapping {
             if mapping.root == parent_root {
+                if mapping.shared {
+                    if !clone_shared_mapping(owner,child_root,mapping){
+                        destroy_user_address_space(child_root);return None;
+                    }
+                    idx+=1;continue;
+                }
                 let Some(child) = mmap_user_fixed(
                     owner,
                     child_root,
@@ -1197,13 +1204,7 @@ pub fn destroy_user_address_space(root: u64) {
             if let Some(mapping) = table.mappings[idx] {
                 if mapping.root == root {
                     table.mappings[idx] = None;
-                    if let Some(ptr) = NonNull::new(mapping.kernel_start as *mut u8) {
-                        let _ = MEMORY_MANAGER.lock().munmap_ptr_for(
-                            mapping.owner,
-                            ptr,
-                            mapping.length,
-                        );
-                    }
+                    let _=free_mapping_backing(&table,mapping);
                 }
             }
             idx += 1;
@@ -1221,6 +1222,13 @@ pub fn mmap_user_fixed(
     length: usize,
     protection: MemoryProtection,
 ) -> Option<MappedRegion> {
+    mmap_user_fixed_inner(owner,address_space_root,virtual_address,length,protection,false)
+}
+
+fn mmap_user_fixed_inner(
+    owner:ProcessId,address_space_root:u64,virtual_address:u64,length:usize,
+    protection:MemoryProtection,shared:bool,
+)->Option<MappedRegion>{
     if address_space_root == 0
         || length == 0
         || virtual_address & ((PAGE_SIZE as u64) - 1) != 0
@@ -1243,7 +1251,10 @@ pub fn mmap_user_fixed(
     }
     // The kernel alias is a writable, non-executable backing allocation.
     // The separate user PTE and mapping record enforce the requested access.
-    let mut region = mmap_for(owner, actual_size, MemoryProtection::read_write())?;
+    // Shared anonymous backing is owned by PID0, not the creator, so
+    // release_process(creator) cannot reclaim pages still mapped in a child.
+    let backing_owner=if shared{KERNEL_PROCESS_ID}else{owner};
+    let mut region = mmap_for(backing_owner, actual_size, MemoryProtection::read_write())?;
     region.protection = protection;
     let mut offset = 0usize;
     while offset < actual_size {
@@ -1284,6 +1295,7 @@ pub fn mmap_user_fixed(
                 length: actual_size,
                 protection,
                 dynamic: false,
+                shared,
             });
             return Some(region);
         }
@@ -1303,6 +1315,14 @@ pub fn mmap_user_fixed(
 const USER_DYNAMIC_BASE: u64 = 0x0000_0010_0000_0000;
 const USER_DYNAMIC_END: u64 = 0x0000_0011_0000_0000;
 pub fn map_user_anonymous(owner: ProcessId, root: u64, length: usize, protection: MemoryProtection) -> Option<u64> {
+    map_user_anonymous_inner(owner,root,length,protection,false)
+}
+pub fn map_user_shared(owner:ProcessId,root:u64,length:usize,protection:MemoryProtection)->Option<u64>{
+    // This is fork-inherited anonymous memory only, not file backed mmap.
+    if length>8*1024*1024{return None;}
+    map_user_anonymous_inner(owner,root,length,protection,true)
+}
+fn map_user_anonymous_inner(owner:ProcessId,root:u64,length:usize,protection:MemoryProtection,shared:bool)->Option<u64>{
     if length == 0 || !protection.read || protection.execute { return None; }
     let rounded = length.checked_add(PAGE_SIZE - 1)? & !(PAGE_SIZE - 1);
     let address = {
@@ -1323,7 +1343,7 @@ pub fn map_user_anonymous(owner: ProcessId, root: u64, length: usize, protection
             } else { break candidate; }
         }
     };
-    let region = mmap_user_fixed(owner, root, address, rounded, protection)?;
+    let region = mmap_user_fixed_inner(owner, root, address, rounded, protection,shared)?;
     // Never expose stale bytes from recycled kernel backing allocations.
     unsafe { ptr::write_bytes(region.as_ptr(), 0, rounded); }
     let mut table=ADDRESS_SPACES.lock();
@@ -1349,9 +1369,38 @@ pub fn unmap_user_anonymous(owner: ProcessId, root: u64, address: u64, length: u
     for offset in (0..rounded).step_by(PAGE_SIZE) {
         let _ = paging::unmap_user_page(root, address + offset as u64);
     }
-    drop(table);
+    free_mapping_backing(&table,record)
+}
+
+// The mapping table is the reference ledger: release only the last alias.
+// Called with ADDRESS_SPACES locked after removing the retiring record.
+fn free_mapping_backing(table:&AddressSpaceTable,record:UserMappingRecord)->bool{
+    if record.shared && table.mappings.iter().flatten().any(|r|
+        r.shared && r.kernel_start==record.kernel_start){return true;}
+    let owner=if record.shared{KERNEL_PROCESS_ID}else{record.owner};
     NonNull::new(record.kernel_start as *mut u8)
-        .is_some_and(|p| MEMORY_MANAGER.lock().munmap_ptr_for(owner, p, rounded))
+        .is_some_and(|p|MEMORY_MANAGER.lock().munmap_ptr_for(owner,p,record.length))
+}
+
+// Fork shares physical pages but creates private PTEs for the child root.
+// Roll back every inserted PTE if any translation or map fails.
+fn clone_shared_mapping(owner:ProcessId,root:u64,record:UserMappingRecord)->bool{
+    let mut table=ADDRESS_SPACES.lock();
+    let Some(slot)=table.mappings.iter().position(Option::is_none)else{return false;};
+    if !table.spaces.iter().flatten().any(|s|s.root==root&&s.owner==owner)||
+       !table.mappings.iter().flatten().any(|r|*r==record){return false;}
+    let mut offset=0;
+    while offset<record.length{
+        let mapped=paging::translate_kernel_address(record.kernel_start as u64+offset as u64)
+            .and_then(|phys|paging::map_user_page(root,record.user_start+offset as u64,phys,record.protection));
+        if mapped.is_none(){
+            for o in (0..offset).step_by(PAGE_SIZE){let _=paging::unmap_user_page(root,record.user_start+o as u64);}
+            return false;
+        }
+        offset+=PAGE_SIZE;
+    }
+    table.mappings[slot]=Some(UserMappingRecord{owner,root,..record});
+    true
 }
 
 pub fn find_user_mapping(
@@ -1366,7 +1415,7 @@ pub fn find_user_mapping(
         if let Some(mapping) = table.mappings[idx] {
             if mapping.contains(address_space_root, user_address, length, write) {
                 return Some(MappedRegion {
-                    owner: mapping.owner,
+                    owner: if mapping.shared{KERNEL_PROCESS_ID}else{mapping.owner},
                     ptr: NonNull::new(mapping.kernel_start as *mut u8)?,
                     length: mapping.length,
                     requested: mapping.length,

@@ -42,6 +42,7 @@ void app_init(App *a,enum AppKind kind);
 void app_draw(Canvas *c,Rect r,const App *a);
 int app_key(App *a,int ch);
 int app_click(App *a,Rect r,int x,int y);
+void app_pointer(App *a,Rect r,int admitted,int x,int y,unsigned buttons,uint32_t ms);
 int app_tick(App *a,uint64_t now);
 int app_busy(const App *a);
 void app_cancel(App *a,int force);

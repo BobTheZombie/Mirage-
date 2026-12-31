@@ -9,6 +9,7 @@
 #include <sys/time.h>
 #include <sys/times.h>
 #include <sys/select.h>
+#include <sys/socket.h>
 #include <poll.h>
 #include <sys/statvfs.h>
 #include <sys/vfs.h>
@@ -109,6 +110,44 @@ ssize_t read(int fd,void *p,size_t n){
 }
 ssize_t write(int fd,const void *p,size_t n){
     for(;;){long r=C4(WRITE,fd,p,n,1);if(r>=0||errno!=EAGAIN||!retry_io(fd))return r;}
+}
+/* Only AF_UNIX is synchronous in the kernel. Do not expose networkd's
+ * asynchronous request admission as POSIX socket success. */
+int socket(int domain,int type,int protocol){
+    if(domain!=AF_UNIX){errno=EAFNOSUPPORT;return -1;}
+    return (int)C3(SOCKET,domain,type,protocol);
+}
+int socketpair(int domain,int type,int protocol,int pair[2]){
+    if(domain!=AF_UNIX){errno=EAFNOSUPPORT;return -1;}
+    return (int)C5(SOCKET,domain,type,protocol,1,pair);
+}
+int bind(int fd,const struct sockaddr *address,socklen_t len){return (int)C3(BIND,fd,address,len);}
+int connect(int fd,const struct sockaddr *address,socklen_t len){return (int)C3(CONNECT,fd,address,len);}
+int listen(int fd,int backlog){return (int)C2(LISTEN,fd,backlog);}
+int accept(int fd,struct sockaddr *address,socklen_t *len){
+    for(;;){
+        int r=(int)C3(ACCEPT,fd,address,len);
+        if(r>=0||errno!=EAGAIN||!retry_io(fd))return r;
+        struct pollfd p={fd,POLLIN,0};
+        if(poll(&p,1,-1)<0)return -1;
+        if(p.revents&(POLLERR|POLLHUP|POLLNVAL)){errno=EINVAL;return -1;}
+    }
+}
+_Static_assert(sizeof(struct msghdr)==56,"native LP64 message header");
+_Static_assert(sizeof(struct cmsghdr)==16,"native control header");
+_Static_assert(sizeof(struct iovec)==16,"native I/O vector");
+ssize_t sendmsg(int fd,const struct msghdr *m,int flags){
+    /* A second queued SCM_RIGHTS record is explicitly backpressured. */
+    return C3(SENDMSG,fd,m,flags);
+}
+ssize_t recvmsg(int fd,struct msghdr *m,int flags){
+    for(;;){
+        long r=C3(RECVMSG,fd,m,flags);
+        if(r>=0||errno!=EAGAIN||(flags&MSG_DONTWAIT)||!retry_io(fd))return r;
+        struct pollfd p={fd,POLLIN,0};
+        if(poll(&p,1,-1)<0)return -1;
+        if(p.revents&(POLLERR|POLLNVAL)){errno=EINVAL;return -1;}
+    }
 }
 ssize_t pread(int fd,void *p,size_t n,off_t o){if(o<0){errno=EINVAL;return -1;}return C4(PREAD64,fd,p,n,o);}
 ssize_t pwrite(int fd,const void *p,size_t n,off_t o){if(o<0){errno=EINVAL;return -1;}return C4(PWRITE64,fd,p,n,o);}
@@ -452,9 +491,9 @@ pid_t waitpid(pid_t pid,int *status,int options){return wait4(pid,status,options
 pid_t wait(int *status){return waitpid(-1,status,0);}
 
 void *mmap(void *address,size_t length,int prot,int flags,int fd,off_t offset){
-    if(address || !length || flags!=(MAP_PRIVATE|MAP_ANONYMOUS) || fd!=-1 || offset!=0 ||
+    if(address || !length || (flags!=(MAP_PRIVATE|MAP_ANONYMOUS)&&flags!=(MAP_SHARED|MAP_ANONYMOUS)) || fd!=-1 || offset!=0 ||
        (prot!=PROT_READ && prot!=(PROT_READ|PROT_WRITE))){errno=EINVAL;return MAP_FAILED;}
-    long r=C2(USER_MAP,length,prot);
+    long r=C3(USER_MAP,length,prot,(flags&MAP_SHARED)!=0);
     return r<0?MAP_FAILED:(void*)r;
 }
 int munmap(void *address,size_t length){return (int)C2(USER_UNMAP,address,length);}

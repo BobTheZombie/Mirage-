@@ -96,6 +96,12 @@ $(OBJDIR)/mirage-chroot: tools/mirage-chroot.c $(LIB)/libc.a $(LIB)/crt0.o
 	$(CC) $(CFLAGS) -nostdlib -static -no-pie -Wl,-e,_start -Wl,-z,noexecstack -Wl,--build-id=none -Wl,-T,$(ROOT)/linker/x86_64-user.ld $(LIB)/crt0.o $< $(LIB)/libc.a -o $@
 .PHONY: mirage-chroot
 mirage-chroot: $(OBJDIR)/mirage-chroot
+$(OBJDIR)/ipc-smoke: tests/ipc-smoke.c $(LIB)/libc.a $(LIB)/crt0.o
+	$(CC) $(CFLAGS) -nostdlib -static -no-pie -Wl,-e,_start -Wl,-z,noexecstack -Wl,--build-id=none -Wl,-T,$(ROOT)/linker/x86_64-user.ld $(LIB)/crt0.o $< $(LIB)/libc.a -o $@
+.PHONY: ipc-smoke ipc-host-check
+ipc-smoke: $(OBJDIR)/ipc-smoke
+ipc-host-check:
+	@set -eu; tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT HUP INT TERM; $(CC) -std=gnu11 -DIPC_HOST_CHECK -Wall -Wextra -Werror tests/ipc-smoke.c -o "$$tmp/smoke"; "$$tmp/smoke"
 $(OBJDIR)/kernel-restart: tools/kernel-restart.c $(LIB)/libc.a $(LIB)/crt0.o
 	$(CC) $(CFLAGS) -nostdlib -static -no-pie -Wl,-e,_start -Wl,-z,noexecstack -Wl,--build-id=none -Wl,-T,$(ROOT)/linker/x86_64-user.ld $(LIB)/crt0.o $< $(LIB)/libc.a -o $@
 .PHONY: kernel-restart
@@ -124,7 +130,7 @@ header-order-check: headers
 	$(CC) -Itests/gnulib-headers $(CFLAGS) -fsyntax-only tests/header-order.c
 	$(CC) -Itests/gnulib-headers $(CFLAGS) -DMIRAGE_TIME_FIRST -fsyntax-only tests/header-order.c
 	$(CC) -Itests/gnulib-headers $(CFLAGS) -DMIRAGE_STDINT_FIRST -fsyntax-only tests/header-order.c
-check: all header-order-check $(OBJDIR)/audio-smoke $(OBJDIR)/input-smoke $(OBJDIR)/amdgpu-init $(OBJDIR)/cpufreq $(OBJDIR)/cpuidle $(OBJDIR)/graphics-smoke $(OBJDIR)/amd-pstate $(OBJDIR)/rng-smoke $(OBJDIR)/mirage-chroot $(OBJDIR)/accel-smoke $(OBJDIR)/kernel-restart $(OBJDIR)/gnu-smoke $(OBJDIR)/posix-process $(OBJDIR)/math-smoke $(OBJDIR)/pthread-smoke $(OBJDIR)/stdio-buffer-smoke $(OBJDIR)/smp-scale-smoke $(OBJDIR)/mtss-bench
+check: all header-order-check $(OBJDIR)/ipc-smoke $(OBJDIR)/audio-smoke $(OBJDIR)/input-smoke $(OBJDIR)/amdgpu-init $(OBJDIR)/cpufreq $(OBJDIR)/cpuidle $(OBJDIR)/graphics-smoke $(OBJDIR)/amd-pstate $(OBJDIR)/rng-smoke $(OBJDIR)/mirage-chroot $(OBJDIR)/accel-smoke $(OBJDIR)/kernel-restart $(OBJDIR)/gnu-smoke $(OBJDIR)/posix-process $(OBJDIR)/math-smoke $(OBJDIR)/pthread-smoke $(OBJDIR)/stdio-buffer-smoke $(OBJDIR)/smp-scale-smoke $(OBJDIR)/mtss-bench
 	test -z "$($(NM) -u $(OBJDIR)/mtss-bench)"
 	test -z "$($(NM) -u $(OBJDIR)/smp-scale-smoke)"
 	test -z "$($(NM) -u $(OBJDIR)/stdio-buffer-smoke)"

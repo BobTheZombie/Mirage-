@@ -526,15 +526,28 @@ static void draw_monitor(Canvas *c,Rect r,const Monitor *m){
         canvas_text(c,(Rect){r.x+12,r.y+h+70,r.w-24,20},text,MUTED,1);
     }
 }
+static Rect wayland_frame(Rect r,const WlPeer *p){
+    if(!p||!p->core.fw||!p->core.fh||r.w<=24||r.h<=64)return (Rect){0,0,0,0};
+    int w=r.w-24,h=(int)(w*p->core.fh/p->core.fw);
+    if(h>r.h-64){h=r.h-64;w=(int)(h*p->core.fw/p->core.fh);}
+    return (Rect){r.x+(r.w-w)/2,r.y+56,w,h};
+}
+void app_pointer(App *a,Rect r,int admitted,int x,int y,unsigned buttons,uint32_t ms){
+    if(a->kind!=APP_WAYLAND||!a->data.wayland||!a->data.wayland->pid)return;
+    WlPeer *p=a->data.wayland;Rect frame=wayland_frame(r,p);
+    if(!frame.w||!frame.h)return;
+    int inside=admitted&&rect_has(frame,x,y);
+    int32_t fx=(int32_t)((int64_t)(x-frame.x)*p->core.fw*256/frame.w);
+    int32_t fy=(int32_t)((int64_t)(y-frame.y)*p->core.fh*256/frame.h);
+    if(wl_pointer_update(&p->core,inside,fx,fy,admitted?buttons:0,ms))p->core.failed=1;
+}
 static void draw_wayland(Canvas *c,Rect r,const WlPeer *p){
     canvas_rect(c,r,DARK);
     canvas_text(c,(Rect){r.x+12,r.y+10,r.w-24,20},"Native Wayland surface",ACCENT,1);
     const char *status=!p||p->failed?"Client failed":p->core.fw?"Client buffer committed":"Waiting for client";
     canvas_text(c,(Rect){r.x+12,r.y+32,r.w-24,20},status,MUTED,1);
-    if(!p||!p->core.fw||!p->core.fh)return;
-    int w=r.w-24,h=(int)(w*p->core.fh/p->core.fw);
-    if(h>r.h-64){h=r.h-64;w=(int)(h*p->core.fw/p->core.fh);}
-    if(w>0&&h>0)canvas_image(c,(Rect){r.x+(r.w-w)/2,r.y+56,w,h},p->core.frame,(int)p->core.fw,(int)p->core.fh,0);
+    Rect image=wayland_frame(r,p);
+    if(image.w>0&&image.h>0)canvas_image(c,image,p->core.frame,(int)p->core.fw,(int)p->core.fh,0);
 }
 void app_draw(Canvas *c,Rect r,const App *a){
     Rect prior=c->clip;c->clip=rect_intersect(prior,r);

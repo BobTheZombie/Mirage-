@@ -28,7 +28,7 @@ int main(void){
     uint32_t id=2;
     if(request(1,1,&id,1))return 1;
     id=3;if(request(1,0,&id,1))return 1;
-    unsigned comp=0,factory=0,shell=0;uint8_t out[256];size_t n;
+    unsigned comp=0,factory=0,shell=0,output=0,seat=0;uint8_t out[256];size_t n;
     for(unsigned i=0;i<8;++i){
         if(receive(out,sizeof out,&n))return 1;
         if(wl_u32(out)==3)break;
@@ -38,6 +38,8 @@ int main(void){
                 if(!strcmp((char *)out+16,"wl_compositor"))comp=wl_u32(out+8);
                 if(!strcmp((char *)out+16,"mirage_buffer_factory_v1"))factory=wl_u32(out+8);
                 if(!strcmp((char *)out+16,"xdg_wm_base"))shell=wl_u32(out+8);
+                if(!strcmp((char *)out+16,"wl_output"))output=wl_u32(out+8);
+                if(!strcmp((char *)out+16,"wl_seat"))seat=wl_u32(out+8);
             }
         }
     }
@@ -45,6 +47,8 @@ int main(void){
     n=wl_bind(out,sizeof out,2,comp,"wl_compositor",4);if(!n||write_all(out,n))return 1;
     n=wl_bind(out,sizeof out,2,factory,"mirage_buffer_factory_v1",5);if(!n||write_all(out,n))return 1;
     n=wl_bind(out,sizeof out,2,shell,"xdg_wm_base",9);if(!n||write_all(out,n))return 1;
+    if(output){n=wl_bind(out,sizeof out,2,output,"wl_output",12);if(!n||write_all(out,n))return 1;}
+    if(seat){n=wl_bind(out,sizeof out,2,seat,"wl_seat",13);if(!n||write_all(out,n))return 1;id=14;if(request(13,0,&id,1))return 1;}
     id=6;if(request(4,0,&id,1))return 1;
     uint32_t role[]={10,6};
     if(request(9,2,role,2))return 1;
@@ -66,6 +70,11 @@ int main(void){
     uint32_t attach[]={7,0,0},damage[]={0,0,w,h};id=8;
     if(request(6,1,attach,3)||request(6,2,damage,4)||request(6,3,&id,1)||request(6,6,0,0))return 1;
     /* Only exit after the server reports the presented frame callback. */
-    for(unsigned i=0;i<16;++i){if(receive(out,sizeof out,&n))return 1;if(wl_u32(out)==8&&n==12)return 0;}
+    unsigned done=0;
+    for(unsigned i=0;i<16;++i){
+        if(receive(out,sizeof out,&n))return 1;
+        if(wl_u32(out)==8&&n==12)done=1;
+        if(done&&wl_u32(out)==1&&(wl_u32(out+4)&0xffff)==1&&n==12&&wl_u32(out+8)==8)return 0;
+    }
     return 1;
 }

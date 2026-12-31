@@ -57,6 +57,41 @@ pub fn parse_power_info(raw:&[u8])->Result<PowerInfo,AcpiError>{
     })
 }
 
+/// A deliberately restricted, firmware-described I/O-only power transition.
+/// Memory and PCI GAS spaces require separate mapping/ownership support.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum PowerPlan {
+    Reset { port:u16, value:u8 },
+    S5 { a:u16, b:Option<u16>, type_a:u8, type_b:u8 },
+}
+fn io_port(g:Gas,width:u8)->Option<u16>{
+    let access=if width==8{1}else{2};
+    if g.space!=1 || g.offset!=0 || g.width!=width ||
+       (g.access!=0 && g.access!=access) || g.address==0 ||
+       g.address>u16::MAX as u64 ||
+       (width==16 && (g.address&1!=0 || g.address==u16::MAX as u64)){
+        return None;
+    }
+    Some(g.address as u16)
+}
+pub fn reset_plan(power:PowerInfo)->Option<PowerPlan>{
+    let (g,value)=power.reset?;
+    Some(PowerPlan::Reset{port:io_port(g,8)?,value})
+}
+pub fn s5_plan(power:PowerInfo,type_a:u64,type_b:u64)->Option<PowerPlan>{
+    if power.hardware_reduced() || type_a>7 || type_b>7{return None;}
+    let a=io_port(power.pm1a_control?,16)?;
+    let b=match power.pm1b_control{Some(g)=>Some(io_port(g,16)?),None=>None};
+    if b==Some(a){return None;}
+    Some(PowerPlan::S5{a,b,type_a:type_a as u8,type_b:type_b as u8})
+}
+/// PM1 GBL_RLS and SLP_EN are write-only. Preserve readable unrelated bits,
+/// but never echo either write-only trigger during the preparatory write.
+pub fn pm1_sleep_value(previous:u16,sleep_type:u8,enable:bool)->u16{
+    (previous & !((7<<10)|(1<<13)|(1<<2))) |
+    (((sleep_type as u16)&7)<<10) | if enable{1<<13}else{0}
+}
+
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct MadtSummary {
     pub enabled_lapic:u32,pub enabled_x2apic:u32,pub ioapic:u32,
@@ -110,6 +145,21 @@ mod tests{
         let mut b=table(b"FACP",52);b[40..44].copy_from_slice(&0xabcd_u32.to_le_bytes());seal(&mut b);
         let p=parse_power_info(&b).unwrap();assert_eq!(p.dsdt,0xabcd);assert_eq!(p.flags,None);
         assert_eq!(p.pm_timer,None);assert_eq!(p.c2_latency_us,None);
+    }
+    #[test]fn io_power_plans_reject_unsupported_and_conflicting_registers(){
+        let mut b=table(b"FACP",276);
+        b[64..68].copy_from_slice(&0x404u32.to_le_bytes());b[89]=2;
+        b[112..116].copy_from_slice(&(1u32<<10).to_le_bytes());
+        b[116]=1;b[117]=8;b[119]=1;b[120..128].copy_from_slice(&0xcf9u64.to_le_bytes());b[128]=6;
+        seal(&mut b);
+        let mut p=parse_power_info(&b).unwrap();
+        assert_eq!(reset_plan(p),Some(PowerPlan::Reset{port:0xcf9,value:6}));
+        assert_eq!(s5_plan(p,5,5),Some(PowerPlan::S5{a:0x404,b:None,type_a:5,type_b:5}));
+        assert!(s5_plan(p,8,0).is_none());
+        p.pm1b_control=p.pm1a_control;assert!(s5_plan(p,5,5).is_none());
+        let (mut g,v)=p.reset.unwrap();g.space=0;p.reset=Some((g,v));assert!(reset_plan(p).is_none());
+        assert_eq!(pm1_sleep_value(0x3c05,5,false),0x1401);
+        assert_eq!(pm1_sleep_value(0x3c05,5,true),0x3401);
     }
     #[test]fn madt_x2apic_and_bad_entry(){
         let mut b=table(b"APIC",60);b[44]=9;b[45]=16;b[52]=1;seal(&mut b);
