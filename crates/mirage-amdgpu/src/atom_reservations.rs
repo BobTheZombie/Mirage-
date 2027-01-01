@@ -109,23 +109,29 @@ pub fn framebuffer_offset(uma:Extent,bar0:Option<Extent>,fb:Extent)->Result<Exte
         _=>Err(Error::Range)
     }
 }
-/// Carve exactly one page out of the declared driver region. Retain the
-/// lower 16 MiB (legacy scanout/scratch) and the actual boot framebuffer.
-/// No general VRAM availability is inferred.
-pub fn ring_page(r:Reservations,fb:Extent,total:u64)->Result<Extent,Error>{
-    if end(fb)?>total||end(r.driver)?>total||end(r.firmware)?>total{return Err(Error::Range);}
+/// Carve one to three contiguous pages from the declared driver region.
+/// Retain the lower 16 MiB (legacy scanout/scratch) and active framebuffer.
+/// No general VRAM availability, mapping or DMA ownership is inferred.
+pub fn ring_span(r:Reservations,fb:Extent,total:u64,pages:u64)->Result<Extent,Error>{
+    if !(1..=3).contains(&pages)||end(fb)?>total||end(r.driver)?>total||end(r.firmware)?>total{
+        return Err(Error::Range);
+    }
     let mut at=r.driver.base.max(16*1024*1024).checked_add(4095).ok_or(Error::Range)?&!4095;
     let limit=end(r.driver)?;
     if overlap(r.driver,r.firmware)?{return Err(Error::Overlap);}
-    let mut page=Extent{base:at,bytes:4096};
-    if overlap(page,fb)?{
+    let mut span=Extent{base:at,bytes:pages*4096};
+    if overlap(span,fb)?{
         at=end(fb)?.checked_add(4095).ok_or(Error::Range)?&!4095;
-        page.base=at;
+        span.base=at;
     }
-    if at<r.driver.base||end(page)?>limit||overlap(page,fb)?||overlap(page,r.firmware)? {
+    if at<r.driver.base||end(span)?>limit||overlap(span,fb)?||overlap(span,r.firmware)?{
         return Err(Error::NoDriverRegion);
     }
-    Ok(page)
+    Ok(span)
+}
+/// Preserve the existing one-page PSP ring admission path.
+pub fn ring_page(r:Reservations,fb:Extent,total:u64)->Result<Extent,Error>{
+    ring_span(r,fb,total,1)
 }
 
 #[cfg(test)]
@@ -152,6 +158,24 @@ mod tests{
         assert!(reservations(&bad,512<<20).is_err());
         set32(&mut bad,0x104,0);
         assert!(reservations(&bad,512<<20).is_err());
+    }
+    #[test]
+    fn command_span_is_bounded_and_avoids_scanout(){
+        let total=512<<20;
+        let r=reservations(&rom(),total).unwrap();
+        let fb=Extent{base:0,bytes:4<<20};
+        assert_eq!(ring_span(r,fb,total,3),Ok(Extent{base:r.driver.base,bytes:12288}));
+        assert_eq!(ring_span(r,fb,total,1),ring_page(r,fb,total));
+        assert_eq!(ring_span(r,fb,total,0),Err(Error::Range));
+        assert_eq!(ring_span(r,fb,total,4),Err(Error::Range));
+        let first=Extent{base:r.driver.base,bytes:4096};
+        assert_eq!(ring_span(r,first,total,3),Ok(Extent{base:r.driver.base+4096,bytes:12288}));
+        let middle=Extent{base:r.driver.base+4096,bytes:4096};
+        assert!(ring_page(r,middle,total).is_ok());
+        assert_eq!(ring_span(r,middle,total,3),Err(Error::NoDriverRegion));
+        let tiny=Reservations{driver:Extent{base:r.driver.base,bytes:4096},..r};
+        assert!(ring_page(tiny,fb,total).is_ok());
+        assert_eq!(ring_span(tiny,fb,total,3),Err(Error::NoDriverRegion));
     }
     #[test]
     fn vfct_matches_device_and_validates_checksum(){
