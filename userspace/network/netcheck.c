@@ -40,7 +40,7 @@ static int startup_status(void){
     char line[512];
     int found=0;
     while(fgets(line,sizeof line,f)){
-        if(!strncmp(line,"ax200_",6)||!strncmp(line,"firmware_upload:",16)){
+        if(!strncmp(line,"ax200_",6)||!strncmp(line,"firmware_upload:",16)||!strncmp(line,"wifi_transport:",15)||!strncmp(line,"wifi_dma:",9)||!strncmp(line,"interface_link:",15)||!strncmp(line,"wpa:",4)){
             fputs(line,stdout);found=1;
         }
     }
@@ -66,7 +66,8 @@ static int dma_test(const char *path,int live){
     if(e){errno=e;perror(live?"AX200 firmware startup":"AX200 candidate DMA domain");(void)startup_status();return 1;}
     if(result<42||result>510)return 1;
     if(live){
-        printf("AX200: ALIVE verified through DMA-backed RFH (%lu pages); NIC stopped safely\n",result);
+        if(live==2)printf("AX200: initialized and NVM verified through DMA-backed queues (%lu pages); NIC retained\n",result);
+        else printf("AX200: ALIVE verified through DMA-backed RFH (%lu pages); NIC stopped safely\n",result);
         puts("Association, WPA and network sockets not implemented. No translated IOMMU domain.");
         (void)startup_status();
     }else{
@@ -75,9 +76,33 @@ static int dma_test(const char *path,int live){
     }
     return 0;
 }
+static int wifi_control(int stop){
+    unsigned long result=mirage_gfx(MIRAGE_AX200_DMA_TEST,0,0,stop?3:4,0,0);
+    int e=mirage_error_to_errno(result);
+    if(e){errno=e;perror(stop?"AX200 stop":"AX200 poll");(void)startup_status();return 1;}
+    if(stop)puts("AX200 stopped; DMA buffers retired.");
+    return startup_status();
+}
+static int wifi_cli(int argc,char **argv){
+    const char *fw="/usr/lib/firmware/iwlwifi-cc-a0-72.ucode";
+    if(argc==2&&!strcmp(argv[1],"status"))return startup_status();
+    if(argc==2&&!strcmp(argv[1],"enable"))return dma_test(fw,2);
+    if(argc==3&&!strcmp(argv[1],"enable"))return dma_test(argv[2],2);
+    if(argc==2&&!strcmp(argv[1],"disable"))return wifi_control(1);
+    if(argc==2&&!strcmp(argv[1],"poll"))return wifi_control(0);
+    fputs("usage: mirage-wifi status|enable [firmware]|disable|poll\n",stderr);
+    return 2;
+}
+
 #endif
 int main(int argc,char **argv){
 #ifdef __MIRAGE__
+    const char *name=strrchr(argv[0],'/');name=name?name+1:argv[0];
+    if(!strcmp(name,"mirage-wifi"))return wifi_cli(argc,argv);
+    if(argc==2&&!strcmp(argv[1],"--enable-wifi"))return dma_test("/usr/lib/firmware/iwlwifi-cc-a0-72.ucode",2);
+    if(argc==3&&!strcmp(argv[1],"--enable-wifi"))return dma_test(argv[2],2);
+    if(argc==2&&!strcmp(argv[1],"--stop-wifi"))return wifi_control(1);
+    if(argc==2&&!strcmp(argv[1],"--poll-wifi"))return wifi_control(0);
     if(argc==2&&!strcmp(argv[1],"--status"))return startup_status();
     if(argc==2&&!strcmp(argv[1],"--dma-test"))return dma_test("/usr/lib/firmware/iwlwifi-cc-a0-72.ucode",0);
     if(argc==3&&!strcmp(argv[1],"--dma-test"))return dma_test(argv[2],0);
@@ -86,7 +111,7 @@ int main(int argc,char **argv){
 #endif
     if(argc==2&&!strcmp(argv[1],"--firmware"))return firmware("/usr/lib/firmware/iwlwifi-cc-a0-72.ucode");
     if(argc==3&&!strcmp(argv[1],"--firmware"))return firmware(argv[2]);
-    if(argc!=1){fputs("usage: mirage-netcheck [--firmware [file]|--dma-test [file]|--start-firmware [file]|--status]\n",stderr);return 2;}
+    if(argc!=1){fputs("usage: mirage-netcheck [--firmware [file]|--dma-test [file]|--start-firmware [file]|--enable-wifi [file]|--stop-wifi|--poll-wifi|--status]\n",stderr);return 2;}
     const uint8_t mac[6]={2,1,2,3,4,5},ip[4]={10,0,0,2},router[4]={10,0,0,1};
     uint8_t buf[512],out[16];DhcpReply lease;
     REQUIRE(dhcp_request(buf,sizeof buf,0x12345678,mac,0,0)==300&&buf[242]==1);

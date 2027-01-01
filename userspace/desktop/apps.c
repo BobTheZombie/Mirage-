@@ -486,8 +486,9 @@ void network_refresh(Network *n,uint64_t now){
     if(fd>=0)close(fd);
     copy_text(n->firmware,sizeof n->firmware,n->firmware_ready?"AX200 ucode staged (header verified)":"AX200 ucode missing or invalid");
     int alive=strstr(n->hardware,"firmware_upload: alive-verified-stopped")!=0;
-    copy_text(n->supplicant,sizeof n->supplicant,alive?"Firmware ALIVE verified; WPA not bound":
-        access("/usr/sbin/wpa_supplicant",X_OK)==0?"Supplicant present; transport not ready":"WPA supplicant not installed");
+    int running=strstr(n->hardware,"wifi_transport: host-command-ready")!=0;
+    copy_text(n->supplicant,sizeof n->supplicant,running?"AX200 NVM initialized; WPA backend pending":alive?"Firmware ALIVE verified; WPA not bound":
+        access("/usr/sbin/wpa_supplicant",X_OK)==0?"Supplicant present; transport not ready":access("/usr/bin/wpa_passphrase",X_OK)==0?"WPA key tool installed; backend pending":"WPA supplicant not installed");
 }
 static const char *const policy_names[]={"firmware","balanced","performance","powersave","dynamic"};
 static void settings_refresh(Settings *s,uint64_t now){
@@ -779,11 +780,12 @@ static void draw_network(Canvas *c,Rect r,const Network *n){
     canvas_text(c,(Rect){r.x+12,r.y+111,r.w-24,42},n->supplicant,MUTED,1);
     canvas_round(c,(Rect){r.x+10,r.y+158,r.w-20,34},8,CARD,240);
     const char *status=strstr(n->hardware,"ax200_dma_quarantined: true")?"DMA quarantined - reboot required":
-        strstr(n->hardware,"firmware_upload: alive-verified-stopped")?"Firmware ALIVE - offline, association pending":
+        strstr(n->hardware,"wifi_transport: host-command-ready")?"Firmware initialized - not associated":
+        strstr(n->hardware,"firmware_upload: alive-verified-stopped")?"Firmware ALIVE - run mirage-wifi enable":
         strstr(n->hardware,"firmware_upload: attempt-failed")?"Startup failed - see /proc/network":
         (strstr(n->hardware,"ax200_dma_prepare: ")&&!strstr(n->hardware,"ax200_dma_prepare: not-attempted")&&
             !strstr(n->hardware,"ax200_dma_prepare: candidate-domain-verified"))?"DMA startup blocked - see mirage-netcheck --status":
-        strstr(n->hardware,"ax200_csr_probe: csr-verified")?"Run mirage-netcheck --start-firmware":
+        strstr(n->hardware,"ax200_csr_probe: csr-verified")?"Run mirage-wifi enable":
         "Offline - radio transport not initialized";
     canvas_text(c,(Rect){r.x+18,r.y+165,r.w-36,23},status,TEXT,1);
     if(r.h>220)canvas_mono(c,(Rect){r.x+12,r.y+205,r.w-24,r.h-217},n->hardware,TEXT);

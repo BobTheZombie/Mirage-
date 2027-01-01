@@ -242,6 +242,8 @@ pub(crate) fn domain_test<const MAX:usize>(security:&SecurityKernel<MAX>,owner:P
 }
 pub(crate) fn ax200_status(out:&mut impl Write)->core::fmt::Result{amdvi::wifi_status(out)}
 
-pub(crate) fn ax200_test<const MAX:usize>(security:&SecurityKernel<MAX>,owner:ProcessId,blob:&[u8],live:bool)->KernelResult<u64>{
-    amdvi::wifi_test(security,owner,blob,live)
+pub(crate) fn ax200_test<const MAX:usize>(security:&SecurityKernel<MAX>,owner:ProcessId,blob:&[u8],mode:u8)->KernelResult<u64>{
+    amdvi::wifi_test(security,owner,blob,mode)
 }
+
+pub(crate) fn ax200_control<const MAX:usize>(security:&SecurityKernel<MAX>,owner:ProcessId,stop:bool)->KernelResult<u64>{amdvi::wifi_control(security,owner,stop)}

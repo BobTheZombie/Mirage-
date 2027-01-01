@@ -239,6 +239,8 @@ fn exercise<const MAX:usize>(security:&SecurityKernel<MAX>,owner:ProcessId,targe
 pub(super) fn gpu_test<const MAX:usize>(security:&SecurityKernel<MAX>,owner:ProcessId,registers:bool)->KernelResult<u64>{
     let _guard=TEST_LOCK.lock();
     privileged(security,owner)?;
+    #[cfg(all(feature="hw-intel-wifi",target_os="none",not(test),not(feature="emergency-boot")))]
+    if registers&&crate::arch::x86_64::ax200::is_live(){return Err(failed());}
     if !cfg!(feature="hw-amdgpu"){return Err(failed());}
     let target=candidate(0x1002,0x1636,1,&GPU)?;
     if registers {
@@ -286,8 +288,11 @@ fn gpu_aperture_plan(data:&mut Staging)->KernelResult<()>{
 }
 /// Offline context/table verification or explicitly requested real AX200
 /// boot attempt. No global IOMMU changes; identity admission is rechecked.
-pub(super) fn wifi_test<const MAX:usize>(security:&SecurityKernel<MAX>,owner:ProcessId,blob:&[u8],live:bool)->KernelResult<u64>{
+pub(super) fn wifi_test<const MAX:usize>(security:&SecurityKernel<MAX>,owner:ProcessId,blob:&[u8],mode:u8)->KernelResult<u64>{
     let _guard=TEST_LOCK.lock();
+    let live=mode!=0;
+    #[cfg(all(feature="hw-intel-wifi",target_os="none",not(test),not(feature="emergency-boot")))]
+    if crate::arch::x86_64::ax200::is_live(){return Err(failed());}
     *WIFI.lock()=Report{status:"supervisor-capability-check",..EMPTY};
     privileged(security,owner).map_err(|e|{WIFI.lock().status="supervisor-pci-dma-capability-denied";e})?;
     if !cfg!(feature="hw-intel-wifi")||blob.len()>BLOB_LIMIT||blob.len()<88{return Err(KernelError::InvalidArgument);}
@@ -304,7 +309,8 @@ pub(super) fn wifi_test<const MAX:usize>(security:&SecurityKernel<MAX>,owner:Pro
         };
         return Err(KernelError::InvalidArgument);
     }};
-    let pages=plan.pages;
+    let pages=plan.pages+if mode==2{1}else{0};
+    if mode>2||pages>ax::MAX_PAGES{return Err(KernelError::InvalidArgument);}
     let revision=if live{
         #[cfg(all(feature="hw-intel-wifi",target_os="none",not(test),not(feature="emergency-boot")))]
         {
@@ -357,10 +363,15 @@ pub(super) fn wifi_test<const MAX:usize>(security:&SecurityKernel<MAX>,owner:Pro
     if live{
         #[cfg(all(feature="hw-intel-wifi",target_os="none",not(test),not(feature="emergency-boot")))]
         {
-            let (ok,pin)=crate::arch::x86_64::ax200::boot_test(&data,base);
-            if pin{QUARANTINED.fetch_add(pages as u64,Ordering::Relaxed);core::mem::forget(data);}
-            else{drop(data);}
-            WIFI.lock().status=if pin{"identity-dma-quarantined"}else if ok{"identity-firmware-alive-stopped"}else{"identity-firmware-start-failed"};
+            let (ok,pin)=if mode==2{
+                crate::arch::x86_64::ax200::start_live(data,base,plan.pages)
+            }else{
+                let result=crate::arch::x86_64::ax200::boot_test(&mut data,base);
+                if result.1{core::mem::forget(data);}else{drop(data);}
+                result
+            };
+            if pin{QUARANTINED.fetch_add(pages as u64,Ordering::Relaxed);}
+            WIFI.lock().status=if pin{"identity-dma-quarantined"}else if ok&&mode==2{"identity-host-command-running"}else if ok{"identity-firmware-alive-stopped"}else{"identity-firmware-start-failed"};
             return if ok{Ok(pages as u64)}else{Err(failed())};
         }
         #[cfg(not(all(feature="hw-intel-wifi",target_os="none",not(test),not(feature="emergency-boot"))))]
@@ -371,6 +382,26 @@ pub(super) fn wifi_test<const MAX:usize>(security:&SecurityKernel<MAX>,owner:Pro
     for direction in &mut directions[ax::USED_PAGE..=ax::STATUS_PAGE]{*direction=table::Direction::ToMemory;}
     for direction in &mut directions[ax::RX_FIRST..ax::FW_FIRST]{*direction=table::Direction::ToMemory;}
     exercise(security,owner,target,2,data,&directions,false,&WIFI)
+}
+pub(super) fn wifi_control<const MAX:usize>(security:&SecurityKernel<MAX>,owner:ProcessId,stop:bool)->KernelResult<u64>{
+    let _guard=TEST_LOCK.lock();
+    privileged(security,owner)?;
+    #[cfg(all(feature="hw-intel-wifi",target_os="none",not(test),not(feature="emergency-boot")))]
+    {
+        use crate::arch::x86_64::ax200;
+        let (base,pages)=ax200::live_span().ok_or_else(failed)?;
+        let (mmio,_)=ax200::identity().ok_or_else(failed)?;
+        for right in [CapabilityRight::Read,CapabilityRight::Write,CapabilityRight::Control]{
+            security.check_capability(owner,CapabilityObject::MmioRegion{base:mmio,length:8192},right).map_err(|_|denied())?;
+            for i in 0..pages{security.check_capability(owner,CapabilityObject::DmaRegion{base:base+i as u64*PAGE as u64,length:PAGE as u64},right).map_err(|_|denied())?;}
+        }
+        let (ok,pin)=ax200::control_live(stop);
+        if pin!=0{QUARANTINED.fetch_add(pin as u64,Ordering::Relaxed);}
+        WIFI.lock().status=if pin!=0{"identity-dma-quarantined"}else if ok&&stop{"identity-initialized-stopped"}else if ok{"identity-host-command-running"}else{"identity-transport-failed"};
+        if ok{Ok(0)}else{Err(failed())}
+    }
+    #[cfg(not(all(feature="hw-intel-wifi",target_os="none",not(test),not(feature="emergency-boot"))))]
+    {let _=stop;Err(failed())}
 }
 pub(super) fn wifi_status(out:&mut impl Write)->core::fmt::Result{
     let report=*WIFI.lock();

@@ -115,6 +115,9 @@ network-tools: gnu-sysroot
 	+$(MAKE) -C userspace/network SYSROOT="$(abspath $(BUILD_DIR)/sysroot)" OBJDIR="$(abspath $(BUILD_DIR)/network)"
 install-network-tools: network-tools
 	install -Dm755 "$(BUILD_DIR)/network/mirage-netcheck" "$(BUILD_DIR)/rootfs/usr/bin/mirage-netcheck"
+	install -Dm755 "$(BUILD_DIR)/network/mirage-netcheck" "$(BUILD_DIR)/rootfs/usr/bin/mirage-wifi"
+	install -Dm755 "$(BUILD_DIR)/network/wpa_passphrase" "$(BUILD_DIR)/rootfs/usr/bin/wpa_passphrase"
+	install -Dm644 userspace/network/hostap/README "$(BUILD_DIR)/rootfs/usr/share/doc/wpa_passphrase/LICENSE"
 install-wpa-supplicant:
 	@test -n "$(WPA_SUPPLICANT_BIN)" -a -f "$(WPA_SUPPLICANT_BIN)" -a -s "$(WPA_SUPPLICANT_LICENSE)" || { echo "Supply WPA_SUPPLICANT_BIN (native Mirage ABI) and WPA_SUPPLICANT_LICENSE" >&2; exit 1; }
 	python3 tools/check-user-elf.py "$(WPA_SUPPLICANT_BIN)"
@@ -522,6 +525,9 @@ ifeq ($(WIFI_FIRMWARE),1)
 endif
 ifeq ($(NETWORK_TOOLS),1)
 	test -x $(BUILD_DIR)/qfs-staging/usr/bin/mirage-netcheck
+	test -x $(BUILD_DIR)/qfs-staging/usr/bin/mirage-wifi
+	test -x $(BUILD_DIR)/qfs-staging/usr/bin/wpa_passphrase
+	test -s $(BUILD_DIR)/qfs-staging/usr/share/doc/wpa_passphrase/LICENSE
 endif
 ifeq ($(WPA_SUPPLICANT),1)
 	test -x $(BUILD_DIR)/qfs-staging/usr/sbin/wpa_supplicant

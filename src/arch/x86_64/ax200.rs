@@ -5,6 +5,7 @@
 use super::{boot::BootInfo,dma_remap,interrupts,io,pci_config_address,pci_probe_read_u32,scan_pci_devices,PciProbeFunction};
 use crate::kernel::{dma::Staging,sync::SpinLock,time::KERNEL_TIME};
 use crate::kernel::services::network::ax200_context::{self as wire,PAGE};
+use crate::kernel::services::network::ax200_hcmd::{self as hcmd,Command,NvmInfo,RxCursor};
 use core::{fmt::Write,sync::atomic::{fence,Ordering}};
 
 const HW_IF:u64=0;const INT:u64=8;const INT_MASK:u64=12;
@@ -20,12 +21,20 @@ const ID:u32=0x2723_8086;
 #[derive(Clone,Copy)]
 struct Board{pci:PciProbeFunction,base:u64,bytes:u64,first:u64,second:u64,command:u16,raw_low:u32,raw_high:u32,revision:u32,rf:u32,gp:u32}
 #[derive(Clone,Copy)]
-struct Report{stage:&'static str,irq:u32,gp:u32,reset:u32,alive:u16,rx:usize,quarantined:bool}
-const EMPTY:Report=Report{stage:"not-attempted",irq:0,gp:0,reset:0,alive:0,rx:0,quarantined:false};
+struct Report{stage:&'static str,irq:u32,gp:u32,reset:u32,alive:u16,rx:usize,quarantined:bool,live:bool,init:bool,commands:u32,responses:u32,nvm:Option<NvmInfo>,mac:[u8;6]}
+const EMPTY:Report=Report{stage:"not-attempted",irq:0,gp:0,reset:0,alive:0,rx:0,quarantined:false,live:false,init:false,commands:0,responses:0,nvm:None,mac:[0;6]};
 static BOARD:SpinLock<Option<Board>>=SpinLock::new(None);
 static PROBE:SpinLock<&'static str>=SpinLock::new("not-probed");
 static REPORT:SpinLock<Report>=SpinLock::new(EMPTY);
 static RUN:SpinLock<()>=SpinLock::new(());
+struct Session{cursor:RxCursor,tx:usize,init:bool}
+struct Live{board:Board,data:Staging,base:u64,session:Session}
+static LIVE:SpinLock<Option<Live>>=SpinLock::new(None);
+static ZERO_PAGE:[u8;PAGE]=[0;PAGE];
+pub(crate) fn is_live()->bool{REPORT.lock().live}
+pub(crate) fn live_span()->Option<(u64,usize)>{
+    LIVE.lock().as_ref().map(|l|(l.base,l.data.pages.len()))
+}
 
 type Result<T>=core::result::Result<T,&'static str>;
 fn cfg(f:PciProbeFunction,o:u8)->u32{pci_probe_read_u32(f,o)}
@@ -131,9 +140,14 @@ pub(super) fn probe(boot:&BootInfo){
 pub(crate) fn identity()->Option<(u64,u16)>{BOARD.lock().as_ref().map(|b|(b.base,b.revision as u16))}
 pub(crate) fn diagnostics(out:&mut impl Write)->core::fmt::Result{
     let r=*REPORT.lock();
-    writeln!(out,"firmware_upload: {}",if r.stage=="alive-received-device-stopped"{"alive-verified-stopped"}else if r.stage=="not-attempted"{"not-started"}else{"attempt-failed"})?;
+    writeln!(out,"firmware_upload: {}",if r.live{"alive-verified-running"}else if r.stage=="alive-received-device-stopped"||r.stage=="initialized-device-stopped"{"alive-verified-stopped"}else if r.stage=="not-attempted"{"not-started"}else{"attempt-failed"})?;
     writeln!(out,"ax200_csr_probe: {}\nax200_start_stage: {}\nax200_alive_status: {:#06x}\nax200_rx_completions: {}\nax200_dma_quarantined: {}",
         *PROBE.lock(),r.stage,r.alive,r.rx,r.quarantined)?;
+    writeln!(out,"ax200_host_commands: {}\nax200_host_responses: {}\nax200_init_complete: {}",r.commands,r.responses,r.init)?;
+    if let Some(n)=r.nvm{
+        writeln!(out,"ax200_nvm: version={} board={} addresses={} sku={:#x} tx={:#x} rx={:#x} lar={} valid_channels={}/{}",n.version,n.board,n.addresses,n.sku,n.tx,n.rx,n.lar,n.valid,n.channels)?;
+        let m=r.mac;writeln!(out,"ax200_mac: {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",m[0],m[1],m[2],m[3],m[4],m[5])?;
+    }
     if let Some(b)=*BOARD.lock(){writeln!(out,"ax200_csr: hw_rev={:#x} rf_id={:#x} gp={:#x} bar={:#x}+{:#x} pci_command={:#x}",
         b.revision,b.rf,b.gp,b.base,b.bytes,b.command)?;}
     writeln!(out,"ax200_last_registers: irq={:#x} gp={:#x} reset={:#x}",r.irq,r.gp,r.reset)
@@ -175,13 +189,26 @@ fn kick(board:Board,context:u64)->Result<()>{
 }
 /// One bounded firmware exercise. Never leaves a running radio or releases
 /// pages on uncertain stop. Caller must pin data forever on quarantine.
-pub(crate) fn boot_test(data:&Staging,physical:u64)->(bool,bool){
+pub(crate) fn boot_test(data:&mut Staging,physical:u64)->(bool,bool){
     let _serial=RUN.lock();
-    if REPORT.lock().quarantined{return (false,false);}
-    let Some(board)=*BOARD.lock()else{REPORT.lock().stage="csr-probe-required";return(false,false);};
+    let (ok,pin,_)=boot_core(data,physical,None);
+    (ok,pin)
+}
+pub(crate) fn start_live(mut data:Staging,physical:u64,command_page:usize)->(bool,bool){
+    let _serial=RUN.lock();
+    let (ok,pin,session)=boot_core(&mut data,physical,Some(command_page));
+    if let Some((board,session))=session{
+        *LIVE.lock()=Some(Live{board,data,base:physical,session});
+    }else if pin{core::mem::forget(data);}
+    (ok,pin)
+}
+fn boot_core(data:&mut Staging,physical:u64,command_page:Option<usize>)->(bool,bool,Option<(Board,Session)>){
+    if REPORT.lock().quarantined||LIVE.lock().is_some(){return(false,false,None);}
+    let Some(board)=*BOARD.lock()else{REPORT.lock().stage="csr-probe-required";return(false,false,None);};
     let mut r=EMPTY;
     // Check live remapping before exposing a physical address.
-    if let Err(e)=dma_remap::ax200_identity_admission(){r.stage=e;*REPORT.lock()=r;return(false,false);}
+    if let Err(e)=dma_remap::ax200_identity_admission(){r.stage=e;*REPORT.lock()=r;return(false,false,None);}
+    let mut session=Session{cursor:RxCursor::new(),tx:0,init:false};
     let mut attempted=false;let mut enabled=false;let mut started=false;let mut touched=false;
     let result=(||->Result<()>{
         board.enable(false)?;enabled=true;
@@ -208,6 +235,7 @@ pub(crate) fn boot_test(data:&Staging,physical:u64)->(bool,bool){
         // A CSR reason alone is not a valid ALIVE message. Decode actual
         // DMA-written used descriptors and bounded RX packets.
         let mut consumed=0usize;let mut seen=0u64;let mut malformed=false;
+        let mut ids=[0usize;wire::RX_POSTED];let mut alive=[0u8;144];let mut alive_len=0;
         let rx=wait(700_000_000,||{
             r.irq=board.read(INT);
             if r.irq==u32::MAX||r.irq&IRQ_ERROR!=0{malformed=true;return true;}
@@ -217,14 +245,21 @@ pub(crate) fn boot_test(data:&Staging,physical:u64)->(bool,bool){
             while consumed<closed{
                 let id=(data.volatile_u32(wire::USED_PAGE*PAGE+4*consumed)&0xfff)as usize;
                 if id==0||id>wire::RX_POSTED||seen&(1u64<<id)!=0{malformed=true;return true;}
-                seen|=1u64<<id;consumed+=1;r.rx=consumed;
+                ids[consumed]=id;seen|=1u64<<id;consumed+=1;r.rx=consumed;
                 // Multiple RX packets may be packed on 64-byte boundaries.
                 let mut at=0usize;
                 while at+12<=PAGE{
                     let mut head=[0u8;12];data.volatile_read((wire::RX_FIRST+id-1)*PAGE+at,&mut head);
                     let size=(u32::from_le_bytes(head[..4].try_into().unwrap())&0x3fff)as usize;
                     if size<4||size>PAGE-at-4{break;}
-                    if size>=72&&head[4]==1&&head[5]==0{r.alive=u16::from_le_bytes([head[8],head[9]]);return true;}
+                    if size>=72&&head[4]==1&&head[5]==0{
+                        r.alive=u16::from_le_bytes([head[8],head[9]]);
+                        alive_len=size-4;
+                        if command_page.is_some()&&alive_len<=alive.len(){
+                            data.volatile_read((wire::RX_FIRST+id-1)*PAGE+at+8,&mut alive[..alive_len]);
+                        }
+                        return true;
+                    }
                     at+=(size+4).div_ceil(64)*64;
                 }
             }
@@ -233,30 +268,155 @@ pub(crate) fn boot_test(data:&Staging,physical:u64)->(bool,bool){
         if malformed{return Err("rfh-completion-invalid-or-error");}
         if !rx{return Err("alive-notification-timeout");}
         if r.alive!=0xcafe{return Err("firmware-alive-rejected");}
+        if let Some(page)=command_page{
+            if page!=data.pages.len()-1||page<wire::FW_FIRST{return Err("command-page-invalid");}
+            if alive_len>alive.len()||hcmd::pnvm_required(&alive[..alive_len])?{return Err("pnvm-required-or-unknown");}
+            for &id in &ids[..consumed]{
+                session.cursor.consume(id)?;
+                recycle(board,data,physical,&mut session.cursor,id)?;
+            }
+            board.write(INT,IRQ_ALIVE|(1<<31));
+            initialize(board,data,physical,page,&mut session,&mut r)?;
+        }
         Ok(())
     })();
+    if result.is_ok()&&command_page.is_some(){
+        r.stage="nvm-initialized-running";r.live=true;r.gp=board.read(GP);r.reset=board.read(RESET);
+        *REPORT.lock()=r;
+        return (true,false,Some((board,session)));
+    }
     r.stage=result.err().unwrap_or("alive-received");
     // Capture telemetry before stopping. If the hardware may have seen a
     // pointer, do not reclaim any frames until stop+PCI BME readback.
     if enabled{
         r.gp=board.read(GP);r.reset=board.read(RESET);
         if attempted{
-            board.write(INT_MASK,0);
-            let stop=board.set(RESET,MASTER_STOP).is_ok()&&wait(50_000_000,||{
-                let v=board.read(RESET);v!=u32::MAX&&v&MASTER_STOPPED!=0
-            });
-            let bme=board.disable_master_keep_mmio();
-            if stop&&bme{
-                board.write(CONTEXT,0);board.write(CONTEXT+4,0);
-                let clear=board.context()==0;
-                let reset=board.set(RESET,1<<7).is_ok()&&delay(6_000_000);
-                board.clear(GP,INIT_DONE|MAC_REQUEST);
-                if !clear||!reset||!board.restore_command(){r.quarantined=true;}
-            }else{r.quarantined=true;let _=board.restore_command();}
+            r.quarantined=if command_page.is_some()&&started&&!owns(board){true}else{!stop_dma(board)};
         }else{if touched{board.write(INT_MASK,0);board.clear(GP,INIT_DONE|MAC_REQUEST);}if !board.restore_command(){r.stage="pci-restore-failed";}}
     }
     if r.quarantined{r.stage="dma-stop-unconfirmed-quarantined";}
     let success=started&&r.alive==0xcafe&&!r.quarantined&&r.stage=="alive-received";
     if success{r.stage="alive-received-device-stopped";}
-    *REPORT.lock()=r;(success,r.quarantined)
+    *REPORT.lock()=r;(success,r.quarantined,None)
+}
+
+
+// Do not return DMA pages while a device may still own them.
+fn stop_dma(board:Board)->bool{
+    board.write(INT_MASK,0);
+    let stopped=board.set(RESET,MASTER_STOP).is_ok()&&wait(50_000_000,||{
+        let v=board.read(RESET);v!=u32::MAX&&v&MASTER_STOPPED!=0
+    });
+    let bme=board.disable_master_keep_mmio();
+    if !stopped||!bme{let _=board.restore_command();return false;}
+    board.write(CONTEXT,0);board.write(CONTEXT+4,0);
+    let clear=board.context()==0;
+    let reset=board.set(RESET,1<<7).is_ok()&&delay(6_000_000);
+    board.clear(GP,INIT_DONE|MAC_REQUEST);
+    let restored=board.restore_command();
+    clear&&reset&&restored
+}
+fn owns(board:Board)->bool{config(||board.config_valid()&&
+    cfg(board.pci,4)as u16==(board.command|2|4|INTX_DISABLE))}
+fn recycle(board:Board,data:&mut Staging,base:u64,cursor:&mut RxCursor,id:usize)->Result<()>{
+    let offset=(wire::RX_FIRST+id-1)*PAGE;
+    data.write(offset,&ZERO_PAGE);
+    let rbd=wire::free_descriptor(base+offset as u64,id as u16).map_err(|_|"rx-repost-address-invalid")?;
+    data.write(wire::FREE_PAGE*PAGE+cursor.write*8,&rbd);
+    if let Some(w)=cursor.repost(id)?{
+        fence(Ordering::Release);board.write(RX_DOORBELL,w as u32);
+    }
+    Ok(())
+}
+struct Reply{bytes:[u8;hcmd::MAX_REPLY],len:usize,received:bool}
+impl Reply{fn new()->Self{Self{bytes:[0;hcmd::MAX_REPLY],len:0,received:false}}}
+fn drain(board:Board,data:&mut Staging,base:u64,s:&mut Session,r:&mut Report,
+         expected:Option<(Command,usize)>,reply:&mut Reply)->Result<()>{
+    r.irq=board.read(INT);
+    if r.irq==u32::MAX||r.irq&IRQ_ERROR!=0{return Err("host-command-hardware-error");}
+    let closed=(data.volatile_u16(wire::STATUS_PAGE*PAGE)&0xfff)as usize;
+    fence(Ordering::Acquire);
+    let count=s.cursor.count(closed%wire::RX_ENTRIES)?;
+    for _ in 0..count{
+        let id=(data.volatile_u32(wire::USED_PAGE*PAGE+s.cursor.read*4)&0xfff)as usize;
+        s.cursor.consume(id)?;
+        r.rx=r.rx.saturating_add(1);
+        let offset=(wire::RX_FIRST+id-1)*PAGE;
+        let mut at=0;
+        while at+8<=PAGE{
+            let mut head=[0;8];data.volatile_read(offset+at,&mut head);
+            let Some(p)=hcmd::Packet::parse(&head,PAGE-at)?else{break;};
+            if (p.group,p.opcode)==(0,2){return Err("firmware-command-error-notification");}
+            if (p.group,p.opcode)==(0,4)&&(p.sequence&0x8000)!=0{s.init=true;r.init=true;}
+            if let Some((cmd,index))=expected{
+                if p.completes(cmd,index){
+                    if reply.received||p.payload>reply.bytes.len(){return Err("host-command-reply-invalid");}
+                    data.volatile_read(offset+at+8,&mut reply.bytes[..p.payload]);
+                    reply.len=p.payload;reply.received=true;r.responses=r.responses.saturating_add(1);
+                }
+            }
+            at+=p.padded;
+        }
+        recycle(board,data,base,&mut s.cursor,id)?;
+    }
+    board.write(INT,r.irq&(IRQ_ALIVE|(1<<31)|(1<<3)));
+    Ok(())
+}
+fn send(board:Board,data:&mut Staging,base:u64,page:usize,s:&mut Session,r:&mut Report,cmd:Command)->Result<Reply>{
+    if !owns(board){return Err("pci-command-owner-changed");}
+    dma_remap::ax200_identity_admission()?;
+    let index=s.tx;
+    let bytes=cmd.encode(index).ok_or("command-index-invalid")?;
+    let offset=page*PAGE+index*hcmd::TX_SLOT_BYTES;
+    let descriptor=wire::command_descriptor(base+offset as u64,bytes.len()as u16).map_err(|_|"command-descriptor-invalid")?;
+    data.write(offset,&bytes);
+    data.write(wire::COMMAND_PAGE*PAGE+index*wire::TX_DESCRIPTOR_BYTES,&descriptor);
+    fence(Ordering::Release);
+    s.tx=(index+1)%wire::TX_ENTRIES;r.commands=r.commands.saturating_add(1);
+    board.write(hcmd::CSR_TX_DOORBELL,s.tx as u32);
+    let mut reply=Reply::new();let mut fault=None;
+    let done=wait(700_000_000,||{
+        if let Err(e)=drain(board,data,base,s,r,Some((cmd,index)),&mut reply){fault=Some(e);return true;}
+        reply.received
+    });
+    if let Some(e)=fault{return Err(e);}
+    if !done{return Err(match cmd{Command::InitConfig=>"init-config-response-timeout",Command::NvmComplete=>"nvm-complete-response-timeout",Command::NvmInfo=>"nvm-info-response-timeout"});}
+    Ok(reply)
+}
+fn initialize(board:Board,data:&mut Staging,base:u64,page:usize,s:&mut Session,r:&mut Report)->Result<()>{
+    send(board,data,base,page,s,r,Command::InitConfig)?;
+    send(board,data,base,page,s,r,Command::NvmComplete)?;
+    let mut fault=None;let mut reply=Reply::new();
+    let done=wait(1_400_000_000,||{
+        if s.init{return true;}
+        if let Err(e)=drain(board,data,base,s,r,None,&mut reply){fault=Some(e);return true;}
+        s.init
+    });
+    if let Some(e)=fault{return Err(e);}
+    if !done{return Err("init-complete-notification-timeout");}
+    let reply=send(board,data,base,page,s,r,Command::NvmInfo)?;
+    let nvm=NvmInfo::parse(&reply.bytes[..reply.len])?;
+    let mac=hcmd::mac_from_csr(board.read(0x388),board.read(0x38c))
+        .or_else(||hcmd::mac_from_csr(board.read(0x380),board.read(0x384))).ok_or("nvm-mac-invalid")?;
+    r.nvm=Some(nvm);r.mac=mac;Ok(())
+}
+/// Called only through the capability-checked DMA service. On error retire
+/// the entire session or pin it if ownership/quiescence cannot be proved.
+pub(crate) fn control_live(stop:bool)->(bool,usize){
+    let _serial=RUN.lock();
+    let active={LIVE.lock().take()};
+    let Some(mut l)=active else{return(false,0);};
+    let mut r=*REPORT.lock();
+    let owned=owns(l.board);
+    let result=if !owned{Err("pci-command-owner-changed")}
+        else if stop{Ok(())}
+        else{dma_remap::ax200_identity_admission().and_then(|()|drain(l.board,&mut l.data,l.base,&mut l.session,&mut r,None,&mut Reply::new()))};
+    if !stop&&result.is_ok(){
+        *REPORT.lock()=r;*LIVE.lock()=Some(l);return(true,0);
+    }
+    r.live=false;
+    r.quarantined=!owned||!stop_dma(l.board);
+    let pinned=if r.quarantined{let n=l.data.pages.len();core::mem::forget(l.data);n}else{0};
+    r.stage=if pinned!=0{"dma-stop-unconfirmed-quarantined"}else{result.err().unwrap_or("initialized-device-stopped")};
+    *REPORT.lock()=r;(stop&&result.is_ok()&&pinned==0,pinned)
 }
