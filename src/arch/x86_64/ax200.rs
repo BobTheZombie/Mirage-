@@ -181,7 +181,7 @@ pub(crate) fn boot_test(data:&Staging,physical:u64)->(bool,bool){
     let Some(board)=*BOARD.lock()else{REPORT.lock().stage="csr-probe-required";return(false,false);};
     let mut r=EMPTY;
     // Check live remapping before exposing a physical address.
-    if !dma_remap::ax200_identity_live(){r.stage="live-identity-admission-denied";*REPORT.lock()=r;return(false,false);}
+    if let Err(e)=dma_remap::ax200_identity_admission(){r.stage=e;*REPORT.lock()=r;return(false,false);}
     let mut attempted=false;let mut enabled=false;let mut started=false;let mut touched=false;
     let result=(||->Result<()>{
         board.enable(false)?;enabled=true;
@@ -191,7 +191,7 @@ pub(crate) fn boot_test(data:&Staging,physical:u64)->(bool,bool){
         board.set(RESET,1<<7)?;
         if !delay(6_000_000){return Err("reset-delay-unavailable");}
         clock(board)?;
-        if !dma_remap::ax200_identity_live(){return Err("identity-state-changed");}
+        dma_remap::ax200_identity_admission()?;
         attempted=true;
         kick(board,physical)?;
         started=true;

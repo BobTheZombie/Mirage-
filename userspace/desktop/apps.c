@@ -781,6 +781,8 @@ static void draw_network(Canvas *c,Rect r,const Network *n){
     const char *status=strstr(n->hardware,"ax200_dma_quarantined: true")?"DMA quarantined - reboot required":
         strstr(n->hardware,"firmware_upload: alive-verified-stopped")?"Firmware ALIVE - offline, association pending":
         strstr(n->hardware,"firmware_upload: attempt-failed")?"Startup failed - see /proc/network":
+        (strstr(n->hardware,"ax200_dma_prepare: ")&&!strstr(n->hardware,"ax200_dma_prepare: not-attempted")&&
+            !strstr(n->hardware,"ax200_dma_prepare: candidate-domain-verified"))?"DMA startup blocked - see mirage-netcheck --status":
         strstr(n->hardware,"ax200_csr_probe: csr-verified")?"Run mirage-netcheck --start-firmware":
         "Offline - radio transport not initialized";
     canvas_text(c,(Rect){r.x+18,r.y+165,r.w-36,23},status,TEXT,1);

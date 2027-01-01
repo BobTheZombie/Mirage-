@@ -240,6 +240,8 @@ pub(crate) fn diagnostics(out: &mut impl Write) -> core::fmt::Result {
 pub(crate) fn domain_test<const MAX:usize>(security:&SecurityKernel<MAX>,owner:ProcessId,registers:bool)->KernelResult<u64>{
     amdvi::gpu_test(security,owner,registers)
 }
+pub(crate) fn ax200_status(out:&mut impl Write)->core::fmt::Result{amdvi::wifi_status(out)}
+
 pub(crate) fn ax200_test<const MAX:usize>(security:&SecurityKernel<MAX>,owner:ProcessId,blob:&[u8],live:bool)->KernelResult<u64>{
     amdvi::wifi_test(security,owner,blob,live)
 }

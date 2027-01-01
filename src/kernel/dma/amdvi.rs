@@ -288,29 +288,46 @@ fn gpu_aperture_plan(data:&mut Staging)->KernelResult<()>{
 /// boot attempt. No global IOMMU changes; identity admission is rechecked.
 pub(super) fn wifi_test<const MAX:usize>(security:&SecurityKernel<MAX>,owner:ProcessId,blob:&[u8],live:bool)->KernelResult<u64>{
     let _guard=TEST_LOCK.lock();
-    privileged(security,owner)?;
+    *WIFI.lock()=Report{status:"supervisor-capability-check",..EMPTY};
+    privileged(security,owner).map_err(|e|{WIFI.lock().status="supervisor-pci-dma-capability-denied";e})?;
     if !cfg!(feature="hw-intel-wifi")||blob.len()>BLOB_LIMIT||blob.len()<88{return Err(KernelError::InvalidArgument);}
     let target=candidate(0x8086,0x2723,2,&WIFI)?;
-    let mut copy=Vec::new();copy.try_reserve_exact(blob.len()).map_err(|_|KernelError::AllocationFailed)?;
+    let mut copy=Vec::new();copy.try_reserve_exact(blob.len()).map_err(|_|{WIFI.lock().status="firmware-copy-allocation-failed";KernelError::AllocationFailed})?;
     copy.extend_from_slice(blob);
-    let plan=match ax::Plan::parse(&copy){Ok(p)=>p,Err(_)=>{WIFI.lock().status="runtime-firmware-layout-invalid";return Err(KernelError::InvalidArgument);}};
+    let plan=match ax::Plan::parse(&copy){Ok(p)=>p,Err(e)=>{
+        WIFI.lock().status=match e{
+            ax::Error::Firmware=>"runtime-firmware-header-or-record-invalid",
+            ax::Error::Separator=>"runtime-firmware-image-separator-invalid",
+            ax::Error::Section=>"runtime-firmware-section-invalid",
+            ax::Error::Capacity=>"runtime-firmware-context-capacity",
+            ax::Error::Address=>"runtime-firmware-address-invalid",
+        };
+        return Err(KernelError::InvalidArgument);
+    }};
     let pages=plan.pages;
     let revision=if live{
         #[cfg(all(feature="hw-intel-wifi",target_os="none",not(test),not(feature="emergency-boot")))]
         {
             let Some((base,rev))=crate::arch::x86_64::ax200::identity()else{WIFI.lock().status="ax200-csr-probe-required";return Err(failed());};
-            if !dma_remap::ax200_identity_live(){WIFI.lock().status="identity-dma-admission-denied";return Err(failed());}
+            if let Err(e)=dma_remap::ax200_identity_admission(){WIFI.lock().status=e;return Err(failed());}
             if u32::from_le_bytes(copy[72..76].try_into().unwrap())!=72{WIFI.lock().status="ax200-api-72-required";return Err(failed());}
             for right in [CapabilityRight::Read,CapabilityRight::Write,CapabilityRight::Control]{
-                security.check_capability(owner,CapabilityObject::MmioRegion{base,length:8192},right).map_err(|_|denied())?;
+                security.check_capability(owner,CapabilityObject::MmioRegion{base,length:8192},right)
+                    .map_err(|_|{WIFI.lock().status="ax200-mmio-capability-denied";denied()})?;
             }
             rev
         }
         #[cfg(not(all(feature="hw-intel-wifi",target_os="none",not(test),not(feature="emergency-boot"))))]
         {return Err(failed());}
     }else{0x340}; // synthetic revision for offline encoding, not hardware
-    let mut data=(if live{Staging::new_contiguous(pages,1,32)}else{Staging::new(pages*PAGE)}).map_err(kernel_error)?;
-    data.authorize(security,owner)?;
+    let mut data=(if live{Staging::new_contiguous(pages,1,32)}else{Staging::new(pages*PAGE)})
+        .map_err(|e|{WIFI.lock().status=match e{
+            super::Error::Invalid=>"ax200-dma-allocation-invalid",
+            super::Error::Unavailable=>"ax200-dma-frame-unverified",
+            super::Error::OutOfMemory=>"ax200-dma-contiguous-allocation-failed",
+        };kernel_error(e)})?;
+    data.authorize(security,owner).map_err(|e|{WIFI.lock().status="ax200-dma-frame-capability-denied";e})?;
+    WIFI.lock().status="ax200-context-layout-or-readback-failed";
     let base=if live{data.pages[0].phys}else{IOVA};
     if live&&data.pages.iter().enumerate().any(|(i,p)|p.phys!=base+i as u64*PAGE as u64){return Err(failed());}
     let context=plan.context(base,revision).map_err(|_|failed())?;
@@ -354,6 +371,11 @@ pub(super) fn wifi_test<const MAX:usize>(security:&SecurityKernel<MAX>,owner:Pro
     for direction in &mut directions[ax::USED_PAGE..=ax::STATUS_PAGE]{*direction=table::Direction::ToMemory;}
     for direction in &mut directions[ax::RX_FIRST..ax::FW_FIRST]{*direction=table::Direction::ToMemory;}
     exercise(security,owner,target,2,data,&directions,false,&WIFI)
+}
+pub(super) fn wifi_status(out:&mut impl Write)->core::fmt::Result{
+    let report=*WIFI.lock();
+    writeln!(out,"ax200_dma_prepare: {}\nax200_requester: {:04x} source={:04x} pages={} ivmd={}",
+        report.status,report.requester,report.source,report.pages,report.ivmd)
 }
 pub(super) fn diagnostics(out:&mut impl Write)->core::fmt::Result{
     for (name,report) in [("renoir",*GPU.lock()),("ax200",*WIFI.lock())]{

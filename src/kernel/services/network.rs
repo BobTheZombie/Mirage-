@@ -157,7 +157,8 @@ pub(crate) fn diagnostics(out:&mut impl core::fmt::Write,registered:bool)->core:
     crate::arch::x86_64::ax200::diagnostics(out)?;
     #[cfg(not(all(feature="hw-intel-wifi",target_os="none",not(test),not(feature="emergency-boot"))))]
     writeln!(out,"firmware_upload: not-supported")?;
-    writeln!(out,"wifi_dma: not-authorized\ninterface_link: down\naccess_point_scan: unavailable\ndhcp_client: not-bound\ndns_resolver: not-bound\ntls_transport: not-bound")?;
+    crate::kernel::dma::ax200_status(out)?;
+    writeln!(out,"wifi_dma: not-active\ninterface_link: down\naccess_point_scan: unavailable\ndhcp_client: not-bound\ndns_resolver: not-bound\ntls_transport: not-bound")?;
     for d in devices.iter().flatten(){
         writeln!(out,"device: {} {:?} {:04x}:{:04x} subclass={:02x}",
             d.name,d.location,d.vendor_id.unwrap_or(0),d.device_id.unwrap_or(0),d.subclass.unwrap_or(0))?;
