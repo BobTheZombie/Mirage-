@@ -4,9 +4,10 @@
 mod codec;
 #[cfg(feature="hw-hda-playback")]
 pub(crate) mod playback;
-use super::{boot::{BootInfo,MemoryRegionKind}, interrupts, io, paging,
+use super::{boot::BootInfo, interrupts, io,
     pci_config_address,pci_probe_read_u32,scan_pci_devices,PciProbeFunction};
-use crate::kernel::{mmio::{self,MmioFlags,PhysAddr},sync::SpinLock};
+use crate::kernel::sync::SpinLock;
+use super::dma_remap::{checked_page,safe_extent};
 use core::fmt::Write;
 
 #[derive(Clone, Copy)]
@@ -60,33 +61,6 @@ fn size_bar(f:PciProbeFunction,wide:bool,quiescent:bool)->Result<u64,&'static st
         result
     })
 }
-fn safe_extent(boot:&BootInfo,base:u64,bytes:u64)->bool {
-    let Some(end)=base.checked_add(bytes) else{return false;};
-    if base<0x100000||end>1u64<<52||bytes==0{return false;}
-    let Some(map)=boot.memory_map else{return false;};
-    if map.is_empty(){return false;}
-    for i in 0..map.len(){
-        let Some(e)=map.entry(i)else{return false;};
-        let Some(e_end)=e.base.0.checked_add(e.length)else{return false;};
-        if base<e_end && e.base.0<end && e.kind!=MemoryRegionKind::Reserved{return false;}
-    }
-    if let Some(fb)=boot.framebuffer {
-        let fb_base=paging::AddressTranslator::new(boot).physical_for_virtual(fb.address.0);
-        let Some(fb_end)=fb.pitch.checked_mul(fb.height).and_then(|n|fb_base.checked_add(n)) else{return false;};
-        if base<fb_end && fb_base<end{return false;}
-    }
-    true
-}
-/// Read a standard HDA global page only after validating the BAR base and
-/// exclusion from normal memory. Required before taking over pre-enabled BME.
-fn checked_page(boot:&BootInfo,base:u64,writable:bool)->Result<u64,&'static str>{
-    if base%4096!=0||!safe_extent(boot,base,4096){return Err("bar0-memory-conflict");}
-    let flags=if writable{MmioFlags::DEVICE}else{MmioFlags::READ};
-    let m=mmio::map_mmio(PhysAddr(base),4096,flags).map_err(|_|"bar0-map-failed")?;
-    let p=paging::walk_kernel_page_tables(m.virt.0).ok_or("bar0-map-unverified")?;
-    if p.physical!=Some(base)||p.pte&(1<<63)==0||p.pte&(1<<4)==0||p.pte&4!=0||(p.pte&2!=0)!=writable{return Err("bar0-map-unverified");}
-    Ok(m.virt.0)
-}
 fn idle_page(base:u64)->bool{
     unsafe{
         let read8=|o:u64|core::ptr::read_volatile((base+o) as *const u8);
@@ -102,8 +76,6 @@ fn idle_page(base:u64)->bool{
     }
 }
 pub(crate) fn probe(boot:&BootInfo) {
-    #[cfg(feature="hw-hda-playback")]
-    playback::admit_dma(boot);
     let mut reports=REPORTS.lock();
     *reports=[None;8];
     scan_pci_devices(|d|{

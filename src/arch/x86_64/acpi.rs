@@ -148,7 +148,7 @@ pub(crate) fn namespace_diagnostics(out:&mut impl Write)->core::fmt::Result{
 
 /// DMA identity admission must see a complete, checksum-validated root
 /// catalog. Absence of a table is useful only if discovery was complete.
-#[cfg(feature="hw-hda-playback")]
+#[cfg(any(feature="hw-hda-playback",feature="hw-amd-iommu"))]
 pub(super) fn dma_remapping_tables()->Option<[Option<&'static [u8]>;2]> {
     let guard=FIRMWARE.lock();
     let c=&guard.as_ref()?.catalog;

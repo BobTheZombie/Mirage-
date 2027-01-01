@@ -6,64 +6,21 @@ extern crate alloc;
 use self::alloc::vec::Vec;
 use core::fmt::Write;
 use mirage_gpu::runtime::{Backing, Command, Domain, Error, Graphics, MAX_COMMANDS, MAX_TRANSFER, PAGE_BYTES};
-use crate::kernel::{memory, sync::SpinLock};
-use crate::arch::x86_64::paging;
+use crate::kernel::sync::SpinLock;
 use mirage_platform::{PlatformDevice, PlatformRegistry};
 
 const ENABLED: bool = cfg!(all(feature="hw-graphics",target_os="none",not(test),not(feature="emergency-boot")));
-struct PinnedPage { phys: u64, virt: u64 }
-impl Drop for PinnedPage {
-    fn drop(&mut self) {
-        // Never submitted to hardware: no outstanding DMA to retire.
-        // Scrub before returning the frame to the general allocator.
-        unsafe { core::ptr::write_bytes(self.virt as *mut u8, 0, PAGE_BYTES); }
-        memory::deallocate_physical_frame(self.phys);
-    }
-}
-struct Pinned { pages: Vec<PinnedPage> }
-impl Pinned {
-    fn new(bytes: usize) -> Result<Self, Error> {
-        if !ENABLED || !memory::physical_allocator_initialized() { return Err(Error::Unavailable); }
-        let mut pages = Vec::new();
-        pages.try_reserve_exact(bytes / PAGE_BYTES).map_err(|_| Error::OutOfMemory)?;
-        for _ in 0..bytes / PAGE_BYTES {
-            let phys = memory::allocate_physical_frame().ok_or(Error::OutOfMemory)?;
-            let Some(virt) = paging::verified_writable_hhdm_frame(phys) else {
-                memory::deallocate_physical_frame(phys);
-                return Err(Error::Unavailable);
-            };
-            // The physical allocator owns this aligned frame until Drop. Each
-            // frame is individually verified; contiguity is never assumed.
-            unsafe { core::ptr::write_bytes(virt as *mut u8, 0, PAGE_BYTES); }
-            pages.push(PinnedPage { phys, virt });
-        }
-        Ok(Self { pages })
-    }
-    fn read(&self, mut offset: usize, mut out: &mut [u8]) {
-        while !out.is_empty() {
-            let at = offset % PAGE_BYTES;
-            let n = (PAGE_BYTES - at).min(out.len());
-            let page = &self.pages[offset / PAGE_BYTES];
-            unsafe { core::ptr::copy_nonoverlapping((page.virt as *const u8).add(at), out.as_mut_ptr(), n); }
-            offset += n; out = &mut out[n..];
-        }
-    }
-    fn write(&mut self, mut offset: usize, mut data: &[u8]) {
-        while !data.is_empty() {
-            let at = offset % PAGE_BYTES;
-            let n = (PAGE_BYTES - at).min(data.len());
-            let page = &self.pages[offset / PAGE_BYTES];
-            unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), (page.virt as *mut u8).add(at), n); }
-            offset += n; data = &data[n..];
-        }
-    }
+use crate::kernel::dma::{self, Staging as Pinned};
+fn dma_error(e: dma::Error) -> Error {
+    match e { dma::Error::Invalid => Error::Invalid, dma::Error::Unavailable => Error::Unavailable, dma::Error::OutOfMemory => Error::OutOfMemory }
 }
 enum Storage { System(Vec<u8>), Pinned(Pinned) }
 impl Storage {
     fn new(bytes: usize, domain: Domain) -> Result<Self, Error> {
         match domain {
             Domain::System => Ok(Self::System(zeroed(bytes)?)),
-            Domain::Pinned => Ok(Self::Pinned(Pinned::new(bytes)?)),
+            Domain::Pinned if !ENABLED => Err(Error::Unavailable),
+            Domain::Pinned => Ok(Self::Pinned(Pinned::new(bytes).map_err(dma_error)?)),
         }
     }
 }

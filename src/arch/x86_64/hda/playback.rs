@@ -2,8 +2,9 @@
 //! interrupts are masked; MTSS's BSP services link-position completion.
 //! DMA pages are allocator owned, never user pages; on unconfirmed stop,
 //! quarantine the pages and prohibit another open.
-use super::{codec::{self,Route,Verbs},idle_page,checked_page,write_command,
-    BootInfo,PciProbeFunction,pci_probe_read_u32,interrupts,io,paging};
+use super::{codec::{self,Route,Verbs},idle_page,write_command,
+    PciProbeFunction,pci_probe_read_u32,interrupts,io};
+use crate::arch::x86_64::paging;
 use crate::kernel::{memory,sync::SpinLock,time::KERNEL_TIME,fs::VfsError};
 use core::{fmt::Write,sync::atomic::{fence,Ordering}};
 
@@ -144,55 +145,6 @@ fn delay(ns:u64)->Result<()>{
     let start=now();wait(||now().saturating_sub(start)>=ns,"hda-clock-delay-unavailable")
 }
 
-/// A validated, disabled IOMMU (or complete ACPI root with no remapping
-/// descriptions) is a prerequisite to handing physical addresses to hardware.
-/// Never change translation configuration or invent device addresses.
-fn remap_units(bytes:&[u8],amd:bool,mut inspect:impl FnMut(u64,bool)->Result<()>)->Result<()>{
-    if bytes.len()<48{return Err("dma-remap-table-truncated");}
-    let mut pos=48;let mut count=0;
-    while pos<bytes.len(){
-        let hdr=bytes.get(pos..pos+4).ok_or("dma-remap-record-truncated")?;
-        let kind=if amd{u16::from(hdr[0])}else{u16::from_le_bytes([hdr[0],hdr[1]])};
-        let len=u16::from_le_bytes([hdr[2],hdr[3]]) as usize;
-        if len<4||pos.checked_add(len).is_none_or(|e|e>bytes.len()){return Err("dma-remap-record-invalid");}
-        let unit=if amd{matches!(kind,0x10|0x11|0x40)}else{kind==0};
-        if unit{
-            if len<(if amd {if kind==0x10{24}else{40}}else{16}){return Err("dma-remap-unit-truncated");}
-            let base=u64::from_le_bytes(bytes[pos+8..pos+16].try_into().unwrap());
-            inspect(base,amd)?;count+=1;
-            if count>64{return Err("dma-too-many-remapping-units");}
-        }else if amd && (!matches!(kind,0x20|0x21|0x22)||len<32){return Err("dma-unknown-or-truncated-ivrs-record");}
-        else if !amd && kind>5{return Err("dma-unknown-dmar-record");}
-        pos+=len;
-    }
-    if count==0{return Err("dma-remap-table-no-units");}
-    Ok(())
-}
-static DMA_ADMISSION:SpinLock<&'static str>=SpinLock::new("not-probed");
-pub(super) fn admit_dma(boot:&BootInfo){
-    let status=(||{
-        let tables=super::super::acpi::dma_remapping_tables().ok_or("dma-acpi-catalog-incomplete")?;
-        for (i,t) in tables.iter().enumerate(){
-            if let Some(t)=t{
-                remap_units(t,i==0,|base,amd|{
-                    if amd&&base&0x3fff!=0{return Err("dma-ivhd-base-invalid");}
-                    let v=checked_page(boot,base,false).map_err(|_|"dma-remap-mmio-unverified")?;
-                    if amd{
-                        let ctl=unsafe{core::ptr::read_volatile((v+0x18) as *const u64)};
-                        if ctl==u64::MAX||ctl&1!=0{return Err("dma-amd-iommu-active-or-unavailable");}
-                    }else{
-                        let status=unsafe{core::ptr::read_volatile((v+0x1c) as *const u32)};
-                        // TES (translation enabled status); fail closed.
-                        if status==u32::MAX||status&(1<<31)!=0{return Err("dma-intel-iommu-active-or-unavailable");}
-                    }
-                    Ok(())
-                })?;
-            }
-        }
-        Ok(())
-    })();
-    *DMA_ADMISSION.lock()=status.err().unwrap_or("identity-verified");
-}
 // Bounded PCI PM capability walk, no status W1C writes.
 fn read_config16(f:PciProbeFunction,o:u8)->u16{(pci_probe_read_u32(f,o&!3)>>(8*(o&2))) as u16}
 fn write_config16(f:PciProbeFunction,o:u8,v:u16){
@@ -352,7 +304,7 @@ static STATE:SpinLock<State>=SpinLock::new(State::new());
 pub(crate) fn open()->core::result::Result<(),VfsError>{
     let mut s=STATE.lock();
     if s.controller.is_some()||s.quarantined{return Err(VfsError::Busy);}
-    if *DMA_ADMISSION.lock()!="identity-verified"{s.status="dma-admission-denied";s.last_error=s.status;return Err(VfsError::Unsupported);}
+    if crate::arch::x86_64::dma_remap::identity_status()!="identity-verified"{s.status="dma-admission-denied";s.last_error=s.status;return Err(VfsError::Unsupported);}
     let candidates=*CONTROLLERS.lock();
     for mut c in candidates.into_iter().flatten(){
         let result=(||{
@@ -404,7 +356,7 @@ pub(crate) fn close()->core::result::Result<(),VfsError>{
 pub(super) fn diagnostics(out:&mut impl Write)->core::fmt::Result{
     let s=STATE.lock();
     writeln!(out,"hda_dma_admission: {}\nhda_playback_state: {}\nhda_last_error: {}\nhda_running: {}\nhda_quarantined: {}\nhda_pending_bytes: {}\nhda_completed_bytes: {}\nhda_completed_periods: {}\nhda_starts: {}\nhda_idle_stops: {}\nhda_completion: scheduler-poll-lpib",
-        *DMA_ADMISSION.lock(),s.status,s.last_error,s.running,s.quarantined,s.pending(),s.completed,s.periods,s.starts,s.underruns)?;
+        crate::arch::x86_64::dma_remap::identity_status(),s.status,s.last_error,s.running,s.quarantined,s.pending(),s.completed,s.periods,s.starts,s.underruns)?;
     if let Some((b,d,f))=s.last_pci{writeln!(out,"hda_last_selected_pci: {b:02x}:{d:02x}.{f}\nhda_last_lpib: {}",s.last_pos)?;}
     if let Some(c)=s.controller{writeln!(out,"hda_stream: {}",c.sd()/32-4)?;}
     if let Some((cad,vendor,afg,dac,pin))=s.last_codec{writeln!(out,"hda_last_codec: {cad} vendor={vendor:#010x} afg={afg} dac={dac} pin={pin}")?;}
@@ -426,10 +378,10 @@ mod tests{
     #[test]fn ivrs_and_dmar_units_fail_closed(){
         let mut iv=[0u8;72];iv[48]=0x10;iv[50]=24;iv[56..64].copy_from_slice(&0xfed8_0000u64.to_le_bytes());
         let mut seen=0;
-        assert_eq!(remap_units(&iv,true,|base,amd|{assert!(amd);assert_eq!(base,0xfed8_0000);seen+=1;Ok(())}),Ok(()));
-        assert_eq!(seen,1);iv[50]=0;assert!(remap_units(&iv,true,|_,_|Ok(())).is_err());
+        assert_eq!(crate::arch::x86_64::dma_remap::remap_units(&iv,true,|base,amd|{assert!(amd);assert_eq!(base,0xfed8_0000);seen+=1;Ok(())}),Ok(()));
+        assert_eq!(seen,1);iv[50]=0;assert!(crate::arch::x86_64::dma_remap::remap_units(&iv,true,|_,_|Ok(())).is_err());
         let mut dm=[0u8;64];dm[50]=16;dm[56..64].copy_from_slice(&0xfed9_0000u64.to_le_bytes());
-        assert_eq!(remap_units(&dm,false,|_,_|Err("translation-active")),Err("translation-active"));
-        assert!(remap_units(&dm[..60],false,|_,_|Ok(())).is_err());
+        assert_eq!(crate::arch::x86_64::dma_remap::remap_units(&dm,false,|_,_|Err("translation-active")),Err("translation-active"));
+        assert!(crate::arch::x86_64::dma_remap::remap_units(&dm[..60],false,|_,_|Ok(())).is_err());
     }
 }

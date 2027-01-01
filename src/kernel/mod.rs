@@ -16,6 +16,7 @@ pub mod exec;
 pub mod fs;
 pub mod futex;
 pub(crate) mod graphics;
+pub(crate) mod dma;
 pub mod input;
 pub mod audio;
 pub mod ipc;
@@ -3318,6 +3319,10 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
     fn syscall_graphics_control(&self, context:SyscallContext)->KernelResult<u64>{
         if self.process_credentials(context.caller)?.euid!=0{
             return Err(KernelError::Filesystem(VfsError::PermissionDenied));
+        }
+        if context.arg(0)==12 {
+            if (1..6).any(|i|context.arg(i)!=0){return Err(KernelError::InvalidArgument);}
+            return dma::self_test(&self.security, context.caller);
         }
         let max_op=if cfg!(feature="hw-amdgpu-stage3"){11}else{9};
         if context.arg(0)>max_op || (!cfg!(feature="hw-amdgpu") && context.arg(0)>6){return Err(KernelError::InvalidArgument);}

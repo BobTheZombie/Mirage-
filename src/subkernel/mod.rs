@@ -1054,9 +1054,26 @@ impl<const MAX: usize> SecurityKernel<MAX> {
     }
 
     fn capability_object_matches(granted: CapabilityObject, requested: CapabilityObject) -> bool {
-        if granted == requested {
-            return true;
+        // Range capabilities are typed, nonempty, and must not overflow.
+        // A BAR/framebuffer grant must never authorize DMA to the same address.
+        fn range(o: CapabilityObject) -> Option<(u8,u64,u64)> {
+            match o {
+                CapabilityObject::DmaRegion {base,length} => Some((0,base,length)),
+                CapabilityObject::MmioRegion {base,length} => Some((1,base,length)),
+                CapabilityObject::VramRegion {base,length} => Some((2,base,length)),
+                CapabilityObject::Framebuffer {base,length} => Some((3,base,length)),
+                _ => None,
+            }
         }
+        match (range(granted),range(requested)) {
+            (Some((gk,gb,gl)),Some((rk,rb,rl))) => {
+                return gk==rk && gl!=0 && rl!=0 && rb>=gb &&
+                    matches!((gb.checked_add(gl),rb.checked_add(rl)),(Some(ge),Some(re)) if re<=ge);
+            }
+            (None,None) => {}
+            _ => return false,
+        }
+        if granted == requested { return true; }
 
         match (granted, requested) {
             (CapabilityObject::IpcEndpoint(pid), CapabilityObject::IpcEndpoint(_))
@@ -1070,44 +1087,6 @@ impl<const MAX: usize> SecurityKernel<MAX> {
                 id == u64::MAX
             }
             (CapabilityObject::IrqLine(line), CapabilityObject::IrqLine(_)) => line == u16::MAX,
-            (
-                CapabilityObject::DmaRegion {
-                    base: granted_base,
-                    length: granted_length,
-                }
-                | CapabilityObject::MmioRegion {
-                    base: granted_base,
-                    length: granted_length,
-                }
-                | CapabilityObject::VramRegion {
-                    base: granted_base,
-                    length: granted_length,
-                }
-                | CapabilityObject::Framebuffer {
-                    base: granted_base,
-                    length: granted_length,
-                },
-                CapabilityObject::DmaRegion {
-                    base: requested_base,
-                    length: requested_length,
-                }
-                | CapabilityObject::MmioRegion {
-                    base: requested_base,
-                    length: requested_length,
-                }
-                | CapabilityObject::VramRegion {
-                    base: requested_base,
-                    length: requested_length,
-                }
-                | CapabilityObject::Framebuffer {
-                    base: requested_base,
-                    length: requested_length,
-                },
-            ) => {
-                let granted_end = granted_base.saturating_add(granted_length);
-                let requested_end = requested_base.saturating_add(requested_length);
-                requested_base >= granted_base && requested_end <= granted_end
-            }
             _ => false,
         }
     }
@@ -1147,6 +1126,20 @@ impl<const MAX: usize> SecurityKernel<MAX> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn dma_ranges_are_typed_and_checked() {
+        use super::{CapabilityObject::*, SecurityKernel};
+        let dma = DmaRegion {base: 0x1000, length: 0x2000};
+        let inner = DmaRegion {base: 0x2000, length: 0x1000};
+        assert!(SecurityKernel::<8>::capability_object_matches(dma, inner));
+        assert!(!SecurityKernel::<8>::capability_object_matches(MmioRegion {base: 0x1000,length: 0x2000},inner));
+        assert!(!SecurityKernel::<8>::capability_object_matches(dma,VramRegion {base: 0x2000,length: 0x1000}));
+        assert!(!SecurityKernel::<8>::capability_object_matches(dma,DmaRegion {base: 0x2000,length: 0}));
+        let overflow = DmaRegion {base: u64::MAX, length: 1};
+        assert!(!SecurityKernel::<8>::capability_object_matches(overflow,overflow));
+        assert!(SecurityKernel::<8>::capability_object_matches(DmaRegion {base:0,length:u64::MAX},inner));
+    }
+
     use super::*;
 
     fn pid(raw: u64) -> ProcessId {

@@ -46,8 +46,8 @@ pub(super) fn control(args:[u64;6])->KernelResult<u64>{
 }
 fn staging_test()->KernelResult<u64>{
     const PAGE:usize=4096;
-    let mut tables=Pinned::new(5*PAGE).map_err(map_error)?;
-    let data=Pinned::new(3*PAGE).map_err(map_error)?;
+    let mut tables=Pinned::new(5*PAGE).map_err(super::dma_error).map_err(map_error)?;
+    let data=Pinned::new(3*PAGE).map_err(super::dma_error).map_err(map_error)?;
     // CPU physical addresses for OFFLINE geometry validation only. No claim
     // of device DMA reachability, even when IOMMU happens to be disabled.
     let frames=core::array::from_fn(|i|tables.pages[i+1].phys);
