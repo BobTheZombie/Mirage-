@@ -1,7 +1,7 @@
 //! Common DMA staging ownership. CPU physical addresses are NOT device
-//! addresses. Pages here are never submitted to hardware. Live domains will
-//! require device claims, requester/alias resolution, invalidation and a
-//! proven quiesce-before-free lifecycle before they can reuse these pages.
+//! addresses. Explicit identity tests may submit owned frames only after
+//! admission; callers must prove quiescence before drop or pin them forever.
+//! Translated live domains still require IOTLB invalidation and retirement.
 extern crate alloc;
 use self::alloc::vec::Vec;
 use core::{fmt::Write, sync::atomic::{AtomicU64, Ordering}};
@@ -21,7 +21,7 @@ pub(crate) enum Error { Invalid, Unavailable, OutOfMemory }
 pub(crate) struct Page { pub(crate) phys: u64, virt: u64 }
 impl Drop for Page {
     fn drop(&mut self) {
-        // Staging only: no device has ever been given these addresses.
+        // Caller must prove device quiescence or retain the allocation.
         unsafe { core::ptr::write_bytes(self.virt as *mut u8, 0, PAGE); }
         memory::deallocate_physical_frame(self.phys);
         RELEASED.fetch_add(1, Ordering::Relaxed);
@@ -98,6 +98,24 @@ impl Staging {
             let page = &self.pages[offset / PAGE];
             unsafe { core::ptr::copy_nonoverlapping((page.virt as *const u8).add(at), out.as_mut_ptr(), n); }
             offset += n; out = &mut out[n..];
+        }
+    }
+    // Only for DMA-written buffers; never construct Rust references into
+    // device-owned memory. The ownership protocol is enforced by the caller.
+    pub(crate) fn volatile_u16(&self,offset:usize)->u16{
+        assert!(offset%2==0&&offset+2<=self.pages.len()*PAGE);
+        u16::from_le(unsafe{core::ptr::read_volatile((self.pages[offset/PAGE].virt+(offset%PAGE)as u64)as *const u16)})
+    }
+    pub(crate) fn volatile_u32(&self,offset:usize)->u32{
+        assert!(offset%4==0&&offset+4<=self.pages.len()*PAGE);
+        u32::from_le(unsafe{core::ptr::read_volatile((self.pages[offset/PAGE].virt+(offset%PAGE)as u64)as *const u32)})
+    }
+    pub(crate) fn volatile_read(&self,offset:usize,out:&mut[u8]){
+        assert!(offset<=self.pages.len()*PAGE&&out.len()<=self.pages.len()*PAGE-offset);
+        core::sync::atomic::fence(Ordering::Acquire);
+        for (i,b) in out.iter_mut().enumerate(){
+            let at=offset+i;
+            *b=unsafe{core::ptr::read_volatile((self.pages[at/PAGE].virt+(at%PAGE)as u64)as *const u8)};
         }
     }
     pub(crate) fn write(&mut self, mut offset: usize, mut data: &[u8]) {
@@ -222,6 +240,6 @@ pub(crate) fn diagnostics(out: &mut impl Write) -> core::fmt::Result {
 pub(crate) fn domain_test<const MAX:usize>(security:&SecurityKernel<MAX>,owner:ProcessId,registers:bool)->KernelResult<u64>{
     amdvi::gpu_test(security,owner,registers)
 }
-pub(crate) fn ax200_test<const MAX:usize>(security:&SecurityKernel<MAX>,owner:ProcessId,blob:&[u8])->KernelResult<u64>{
-    amdvi::wifi_test(security,owner,blob)
+pub(crate) fn ax200_test<const MAX:usize>(security:&SecurityKernel<MAX>,owner:ProcessId,blob:&[u8],live:bool)->KernelResult<u64>{
+    amdvi::wifi_test(security,owner,blob,live)
 }

@@ -45,7 +45,7 @@ typedef struct {
 } Monitor;
 typedef struct {
     uint64_t updated;
-    char hardware[2048],firmware[96],supplicant[96];
+    char hardware[4096],firmware[96],supplicant[96];
     int present,firmware_ready;
 } Network;
 typedef struct {

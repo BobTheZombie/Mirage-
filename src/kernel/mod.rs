@@ -3330,8 +3330,8 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         }
         if context.arg(0)==14 {
             let len=usize::try_from(context.arg(2)).map_err(|_|KernelError::InvalidArgument)?;
-            if !(88..=2*1024*1024).contains(&len)||(3..6).any(|i|context.arg(i)!=0){return Err(KernelError::InvalidArgument);}
-            return dma::ax200_test(&self.security,context.caller,user_slice(context.arg(1),len)?);
+            if !(88..=2*1024*1024).contains(&len)||context.arg(3)>1||(4..6).any(|i|context.arg(i)!=0){return Err(KernelError::InvalidArgument);}
+            return dma::ax200_test(&self.security,context.caller,user_slice(context.arg(1),len)?,context.arg(3)==1);
         }
         let max_op=if cfg!(feature="hw-amdgpu-stage3"){11}else{9};
         if context.arg(0)>max_op || (!cfg!(feature="hw-amdgpu") && context.arg(0)>6){return Err(KernelError::InvalidArgument);}

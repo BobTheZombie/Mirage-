@@ -485,8 +485,9 @@ void network_refresh(Network *n,uint64_t now){
         read(fd,header,sizeof header)==(ssize_t)sizeof header&&!memcmp(header,"\0\0\0\0IWL\n",8);
     if(fd>=0)close(fd);
     copy_text(n->firmware,sizeof n->firmware,n->firmware_ready?"AX200 ucode staged (header verified)":"AX200 ucode missing or invalid");
-    copy_text(n->supplicant,sizeof n->supplicant,
-        access("/usr/sbin/wpa_supplicant",X_OK)==0?"Supplicant file present; driver not ready":"Supplicant not installed; driver not ready");
+    int alive=strstr(n->hardware,"firmware_upload: alive-verified-stopped")!=0;
+    copy_text(n->supplicant,sizeof n->supplicant,alive?"Firmware ALIVE verified; WPA not bound":
+        access("/usr/sbin/wpa_supplicant",X_OK)==0?"Supplicant present; transport not ready":"WPA supplicant not installed");
 }
 static const char *const policy_names[]={"firmware","balanced","performance","powersave","dynamic"};
 static void settings_refresh(Settings *s,uint64_t now){
@@ -777,7 +778,12 @@ static void draw_network(Canvas *c,Rect r,const Network *n){
     canvas_text(c,(Rect){r.x+12,r.y+69,r.w-24,42},n->firmware,n->firmware_ready?ACCENT:MUTED,1);
     canvas_text(c,(Rect){r.x+12,r.y+111,r.w-24,42},n->supplicant,MUTED,1);
     canvas_round(c,(Rect){r.x+10,r.y+158,r.w-20,34},8,CARD,240);
-    canvas_text(c,(Rect){r.x+18,r.y+165,r.w-36,23},"Offline - radio transport not initialized",TEXT,1);
+    const char *status=strstr(n->hardware,"ax200_dma_quarantined: true")?"DMA quarantined - reboot required":
+        strstr(n->hardware,"firmware_upload: alive-verified-stopped")?"Firmware ALIVE - offline, association pending":
+        strstr(n->hardware,"firmware_upload: attempt-failed")?"Startup failed - see /proc/network":
+        strstr(n->hardware,"ax200_csr_probe: csr-verified")?"Run mirage-netcheck --start-firmware":
+        "Offline - radio transport not initialized";
+    canvas_text(c,(Rect){r.x+18,r.y+165,r.w-36,23},status,TEXT,1);
     if(r.h>220)canvas_mono(c,(Rect){r.x+12,r.y+205,r.w-24,r.h-217},n->hardware,TEXT);
 }
 static void draw_settings(Canvas *c,Rect r,const Settings *s){

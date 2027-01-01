@@ -139,6 +139,17 @@ fn record(base:u64,amd:bool,control:u64,enabled:bool)->Result<()> {
     *slot=Some(Unit{base,amd,control,enabled});
     Ok(())
 }
+/// Explicit AX200 identity DMA only while the observed AMD-Vi unit is
+/// disabled. No translated domain or DMA isolation is implied.
+#[cfg(all(feature="hw-intel-wifi",target_os="none",not(test),not(feature="emergency-boot")))]
+pub(crate) fn ax200_identity_live()->bool{
+    if identity_status()!="identity-verified"||*TOPOLOGY_STATUS.lock()!="ivrs-pci-parsed"{return false;}
+    let Ok(t)=target(0x8086,0x2723)else{return false;};
+    if t.shared||t.special_source||t.reserved_count!=0||t.bus_master{return false;}
+    let guard=REGISTER_PAGES.lock();
+    if *REGISTER_RESULT.lock()=="quarantined-unconfirmed-restore"{return false;}
+    guard.is_some_and(|r|r.base==t.unit_base&&r.idle())
+}
 pub(crate) fn identity_status()->&'static str { *DMA_ADMISSION.lock() }
 pub(crate) fn diagnostics(out:&mut impl Write)->core::fmt::Result {
     writeln!(out,"identity_admission: {}\ntranslation_programming: not-attempted",identity_status())?;

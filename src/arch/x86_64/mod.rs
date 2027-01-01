@@ -60,6 +60,8 @@ pub(crate) mod pstate;
 pub(crate) mod cpufreq;
 pub(crate) mod acpi;
 pub(crate) mod dma_remap;
+#[cfg(all(feature="hw-intel-wifi",target_os="none",not(test),not(feature="emergency-boot")))]
+pub(crate) mod ax200;
 pub(crate) mod cpuidle;
 pub mod paging;
 #[cfg(all(feature="hw-amdgpu-stage3",target_os="none",not(test),not(feature="emergency-boot")))]
@@ -287,6 +289,8 @@ pub fn init_architecture(boot_info: &BootInfo) {
         acpi::initialize(boot_info);
         #[cfg(all(any(feature="hw-amd-iommu",feature="hw-hda-playback"),target_os="none",not(test)))]
         dma_remap::probe(boot_info);
+        #[cfg(all(feature="hw-intel-wifi",target_os="none",not(test),not(feature="emergency-boot")))]
+        ax200::probe(boot_info);
         #[cfg(all(feature="hw-amdgpu-stage3",target_os="none",not(test)))]
         renoir_stage3::probe(boot_info);
         #[cfg(all(feature="hw-hda-probe", target_os="none", not(test)))]

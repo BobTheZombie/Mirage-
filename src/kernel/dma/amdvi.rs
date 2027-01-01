@@ -4,7 +4,7 @@
 //! No global enable, command tail MMIO, or endpoint bus-master writes.
 use super::{table,Staging,OfflineMapping,PAGE,kernel_error,failed,denied};
 use crate::arch::x86_64::dma_remap::{self,Target,RegisterResult};
-use crate::kernel::{KernelError,KernelResult,services::network::intel_wifi::Firmware,process::ProcessId,sync::SpinLock};
+use crate::kernel::{KernelError,KernelResult,services::network::ax200_context as ax,process::ProcessId,sync::SpinLock};
 use crate::subkernel::{CapabilityObject,CapabilityRight,SecurityKernel};
 use core::{fmt::Write,sync::atomic::{fence,Ordering,AtomicU64}};
 extern crate alloc;
@@ -15,9 +15,7 @@ const DTE_PAGES:usize=512; // all 65536 requester IDs, contiguous 2 MiB
 const RING_ENTRY:usize=16;
 const RING_ENTRIES:usize=PAGE/RING_ENTRY;
 const IOVA:u64=0x20_1000;
-const WIFI_QUEUE_PAGES:usize=4;
 const BLOB_LIMIT:usize=2*1024*1024;
-const MAX_SECTIONS:usize=256;
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 struct Dte([u64;4]);
@@ -286,74 +284,82 @@ fn gpu_aperture_plan(data:&mut Staging)->KernelResult<()>{
     }
     Ok(())
 }
-#[derive(Clone,Copy)]
-struct Section{address:u32,bytes:usize,start:usize,kind:u32}
-fn section_layout(blob:&[u8])->KernelResult<(Vec<Section>,usize)>{
-    let fw=Firmware::parse(blob).map_err(|_|KernelError::InvalidArgument)?;
-    let mut sections=Vec::new();let mut total=0usize;
-    for (index,record) in fw.records().enumerate(){
-        if index>=4096{return Err(KernelError::InvalidArgument);}
-        let record=record.map_err(|_|KernelError::InvalidArgument)?;
-        // SEC_RT/SEC_INIT: LE32 device load address then payload.
-        if !matches!(record.kind,19|20){continue;}
-        if record.bytes.len()<4{return Err(KernelError::InvalidArgument);}
-        let address=u32::from_le_bytes(record.bytes[..4].try_into().unwrap());
-        if matches!(address,0xffff_cccc|0xaaaa_bbbb){continue;} // CPU/paging separator, never DMA target
-        let bytes=record.bytes.len()-4;
-        if bytes==0||address.checked_add(bytes as u32).is_none()||sections.len()>=MAX_SECTIONS{return Err(KernelError::InvalidArgument);}
-        let start=total;
-        total=total.checked_add(bytes).and_then(|v|v.checked_add(3)).map(|v|v&!3).ok_or(KernelError::InvalidArgument)?;
-        if total>(510-WIFI_QUEUE_PAGES)*PAGE{return Err(KernelError::InvalidArgument);}
-        sections.try_reserve(1).map_err(|_|KernelError::AllocationFailed)?;
-        sections.push(Section{address,bytes,start,kind:record.kind});
-    }
-    if sections.is_empty(){return Err(KernelError::InvalidArgument);}
-    Ok((sections,total))
-}
-pub(super) fn wifi_test<const MAX:usize>(security:&SecurityKernel<MAX>,owner:ProcessId,blob:&[u8])->KernelResult<u64>{
+/// Offline context/table verification or explicitly requested real AX200
+/// boot attempt. No global IOMMU changes; identity admission is rechecked.
+pub(super) fn wifi_test<const MAX:usize>(security:&SecurityKernel<MAX>,owner:ProcessId,blob:&[u8],live:bool)->KernelResult<u64>{
     let _guard=TEST_LOCK.lock();
     privileged(security,owner)?;
     if !cfg!(feature="hw-intel-wifi")||blob.len()>BLOB_LIMIT||blob.len()<88{return Err(KernelError::InvalidArgument);}
     let target=candidate(0x8086,0x2723,2,&WIFI)?;
-    // Snapshot user bytes once; kernel parses only the owned copy.
     let mut copy=Vec::new();copy.try_reserve_exact(blob.len()).map_err(|_|KernelError::AllocationFailed)?;
     copy.extend_from_slice(blob);
-    let (sections,payload)=section_layout(&copy)?;
-    let pages=WIFI_QUEUE_PAGES+payload.div_ceil(PAGE);
-    let mut data=Staging::new(pages*PAGE).map_err(kernel_error)?;
-    let fw=Firmware::parse(&copy).map_err(|_|KernelError::InvalidArgument)?;
-    let mut index=0;
+    let plan=match ax::Plan::parse(&copy){Ok(p)=>p,Err(_)=>{WIFI.lock().status="runtime-firmware-layout-invalid";return Err(KernelError::InvalidArgument);}};
+    let pages=plan.pages;
+    let revision=if live{
+        #[cfg(all(feature="hw-intel-wifi",target_os="none",not(test),not(feature="emergency-boot")))]
+        {
+            let Some((base,rev))=crate::arch::x86_64::ax200::identity()else{WIFI.lock().status="ax200-csr-probe-required";return Err(failed());};
+            if !dma_remap::ax200_identity_live(){WIFI.lock().status="identity-dma-admission-denied";return Err(failed());}
+            if u32::from_le_bytes(copy[72..76].try_into().unwrap())!=72{WIFI.lock().status="ax200-api-72-required";return Err(failed());}
+            for right in [CapabilityRight::Read,CapabilityRight::Write,CapabilityRight::Control]{
+                security.check_capability(owner,CapabilityObject::MmioRegion{base,length:8192},right).map_err(|_|denied())?;
+            }
+            rev
+        }
+        #[cfg(not(all(feature="hw-intel-wifi",target_os="none",not(test),not(feature="emergency-boot"))))]
+        {return Err(failed());}
+    }else{0x340}; // synthetic revision for offline encoding, not hardware
+    let mut data=(if live{Staging::new_contiguous(pages,1,32)}else{Staging::new(pages*PAGE)}).map_err(kernel_error)?;
+    data.authorize(security,owner)?;
+    let base=if live{data.pages[0].phys}else{IOVA};
+    if live&&data.pages.iter().enumerate().any(|(i,p)|p.phys!=base+i as u64*PAGE as u64){return Err(failed());}
+    let context=plan.context(base,revision).map_err(|_|failed())?;
+    data.write(0,&context);
+    for i in 0..ax::RX_POSTED{
+        let address=base+((ax::RX_FIRST+i)*PAGE)as u64;
+        let rbd=ax::free_descriptor(address,(i+1)as u16).map_err(|_|failed())?;
+        data.write(ax::FREE_PAGE*PAGE+i*8,&rbd);
+    }
+    // Leave all command descriptors empty; no host command may be issued
+    // until the firmware has negotiated the command transport.
+    ax::command_descriptor(base+(ax::RX_FIRST*PAGE)as u64,32).map_err(|_|failed())?;
     let mut check=[0u8;256];
-    for record in fw.records(){
-        let record=record.map_err(|_|KernelError::InvalidArgument)?;
-        if !matches!(record.kind,19|20){continue;}
-        let addr=u32::from_le_bytes(record.bytes[..4].try_into().unwrap());
-        if matches!(addr,0xffff_cccc|0xaaaa_bbbb){continue;}
-        let section=sections.get(index).ok_or_else(failed)?;
-        let source=&record.bytes[4..];
-        if section.address!=addr||section.kind!=record.kind||section.bytes!=source.len(){return Err(failed());}
-        let offset=WIFI_QUEUE_PAGES*PAGE+section.start;
-        data.write(offset,source);
-        for (i,chunk) in source.chunks(check.len()).enumerate(){
+    for (i,chunk) in context.chunks(check.len()).enumerate(){
+        data.read(i*check.len(),&mut check[..chunk.len()]);
+        if &check[..chunk.len()]!=chunk{return Err(failed());}
+    }
+    for section in &plan.sections{
+        let offset=section.page*PAGE;
+        data.write(offset,section.bytes);
+        for (i,chunk) in section.bytes.chunks(check.len()).enumerate(){
             data.read(offset+i*check.len(),&mut check[..chunk.len()]);
             if &check[..chunk.len()]!=chunk{return Err(failed());}
         }
-        index+=1;
     }
-    if index!=sections.len(){return Err(failed());}
+    {let mut r=WIFI.lock();r.sections=plan.sections.len();r.bytes=plan.payload_bytes;r.pages=pages;}
+    if live{
+        #[cfg(all(feature="hw-intel-wifi",target_os="none",not(test),not(feature="emergency-boot")))]
+        {
+            let (ok,pin)=crate::arch::x86_64::ax200::boot_test(&data,base);
+            if pin{QUARANTINED.fetch_add(pages as u64,Ordering::Relaxed);core::mem::forget(data);}
+            else{drop(data);}
+            WIFI.lock().status=if pin{"identity-dma-quarantined"}else if ok{"identity-firmware-alive-stopped"}else{"identity-firmware-start-failed"};
+            return if ok{Ok(pages as u64)}else{Err(failed())};
+        }
+        #[cfg(not(all(feature="hw-intel-wifi",target_os="none",not(test),not(feature="emergency-boot"))))]
+        {return Err(failed());}
+    }
     let mut directions=Vec::new();directions.try_reserve_exact(pages).map_err(|_|KernelError::AllocationFailed)?;
     directions.resize(pages,table::Direction::FromMemory);
-    // Empty host queue arenas: TX/command + RX-free (device read), RX-used
-    // + RX buffer (device write). Not Intel TFD/RFH descriptors or CSR setup.
-    directions[2]=table::Direction::ToMemory;directions[3]=table::Direction::ToMemory;
-    {let mut r=WIFI.lock();r.sections=sections.len();r.bytes=sections.iter().map(|s|s.bytes).sum();}
+    for direction in &mut directions[ax::USED_PAGE..=ax::STATUS_PAGE]{*direction=table::Direction::ToMemory;}
+    for direction in &mut directions[ax::RX_FIRST..ax::FW_FIRST]{*direction=table::Direction::ToMemory;}
     exercise(security,owner,target,2,data,&directions,false,&WIFI)
 }
 pub(super) fn diagnostics(out:&mut impl Write)->core::fmt::Result{
     for (name,report) in [("renoir",*GPU.lock()),("ax200",*WIFI.lock())]{
         writeln!(out,"{}_domain_plan: {} rid={:04x} source={:04x} domain_id={} pages={} ivmd={} flags={:#x}/{:#x} boot_master={}",
             name,report.status,report.requester,report.source,report.domain,report.pages,report.ivmd,report.flags,report.extended,report.boot_master)?;
-        if name=="ax200"{writeln!(out,"ax200_sections_staged: {}\nax200_payload_bytes_verified: {}\nax200_transport_queue_format: unbound",report.sections,report.bytes)?;}
+        if name=="ax200"{writeln!(out,"ax200_sections_staged: {}\nax200_payload_bytes_verified: {}\nax200_transport_queue_format: context-v0-tfh-rfh",report.sections,report.bytes)?;}
     }
     writeln!(out,"amdvi_quarantined_pages: {}",QUARANTINED.load(Ordering::Relaxed))?;
     writeln!(out,"amdvi_device_table_bytes: {}\namdvi_command_entries: {}\namdvi_event_entries: {}\namdvi_hardware_completions: 0\namdvi_remote_ats: not-admitted\nrenoir_psp_mc_binding: unavailable",
@@ -362,25 +368,6 @@ pub(super) fn diagnostics(out:&mut impl Write)->core::fmt::Result{
 #[cfg(test)]
 mod tests{
     use super::*;
-    use super::alloc::vec;
-    #[test]
-    fn firmware_section_bounds_and_separators(){
-        let mut b=vec![0u8;88];
-        b[4..8].copy_from_slice(&0x0a4c5749u32.to_le_bytes());
-        // One runtime section with three payload bytes and alignment pad.
-        b.extend_from_slice(&19u32.to_le_bytes());
-        b.extend_from_slice(&7u32.to_le_bytes());
-        b.extend_from_slice(&0x4000u32.to_le_bytes());
-        b.extend_from_slice(&[1,2,3,0]);
-        b.extend_from_slice(&20u32.to_le_bytes());
-        b.extend_from_slice(&8u32.to_le_bytes());
-        b.extend_from_slice(&0xffff_ccccu32.to_le_bytes());
-        b.extend_from_slice(&[0;4]);
-        let (s,n)=section_layout(&b).unwrap();
-        assert_eq!(s.len(),1);assert_eq!(s[0].address,0x4000);assert_eq!(n,4);
-        b[92..96].copy_from_slice(&3u32.to_le_bytes());
-        assert!(section_layout(&b).is_err());
-    }
     #[test]
     fn hardware_encodings(){
         assert_eq!(Dte::mapped(0x1234_5000,5),Some(Dte([0x6000_0000_1234_5603,5,0,0])));
