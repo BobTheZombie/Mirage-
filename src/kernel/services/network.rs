@@ -130,6 +130,7 @@ pub mod wire;
 pub mod intel_wifi;
 pub(crate) mod ax200_context;
 pub(crate) mod ax200_hcmd;
+pub(crate) mod ax200_scan;
 
 
 // Boot-time read-only PCI inventory. Reuse the validated registry, never
@@ -163,7 +164,9 @@ pub(crate) fn diagnostics(out:&mut impl core::fmt::Write,registered:bool)->core:
     #[cfg(not(all(feature="hw-intel-wifi",target_os="none",not(test),not(feature="emergency-boot"))))]
     writeln!(out,"firmware_upload: not-supported")?;
     crate::kernel::dma::ax200_status(out)?;
-    writeln!(out,"wifi_dma: {}\ninterface_link: down\naccess_point_scan: unavailable\ndhcp_client: not-bound\ndns_resolver: not-bound\ntls_transport: not-bound",if live{"identity-active-untranslated"}else{"not-active"})?;
+    #[cfg(not(all(feature="hw-intel-wifi",target_os="none",not(test),not(feature="emergency-boot"))))]
+    writeln!(out,"access_point_scan: unavailable")?;
+    writeln!(out,"wifi_dma: {}\ninterface_link: down\ndhcp_client: not-bound\ndns_resolver: not-bound\ntls_transport: not-bound",if live{"identity-active-untranslated"}else{"not-active"})?;
     for d in devices.iter().flatten(){
         writeln!(out,"device: {} {:?} {:04x}:{:04x} subclass={:02x}",
             d.name,d.location,d.vendor_id.unwrap_or(0),d.device_id.unwrap_or(0),d.subclass.unwrap_or(0))?;

@@ -780,6 +780,8 @@ static void draw_network(Canvas *c,Rect r,const Network *n){
     canvas_text(c,(Rect){r.x+12,r.y+111,r.w-24,42},n->supplicant,MUTED,1);
     canvas_round(c,(Rect){r.x+10,r.y+158,r.w-20,34},8,CARD,240);
     const char *status=strstr(n->hardware,"ax200_dma_quarantined: true")?"DMA quarantined - reboot required":
+        strstr(n->hardware,"ax200_scan_stage: complete")&&strstr(n->hardware,"wifi_transport: host-command-ready")?"Passive scan complete - select results in terminal":
+        strstr(n->hardware,"access_point_scan: passive-ready")?"Ready to discover - mirage-wifi scan":
         strstr(n->hardware,"wifi_transport: host-command-ready")?"Firmware initialized - not associated":
         strstr(n->hardware,"firmware_upload: alive-verified-stopped")?"Firmware ALIVE - run mirage-wifi enable":
         strstr(n->hardware,"firmware_upload: attempt-failed")?"Startup failed - see /proc/network":

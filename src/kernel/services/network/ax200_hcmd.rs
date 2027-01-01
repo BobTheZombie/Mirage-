@@ -9,11 +9,11 @@ pub const MAX_REPLY:usize=512;
 pub const CSR_TX_DOORBELL:u64=0x460;
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub enum Command{InitConfig,NvmComplete,NvmInfo}
+pub enum Command{InitConfig,NvmComplete,NvmInfo,TxAnt,Mcc,AuxSta,ScanConfig,MacContext,ScanRequest}
 impl Command{
-    pub fn id(self)->(u8,u8){match self{Self::InitConfig=>(2,3),Self::NvmComplete=>(12,0),Self::NvmInfo=>(12,2)}}
+    pub fn id(self)->(u8,u8){match self{Self::InitConfig=>(2,3),Self::NvmComplete=>(12,0),Self::NvmInfo=>(12,2),Self::TxAnt=>(1,0x98),Self::Mcc=>(1,0xc8),Self::AuxSta=>(1,0x18),Self::ScanConfig=>(1,0x0c),Self::MacContext=>(1,0x28),Self::ScanRequest=>(1,0x0d)}}
     pub fn encode(self,index:usize)->Option<[u8;12]>{
-        if index>=TX_ENTRIES{return None;}
+        if index>=TX_ENTRIES||!matches!(self,Self::InitConfig|Self::NvmComplete|Self::NvmInfo){return None;}
         let (group,opcode)=self.id();
         let mut b=[0;12];
         b[0]=opcode;b[1]=group;b[2..4].copy_from_slice(&(index as u16).to_le_bytes());
@@ -21,6 +21,27 @@ impl Command{
         if self==Self::InitConfig{b[8..12].copy_from_slice(&2u32.to_le_bytes());} // IWL_INIT_NVM
         Some(b)
     }
+}
+/// Long commands use a 20-byte first transfer buffer, followed by one
+/// separately described remainder in the same owned, aligned DMA page.
+pub fn long_command(cmd:Command,index:usize,body:&[u8],out:&mut [u8])->Option<usize>{
+    if index>=TX_ENTRIES||matches!(cmd,Command::InitConfig|Command::NvmComplete|Command::NvmInfo)||body.is_empty()||body.len()>2048||out.len()<8+body.len(){return None;}
+    let (group,opcode)=cmd.id();out[..8].fill(0);
+    out[0]=opcode;out[1]=group;out[2..4].copy_from_slice(&(index as u16).to_le_bytes());
+    out[4..6].copy_from_slice(&(body.len()as u16).to_le_bytes());
+    out[8..8+body.len()].copy_from_slice(body);Some(8+body.len())
+}
+pub fn long_descriptor(base:u64,len:usize)->Option<[u8;super::ax200_context::TX_DESCRIPTOR_BYTES]>{
+    if base%4096!=0||len==0||len>2056||(base.checked_add(len as u64-1)?>>32)!=(base>>32){return None;}
+    let first=len.min(20);
+    let mut b=super::ax200_context::command_descriptor(base,first as u16).ok()?;
+    if len>first{
+        super::ax200_context::command_descriptor(base+first as u64,(len-first)as u16).ok()?;
+        b[..2].copy_from_slice(&2u16.to_le_bytes());
+        b[12..14].copy_from_slice(&((len-first)as u16).to_le_bytes());
+        b[14..22].copy_from_slice(&(base+first as u64).to_le_bytes());
+    }
+    Some(b)
 }
 pub fn u16_at(b:&[u8],at:usize)->u16{u16::from_le_bytes([b[at],b[at+1]])}
 pub fn u32_at(b:&[u8],at:usize)->u32{u32::from_le_bytes([b[at],b[at+1],b[at+2],b[at+3]])}
@@ -41,7 +62,8 @@ impl Packet{
         Ok(Some(Self{group:head[5],opcode:head[4],sequence:u16_at(head,6),payload:size-4,padded}))
     }
     pub fn completes(self,cmd:Command,index:usize)->bool{
-        (self.group,self.opcode)==cmd.id()&&self.sequence==index as u16
+        let (group,opcode)=cmd.id();
+        self.opcode==opcode&&(self.group==group||(group==1&&self.group==0))&&self.sequence==index as u16
     }
 }
 
@@ -74,7 +96,7 @@ impl RxCursor{
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct NvmInfo{pub version:u16,pub board:u8,pub addresses:u8,pub sku:u32,pub tx:u32,pub rx:u32,
-    pub lar:bool,pub channels:u16,pub valid:u16}
+    pub lar:bool,pub channels:u16,pub valid:u16,pub passive_2g:u16}
 impl NvmInfo{
     pub fn parse(b:&[u8])->Result<Self,&'static str>{
         // API v3: 51 16-bit channel profiles. v4: 110 32-bit profiles.
@@ -82,14 +104,14 @@ impl NvmInfo{
             128=>(51,24,2),468=>{let n=u32_at(b,24)as usize;if n>110{return Err("nvm-channel-count-invalid");}(n,28,4)},
             _=>return Err("nvm-response-length-invalid"),
         };
-        let mut valid=0;
+        let mut valid=0;let mut passive_2g=0;
         for i in 0..count{
             let at=offset+i*width;
             let flags=if width==2{u32::from(u16_at(b,at))}else{u32_at(b,at)};
-            if flags&1!=0{valid+=1;}
+            if flags&1!=0{valid+=1;if i<11{passive_2g|=1<<i;}}
         }
         let out=Self{version:u16_at(b,4),board:b[6],addresses:b[7],sku:u32_at(b,8),tx:u32_at(b,12),rx:u32_at(b,16),
-            lar:u32_at(b,20)!=0,channels:count as u16,valid};
+            lar:u32_at(b,20)!=0,channels:count as u16,valid,passive_2g};
         if u32_at(b,0)&1!=0||out.version==0||out.addresses==0||out.sku&3==0||out.tx==0||out.rx==0||out.valid==0{
             return Err("nvm-capabilities-incomplete");
         }
@@ -116,6 +138,13 @@ mod tests{
         assert!(p.completes(Command::InitConfig,5));assert!(!p.completes(Command::InitConfig,4));
         let mut h=h;h[7]=128;assert!(!Packet::parse(&h,PAGE).unwrap().unwrap().completes(Command::InitConfig,5));
         assert!(Packet::parse(&[255;8],PAGE).is_err());assert!(Command::NvmInfo.encode(32).is_none());
+    }
+    #[test]fn extended_command(){
+        let mut b=[0;128];let n=long_command(Command::ScanRequest,7,&[1;32],&mut b).unwrap();
+        assert_eq!(n,40);assert_eq!(&b[..8],&[0x0d,1,7,0,32,0,0,0]);
+        let d=long_descriptor(0x2000,n).unwrap();
+        assert_eq!(u16_at(&d,0),2);assert_eq!(u16_at(&d,2),20);assert_eq!(u16_at(&d,12),20);
+        assert_eq!(u32_at(&d,14),0x2014);assert!(long_descriptor(0x2001,n).is_none());
     }
     #[test]fn owned_rx_repost_and_wrap(){
         let mut r=RxCursor::new();assert_eq!(r.count(8),Ok(8));

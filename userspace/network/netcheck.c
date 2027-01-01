@@ -76,11 +76,27 @@ static int dma_test(const char *path,int live){
     }
     return 0;
 }
-static int wifi_control(int stop){
-    unsigned long result=mirage_gfx(MIRAGE_AX200_DMA_TEST,0,0,stop?3:4,0,0);
+static int scan_results(void){
+    FILE *f=fopen("/proc/network","rb");if(!f){perror("/proc/network");return 1;}
+    char line[512];int complete=0,live=0,found=0;
+    while(fgets(line,sizeof line,f)){
+        if(!strcmp(line,"wifi_transport: host-command-ready\n"))live=1;
+        if(!strcmp(line,"ax200_scan_stage: complete\n"))complete=1;
+        if(!strncmp(line,"ax200_scan_",11)||!strncmp(line,"ax200_bss:",10)){
+            fputs(line,stdout);found=1;
+        }
+    }
+    int error=ferror(f);
+    if(fclose(f)||error||!found)return 1;
+    if(!complete||!live){puts("No completed live scan; displayed entries may be partial or stale.");return 1;}
+    return 0;
+}
+static int wifi_control(int mode){
+    unsigned long result=mirage_gfx(MIRAGE_AX200_DMA_TEST,0,0,(unsigned long)mode,0,0);
     int e=mirage_error_to_errno(result);
-    if(e){errno=e;perror(stop?"AX200 stop":"AX200 poll");(void)startup_status();return 1;}
-    if(stop)puts("AX200 stopped; DMA buffers retired.");
+    if(e){errno=e;perror(mode==3?"AX200 stop":mode==5?"AX200 passive scan":"AX200 poll");(void)startup_status();return 1;}
+    if(mode==3)puts("AX200 stopped; DMA buffers retired.");
+    if(mode==5){puts("AX200 passive scan completed. Link remains unassociated.");return scan_results();}
     return startup_status();
 }
 static int wifi_cli(int argc,char **argv){
@@ -88,9 +104,11 @@ static int wifi_cli(int argc,char **argv){
     if(argc==2&&!strcmp(argv[1],"status"))return startup_status();
     if(argc==2&&!strcmp(argv[1],"enable"))return dma_test(fw,2);
     if(argc==3&&!strcmp(argv[1],"enable"))return dma_test(argv[2],2);
-    if(argc==2&&!strcmp(argv[1],"disable"))return wifi_control(1);
-    if(argc==2&&!strcmp(argv[1],"poll"))return wifi_control(0);
-    fputs("usage: mirage-wifi status|enable [firmware]|disable|poll\n",stderr);
+    if(argc==2&&!strcmp(argv[1],"disable"))return wifi_control(3);
+    if(argc==2&&!strcmp(argv[1],"poll"))return wifi_control(4);
+    if(argc==2&&!strcmp(argv[1],"scan"))return wifi_control(5);
+    if(argc==2&&!strcmp(argv[1],"results"))return scan_results();
+    fputs("usage: mirage-wifi status|enable [firmware]|disable|poll|scan|results\n",stderr);
     return 2;
 }
 
@@ -101,8 +119,9 @@ int main(int argc,char **argv){
     if(!strcmp(name,"mirage-wifi"))return wifi_cli(argc,argv);
     if(argc==2&&!strcmp(argv[1],"--enable-wifi"))return dma_test("/usr/lib/firmware/iwlwifi-cc-a0-72.ucode",2);
     if(argc==3&&!strcmp(argv[1],"--enable-wifi"))return dma_test(argv[2],2);
-    if(argc==2&&!strcmp(argv[1],"--stop-wifi"))return wifi_control(1);
-    if(argc==2&&!strcmp(argv[1],"--poll-wifi"))return wifi_control(0);
+    if(argc==2&&!strcmp(argv[1],"--stop-wifi"))return wifi_control(3);
+    if(argc==2&&!strcmp(argv[1],"--poll-wifi"))return wifi_control(4);
+    if(argc==2&&!strcmp(argv[1],"--scan-wifi"))return wifi_control(5);
     if(argc==2&&!strcmp(argv[1],"--status"))return startup_status();
     if(argc==2&&!strcmp(argv[1],"--dma-test"))return dma_test("/usr/lib/firmware/iwlwifi-cc-a0-72.ucode",0);
     if(argc==3&&!strcmp(argv[1],"--dma-test"))return dma_test(argv[2],0);
@@ -111,7 +130,7 @@ int main(int argc,char **argv){
 #endif
     if(argc==2&&!strcmp(argv[1],"--firmware"))return firmware("/usr/lib/firmware/iwlwifi-cc-a0-72.ucode");
     if(argc==3&&!strcmp(argv[1],"--firmware"))return firmware(argv[2]);
-    if(argc!=1){fputs("usage: mirage-netcheck [--firmware [file]|--dma-test [file]|--start-firmware [file]|--enable-wifi [file]|--stop-wifi|--poll-wifi|--status]\n",stderr);return 2;}
+    if(argc!=1){fputs("usage: mirage-netcheck [--firmware [file]|--dma-test [file]|--start-firmware [file]|--enable-wifi [file]|--stop-wifi|--poll-wifi|--scan-wifi|--status]\n",stderr);return 2;}
     const uint8_t mac[6]={2,1,2,3,4,5},ip[4]={10,0,0,2},router[4]={10,0,0,1};
     uint8_t buf[512],out[16];DhcpReply lease;
     REQUIRE(dhcp_request(buf,sizeof buf,0x12345678,mac,0,0)==300&&buf[242]==1);

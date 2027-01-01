@@ -1,0 +1,211 @@
+//! Receive-only AX200 UMAC discovery. Original Mirage wire codecs, based on
+//! the Intel interface definitions in Linux v6.12 (fw/api/scan.h, rx.h,
+//! nvm-reg.h, mac.h and fw/file.h). No TX frame, key, or raw command ABI.
+use super::{ax200_hcmd::{u16_at,u32_at},intel_wifi::Firmware};
+pub const MAX_SCAN_BODY:usize=2048;
+pub const MAX_BSS:usize=16;
+const UNKNOWN:u8=255;
+type Result<T>=core::result::Result<T,&'static str>;
+
+#[derive(Clone,Copy)]
+pub struct Profile{
+    pub scan_version:u8,pub config_version:u8,pub sta_version:u8,
+    pub mcc_version:u8,pub mac_version:u8,pub n_channels:u8,
+    pub ext_channels:bool,pub adaptive:bool,pub adaptive2:bool,
+    pub sta_type:bool,pub lar:bool,pub umac:bool,pub wifi_mcc:bool,
+    pub mcc_ax:bool,pub reduced:bool,
+}
+impl Profile{
+    pub const fn empty()->Self{Self{scan_version:UNKNOWN,config_version:UNKNOWN,sta_version:UNKNOWN,mcc_version:UNKNOWN,mac_version:UNKNOWN,
+        n_channels:0,ext_channels:false,adaptive:false,adaptive2:false,sta_type:false,lar:false,umac:false,wifi_mcc:false,mcc_ax:false,reduced:false}}
+    pub fn parse(blob:&[u8])->Result<Self>{
+        let fw=Firmware::parse(blob).map_err(|_|"scan-firmware-invalid")?;
+        let mut p=Self::empty();let mut versions=false;let mut wide=[false;5];
+        for rec in fw.records(){
+            let r=rec.map_err(|_|"scan-firmware-tlv-invalid")?;
+            match r.kind{
+                29|30=>{
+                    if r.bytes.len()!=8{return Err("scan-capability-tlv-shape");}
+                    let index=u32_at(r.bytes,0);let bits=u32_at(r.bytes,4);
+                    if r.kind==29{
+                        if index==0{p.sta_type|=bits&(1<<30)!=0;p.wifi_mcc|=bits&(1<<9)!=0;}
+                        if index==1{p.adaptive|=bits&1!=0;p.adaptive2|=bits&(1<<10)!=0;p.reduced|=bits&(1<<24)!=0;p.ext_channels|=bits&(1<<26)!=0;}
+                    }else{
+                        if index==0{p.lar|=bits&(1<<1)!=0;p.umac|=bits&(1<<2)!=0;p.wifi_mcc|=bits&(1<<29)!=0;}
+                        if index==2{p.mcc_ax|=bits&(1<<25)!=0;}
+                    }
+                }
+                31=>{if r.bytes.len()!=4{return Err("scan-channel-tlv-shape");}let n=u32_at(r.bytes,0);if n>67||n==0{return Err("scan-channel-capacity");}p.n_channels=n as u8;}
+                48=>{
+                    if versions||r.bytes.len()%4!=0{return Err("scan-command-version-tlv-shape");}
+                    versions=true;
+                    for v in r.bytes.chunks_exact(4){
+                        if v[1]!=0&&v[1]!=1{continue;}
+                        let (i,slot)=match v[0]{0x0c=>(0,&mut p.config_version),0x0d=>(1,&mut p.scan_version),0x18=>(2,&mut p.sta_version),
+                            0xc8=>(3,&mut p.mcc_version),0x28=>(4,&mut p.mac_version),_=>continue};
+                        let ver=if v[0]==0xc8{v[3]}else{v[2]};
+                        if ver==UNKNOWN||wide[i]&&v[1]==0{continue;}
+                        if *slot!=UNKNOWN&&wide[i]==(v[1]==1)&&*slot!=ver{return Err("scan-command-version-conflict");}
+                        *slot=ver;wide[i]=v[1]==1;
+                    }
+                }
+                _=>{}
+            }
+        }
+        Ok(p)
+    }
+    /// Refuse firmware where the reduced scan configuration or unassociated
+    /// station context is not defined by this implementation.
+    pub fn admit(self)->Result<()>{
+        if !self.umac||!self.lar||!self.reduced{return Err("scan-reduced-umac-lar-required");}
+        if !matches!(self.config_version,3..=5|UNKNOWN){return Err("scan-config-version-unsupported");}
+        if !matches!(self.mac_version,0|1|UNKNOWN){return Err("scan-mac-version-unsupported");}
+        if !matches!(self.sta_version,8..=12|UNKNOWN){return Err("scan-station-version-unsupported");}
+        if !matches!(self.scan_version,8|9|12|14|15|UNKNOWN){return Err("scan-request-version-unsupported");}
+        if matches!(self.scan_version,8|9|UNKNOWN)&&(!self.adaptive2||self.n_channels<11){return Err("scan-legacy-layout-unverified");}
+        Ok(())
+    }
+    pub fn aux_needed(self)->bool{self.sta_version<12||self.sta_version==UNKNOWN}
+}
+fn put16(b:&mut[u8],at:usize,n:u16){b[at..at+2].copy_from_slice(&n.to_le_bytes())}
+fn put32(b:&mut[u8],at:usize,n:u32){b[at..at+4].copy_from_slice(&n.to_le_bytes())}
+
+// Query the device's existing/default profile: no country override.
+pub fn mcc_query(p:Profile)->[u8;28]{let mut b=[0;28];b[..2].copy_from_slice(&0x5a5au16.to_le_bytes());b[2]=if p.wifi_mcc{0x10}else{0};b}
+#[derive(Clone,Copy)]
+pub struct Regulatory{pub country:u16,pub channels:u16}
+pub fn regulatory(p:Profile,b:&[u8])->Result<Regulatory>{
+    let header=if p.mcc_version>=8&&p.mcc_version!=UNKNOWN{24}else if p.mcc_ax{20}else{16};
+    if b.len()<header||u32_at(b,0)>1{return Err("scan-regulatory-response-rejected");}
+    let count=u32_at(b,header-4)as usize;
+    if count<11||count>110||b.len()!=header+count*4{return Err("scan-regulatory-profile-shape");}
+    let country=u16_at(b,4);
+    let c=if country==0{0x3030}else{country};
+    if c!=0x3030&&!c.to_be_bytes().iter().all(|x|x.is_ascii_uppercase()){return Err("scan-regulatory-country-invalid");}
+    let mut channels=0;
+    for i in 0..11{if u32_at(b,header+i*4)&1!=0{channels|=1<<i;}}
+    if channels==0{return Err("scan-regulatory-no-channels");}
+    Ok(Regulatory{country:c,channels})
+}
+
+pub fn aux_station(p:Profile)->[u8;48]{
+    // No data queue. All TIDs disabled. Internal station id 1, aux MAC 4.
+    let mut b=[0;48];put16(&mut b,2,0xffff);put32(&mut b,4,4);
+    b[16]=1;if p.sta_type{b[35]=4;}b
+}
+pub fn config(p:Profile,tx:u32,rx:u32)->[u8;12]{
+    let mut b=[0;12];b[2]=if p.aux_needed(){1}else if p.config_version<5{255}else{0};
+    put32(&mut b,4,tx);put32(&mut b,8,rx);b
+}
+pub fn mac_context(mac:[u8;6])->[u8;148]{
+    let mut b=[0;148];put32(&mut b,4,1);put32(&mut b,8,5);
+    b[16..22].copy_from_slice(&mac);b[24..30].fill(255);
+    put32(&mut b,32,15);put32(&mut b,36,0x15);
+    put32(&mut b,52,(1<<2)|(1<<6)); // group and foreign beacons
+    put32(&mut b,132,10); // station listen interval; is_assoc remains zero
+    b
+}
+/// Build strictly passive, single-iteration scan with no probe template,
+/// directed SSIDs, EBS/passive-to-active change, or extended band requests.
+/// Only channels 1..11 in the intersection of NVM and regulatory profiles.
+pub fn request(p:Profile,uid:u32,channels:u16,out:&mut[u8;MAX_SCAN_BODY])->Result<usize>{
+    p.admit()?;if channels==0||channels&!0x7ff!=0{return Err("scan-channel-mask-invalid");}
+    out.fill(0);
+    let count=channels.count_ones()as u8;
+    let modern=matches!(p.scan_version,12|14|15);
+    let (start,schedule,size,band)=if modern{
+        let v12=p.scan_version==12;
+        // 8 outer bytes, general params 36, channel params 4+67*8,
+        // v12 has a further 16-byte adaptive override bitmap, schedule 12,
+        // probe params = 532+4+20*34+8*4+16*6 bytes.
+        let chan_len=4+67*8+(if v12{16}else{0});
+        let sched=44+chan_len;
+        put32(out,0,uid);put32(out,4,6);
+        put16(out,8,(1<<1)|(1<<6)|(1<<11)); // PASS_ALL, RX chains, FORCE_PASSIVE
+        out[12]=10;out[13]=10; // active dwell unused in passive scan
+        put32(out,36,6);out[40]=110;out[41]=110;
+        out[45]=count;
+        (48,sched,sched+12+532+4+680+32+96,true)
+    }else{
+        // Older adaptive-dwell v8/v9 UMAC header; legacy flags differ.
+        let sched=52+usize::from(p.n_channels)*8;
+        let tail=12+(if p.ext_channels{532}else{528})+680;
+        put32(out,4,uid);put32(out,8,6);
+        put16(out,12,(1<<2)|(1<<3)); // PASS_ALL, PASSIVE
+        out[16]=10;out[17]=10;put32(out,40,6);
+        out[44]=110;out[45]=110;out[49]=count;
+        (52,sched,sched+tail,p.ext_channels)
+    };
+    if size>out.len(){return Err("scan-request-too-large");}
+    out[schedule+2]=1; // one, and only one, scan iteration
+    let mut at=start;
+    for i in 0..11{if channels&(1<<i)!=0{
+        out[at+4]=(i+1)as u8;
+        if band{out[at+5]=1;out[at+6]=1;}else{out[at+5]=1;} // PHY_BAND_24=1
+        at+=8;
+    }}
+    Ok(size)
+}
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct Bss{pub bssid:[u8;6],pub ssid:[u8;32],pub len:u8,pub channel:u8,pub dbm:i16,pub security:u8}
+impl Bss{pub const EMPTY:Self=Self{bssid:[0;6],ssid:[0;32],len:0,channel:0,dbm:-128,security:0};}
+/// AX200 RX descriptor V1 tail, then unencrypted beacon/probe-response.
+/// Invalid/CRC-bad/non-management frames never enter the scan cache.
+pub fn beacon(payload:&[u8],channels:u16)->Option<Bss>{
+    const DESC:usize=48;
+    if payload.len()<DESC+36||u32_at(payload,12)&3!=3||payload[3]&0x60!=0{return None;}
+    let len=u16_at(payload,0)as usize;let channel=payload[34];
+    if !(1..=11).contains(&channel)||channels&(1<<(channel-1))==0||len<36||len>payload.len()-DESC{return None;}
+    let frame=&payload[DESC..DESC+len];
+    let fc=u16_at(frame,0);
+    if !matches!(fc&0x00fc,0x0080|0x0050)||fc&0x4303!=0{return None;}
+    let bssid:[u8;6]=frame[16..22].try_into().ok()?;
+    if bssid[0]&1!=0||bssid==[0;6]{return None;}
+    let mut b=Bss{bssid,channel,security:if u16_at(frame,34)&0x10!=0{1}else{0},..Bss::EMPTY};
+    let a=payload[32];let c=payload[33];let e=if a==0{c}else if c==0{a}else{a.min(c)};
+    if (1..=127).contains(&e){b.dbm=-(e as i16);}
+    let mut at=36;let mut saw=false;
+    while at<frame.len(){
+        if frame.len()-at<2{return None;}
+        let id=frame[at];let n=frame[at+1]as usize;at+=2;
+        if n>frame.len()-at{return None;}
+        let ie=&frame[at..at+n];at+=n;
+        if id==0{
+            if saw||n>32{return None;}saw=true;b.len=n as u8;b.ssid[..n].copy_from_slice(ie);
+        }else if id==48&&n>=2&&u16_at(ie,0)==1{b.security=3;}
+        else if id==221&&n>=6&&ie[..4]==[0,0x50,0xf2,1]&&b.security<2{b.security=2;}
+    }
+    saw.then_some(b)
+}
+#[derive(Clone,Copy)]
+pub struct Cache{pub entries:[Bss;MAX_BSS],pub count:usize}
+impl Cache{
+    pub const fn new()->Self{Self{entries:[Bss::EMPTY;MAX_BSS],count:0}}
+    pub fn insert(&mut self,mut b:Bss){
+        if let Some(prev)=self.entries[..self.count].iter_mut().find(|x|x.bssid==b.bssid){
+            if b.len==0{b.ssid=prev.ssid;b.len=prev.len;}*prev=b;
+        }else if self.count<MAX_BSS{self.entries[self.count]=b;self.count+=1;}
+        else if let Some(weak)=self.entries.iter_mut().min_by_key(|x|x.dbm){if b.dbm>weak.dbm{*weak=b;}}
+    }
+}
+#[cfg(test)]
+mod tests{
+    use super::*;
+    fn prof()->Profile{Profile{scan_version:12,config_version:5,sta_version:12,mac_version:1,mcc_version:4,n_channels:51,umac:true,lar:true,reduced:true,mcc_ax:true,..Profile::empty()}}
+    #[test]fn passive_request(){
+        let mut b=[0;MAX_SCAN_BODY];let p=prof();
+        let n=request(p,9,0b101,&mut b).unwrap();assert_eq!(n,1956);
+        assert_eq!(u16_at(&b,8),0x842);assert_eq!(b[45],2);assert_eq!(&b[48..56],&[0,0,0,0,1,1,1,0]);
+        assert_eq!(b[60],3);assert_eq!(b[602],1);assert!(b[612..n].iter().all(|&x|x==0));
+        assert!(request(p,9,0x800,&mut b).is_err());
+    }
+    #[test]fn parse_reg_and_beacon(){
+        let mut m=[0;20+11*4];put16(&mut m,4,0x5553);put32(&mut m,16,11);put32(&mut m,20,1);
+        assert_eq!(regulatory(prof(),&m).unwrap().channels,1);assert!(regulatory(prof(),&m[..40]).is_err());
+        let mut p=[0u8;48+41];put16(&mut p,0,41);put32(&mut p,12,3);p[32]=42;p[34]=1;
+        p[48]=0x80;p[64..70].copy_from_slice(&[2,3,4,5,6,7]);p[84..89].copy_from_slice(&[0,3,b'A',b'P',b'1']);
+        let b=beacon(&p,1).unwrap();assert_eq!(b.dbm,-42);assert_eq!(&b.ssid[..3],b"AP1");
+        let mut c=Cache::new();c.insert(b);c.insert(b);assert_eq!(c.count,1);p[12]=0;assert!(beacon(&p,1).is_none());
+    }
+}

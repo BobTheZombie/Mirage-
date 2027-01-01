@@ -6,6 +6,7 @@ use super::{boot::BootInfo,dma_remap,interrupts,io,pci_config_address,pci_probe_
 use crate::kernel::{dma::Staging,sync::SpinLock,time::KERNEL_TIME};
 use crate::kernel::services::network::ax200_context::{self as wire,PAGE};
 use crate::kernel::services::network::ax200_hcmd::{self as hcmd,Command,NvmInfo,RxCursor};
+use crate::kernel::services::network::ax200_scan::{self as scan,Profile,Cache};
 use core::{fmt::Write,sync::atomic::{fence,Ordering}};
 
 const HW_IF:u64=0;const INT:u64=8;const INT_MASK:u64=12;
@@ -27,7 +28,15 @@ static BOARD:SpinLock<Option<Board>>=SpinLock::new(None);
 static PROBE:SpinLock<&'static str>=SpinLock::new("not-probed");
 static REPORT:SpinLock<Report>=SpinLock::new(EMPTY);
 static RUN:SpinLock<()>=SpinLock::new(());
-struct Session{cursor:RxCursor,tx:usize,init:bool}
+struct Session{cursor:RxCursor,tx:usize,init:bool,profile:Profile,configured:bool,uid:u32,scan_active:bool,
+    scan_complete:Option<u8>,channels:u16,cache:Cache,regulatory:u16}
+#[derive(Clone,Copy)]
+struct Discovery{stage:&'static str,profile:Profile,country:u16,channels:u16,cache:Cache}
+const SCAN_EMPTY:Discovery=Discovery{stage:"not-attempted",profile:Profile::empty(),country:0,channels:0,cache:Cache::new()};
+static SCAN:SpinLock<Discovery>=SpinLock::new(SCAN_EMPTY);
+fn scan_report(stage:&'static str,s:&Session){
+    *SCAN.lock()=Discovery{stage,profile:s.profile,country:s.regulatory,channels:s.channels,cache:s.cache};
+}
 struct Live{board:Board,data:Staging,base:u64,session:Session}
 static LIVE:SpinLock<Option<Live>>=SpinLock::new(None);
 static ZERO_PAGE:[u8;PAGE]=[0;PAGE];
@@ -150,7 +159,23 @@ pub(crate) fn diagnostics(out:&mut impl Write)->core::fmt::Result{
     }
     if let Some(b)=*BOARD.lock(){writeln!(out,"ax200_csr: hw_rev={:#x} rf_id={:#x} gp={:#x} bar={:#x}+{:#x} pci_command={:#x}",
         b.revision,b.rf,b.gp,b.base,b.bytes,b.command)?;}
-    writeln!(out,"ax200_last_registers: irq={:#x} gp={:#x} reset={:#x}",r.irq,r.gp,r.reset)
+    writeln!(out,"ax200_last_registers: irq={:#x} gp={:#x} reset={:#x}",r.irq,r.gp,r.reset)?;
+    let d=*SCAN.lock();let p=d.profile;
+    writeln!(out,"access_point_scan: {}\nax200_scan_stage: {}\nax200_scan_api: request={} config={} station={} mac={} mcc={} reduced={} lar={} umac={} adaptive2={} max_channels={}",
+        if r.live&&d.stage=="complete"{"passive-complete"}else if r.live&&p.admit().is_ok(){"passive-ready"}else if r.live{"passive-unsupported"}else{"offline"},
+        d.stage,p.scan_version,p.config_version,p.sta_version,p.mac_version,p.mcc_version,p.reduced,p.lar,p.umac,p.adaptive2,p.n_channels)?;
+    if d.country!=0{let c=d.country.to_be_bytes();writeln!(out,"ax200_scan_regulatory: {}{} channels={:#05x}",c[0]as char,c[1]as char,d.channels)?;}
+    writeln!(out,"ax200_scan_count: {}",d.cache.count)?;
+    for b in &d.cache.entries[..d.cache.count]{
+        let m=b.bssid;
+        write!(out,"ax200_bss: {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} ch={} rssi={} security={} ssid=",m[0],m[1],m[2],m[3],m[4],m[5],b.channel,b.dbm,match b.security{3=>"RSN",2=>"WPA",1=>"privacy",_=>"open"})?;
+        if b.len==0{write!(out,"<hidden>")?;}
+        for &c in &b.ssid[..b.len as usize]{
+            if (32..=126).contains(&c)&&c!=b'\\'{write!(out,"{}",c as char)?;}else{write!(out,"\\x{:02x}",c)?;}
+        }
+        write!(out," hex=")?;for &c in &b.ssid[..b.len as usize]{write!(out,"{:02x}",c)?;}writeln!(out)?;
+    }
+    Ok(())
 }
 fn now()->u64{KERNEL_TIME.now().as_nanos().min(u128::from(u64::MAX))as u64}
 fn wait(ns:u64,mut predicate:impl FnMut()->bool)->bool{
@@ -194,10 +219,11 @@ pub(crate) fn boot_test(data:&mut Staging,physical:u64)->(bool,bool){
     let (ok,pin,_)=boot_core(data,physical,None);
     (ok,pin)
 }
-pub(crate) fn start_live(mut data:Staging,physical:u64,command_page:usize)->(bool,bool){
+pub(crate) fn start_live(mut data:Staging,physical:u64,command_page:usize,firmware:&[u8])->(bool,bool){
     let _serial=RUN.lock();
     let (ok,pin,session)=boot_core(&mut data,physical,Some(command_page));
-    if let Some((board,session))=session{
+    if let Some((board,mut session))=session{
+        match Profile::parse(firmware){Ok(p)=>{session.profile=p;scan_report("firmware-profile-parsed",&session);},Err(e)=>scan_report(e,&session)}
         *LIVE.lock()=Some(Live{board,data,base:physical,session});
     }else if pin{core::mem::forget(data);}
     (ok,pin)
@@ -206,9 +232,10 @@ fn boot_core(data:&mut Staging,physical:u64,command_page:Option<usize>)->(bool,b
     if REPORT.lock().quarantined||LIVE.lock().is_some(){return(false,false,None);}
     let Some(board)=*BOARD.lock()else{REPORT.lock().stage="csr-probe-required";return(false,false,None);};
     let mut r=EMPTY;
+    *SCAN.lock()=SCAN_EMPTY;
     // Check live remapping before exposing a physical address.
     if let Err(e)=dma_remap::ax200_identity_admission(){r.stage=e;*REPORT.lock()=r;return(false,false,None);}
-    let mut session=Session{cursor:RxCursor::new(),tx:0,init:false};
+    let mut session=Session{cursor:RxCursor::new(),tx:0,init:false,profile:Profile::empty(),configured:false,uid:0,scan_active:false,scan_complete:None,channels:0,cache:Cache::new(),regulatory:0};
     let mut attempted=false;let mut enabled=false;let mut started=false;let mut touched=false;
     let result=(||->Result<()>{
         board.enable(false)?;enabled=true;
@@ -348,6 +375,15 @@ fn drain(board:Board,data:&mut Staging,base:u64,s:&mut Session,r:&mut Report,
             let Some(p)=hcmd::Packet::parse(&head,PAGE-at)?else{break;};
             if (p.group,p.opcode)==(0,2){return Err("firmware-command-error-notification");}
             if (p.group,p.opcode)==(0,4)&&(p.sequence&0x8000)!=0{s.init=true;r.init=true;}
+            if s.scan_active&&(p.sequence&0x8000)!=0{
+                if (p.group,p.opcode)==(0,0xc1)&&p.payload<=2048{
+                    let mut payload=[0;2048];data.volatile_read(offset+at+8,&mut payload[..p.payload]);
+                    if let Some(b)=scan::beacon(&payload[..p.payload],s.channels){s.cache.insert(b);}
+                }else if (p.group==0||p.group==1)&&p.opcode==0x0f&&p.payload==16{
+                    let mut b=[0;16];data.volatile_read(offset+at+8,&mut b);
+                    if hcmd::u32_at(&b,0)==s.uid{s.scan_complete=Some(b[6]);s.scan_active=false;}
+                }
+            }
             if let Some((cmd,index))=expected{
                 if p.completes(cmd,index){
                     if reply.received||p.payload>reply.bytes.len(){return Err("host-command-reply-invalid");}
@@ -371,6 +407,24 @@ fn send(board:Board,data:&mut Staging,base:u64,page:usize,s:&mut Session,r:&mut 
     let descriptor=wire::command_descriptor(base+offset as u64,bytes.len()as u16).map_err(|_|"command-descriptor-invalid")?;
     data.write(offset,&bytes);
     data.write(wire::COMMAND_PAGE*PAGE+index*wire::TX_DESCRIPTOR_BYTES,&descriptor);
+    submit(board,data,base,s,r,cmd,index)
+}
+fn send_long(board:Board,data:&mut Staging,base:u64,s:&mut Session,r:&mut Report,cmd:Command,body:&[u8])->Result<Reply>{
+    if !owns(board){return Err("pci-command-owner-changed");}
+    dma_remap::ax200_identity_admission()?;
+    if board.read(GP)&(1<<27)==0{return Err("scan-rfkill-active");}
+    let index=s.tx;let offset=(data.pages.len()-1)*PAGE;
+    // The ALIVE path uses separate small slots. For this opt-in path there
+    // is still exactly one outstanding command; a matched completion is
+    // required before reusing the scratch page.
+    let mut bytes=[0;2056];
+    let len=hcmd::long_command(cmd,index,body,&mut bytes).ok_or("scan-command-length-invalid")?;
+    let descriptor=hcmd::long_descriptor(base+offset as u64,len).ok_or("scan-tfd-invalid")?;
+    data.write(offset,&bytes[..len]);
+    data.write(wire::COMMAND_PAGE*PAGE+index*wire::TX_DESCRIPTOR_BYTES,&descriptor);
+    submit(board,data,base,s,r,cmd,index)
+}
+fn submit(board:Board,data:&mut Staging,base:u64,s:&mut Session,r:&mut Report,cmd:Command,index:usize)->Result<Reply>{
     fence(Ordering::Release);
     s.tx=(index+1)%wire::TX_ENTRIES;r.commands=r.commands.saturating_add(1);
     board.write(hcmd::CSR_TX_DOORBELL,s.tx as u32);
@@ -380,7 +434,7 @@ fn send(board:Board,data:&mut Staging,base:u64,page:usize,s:&mut Session,r:&mut 
         reply.received
     });
     if let Some(e)=fault{return Err(e);}
-    if !done{return Err(match cmd{Command::InitConfig=>"init-config-response-timeout",Command::NvmComplete=>"nvm-complete-response-timeout",Command::NvmInfo=>"nvm-info-response-timeout"});}
+    if !done{return Err(match cmd{Command::InitConfig=>"init-config-response-timeout",Command::NvmComplete=>"nvm-complete-response-timeout",Command::NvmInfo=>"nvm-info-response-timeout",Command::TxAnt=>"scan-tx-antenna-response-timeout",Command::Mcc=>"scan-mcc-response-timeout",Command::AuxSta=>"scan-aux-station-response-timeout",Command::ScanConfig=>"scan-config-response-timeout",Command::MacContext=>"scan-mac-response-timeout",Command::ScanRequest=>"scan-request-response-timeout"});}
     Ok(reply)
 }
 fn initialize(board:Board,data:&mut Staging,base:u64,page:usize,s:&mut Session,r:&mut Report)->Result<()>{
@@ -400,22 +454,81 @@ fn initialize(board:Board,data:&mut Staging,base:u64,page:usize,s:&mut Session,r
         .or_else(||hcmd::mac_from_csr(board.read(0x380),board.read(0x384))).ok_or("nvm-mac-invalid")?;
     r.nvm=Some(nvm);r.mac=mac;Ok(())
 }
+fn discover(l:&mut Live,r:&mut Report)->Result<()>{
+    let s=&mut l.session;let board=l.board;let base=l.base;let data=&mut l.data;
+    let p=s.profile;let nvm=r.nvm.ok_or("scan-nvm-missing")?;
+    // Only hardware-verified, allowed 2.4 GHz channels. No active probes.
+    if !s.configured{
+        scan_report("tx-antenna-config",s);
+        send_long(board,data,base,s,r,Command::TxAnt,&nvm.tx.to_le_bytes())?;
+        scan_report("regulatory-query",s);
+        let reply=send_long(board,data,base,s,r,Command::Mcc,&scan::mcc_query(p))?;
+        let reg=scan::regulatory(p,&reply.bytes[..reply.len])?;
+        s.channels=reg.channels&nvm.passive_2g;s.regulatory=reg.country;
+        if s.channels==0{return Err("scan-no-common-regulatory-channels");}
+        if p.aux_needed(){
+            scan_report("aux-station-add",s);
+            let reply=send_long(board,data,base,s,r,Command::AuxSta,&scan::aux_station(p))?;
+            if reply.len!=4||hcmd::u32_at(&reply.bytes,0)&0xff!=1{return Err("scan-aux-station-rejected");}
+        }
+        scan_report("scan-configuration",s);
+        send_long(board,data,base,s,r,Command::ScanConfig,&scan::config(p,nvm.tx,nvm.rx))?;
+        scan_report("unassociated-mac-add",s);
+        let mac=scan::mac_context(r.mac);send_long(board,data,base,s,r,Command::MacContext,&mac)?;
+        s.configured=true;
+    }
+    // Refresh regulatory profile on EVERY scan, including subsequent scans.
+    scan_report("regulatory-refresh",s);
+    let reply=send_long(board,data,base,s,r,Command::Mcc,&scan::mcc_query(p))?;
+    let reg=scan::regulatory(p,&reply.bytes[..reply.len])?;
+    s.channels=reg.channels&nvm.passive_2g;s.regulatory=reg.country;
+    if s.channels==0{return Err("scan-no-common-regulatory-channels");}
+    s.uid=0; // one retained scan slot; prior completion or device stop required
+    let mut request=[0;scan::MAX_SCAN_BODY];
+    let len=scan::request(p,s.uid,s.channels,&mut request)?;
+    s.cache=Cache::new();s.scan_complete=None;s.scan_active=true;
+    scan_report("passive-request",s);
+    send_long(board,data,base,s,r,Command::ScanRequest,&request[..len])?;
+    scan_report("awaiting-scan-complete",s);
+    let mut fault=None;let mut reply=Reply::new();
+    let done=wait(5_000_000_000,||{
+        if s.scan_complete.is_some(){return true;}
+        if let Err(e)=drain(board,data,base,s,r,None,&mut reply){fault=Some(e);return true;}
+        s.scan_complete.is_some()
+    });
+    if let Some(e)=fault{return Err(e);}
+    if !done{return Err("passive-scan-completion-timeout");}
+    if s.scan_complete!=Some(1){return Err("passive-scan-firmware-aborted");}
+    scan_report("complete",s);
+    Ok(())
+}
 /// Called only through the capability-checked DMA service. On error retire
 /// the entire session or pin it if ownership/quiescence cannot be proved.
-pub(crate) fn control_live(stop:bool)->(bool,usize){
+pub(crate) fn control_live(mode:u8)->(bool,usize){
+    let stop=mode==3;
     let _serial=RUN.lock();
     let active={LIVE.lock().take()};
     let Some(mut l)=active else{return(false,0);};
     let mut r=*REPORT.lock();
     let owned=owns(l.board);
+    if mode==5&&owned{
+        let preflight=l.session.profile.admit().and_then(|()|{
+            if l.board.read(GP)&(1<<27)==0{Err("scan-rfkill-active")}
+            else if r.nvm.is_none_or(|n|!n.lar||n.sku&1==0||n.passive_2g==0){Err("scan-nvm-2g-lar-required")}
+            else{Ok(())}
+        });
+        if let Err(e)=preflight{scan_report(e,&l.session);*LIVE.lock()=Some(l);return(false,0);}
+    }
     let result=if !owned{Err("pci-command-owner-changed")}
         else if stop{Ok(())}
+        else if mode==5{dma_remap::ax200_identity_admission().and_then(|()|discover(&mut l,&mut r))}
         else{dma_remap::ax200_identity_admission().and_then(|()|drain(l.board,&mut l.data,l.base,&mut l.session,&mut r,None,&mut Reply::new()))};
     if !stop&&result.is_ok(){
         *REPORT.lock()=r;*LIVE.lock()=Some(l);return(true,0);
     }
+    if mode==5{scan_report(result.err().unwrap_or("scan-stopped"),&l.session);}
     r.live=false;
-    r.quarantined=!owned||!stop_dma(l.board);
+    r.quarantined=!owned||!owns(l.board)||!stop_dma(l.board);
     let pinned=if r.quarantined{let n=l.data.pages.len();core::mem::forget(l.data);n}else{0};
     r.stage=if pinned!=0{"dma-stop-unconfirmed-quarantined"}else{result.err().unwrap_or("initialized-device-stopped")};
     *REPORT.lock()=r;(stop&&result.is_ok()&&pinned==0,pinned)
