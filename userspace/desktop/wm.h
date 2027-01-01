@@ -11,7 +11,7 @@
 #define WM_MIN_H 160
 typedef struct { int x,y,w,h; } Rect;
 enum AppKind { APP_TERMINAL, APP_FILES, APP_SYSTEM, APP_WAYLAND, APP_DOOM, APP_NETWORK, APP_SETTINGS };
-enum WmAction { ACT_NONE, ACT_TERMINAL, ACT_FILES, ACT_SYSTEM, ACT_DOOM, ACT_WAYLAND, ACT_NETWORK, ACT_SETTINGS, ACT_EXIT, ACT_LAUNCHER, ACT_CLOSE, ACT_CLIENT };
+enum WmAction { ACT_NONE, ACT_TERMINAL, ACT_FILES, ACT_SYSTEM, ACT_DOOM, ACT_WAYLAND, ACT_NETWORK, ACT_SETTINGS, ACT_EXIT, ACT_LAUNCHER, ACT_CLOSE, ACT_CLIENT, ACT_CONTEXT };
 typedef struct { enum WmAction type; int slot,x,y; } Action;
 typedef struct { int used,minimized,maximized; enum AppKind kind; Rect box,restore; } Window;
 typedef struct {

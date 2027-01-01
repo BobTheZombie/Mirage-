@@ -7,7 +7,8 @@
 #define TERM_LINES 128
 #define TERM_HISTORY 16
 #define TERM_COLS 120
-#define FILE_CAP 64
+#define FILE_CAP 256
+#define FILE_HISTORY 12
 #define PATH_CAP 256
 typedef struct {
     char lines[TERM_LINES][TERM_COLS+1];
@@ -21,13 +22,16 @@ typedef struct {
     char stdin_pending[256];
     unsigned stdin_len,stdin_sent,stdin_eof;
 } Terminal;
-typedef struct { char name[128]; unsigned char type; } FileEntry;
+typedef struct { char name[256]; unsigned char type; uint64_t size; } FileEntry;
 typedef struct {
     char path[PATH_CAP],message[128],preview[1024];
     FileEntry entries[FILE_CAP];
-    unsigned count,offset,show_preview,limited;
-    int selected,edit,closing,srcfd,dstfd;
-    char input[128],clipboard[PATH_CAP],copy_target[PATH_CAP];
+    unsigned count,offset,show_preview,limited,grid,hidden;
+    char filter[128],history[FILE_HISTORY][PATH_CAP];
+    unsigned history_count,history_at,page_items;
+    int selected,edit,closing,srcfd,dstfd,cut,last_clicked;
+    uint64_t last_click;
+    char input[PATH_CAP],clipboard[PATH_CAP],copy_target[PATH_CAP];
     unsigned input_len;
     uint64_t copied,copy_size;
     ino_t copy_inode;
@@ -46,7 +50,7 @@ typedef struct {
 } Network;
 typedef struct {
     uint64_t updated;
-    int volume,muted,policy,volume_available,power_available;
+    int volume,muted,policy,volume_available,power_available,page;
     char message[96],cpu[4096];
 } Settings;
 typedef struct {
@@ -58,6 +62,11 @@ void app_draw(Canvas *c,Rect r,const App *a);
 int app_key(App *a,int ch);
 int app_special_key(App *a,uint16_t code);
 int app_click(App *a,Rect r,int x,int y);
+/* Context commands share the same checked code paths as toolbar actions. */
+enum FileAction { FILE_OPEN,FILE_NEW,FILE_RENAME,FILE_COPY,FILE_PASTE,FILE_DELETE,FILE_REFRESH,FILE_INFO,FILE_HIDDEN,FILE_CUT };
+int app_file_action(App *a,enum FileAction action);
+int app_file_context(App *a,Rect r,int x,int y);
+
 void app_pointer(App *a,Rect r,int admitted,int x,int y,unsigned buttons,uint32_t ms);
 int app_tick(App *a,uint64_t now);
 int app_busy(const App *a);

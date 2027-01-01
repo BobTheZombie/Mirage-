@@ -10,6 +10,7 @@
 #include <signal.h>
 #include <sys/wait.h>
 #include <sys/stat.h>
+#include <time.h>
 #ifdef __MIRAGE__
 #include <mirage/audio.h>
 #endif
@@ -183,25 +184,29 @@ static int join_path(char *out,size_t cap,const char *dir,const char *name){
     return n>=0&&(size_t)n<cap;
 }
 static void files_list(Files *f){
-    f->count=f->offset=f->show_preview=f->limited=0;f->selected=-1;f->edit=0;f->message[0]=0;
+    f->count=f->offset=f->show_preview=f->limited=0;f->selected=f->last_clicked=-1;f->edit=0;f->message[0]=0;
     DIR *d=opendir(f->path);
     if(!d){copy_text(f->message,sizeof f->message,"Cannot open directory");return;}
     struct dirent *e;
     /* Bound both stored entries and scanned records. */
-    for(unsigned scan=0;scan<512;++scan){
+    unsigned scan=0;
+    for(;scan<2048;++scan){
         e=readdir(d);
         if(!e)break;
         if(!strcmp(e->d_name,".")||!strcmp(e->d_name,".."))continue;
+        if((!f->hidden&&e->d_name[0]=='.')||!wm_launcher_match(e->d_name,f->filter))continue;
         if(strlen(e->d_name)>=sizeof f->entries[0].name){f->limited=1;continue;}
         if(f->count==FILE_CAP){f->limited=1;break;}
-        FileEntry *a=&f->entries[f->count++];
+        FileEntry *a=&f->entries[f->count++];a->size=0;
         copy_text(a->name,sizeof a->name,e->d_name);a->type=e->d_type;
-        if(a->type==DT_UNKNOWN){
+        {
             char path[PATH_CAP];struct stat st;
             if(join_path(path,sizeof path,f->path,a->name)&&lstat(path,&st)==0)
-                a->type=S_ISDIR(st.st_mode)?DT_DIR:S_ISREG(st.st_mode)?DT_REG:DT_UNKNOWN;
+                {a->type=S_ISDIR(st.st_mode)?DT_DIR:S_ISREG(st.st_mode)?DT_REG:S_ISLNK(st.st_mode)?DT_LNK:DT_UNKNOWN;
+                a->size=S_ISREG(st.st_mode)&&st.st_size>=0?(uint64_t)st.st_size:0;}
         }
     }
+    if(scan==2048)f->limited=1;
     closedir(d);
     /* Sort directories first, then names. Bounded insertion sort. */
     for(unsigned i=1;i<f->count;++i){
@@ -217,12 +222,33 @@ static void files_list(Files *f){
     }
     if(f->limited)copy_text(f->message,sizeof f->message,"Showing a bounded directory listing");
 }
+/* A failed navigation leaves the current directory and history intact. */
+static int files_go(Files *f,const char *path,int remember){
+    if(path[0]!='/'||strlen(path)>=sizeof f->path){copy_text(f->message,sizeof f->message,"Enter an absolute path");return 0;}
+    DIR *d=opendir(path);if(!d){copy_text(f->message,sizeof f->message,"Directory unavailable");return 0;}closedir(d);
+    char dest[PATH_CAP];copy_text(dest,sizeof dest,path);
+    if(remember&&strcmp(dest,f->path)){
+        if(!f->history_count){copy_text(f->history[0],PATH_CAP,f->path);f->history_count=1;f->history_at=0;}
+        f->history_count=f->history_at+1;
+        if(f->history_count==FILE_HISTORY){memmove(f->history,f->history+1,(FILE_HISTORY-1)*PATH_CAP);--f->history_count;}
+        f->history_at=f->history_count++;
+        copy_text(f->history[f->history_at],PATH_CAP,dest);
+    }
+    copy_text(f->path,sizeof f->path,dest);f->filter[0]=0;files_list(f);return 1;
+}
+static void files_history(Files *f,int delta){
+    if(f->show_preview){f->show_preview=0;return;}
+    int next=(int)f->history_at+delta;
+    if(next>=0&&(unsigned)next<f->history_count&&files_go(f,f->history[next],0))f->history_at=(unsigned)next;
+}
 static void files_parent(Files *f){
     if(f->show_preview){f->show_preview=0;return;}
-    char *slash=strrchr(f->path,'/');
-    if(slash&&slash!=f->path)*slash=0;
-    else copy_text(f->path,sizeof f->path,"/");
-    files_list(f);
+    char parent[PATH_CAP];copy_text(parent,sizeof parent,f->path);size_t n=strlen(parent);
+    while(n>1&&parent[n-1]=='/')parent[--n]=0;
+    char *slash=strrchr(parent,'/');
+    if(slash&&slash!=parent)*slash=0;
+    else copy_text(parent,sizeof parent,"/");
+    (void)files_go(f,parent,1);
 }
 static void files_open(Files *f,unsigned i){
     if(i>=f->count)return;
@@ -232,7 +258,7 @@ static void files_open(Files *f,unsigned i){
     }
     struct stat st;
     if(lstat(path,&st)<0){copy_text(f->message,sizeof f->message,"Entry unavailable");return;}
-    if(S_ISDIR(st.st_mode)){copy_text(f->path,sizeof f->path,path);files_list(f);return;}
+    if(S_ISDIR(st.st_mode)){(void)files_go(f,path,1);return;}
     if(!S_ISREG(st.st_mode)){copy_text(f->message,sizeof f->message,"Only directories and regular files can be opened");return;}
     int fd=open(path,O_RDONLY|O_NOFOLLOW|O_NONBLOCK);
     if(fd<0){copy_text(f->message,sizeof f->message,"Cannot open file");return;}
@@ -241,6 +267,8 @@ static void files_open(Files *f,unsigned i){
     }
     ssize_t n=read(fd,f->preview,sizeof f->preview-1);close(fd);
     if(n<0){copy_text(f->message,sizeof f->message,"Cannot read file");return;}
+    int binary=0;for(ssize_t j=0;j<n;++j)if(f->preview[j]==0){binary=1;break;}
+    if(binary){snprintf(f->preview,sizeof f->preview,"Binary file\nSize: %llu bytes\nNo text preview available.",(unsigned long long)st.st_size);f->show_preview=1;copy_text(f->message,sizeof f->message,f->entries[i].name);return;}
     for(ssize_t j=0;j<n;++j){
         unsigned char c=(unsigned char)f->preview[j];
         if(c=='\r'||c=='\t')f->preview[j]=' ';
@@ -260,12 +288,16 @@ static int valid_name(const char *s){
 }
 static void file_edit(Files *f,int mode){
     if(f->srcfd>=0)return;
-    if(mode!=1&&(f->selected<0||(unsigned)f->selected>=f->count)){copy_text(f->message,sizeof f->message,"Select an item first");return;}
+    if((mode==2||mode==3)&&(f->selected<0||(unsigned)f->selected>=f->count)){copy_text(f->message,sizeof f->message,"Select an item first");return;}
     f->edit=mode;f->input[0]=0;f->input_len=0;
+    if(mode==4){copy_text(f->input,sizeof f->input,f->path);f->input_len=(unsigned)strlen(f->input);}
+    if(mode==5){copy_text(f->input,sizeof f->input,f->filter);f->input_len=(unsigned)strlen(f->input);}
     if(mode==2){copy_text(f->input,sizeof f->input,f->entries[f->selected].name);f->input_len=(unsigned)strlen(f->input);}
 }
 static void file_commit(Files *f){
     char src[PATH_CAP],dst[PATH_CAP];int mode=f->edit,ok=0;f->edit=0;
+    if(mode==4){(void)files_go(f,f->input,1);return;}
+    if(mode==5){copy_text(f->filter,sizeof f->filter,f->input);files_list(f);return;}
     struct stat st;
     if(mode==1||mode==2){
         if(!valid_name(f->input)||!join_path(dst,sizeof dst,f->path,f->input)){
@@ -309,6 +341,17 @@ static void file_paste(Files *f){
         copy_text(f->message,sizeof f->message,"Invalid destination");return;
     }
     struct stat st;
+    if(f->cut){
+        if(lstat(f->clipboard,&st)||(!S_ISDIR(st.st_mode)&&!S_ISREG(st.st_mode)&&!S_ISLNK(st.st_mode))){
+            copy_text(f->message,sizeof f->message,"Move source unavailable");f->copy_target[0]=0;return;
+        }
+        if(lstat(f->copy_target,&st)==0||errno!=ENOENT){
+            copy_text(f->message,sizeof f->message,"Destination exists or is unavailable");f->copy_target[0]=0;return;
+        }
+        if(rename(f->clipboard,f->copy_target)==0){f->clipboard[0]=0;f->cut=0;files_list(f);copy_text(f->message,sizeof f->message,"Moved item");}
+        else copy_text(f->message,sizeof f->message,"Move failed (check QFS and permissions)");
+        f->copy_target[0]=0;return;
+    }
     int src=open(f->clipboard,O_RDONLY|O_NOFOLLOW|O_NONBLOCK);
     if(src<0||fstat(src,&st)||!S_ISREG(st.st_mode)||st.st_size<0||(uint64_t)st.st_size>64u*1024u*1024u){
         if(src>=0)close(src);
@@ -355,6 +398,13 @@ static int file_key(Files *f,int ch){
     }
     if(ch=='\n'&&f->selected>=0&&!f->show_preview){files_open(f,(unsigned)f->selected);return 1;}
     if(ch==27&&f->show_preview){f->show_preview=0;return 1;}
+    if(ch==12){file_edit(f,4);return 1;}
+    if(ch==6){file_edit(f,5);return 1;}
+    if(ch==3||ch==22||ch==24){/* Ctrl+C / Ctrl+V use checked clipboard operations. */
+        if(ch==22)file_paste(f);else{char path[PATH_CAP];if(selected_path(f,path)){copy_text(f->clipboard,sizeof f->clipboard,path);f->cut=ch==24;copy_text(f->message,sizeof f->message,f->cut?"Cut item; browse then Paste":"Copied path; browse then Paste");}}
+        return 1;
+    }
+    if(ch=='\b'){files_parent(f);return 1;}
     return 0;
 }
 /* Read actual proc snapshots, never synthesize a CPU or memory sample. */
@@ -457,7 +507,21 @@ static void settings_refresh(Settings *s,uint64_t now){
 static Rect volume_bar(Rect r){return (Rect){r.x+14,r.y+77,r.w-28,26};}
 static Rect mute_button(Rect r){return (Rect){r.x+14,r.y+110,120,34};}
 static Rect profile_button(Rect r,int i){int w=(r.w-38)/2;return (Rect){r.x+14+(i%2)*(w+10),r.y+198+(i/2)*39,w,32};}
+static Rect settings_tab(Rect r,int n){int step=(r.w-20)/3;return (Rect){r.x+10+n*step,r.y+8,step-4,30};}
+static Rect settings_content(Rect r){return (Rect){r.x,r.y+48,r.w,r.h-48};}
+static Rect theme_item(Rect r,int n){int step=(r.w-28)/3;return (Rect){r.x+14+n*step,r.y+60,step-8,66};}
+static Rect accent_item(Rect r,int n){int step=(r.w-28)/4;return (Rect){r.x+14+n*step,r.y+165,step-8,34};}
+static Rect glass_item(Rect r){return (Rect){r.x+14,r.y+243,r.w-28,36};}
 static int settings_click(Settings *s,Rect r,int x,int y){
+    for(int n=0;n<3;++n)if(rect_has(settings_tab(r,n),x,y)){s->page=n;return 1;}
+    r=settings_content(r);
+    if(s->page==0){
+        for(int n=0;n<3;++n)if(rect_has(theme_item(r,n),x,y)){desktop_style.wallpaper=(unsigned)n;return 1;}
+        for(int n=0;n<4;++n)if(rect_has(accent_item(r,n),x,y)){desktop_style.accent=(unsigned)n;return 1;}
+        if(rect_has(glass_item(r),x,y)){desktop_style.glass=!desktop_style.glass;return 1;}
+        return 0;
+    }
+    if(s->page==2)return 0;
     if(!rect_has(r,x,y))return 0;
     Rect bar=volume_bar(r);
     if((rect_has(bar,x,y)||rect_has(mute_button(r),x,y))&&s->volume_available){
@@ -546,47 +610,91 @@ static void draw_terminal(Canvas *c,Rect r,const Terminal *t){
     }
     if(t->scroll)canvas_text(c,(Rect){r.x+r.w-94,r.y+4,90,20},"Scrollback",MUTED,1);
 }
-static Rect files_back(Rect r){return (Rect){r.x+10,r.y+8,66,30};}
-static Rect files_prev(Rect r){return (Rect){r.x+r.w-132,r.y+r.h-34,58,26};}
-static Rect files_next(Rect r){return (Rect){r.x+r.w-68,r.y+r.h-34,58,26};}
-static int toolbar_rows(Rect r){return r.w<420?2:1;}
+static Rect nav_button(Rect r,int n){return (Rect){r.x+10+n*36,r.y+9,32,30};}
+static Rect location_box(Rect r){return (Rect){r.x+120,r.y+9,r.w-130,30};}
+static Rect files_prev(Rect r){return (Rect){r.x+r.w-120,r.y+r.h-32,52,25};}
+static Rect files_next(Rect r){return (Rect){r.x+r.w-62,r.y+r.h-32,52,25};}
+static int toolbar_rows(Rect r){return r.w<550?2:1;}
 static Rect file_tool(Rect r,int i){
-    int cols=toolbar_rows(r)==2?3:6,step=(r.w-20)/cols;
-    return (Rect){r.x+10+(i%cols)*step,r.y+44+(i/cols)*30,step-4,26};
+    int cols=toolbar_rows(r)==2?4:8,step=(r.w-20)/cols;
+    return (Rect){r.x+10+(i%cols)*step,r.y+45+(i/cols)*30,step-4,26};
 }
-static int list_y(Rect r){return r.y+48+toolbar_rows(r)*30;}
-static unsigned files_rows(Rect r){int span=r.y+r.h-40-list_y(r);return span>0?(unsigned)(span/34):0;}
+static const char *const places[]={"/","/root","/home","/usr","/etc","/tmp","/proc","/dev"};
+static const char *const place_names[]={"Computer","Root home","Home","Applications","Settings","Temporary","System","Devices"};
+static int sidebar_width(Rect r){return r.w>=640?156:0;}
+static int list_y(Rect r){return r.y+52+toolbar_rows(r)*30;}
+static Rect list_box(Rect r){int side=sidebar_width(r);return (Rect){r.x+10+side,list_y(r)+24,r.w-20-side,r.y+r.h-36-list_y(r)-24};}
+static Rect place_box(Rect r,int i){return (Rect){r.x+8,list_y(r)+24+i*28,sidebar_width(r)-14,26};}
+static unsigned file_cols(Rect r,const Files *f){int cols=list_box(r).w/122;return f->grid&&cols>0?(unsigned)cols:1;}
+static unsigned files_rows(Rect r,const Files *f){Rect b=list_box(r);int n=b.h/(f->grid?82:32);return n>0?(unsigned)n:0;}
+static unsigned file_page(Rect r,const Files *f){return file_cols(r,f)*files_rows(r,f);}
+static Rect entry_box(Rect r,const Files *f,unsigned n){
+    Rect b=list_box(r);unsigned cols=file_cols(r,f);int step=b.w/(int)cols,ht=f->grid?82:32;
+    return (Rect){b.x+(int)(n%cols)*step,b.y+(int)(n/cols)*ht,step-3,ht-3};
+}
+static int file_hit(Rect r,const Files *f,int x,int y){
+    for(unsigned n=0;n<file_page(r,f)&&f->offset+n<f->count;++n)if(rect_has(entry_box(r,f,n),x,y))return (int)(f->offset+n);
+    return -1;
+}
+static void file_size(char *out,size_t cap,const FileEntry *e){
+    if(e->type!=DT_REG){copy_text(out,cap,e->type==DT_DIR?"Folder":e->type==DT_LNK?"Link":"Device");return;}
+    if(e->size>=1024*1024)snprintf(out,cap,"%llu MiB",(unsigned long long)(e->size/(1024*1024)));
+    else if(e->size>=1024)snprintf(out,cap,"%llu KiB",(unsigned long long)(e->size/1024));
+    else snprintf(out,cap,"%llu B",(unsigned long long)e->size);
+}
 static void draw_files(Canvas *c,Rect r,const Files *f){
-    canvas_rect(c,r,DARK);
-    canvas_button(c,files_back(r),"Up",0);
-    canvas_round(c,(Rect){r.x+84,r.y+8,r.w-94,30},7,CARD,255);
-    canvas_text(c,(Rect){r.x+94,r.y+14,r.w-112,19},f->path,TEXT,1);
+    canvas_alpha(c,r,DARK,desktop_style.glass?232:255);
+    canvas_button(c,nav_button(r,0),"<",0);canvas_button(c,nav_button(r,1),">",0);canvas_button(c,nav_button(r,2),"Up",0);
+    Rect loc=location_box(r);canvas_round(c,loc,9,CARD,255);
+    canvas_text(c,(Rect){loc.x+11,loc.y+6,loc.w-20,20},f->path,TEXT,1);
     if(f->show_preview){
-        canvas_text(c,(Rect){r.x+12,r.y+48,r.w-24,20},f->message,ACCENT,1);
-        canvas_mono(c,(Rect){r.x+12,r.y+75,r.w-24,r.h-80},f->preview,TEXT);
+        canvas_text(c,(Rect){r.x+12,r.y+48,r.w-24,24},f->message,ACCENT,1);
+        canvas_mono(c,(Rect){r.x+12,r.y+78,r.w-24,r.h-80},f->preview,TEXT);
         return;
     }
-    static const char *tools[]={"Open","New","Rename","Copy","Paste","Delete"};
-    for(int i=0;i<6;++i)canvas_button(c,file_tool(r,i),tools[i],0);
-    unsigned rows=files_rows(r);
-    for(unsigned n=0;n<rows&&n+f->offset<f->count;++n){
-        const FileEntry *e=&f->entries[f->offset+n];int y=list_y(r)+(int)n*34;
-        if(f->selected==(int)(n+f->offset))canvas_round(c,(Rect){r.x+8,y,r.w-16,32},6,RGB(58,86,108),255);
-        else if(!(n&1))canvas_round(c,(Rect){r.x+8,y,r.w-16,32},6,CARD,165);
-        canvas_icon(c,(Rect){r.x+14,y+4,24,24},e->type==DT_DIR?ICON_FOLDER:ICON_FILE);
-        canvas_text(c,(Rect){r.x+48,y+6,r.w-122,20},e->name,TEXT,1);
-        canvas_text(c,(Rect){r.x+r.w-71,y+6,58,20},e->type==DT_DIR?"Folder":"File",MUTED,1);
+    static const char *tools[]={"New folder","Rename","Copy","Paste","Delete","Find","Refresh","Grid"};
+    for(int i=0;i<8;++i)canvas_button(c,file_tool(r,i),i==7&&f->grid?"List":tools[i],i==5&&f->filter[0]);
+    int side=sidebar_width(r);Rect b=list_box(r);
+    if(side){
+        canvas_round(c,(Rect){r.x+6,list_y(r)-2,side-9,r.y+r.h-40-list_y(r)},10,CARD,160);
+        canvas_text(c,(Rect){r.x+17,list_y(r)+1,side-26,20},"Places",MUTED,1);
+        for(int n=0;n<8;++n){
+            Rect pb=place_box(r,n);if(pb.y+pb.h>r.y+r.h-36)break;
+            if(!strcmp(f->path,places[n]))canvas_round(c,pb,7,ACCENT,55);
+            canvas_icon(c,(Rect){pb.x+6,pb.y+4,18,18},n==0?ICON_WAYLAND:n==6?ICON_SYSTEM:ICON_FOLDER);
+            canvas_text(c,(Rect){pb.x+31,pb.y+5,pb.w-34,18},place_names[n],TEXT,1);
+        }
     }
-    char count[64];snprintf(count,sizeof count,"%u items%s",f->count,f->limited?"+":"");
-    canvas_text(c,(Rect){r.x+12,r.y+r.h-30,r.w-150,20},f->message[0]?f->message:count,MUTED,1);
+    char heading[160];snprintf(heading,sizeof heading,f->filter[0]?"Results: %s":"Name",f->filter);
+    canvas_text(c,(Rect){b.x+8,b.y-22,b.w-110,20},heading,MUTED,1);
+    if(!f->grid)canvas_text(c,(Rect){b.x+b.w-93,b.y-22,90,20},"Size / type",MUTED,1);
+    for(unsigned n=0;n<file_page(r,f)&&n+f->offset<f->count;++n){
+        const FileEntry *e=&f->entries[f->offset+n];Rect item=entry_box(r,f,n);
+        if(f->selected==(int)(n+f->offset))canvas_round(c,item,8,ACCENT,72);
+        else if(f->grid||!(n&1))canvas_round(c,item,8,CARD,145);
+        enum Icon icon=e->type==DT_DIR?ICON_FOLDER:ICON_FILE;
+        if(f->grid){
+            canvas_icon(c,(Rect){item.x+(item.w-36)/2,item.y+6,36,36},icon);
+            canvas_text(c,(Rect){item.x+8,item.y+46,item.w-16,30},e->name,TEXT,1);
+        }else{
+            char size[40];file_size(size,sizeof size,e);
+            canvas_icon(c,(Rect){item.x+6,item.y+3,23,23},icon);
+            canvas_text(c,(Rect){item.x+38,item.y+6,item.w-137,19},e->name,TEXT,1);
+            canvas_text(c,(Rect){item.x+item.w-90,item.y+6,84,19},size,MUTED,1);
+        }
+    }
+    if(!f->count)canvas_text(c,(Rect){b.x+8,b.y+12,b.w-16,24},f->filter[0]?"No matching items":"No items",MUTED,1);
+    char count[96];snprintf(count,sizeof count,"%u items%s  |  %s",f->count,f->limited?"+":"",f->hidden?"Hidden shown":"Hidden off");
+    canvas_text(c,(Rect){r.x+12,r.y+r.h-27,r.w-136,20},f->message[0]?f->message:count,MUTED,1);
     canvas_button(c,files_prev(r),"Prev",0);canvas_button(c,files_next(r),"Next",0);
     if(f->edit){
-        Rect box={r.x+8,r.y+(r.h-104)/2,r.w-16,104};
-        canvas_round(c,box,11,PANEL,255);
-        canvas_text(c,(Rect){box.x+10,box.y+8,box.w-20,24},f->edit==1?"New folder":f->edit==2?"Rename item":"Delete selected item?",TEXT,1);
-        if(f->edit!=3){canvas_round(c,(Rect){box.x+10,box.y+34,box.w-20,30},6,DARK,255);canvas_text(c,(Rect){box.x+18,box.y+39,box.w-36,22},f->input,ACCENT,1);}
-        else canvas_text(c,(Rect){box.x+10,box.y+34,box.w-20,30},"Only files or empty folders.",MUTED,1);
-        canvas_text(c,(Rect){box.x+10,box.y+75,box.w-20,20},"Enter confirms  |  Esc cancels",ACCENT,1);
+        Rect box={r.x+12,r.y+(r.h-114)/2,r.w-24,114};
+        canvas_shadow(c,box,12);canvas_glass(c,box,12,PANEL,250);
+        const char *label=f->edit==1?"New folder":f->edit==2?"Rename item":f->edit==3?"Delete selected item?":f->edit==4?"Go to location":"Find in this folder";
+        canvas_text(c,(Rect){box.x+12,box.y+9,box.w-24,24},label,TEXT,1);
+        if(f->edit!=3){canvas_round(c,(Rect){box.x+12,box.y+38,box.w-24,32},7,DARK,255);canvas_text(c,(Rect){box.x+20,box.y+44,box.w-40,22},f->input,ACCENT,1);}
+        else canvas_text(c,(Rect){box.x+12,box.y+38,box.w-24,30},"Only files or empty folders.",MUTED,1);
+        canvas_text(c,(Rect){box.x+12,box.y+83,box.w-24,20},"Enter confirms  |  Esc cancels",ACCENT,1);
     }
 }
 static void graph(Canvas *c,Rect r,const Monitor *m,const uint8_t *values,const char *title,uint32_t color){
@@ -634,6 +742,7 @@ static Rect wayland_frame(Rect r,const WlPeer *p){
     return (Rect){r.x+(r.w-w)/2,r.y+56,w,h};
 }
 void app_pointer(App *a,Rect r,int admitted,int x,int y,unsigned buttons,uint32_t ms){
+    if(a->kind==APP_FILES){a->data.files.page_items=file_page(r,&a->data.files);return;}
     if(a->kind!=APP_WAYLAND||!a->data.wayland||!a->data.wayland->pid)return;
     WlPeer *p=a->data.wayland;Rect frame=wayland_frame(r,p);
     if(!frame.w||!frame.h)return;
@@ -672,7 +781,40 @@ static void draw_network(Canvas *c,Rect r,const Network *n){
     if(r.h>220)canvas_mono(c,(Rect){r.x+12,r.y+205,r.w-24,r.h-217},n->hardware,TEXT);
 }
 static void draw_settings(Canvas *c,Rect r,const Settings *s){
-    canvas_rect(c,r,DARK);
+    canvas_alpha(c,r,DARK,desktop_style.glass?232:255);
+    static const char *tabs[]={"Appearance","Sound & Power","About"};
+    for(int n=0;n<3;++n)canvas_button(c,settings_tab(r,n),tabs[n],s->page==n);
+    r=settings_content(r);
+    if(s->page==0){
+        static const char *names[]={"Glacier","Dusk","Forest"};
+        static const uint32_t swatches[][2]={{RGB(32,139,165),RGB(96,65,190)},{RGB(173,70,130),RGB(75,85,182)},{RGB(37,139,110),RGB(29,81,135)}};
+        static const char *accents[]={"Ice","Lilac","Coral","Mint"};
+        static const uint32_t colors[]={RGB(120,220,232),RGB(183,158,255),RGB(250,163,132),RGB(132,226,173)};
+        canvas_text(c,(Rect){r.x+14,r.y+8,r.w-28,29},"Personalize Aurora",TEXT,2);
+        canvas_text(c,(Rect){r.x+14,r.y+38,r.w-28,20},"Wallpaper",MUTED,1);
+        for(int n=0;n<3;++n){
+            Rect t=theme_item(r,n);canvas_round(c,t,11,desktop_style.wallpaper==(unsigned)n?ACCENT:BORDER,255);
+            Rect in={t.x+2,t.y+2,t.w-4,t.h-4};canvas_round(c,in,9,swatches[n][0],255);
+            canvas_round(c,(Rect){in.x+in.w/3,in.y+7,in.w-in.w/3,in.h-7},9,swatches[n][1],155);
+            canvas_text(c,(Rect){t.x+10,t.y+39,t.w-20,20},names[n],TEXT,1);
+        }
+        canvas_text(c,(Rect){r.x+14,r.y+141,r.w-28,20},"Accent color",MUTED,1);
+        for(int n=0;n<4;++n){
+            Rect t=accent_item(r,n);canvas_button(c,t,accents[n],0);
+            if(desktop_style.accent==(unsigned)n)canvas_round(c,(Rect){t.x,t.y+t.h-3,t.w,3},2,colors[n],255);
+            canvas_round(c,(Rect){t.x+5,t.y+9,15,15},7,colors[n],255);
+        }
+        canvas_text(c,(Rect){r.x+14,r.y+216,r.w-28,20},"Window material",MUTED,1);
+        canvas_button(c,glass_item(r),desktop_style.glass?"Frosted glass  /  Enabled":"Solid surfaces  /  Disabled",desktop_style.glass);
+        return;
+    }
+    if(s->page==2){
+        canvas_icon(c,(Rect){r.x+16,r.y+16,54,54},ICON_APPS);
+        canvas_text(c,(Rect){r.x+84,r.y+18,r.w-96,30},"Mirage Aurora",TEXT,2);
+        canvas_text(c,(Rect){r.x+84,r.y+50,r.w-96,22},"Native desktop",MUTED,1);
+        canvas_text(c,(Rect){r.x+16,r.y+98,r.w-32,88},"CPU / SSE2 compositor\nQFS file manager\nNative window and Doom transport",TEXT,1);
+        canvas_text(c,(Rect){r.x+16,r.y+204,r.w-32,65},"GPU and Wi-Fi readiness depend on kernel driver bring-up.",MUTED,1);return;
+    }
     canvas_text(c,(Rect){r.x+14,r.y+9,r.w-28,27},"Sound & Power",TEXT,2);
     char line[96];
     if(s->volume_available)snprintf(line,sizeof line,"Master volume: %d%%%s",s->volume,s->muted?" (muted)":"");
@@ -706,6 +848,19 @@ static void history_add(Terminal *t){
     t->history_cursor=t->history_count;
 }
 int app_special_key(App *a,uint16_t code){
+    if(a->kind==APP_FILES){
+        Files *f=&a->data.files;if(f->edit||f->srcfd>=0||f->show_preview)return 0;
+        if(code==0x5300)return app_file_action(a,FILE_DELETE);
+        if(code==0x0302)return app_file_action(a,FILE_RENAME);
+        if(code==0x0305)return app_file_action(a,FILE_REFRESH);
+        if(code==0x4800||code==0x5000||code==0x4900||code==0x5100){
+            int page=(int)(f->page_items?f->page_items:1),delta=code==0x4800?-1:code==0x5000?1:code==0x4900?-page:page;
+            int i=f->selected+delta;if(i<0)i=0;if(f->count&&i>=(int)f->count)i=(int)f->count-1;
+            if((unsigned)i<f->count){f->selected=i;unsigned visible=f->page_items?f->page_items:1;if((unsigned)i<f->offset||(unsigned)i>=f->offset+visible)f->offset=(unsigned)i;}
+            return 1;
+        }
+        return 0;
+    }
     if(a->kind!=APP_TERMINAL)return 0;
     Terminal *t=&a->data.terminal;
     switch(code){
@@ -760,32 +915,59 @@ int app_key(App *a,int ch){
     }
     return 0;
 }
+int app_file_action(App *a,enum FileAction action){
+    if(a->kind!=APP_FILES)return 0;
+    Files *f=&a->data.files;if(f->srcfd>=0||f->edit||f->show_preview)return 0;
+    char path[PATH_CAP];
+    switch(action){
+    case FILE_OPEN:if(f->selected>=0)files_open(f,(unsigned)f->selected);else copy_text(f->message,sizeof f->message,"Select an item first");break;
+    case FILE_NEW:file_edit(f,1);break;
+    case FILE_RENAME:file_edit(f,2);break;
+    case FILE_CUT:case FILE_COPY:if(selected_path(f,path)){copy_text(f->clipboard,sizeof f->clipboard,path);f->cut=action==FILE_CUT;copy_text(f->message,sizeof f->message,f->cut?"Cut item; browse then Paste":"Copied path; browse then Paste");}else copy_text(f->message,sizeof f->message,"Select an item first");break;
+    case FILE_PASTE:file_paste(f);break;
+    case FILE_DELETE:file_edit(f,3);break;
+    case FILE_REFRESH:files_list(f);break;
+    case FILE_HIDDEN:f->hidden=!f->hidden;files_list(f);break;
+    case FILE_INFO:
+        if(selected_path(f,path)){char size[40];file_size(size,sizeof size,&f->entries[f->selected]);snprintf(f->preview,sizeof f->preview,"Path: %s\nSize / type: %s\n",path,size);copy_text(f->message,sizeof f->message,"Item information");f->show_preview=1;}
+        else copy_text(f->message,sizeof f->message,"Select an item first");
+        break;
+    }
+    return 1;
+}
+int app_file_context(App *a,Rect r,int x,int y){
+    if(a->kind!=APP_FILES||!rect_has(r,x,y))return 0;
+    Files *f=&a->data.files;if(f->srcfd>=0||f->edit||f->show_preview)return 0;
+    f->selected=file_hit(r,f,x,y);f->last_clicked=-1;return 1;
+}
 int app_click(App *a,Rect r,int x,int y){
     if(a->kind==APP_SETTINGS)return settings_click(&a->data.settings,r,x,y);
     if(a->kind!=APP_FILES)return 0;
-    Files *f=&a->data.files;
-    if(f->srcfd>=0||f->edit)return 0;
-    if(rect_has(files_back(r),x,y)){files_parent(f);return 1;}
+    Files *f=&a->data.files;if(f->srcfd>=0||f->edit)return 0;
+    if(rect_has(nav_button(r,0),x,y)){files_history(f,-1);return 1;}
+    if(rect_has(nav_button(r,1),x,y)){files_history(f,1);return 1;}
+    if(rect_has(nav_button(r,2),x,y)){files_parent(f);return 1;}
     if(f->show_preview)return 0;
-    for(int i=0;i<6;++i)if(rect_has(file_tool(r,i),x,y)){
-        char path[PATH_CAP];
-        if(i==0){if(f->selected>=0)files_open(f,(unsigned)f->selected);else copy_text(f->message,sizeof f->message,"Select an item first");}
-        else if(i==1)file_edit(f,1);
-        else if(i==2)file_edit(f,2);
-        else if(i==3){if(selected_path(f,path)){copy_text(f->clipboard,sizeof f->clipboard,path);copy_text(f->message,sizeof f->message,"Copied path; browse then Paste");}else copy_text(f->message,sizeof f->message,"Select an item first");}
-        else if(i==4)file_paste(f);
-        else file_edit(f,3);
+    if(rect_has(location_box(r),x,y)){file_edit(f,4);return 1;}
+    for(int i=0;i<8;++i)if(rect_has(file_tool(r,i),x,y)){
+        static const enum FileAction actions[]={FILE_NEW,FILE_RENAME,FILE_COPY,FILE_PASTE,FILE_DELETE};
+        if(i<5)return app_file_action(a,actions[i]);
+        if(i==5)file_edit(f,5);
+        else if(i==6)files_list(f);
+        else{f->grid=!f->grid;f->offset=0;}
         return 1;
     }
-    unsigned rows=files_rows(r);
-    if(rect_has(files_prev(r),x,y)){f->offset=f->offset>rows?f->offset-rows:0;return 1;}
-    if(rect_has(files_next(r),x,y)){if(f->offset+rows<f->count)f->offset+=rows;return 1;}
-    if(y>=list_y(r)&&y<list_y(r)+(int)rows*34){
-        unsigned i=f->offset+(unsigned)(y-list_y(r))/34;
-        if(i<f->count){
-            if(f->selected==(int)i)files_open(f,i);
-            else {f->selected=(int)i;f->message[0]=0;}
-        }
+    if(sidebar_width(r))for(int i=0;i<8;++i){Rect pb=place_box(r,i);if(pb.y+pb.h<=r.y+r.h-36&&rect_has(pb,x,y)){(void)files_go(f,places[i],1);return 1;}}
+    unsigned page=file_page(r,f);f->page_items=page;
+    if(rect_has(files_prev(r),x,y)){f->offset=f->offset>page?f->offset-page:0;return 1;}
+    if(rect_has(files_next(r),x,y)){if(page&&f->offset+page<f->count)f->offset+=page;return 1;}
+    int i=file_hit(r,f,x,y);
+    if(i>=0){
+        struct timespec ts;uint64_t now=0;
+        if(!clock_gettime(CLOCK_MONOTONIC,&ts))now=(uint64_t)ts.tv_sec*1000+(uint64_t)ts.tv_nsec/1000000;
+        if(now&&f->last_clicked==i&&now>=f->last_click&&now-f->last_click<=450){
+            f->last_clicked=-1;files_open(f,(unsigned)i);
+        }else{f->selected=i;f->last_clicked=i;f->last_click=now;f->message[0]=0;}
         return 1;
     }
     return 0;

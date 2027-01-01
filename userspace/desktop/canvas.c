@@ -1,5 +1,7 @@
 #include "canvas.h"
 #include "fonts.h"
+DesktopStyle desktop_style={0,0,1};
+uint32_t canvas_accent(void){static const uint32_t accents[]={RGB(120,220,232),RGB(183,158,255),RGB(250,163,132),RGB(132,226,173)};return accents[desktop_style.accent%4];}
 static int min(int a,int b){return a<b?a:b;}
 static int max(int a,int b){return a>b?a:b;}
 static uint32_t blend(uint32_t dst,uint32_t src,unsigned alpha){
@@ -78,6 +80,14 @@ void canvas_round(Canvas *c,Rect r,int radius,uint32_t color,unsigned a){
 void canvas_shadow(Canvas *c,Rect r,int radius){
     for(int n=12;n>0;n-=3)canvas_round(c,(Rect){r.x-n,r.y+4-n,r.w+2*n,r.h+2*n},radius+n,0,16+(unsigned)(12-n)*2);
 }
+/* A clipped, deterministic glass material: soft backdrop transmission,
+ * cool tint, a thin specular edge. No sampling outside the damage strip. */
+void canvas_glass(Canvas *c,Rect r,int radius,uint32_t tint,unsigned opacity){
+    canvas_round(c,r,radius,RGB(190,218,250),desktop_style.glass?106:160);
+    Rect inner={r.x+1,r.y+1,r.w-2,r.h-2};
+    canvas_round(c,inner,max(0,radius-1),tint,desktop_style.glass?opacity:255);
+    if(r.w>radius*2+4)canvas_alpha(c,(Rect){r.x+radius,r.y+1,r.w-2*radius,1},RGB(224,239,255),desktop_style.glass?95:30);
+}
 static const Font *font_for(int scale){return scale==3?&hero_font:scale==2?&large_font:&ui_font;}
 static int width(const Font *f,const char *s){int n=0;for(;*s&&*s!='\n';++s){unsigned ch=(unsigned char)*s;n+=f->glyph[(ch>=32&&ch<=126?ch:'?')-32].advance;}return n;}
 int canvas_text_width(const char *s,int scale){return width(font_for(scale),s);}
@@ -110,7 +120,8 @@ static void text(Canvas *c,Rect r,const char *s,uint32_t color,const Font *f){
 void canvas_text(Canvas *c,Rect r,const char *s,uint32_t color,int scale){text(c,r,s,color,font_for(scale));}
 void canvas_mono(Canvas *c,Rect r,const char *s,uint32_t color){text(c,r,s,color,&mono_font);}
 void canvas_button(Canvas *c,Rect r,const char *label,int selected){
-    canvas_round(c,r,8,selected?ACCENT:CARD,selected?255:235);
+    canvas_round(c,r,8,selected?ACCENT:CARD,selected?255:222);
+    if(!selected&&r.w>16)canvas_alpha(c,(Rect){r.x+8,r.y+1,r.w-16,1},RGB(201,220,250),45);
     int x=r.x+(r.w-canvas_text_width(label,1))/2;if(x<r.x+5)x=r.x+5;
     canvas_text(c,(Rect){x,r.y+(r.h-18)/2,r.x+r.w-x-4,18},label,selected?DARK:TEXT,1);
 }
@@ -123,10 +134,19 @@ void canvas_cursor(Canvas *c,int x,int y){
 }
 static Rect unit(Rect r,int x,int y,int w,int h){return (Rect){r.x+x*r.w/32,r.y+y*r.h/32,max(1,w*r.w/32),max(1,h*r.h/32)};}
 void canvas_icon(Canvas *c,Rect r,enum Icon icon){
-    static const uint32_t colors[]={RGB(72,190,177),RGB(246,179,87),RGB(127,150,252),RGB(232,113,103),RGB(197,125,150),RGB(121,219,208),RGB(120,155,249),RGB(178,146,244),RGB(139,162,194),RGB(112,203,233),RGB(149,200,151)};
-    uint32_t bg=colors[icon>=0&&icon<=ICON_SOUND?icon:ICON_FILE];
+    static const uint32_t colors[]={RGB(72,190,177),RGB(246,179,87),RGB(127,150,252),RGB(232,113,103),RGB(197,125,150),RGB(121,219,208),RGB(120,155,249),RGB(178,146,244),RGB(139,162,194),RGB(112,203,233),RGB(149,200,151),RGB(156,173,206)};
+    uint32_t bg=colors[icon>=0&&icon<=ICON_SETTINGS?icon:ICON_FILE];
     int rad=max(2,r.w/5);
-    canvas_round(c,r,rad,bg,255);
+    canvas_round(c,r,rad,blend(bg,RGB(10,17,40),84),255);
+    Rect inner={r.x+1,r.y+1,r.w-2,r.h-2},old=c->clip;
+    /* Rounded gradient tile with a single consistent highlight. */
+    for(int y=0;y<inner.h;++y){
+        c->clip=rect_intersect(old,(Rect){inner.x,inner.y+y,inner.w,1});
+        unsigned a=(unsigned)(y*92/max(1,inner.h-1));
+        uint32_t color=blend(blend(bg,RGB(255,255,255),36),RGB(8,18,43),a);
+        canvas_round(c,inner,max(1,rad-1),color,255);
+    }
+    c->clip=old;
     uint32_t ink=RGB(22,32,48),white=RGB(247,249,252);
     if(icon==ICON_FOLDER){canvas_round(c,unit(r,5,10,22,17),3,ink,220);canvas_round(c,unit(r,5,6,13,8),2,ink,220);canvas_round(c,unit(r,6,13,20,12),2,white,185);}
     else if(icon==ICON_TERMINAL){canvas_round(c,unit(r,4,6,24,20),3,ink,255);for(int i=0;i<5;++i){canvas_rect(c,unit(r,9+i,10+i,2,2),white);canvas_rect(c,unit(r,13-i,14+i,2,2),white);}canvas_rect(c,unit(r,17,19,7,2),white);}
@@ -136,6 +156,13 @@ void canvas_icon(Canvas *c,Rect r,enum Icon icon){
     else if(icon==ICON_DOOM){canvas_round(c,unit(r,6,11,20,14),3,ink,255);canvas_rect(c,unit(r,10,14,3,8),white);canvas_rect(c,unit(r,7,16,9,3),white);canvas_round(c,unit(r,20,15,4,4),2,white,255);}
     else if(icon==ICON_WALLPAPER){canvas_round(c,unit(r,5,6,22,20),2,ink,255);canvas_round(c,unit(r,18,9,5,5),3,white,255);for(int i=0;i<9;++i)canvas_rect(c,unit(r,7+i,23-i,16-i,1),bg);}
     else if(icon==ICON_WAYLAND){canvas_round(c,unit(r,5,5,22,18),2,ink,255);canvas_round(c,unit(r,8,8,16,12),2,white,220);canvas_rect(c,unit(r,14,23,4,4),ink);canvas_rect(c,unit(r,10,27,12,2),ink);}
+    else if(icon==ICON_SETTINGS){
+        for(int j=0;j<3;++j){
+            int y=7+j*8, knob= j==1?21:11;
+            canvas_round(c,unit(r,5,y,22,3),2,ink,230);
+            canvas_round(c,unit(r,knob-3,y-2,7,7),3,white,255);
+        }
+    }
     else if(icon==ICON_SOUND){
         canvas_round(c,unit(r,5,12,8,9),2,ink,255);
         for(int i=0;i<8;++i)canvas_rect(c,unit(r,12+i,12-i/2,1,9+i),ink);
@@ -152,17 +179,24 @@ void canvas_icon(Canvas *c,Rect r,enum Icon icon){
     else {canvas_round(c,unit(r,8,5,16,23),2,white,255);for(int i=0;i<3;++i)canvas_rect(c,unit(r,11,13+i*4,10,1),ink);}
 }
 void canvas_wallpaper(Canvas *c,int width,int height,unsigned theme){
-    /* Original procedural aurora: two smooth radial light fields. No external assets. */
-    static const uint32_t palette[3][3]={{RGB(14,23,49),RGB(26,111,122),RGB(74,48,134)},{RGB(28,25,52),RGB(150,59,112),RGB(48,74,154)},{RGB(12,27,40),RGB(38,111,87),RGB(22,87,151)}};
+    /* Original luminous, softly layered aurora. Integer color fields are
+     * reproducible across partial repaint and bounded strip modes. */
+    static const uint32_t palette[3][4]={
+        {RGB(9,15,37),RGB(32,139,165),RGB(96,65,190),RGB(78,171,215)},
+        {RGB(22,15,39),RGB(173,70,130),RGB(75,85,182),RGB(250,125,126)},
+        {RGB(10,26,34),RGB(37,139,110),RGB(29,81,135),RGB(96,191,149)}};
     const uint32_t *p=palette[theme%3];Rect r=clipped(c,(Rect){0,0,width,height});
     if(!r.w||!r.h)return;
     for(int y=r.y;y<r.y+r.h;++y){
         int py=y*256/height;uint32_t *dst=pixel(c,r.x,y);
         for(int x=r.x;x<r.x+r.w;++x){
             int px=x*256/width;
-            int dx=px-54,dy=py-55;int a=max(0,180-(dx*dx+dy*dy)/105);
-            dx=px-207;dy=py-135;int b=max(0,172-(dx*dx+dy*dy)/110);
-            dst[x-r.x]=blend(blend(p[0],p[1],(unsigned)a),p[2],(unsigned)b);
+            int dx=px-43,dy=py-55;int a=max(0,218-(dx*dx+dy*dy)/90);
+            dx=px-193;dy=py-177;int b=max(0,218-(dx*dx+dy*dy)/95);
+            int ridge=112+(px-128)*(px-128)/200-px/5;
+            int distance=py-ridge;int light=max(0,78-distance*distance/32);
+            uint32_t col=blend(blend(p[0],p[1],(unsigned)a),p[2],(unsigned)b);
+            dst[x-r.x]=blend(col,p[3],(unsigned)light);
         }
     }
 }

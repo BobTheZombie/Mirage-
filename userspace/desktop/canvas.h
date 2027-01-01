@@ -10,9 +10,13 @@ typedef struct { Rect bounds,clip; uint32_t *pixels; } Canvas;
 #define BORDER RGB(75,91,117)
 #define TEXT RGB(236,241,251)
 #define MUTED RGB(166,181,204)
-#define ACCENT RGB(121,219,208)
+#define ACCENT (canvas_accent())
 #define DARK RGB(15,21,36)
-enum Icon { ICON_TERMINAL,ICON_FOLDER,ICON_SYSTEM,ICON_DOOM,ICON_POWER,ICON_APPS,ICON_WALLPAPER,ICON_WAYLAND,ICON_FILE,ICON_NETWORK,ICON_SOUND };
+enum Icon { ICON_TERMINAL,ICON_FOLDER,ICON_SYSTEM,ICON_DOOM,ICON_POWER,ICON_APPS,ICON_WALLPAPER,ICON_WAYLAND,ICON_FILE,ICON_NETWORK,ICON_SOUND,ICON_SETTINGS };
+typedef struct { unsigned wallpaper,accent,glass; } DesktopStyle;
+extern DesktopStyle desktop_style;
+uint32_t canvas_accent(void);
+void canvas_glass(Canvas *c,Rect r,int radius,uint32_t tint,unsigned opacity);
 void canvas_rect(Canvas *c,Rect r,uint32_t color);
 void canvas_outline(Canvas *c,Rect r,uint32_t color);
 void canvas_alpha(Canvas *c,Rect r,uint32_t color,unsigned a);

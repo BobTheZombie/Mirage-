@@ -54,11 +54,13 @@ int wm_launcher_match(const char *name,const char *query){
     }
     return 0;
 }
-const char *wm_title(enum AppKind k){switch(k){case APP_TERMINAL:return "Terminal";case APP_FILES:return "Files";case APP_SYSTEM:return "System";case APP_WAYLAND:return "Wayland";case APP_DOOM:return "Doom";case APP_NETWORK:return "Network";case APP_SETTINGS:return "Sound & Power";}return "?";}
-static Rect fit(const Wm *s,Rect r){
+const char *wm_title(enum AppKind k){switch(k){case APP_TERMINAL:return "Terminal";case APP_FILES:return "Files";case APP_SYSTEM:return "System";case APP_WAYLAND:return "Wayland";case APP_DOOM:return "Doom";case APP_NETWORK:return "Network";case APP_SETTINGS:return "Settings";}return "?";}
+static int min_width(const Wm *s,enum AppKind kind){return min(s->width,kind==APP_FILES||kind==APP_SETTINGS?500:WM_MIN_W);}
+static int min_height(const Wm *s,enum AppKind kind){return min(workspace(s).h,kind==APP_FILES?300:kind==APP_SETTINGS?425:WM_MIN_H);}
+static Rect fit(const Wm *s,Rect r,enum AppKind kind){
     Rect a=workspace(s);
-    r.w=clamp(r.w,min(a.w,WM_MIN_W),a.w);
-    r.h=clamp(r.h,min(a.h,WM_MIN_H),a.h);
+    r.w=clamp(r.w,min_width(s,kind),a.w);
+    r.h=clamp(r.h,min_height(s,kind),a.h);
     r.x=clamp(r.x,a.x,a.x+a.w-r.w);r.y=clamp(r.y,a.y,a.y+a.h-r.h);return r;
 }
 void wm_init(Wm *s,int w,int h){
@@ -83,8 +85,8 @@ void wm_focus(Wm *s,int i){
 int wm_create(Wm *s,enum AppKind kind){
     if(s->count>=WM_MAX)return -1;
     for(int i=0;i<WM_MAX;++i)if(!s->windows[i].used){
-        Rect box={24+i*34,WM_TOP+22+i*23,kind==APP_DOOM?660:kind==APP_TERMINAL?720:kind==APP_SYSTEM?560:kind==APP_SETTINGS?540:520,kind==APP_DOOM?460:kind==APP_TERMINAL?460:kind==APP_SYSTEM?430:kind==APP_SETTINGS?440:370};
-        s->windows[i]=(Window){.used=1,.kind=kind,.box=fit(s,box)};
+        Rect box={24+i*34,WM_TOP+22+i*23,kind==APP_DOOM?660:kind==APP_TERMINAL?720:kind==APP_SYSTEM?560:kind==APP_SETTINGS?700:kind==APP_FILES?850:520,kind==APP_DOOM?460:kind==APP_TERMINAL?460:kind==APP_SYSTEM?430:kind==APP_SETTINGS?485:kind==APP_FILES?530:370};
+        s->windows[i]=(Window){.used=1,.kind=kind,.box=fit(s,box,kind)};
         s->z[s->count++]=i;wm_focus(s,i);return i;
     }
     return -1;
@@ -110,7 +112,7 @@ void wm_minimize(Wm *s,int i){
 void wm_maximize(Wm *s,int i){
     if(i<0||i>=WM_MAX||!s->windows[i].used)return;
     Window *w=&s->windows[i];wm_damage(s,outer(w->box));
-    if(w->maximized){w->box=fit(s,w->restore);w->maximized=0;}
+    if(w->maximized){w->box=fit(s,w->restore,w->kind);w->maximized=0;}
     else{w->restore=w->box;w->box=workspace(s);w->maximized=1;}
     wm_damage(s,outer(w->box));
 }
@@ -169,19 +171,36 @@ Action wm_pointer(Wm *s,int dx,int dy,unsigned buttons){
     s->py=clamp(s->py+clamp(dy,-32768,32767),0,s->height-1);
     if(dx||dy){wm_damage(s,before);wm_damage(s,wm_cursor(s));}
     buttons&=7;unsigned prev=s->buttons;s->buttons=buttons;
-    if(s->suppress){if(!(buttons&1))s->suppress=0;return action(ACT_NONE,-1,0,0);}
+    if(s->suppress){if(!buttons)s->suppress=0;return action(ACT_NONE,-1,0,0);}
+    if((buttons&2)&&!(prev&2)&&!(buttons&1)&&!(prev&1)){
+        int x=s->px,y=s->py;
+        if(y>=s->height-WM_BOTTOM){
+            for(int i=0;i<WM_MAX;++i)if(s->windows[i].used&&rect_has(wm_task(s,i),x,y))
+                return action(ACT_CONTEXT,i,x,y);
+        }else if(y>=WM_TOP){
+            for(int n=s->count-1;n>=0;--n){
+                int i=s->z[n];Window *w=&s->windows[i];
+                if(!w->minimized&&rect_has(w->box,x,y)){
+                    if(w->kind==APP_WAYLAND&&rect_has(wm_client(w),x,y))return action(ACT_NONE,-1,x,y);
+                    wm_focus(s,i);return action(ACT_CONTEXT,i,x,y);
+                }
+            }
+            return action(ACT_CONTEXT,-1,x,y);
+        }
+        return action(ACT_NONE,-1,x,y);
+    }
     if(!(buttons&1)){s->capture=-1;return action(ACT_NONE,-1,0,0);}
     if(!(prev&1))return click(s);
     if(s->capture>=0){
         Window *w=&s->windows[s->capture];Rect r=s->original;
         int mx=s->px-s->grab_x,my=s->py-s->grab_y;
         if(s->resize){
-            if(s->resize&1){int x=clamp(r.x+mx,0,r.x+r.w-WM_MIN_W);r.w+=r.x-x;r.x=x;}
-            if(s->resize&2)r.w=clamp(r.w+mx,WM_MIN_W,s->width-r.x);
-            if(s->resize&4){int y=clamp(r.y+my,WM_TOP,r.y+r.h-WM_MIN_H);r.h+=r.y-y;r.y=y;}
-            if(s->resize&8)r.h=clamp(r.h+my,WM_MIN_H,s->height-WM_BOTTOM-r.y);
+            if(s->resize&1){int x=clamp(r.x+mx,0,r.x+r.w-min_width(s,w->kind));r.w+=r.x-x;r.x=x;}
+            if(s->resize&2)r.w=clamp(r.w+mx,min_width(s,w->kind),s->width-r.x);
+            if(s->resize&4){int y=clamp(r.y+my,WM_TOP,r.y+r.h-min_height(s,w->kind));r.h+=r.y-y;r.y=y;}
+            if(s->resize&8)r.h=clamp(r.h+my,min_height(s,w->kind),s->height-WM_BOTTOM-r.y);
         }else{r.x+=mx;r.y+=my;}
-        r=fit(s,r);
+        r=fit(s,r,w->kind);
         if(r.x!=w->box.x||r.y!=w->box.y||r.w!=w->box.w||r.h!=w->box.h){
             wm_damage(s,outer(w->box));w->box=r;wm_damage(s,outer(r));
         }
@@ -195,6 +214,6 @@ int wm_pointer_modal(Wm *s,int dx,int dy,unsigned buttons){
     s->py=clamp(s->py+clamp(dy,-32768,32767),0,s->height-1);
     if(dx||dy){wm_damage(s,before);wm_damage(s,wm_cursor(s));}
     unsigned prev=s->buttons;s->buttons=buttons&7;s->capture=-1;
-    if(s->suppress){if(!(s->buttons&1))s->suppress=0;return 0;}
+    if(s->suppress){if(!s->buttons)s->suppress=0;return 0;}
     return !(prev&1)&&(s->buttons&1);
 }

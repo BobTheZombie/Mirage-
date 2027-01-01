@@ -30,8 +30,8 @@ static void test_windows(void){
     assert(s.windows[b].box.x==r.x+40&&s.windows[b].box.y==r.y+30);
     r=s.windows[b].box;pointer(&s,r.x+r.w-5,r.y+r.h-5,0);
     pointer(&s,r.x+r.w-5,r.y+r.h-5,1);assert(s.resize);
-    pointer(&s,r.x+r.w+45,r.y+r.h+45,1);pointer(&s,r.x+r.w+45,r.y+r.h+45,0);
-    assert(s.windows[b].box.w==r.w+50&&s.windows[b].box.h==r.h+50);
+    pointer(&s,r.x+r.w-55,r.y+r.h-55,1);pointer(&s,r.x+r.w-55,r.y+r.h-55,0);
+    assert(s.windows[b].box.w==r.w-50&&s.windows[b].box.h==r.h-50);
     r=s.windows[b].box;click(&s,r.x+r.w-75,r.y+12);
     assert(s.windows[b].minimized&&s.focus==a);
     Rect task=wm_task(&s,b);click(&s,task.x+5,task.y+5);
@@ -41,7 +41,10 @@ static void test_windows(void){
     r=s.windows[b].box;click(&s,r.x+r.w-45,r.y+12);
     assert(!s.windows[b].maximized&&s.windows[b].box.w<1024);
     wm_cycle(&s);assert(s.focus==a);wm_focus(&s,b);assert(s.focus==b);
-    Rect client=wm_client(&s.windows[b]);assert(click(&s,client.x+4,client.y+4).type==ACT_CLIENT);
+    Rect client=wm_client(&s.windows[b]);
+    Action ctx=pointer(&s,client.x+10,client.y+10,2);assert(ctx.type==ACT_CONTEXT&&ctx.slot==b);
+    assert(pointer(&s,client.x+11,client.y+11,2).type==ACT_NONE);pointer(&s,client.x+11,client.y+11,0);
+    assert(click(&s,client.x+4,client.y+4).type==ACT_CLIENT);
     r=s.windows[b].box;assert(click(&s,r.x+r.w-10,r.y+12).type==ACT_CLOSE);
     wm_close(&s,b);assert(!s.windows[b].used&&s.count==1&&s.focus==a);
     Rect button=wm_pin(&s,0);wm_resync(&s);
@@ -136,23 +139,36 @@ static void test_file_actions(void){
     App *a=malloc(sizeof *a);assert(a);app_init(a,APP_FILES);Files *f=&a->data.files;
     snprintf(f->path,sizeof f->path,"%s/child",temp);
     Rect r={0,0,520,400};
-    assert(app_click(a,r,20,20)&&!strcmp(f->path,temp));
+    assert(app_click(a,r,88,20)&&!strcmp(f->path,temp));
     /* New folder, copy, browse and paste; no overwrite on second paste. */
-    assert(app_click(a,r,100,55));type_text(a,"destination");
+    assert(app_file_action(a,FILE_NEW));type_text(a,"destination");
     int idx=file_index(f,"source.txt");assert(idx>=0);f->selected=idx;
-    assert(app_click(a,r,270,55)&&f->clipboard[0]);
+    assert(app_file_action(a,FILE_COPY)&&f->clipboard[0]);
     idx=file_index(f,"destination");assert(idx>=0);f->selected=idx;assert(app_key(a,'\n'));
-    assert(app_click(a,r,350,55));for(int n=0;n<10&&app_busy(a);++n)app_tick(a,0);
+    assert(app_file_action(a,FILE_PASTE));for(int n=0;n<10&&app_busy(a);++n)app_tick(a,0);
     assert(!app_busy(a));snprintf(path,sizeof path,"%s/destination/source.txt",temp);
     fp=fopen(path,"rb");assert(fp);char bytes[16]={0};assert(fread(bytes,1,9,fp)==9&&!strcmp(bytes,"copy-test"));fclose(fp);
-    assert(app_click(a,r,350,55)&&!app_busy(a));
+    assert(app_file_action(a,FILE_PASTE)&&!app_busy(a));
     idx=file_index(f,"source.txt");assert(idx>=0);f->selected=idx;
-    assert(app_click(a,r,185,55));while(f->input_len)app_key(a,'\b');type_text(a,"renamed.txt");
+    assert(app_file_action(a,FILE_RENAME));while(f->input_len)app_key(a,'\b');type_text(a,"renamed.txt");
     idx=file_index(f,"renamed.txt");assert(idx>=0);f->selected=idx;
-    assert(app_click(a,r,435,55));assert(app_key(a,27));assert(file_index(f,"renamed.txt")>=0);
-    assert(app_click(a,r,435,55));assert(app_key(a,'\n'));assert(file_index(f,"renamed.txt")<0);
+    assert(app_file_action(a,FILE_DELETE));assert(app_key(a,27));assert(file_index(f,"renamed.txt")>=0);
+    assert(app_file_action(a,FILE_DELETE));assert(app_key(a,'\n'));assert(file_index(f,"renamed.txt")<0);
+    /* History, path edit, filter, cut/move and context hit testing. */
+    assert(app_click(a,r,20,20)&&!strcmp(f->path,temp));
+    assert(app_click(a,r,56,20)&&strstr(f->path,"destination"));
+    assert(app_key(a,12));while(f->input_len)app_key(a,'\b');type_text(a,temp);
+    assert(!strcmp(f->path,temp));
+    assert(app_key(a,6));type_text(a,"source");assert(f->count==1);
+    assert(app_file_context(a,r,20,142)&&f->selected==0);
+    assert(app_file_action(a,FILE_INFO)&&f->show_preview);assert(app_key(a,27));
+    assert(app_file_action(a,FILE_CUT)&&f->cut);
+    assert(app_key(a,6));while(f->input_len)app_key(a,'\b');type_text(a,"");
+    idx=file_index(f,"destination");assert(idx>=0);f->selected=idx;assert(app_key(a,'\n'));
+    assert(app_file_action(a,FILE_PASTE)&&!f->cut);
+    snprintf(path,sizeof path,"%s/destination/source.txt",temp);assert(unlink(path)==0);
     app_dispose(a);free(a);
-    snprintf(path,sizeof path,"%s/source.txt",temp);assert(unlink(path)==0);
+    snprintf(path,sizeof path,"%s/source.txt",temp);assert(access(path,F_OK)!=0);
     snprintf(path,sizeof path,"%s/destination",temp);assert(rmdir(path)==0);assert(rmdir(temp)==0);
 }
 static void test_aurora(void){
@@ -182,7 +198,14 @@ static void test_aurora(void){
     assert(lit>20&&intermediate>10);
     canvas_wallpaper(&c,160,100,0);uint32_t first=p[55*160+50];
     canvas_wallpaper(&c,160,100,1);assert(first!=p[55*160+50]);
-    free(p);
+    desktop_style.glass=1;canvas_rect(&c,c.bounds,RGB(100,160,200));canvas_glass(&c,(Rect){12,12,100,70},12,DARK,155);
+    uint32_t glass=p[50*160+50];desktop_style.glass=0;canvas_rect(&c,c.bounds,RGB(100,160,200));canvas_glass(&c,(Rect){12,12,100,70},12,DARK,155);
+    assert(glass!=p[50*160+50]&&p[50*160+50]==DARK);desktop_style.glass=1;
+    App *settings=malloc(sizeof *settings);assert(settings);app_init(settings,APP_SETTINGS);
+    Rect sr={0,0,700,440};assert(app_click(settings,sr,260,120)&&desktop_style.wallpaper==1);
+    assert(app_click(settings,sr,300,225)&&desktop_style.accent==1);
+    assert(app_click(settings,sr,40,310)&&!desktop_style.glass);desktop_style=(DesktopStyle){0,0,1};
+    app_dispose(settings);free(settings);free(p);
     Wm w;wm_init(&w,640,400);wm_create(&w,APP_TERMINAL);
     int focal=w.focus;assert(wm_pointer_modal(&w,-300,-300,1));assert(w.focus==focal);
 }
