@@ -2686,7 +2686,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             SyscallNumber::GraphicsControl => self.syscall_graphics_control(context),
             SyscallNumber::InputControl => self.syscall_input_control(context),
             SyscallNumber::AudioControl => {
-                if context.args[0]==0&&context.args[1]==0&&self.process_credentials(context.caller)?.euid!=0{
+                if ((context.args[0]==0&&context.args[1]==0)||context.args[0]==6)&&self.process_credentials(context.caller)?.euid!=0{
                     return Err(KernelError::Filesystem(VfsError::PermissionDenied));
                 }
                 audio::control(context.caller.raw(),context.args)

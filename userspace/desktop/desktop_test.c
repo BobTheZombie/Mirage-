@@ -52,6 +52,7 @@ static void test_windows(void){
     assert(click(&s,home.x+5,home.y+5).type==ACT_LAUNCHER);
     assert(click(&s,power.x+5,power.y+5).type==ACT_EXIT);
     Rect net=wm_network_button(&s);assert(click(&s,net.x+5,net.y+5).type==ACT_NETWORK);
+    Rect sound=wm_settings_button(&s);assert(click(&s,sound.x+5,sound.y+5).type==ACT_SETTINGS);
     Rect wayland=wm_pin(&s,3);
     assert(click(&s,wayland.x+5,wayland.y+5).type==ACT_WAYLAND);
     wm_pointer(&s,32767,-32768,0);assert(s.px==1023&&s.py==0);
@@ -157,6 +158,20 @@ static void test_file_actions(void){
 static void test_aurora(void){
     uint32_t *p=calloc(160*100,sizeof *p);assert(p);
     Canvas c={{0,0,160,100},{0,0,160,100},p};
+    /* Vector and scalar tail must be byte-identical for each alpha. */
+    for(unsigned a=0;a<=255;a++){
+        for(unsigned x=0;x<9;x++)p[x]=0x11000000u|((x*0x2391abu)&0xffffffu);
+        uint32_t prev[9];memcpy(prev,p,sizeof prev);
+        canvas_alpha(&c,(Rect){1,0,7,1},0xc18a41,a);
+        assert(p[0]==prev[0]&&p[8]==prev[8]);
+        for(unsigned x=1;x<8;x++){
+            uint32_t expect=a==0?prev[x]:0;
+            if(a==255)expect=0xc18a41;
+            else if(a)for(unsigned shift=0;shift<24;shift+=8)
+                expect|=(((prev[x]>>shift&255)*(255-a)+(0xc18a41u>>shift&255)*a+128)>>8)<<shift;
+            assert(p[x]==expect);
+        }
+    }
     canvas_rect(&c,c.bounds,RGB(10,20,30));canvas_alpha(&c,(Rect){0,0,1,1},RGB(210,120,80),128);
     assert((p[0]>>16)>=108&&(p[0]>>16)<=111);
     canvas_round(&c,(Rect){10,10,100,80},18,RGB(200,200,200),255);

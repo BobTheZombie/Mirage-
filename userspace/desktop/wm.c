@@ -24,6 +24,7 @@ Rect wm_cursor(const Wm *s){return (Rect){s->px,s->py,15,21};}
 Rect wm_client(const Window *w){return (Rect){w->box.x+6,w->box.y+WM_TITLE+4,w->box.w-12,w->box.h-WM_TITLE-12};}
 Rect wm_menu_button(const Wm *s){(void)s;return (Rect){8,4,135,32};}
 Rect wm_power_button(const Wm *s){return (Rect){s->width-44,4,36,32};}
+Rect wm_settings_button(const Wm *s){return (Rect){s->width-324,4,36,32};}
 Rect wm_network_button(const Wm *s){return (Rect){s->width-286,4,36,32};}
 Rect wm_clock(const Wm *s){return (Rect){s->width-248,4,200,32};}
 /* Center one floating dock for launch shortcuts and the open windows. The
@@ -53,7 +54,7 @@ int wm_launcher_match(const char *name,const char *query){
     }
     return 0;
 }
-const char *wm_title(enum AppKind k){switch(k){case APP_TERMINAL:return "Terminal";case APP_FILES:return "Files";case APP_SYSTEM:return "System";case APP_WAYLAND:return "Wayland";case APP_DOOM:return "Doom";case APP_NETWORK:return "Network";}return "?";}
+const char *wm_title(enum AppKind k){switch(k){case APP_TERMINAL:return "Terminal";case APP_FILES:return "Files";case APP_SYSTEM:return "System";case APP_WAYLAND:return "Wayland";case APP_DOOM:return "Doom";case APP_NETWORK:return "Network";case APP_SETTINGS:return "Sound & Power";}return "?";}
 static Rect fit(const Wm *s,Rect r){
     Rect a=workspace(s);
     r.w=clamp(r.w,min(a.w,WM_MIN_W),a.w);
@@ -82,7 +83,7 @@ void wm_focus(Wm *s,int i){
 int wm_create(Wm *s,enum AppKind kind){
     if(s->count>=WM_MAX)return -1;
     for(int i=0;i<WM_MAX;++i)if(!s->windows[i].used){
-        Rect box={24+i*34,WM_TOP+22+i*23,kind==APP_DOOM?660:kind==APP_TERMINAL?720:kind==APP_SYSTEM?560:520,kind==APP_DOOM?460:kind==APP_TERMINAL?460:kind==APP_SYSTEM?430:370};
+        Rect box={24+i*34,WM_TOP+22+i*23,kind==APP_DOOM?660:kind==APP_TERMINAL?720:kind==APP_SYSTEM?560:kind==APP_SETTINGS?540:520,kind==APP_DOOM?460:kind==APP_TERMINAL?460:kind==APP_SYSTEM?430:kind==APP_SETTINGS?440:370};
         s->windows[i]=(Window){.used=1,.kind=kind,.box=fit(s,box)};
         s->z[s->count++]=i;wm_focus(s,i);return i;
     }
@@ -124,6 +125,7 @@ static Action action(enum WmAction a,int i,int x,int y){return(Action){a,i,x,y};
 static Action click(Wm *s){
     const int x=s->px,y=s->py;
     if(rect_has(wm_menu_button(s),x,y))return action(ACT_LAUNCHER,-1,x,y);
+    if(rect_has(wm_settings_button(s),x,y))return action(ACT_SETTINGS,-1,x,y);
     if(rect_has(wm_network_button(s),x,y))return action(ACT_NETWORK,-1,x,y);
     if(rect_has(wm_power_button(s),x,y))return action(ACT_EXIT,-1,x,y);
     if(y<WM_TOP)return action(ACT_NONE,-1,x,y);

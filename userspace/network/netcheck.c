@@ -1,0 +1,76 @@
+#include "netproto.h"
+#include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
+#define REQUIRE(x) do {if(!(x)){fprintf(stderr,"netcheck failure at line %d\n",__LINE__);return 1;}} while(0)
+static uint32_t little(const uint8_t *b){return (uint32_t)b[0]|((uint32_t)b[1]<<8)|((uint32_t)b[2]<<16)|((uint32_t)b[3]<<24);}
+static int firmware(const char *path){
+    FILE *f=fopen(path,"rb");if(!f){perror(path);return 1;}
+    uint8_t header[88],record[8],chunk[4096];size_t total=88,count=0;
+    if(fread(header,1,sizeof header,f)!=sizeof header||little(header)||little(header+4)!=0x0a4c5749)goto bad;
+    for(;;){
+        size_t got=fread(record,1,8,f);
+        if(!got&&!ferror(f))break;
+        if(got!=8||count>=4096)goto bad;
+        size_t n=little(record+4);
+        if(n>16*1024*1024||n>SIZE_MAX-3)goto bad;
+        size_t padded=(n+3)&~(size_t)3;
+        if(total>16*1024*1024-8||padded>16*1024*1024-8-total)goto bad;
+        total+=8+padded;count++;
+        while(padded){size_t read=padded>sizeof chunk?sizeof chunk:padded;
+            if(fread(chunk,1,read,f)!=read)goto bad;
+            padded-=read;
+        }
+    }
+    if(!count)goto bad;
+    if(fclose(f))return 1;
+    printf("AX200 ucode: version=0x%x, %lu TLV records, %lu bytes\n",(unsigned)little(header+72),(unsigned long)count,(unsigned long)total);
+    puts("Structural validation only: no firmware DMA/upload, ALIVE or radio initialization.");
+    return 0;
+bad:
+    fclose(f);fputs("AX200 ucode invalid, truncated or outside bounds\n",stderr);return 1;
+}
+int main(int argc,char **argv){
+    if(argc==2&&!strcmp(argv[1],"--firmware"))return firmware("/usr/lib/firmware/iwlwifi-cc-a0-72.ucode");
+    if(argc==3&&!strcmp(argv[1],"--firmware"))return firmware(argv[2]);
+    if(argc!=1){fputs("usage: mirage-netcheck [--firmware [file]]\n",stderr);return 2;}
+    const uint8_t mac[6]={2,1,2,3,4,5},ip[4]={10,0,0,2},router[4]={10,0,0,1};
+    uint8_t buf[512],out[16];DhcpReply lease;
+    REQUIRE(dhcp_request(buf,sizeof buf,0x12345678,mac,0,0)==300&&buf[242]==1);
+    REQUIRE(dhcp_request(buf,sizeof buf,0x12345678,mac,ip,router)==300&&buf[242]==3);
+    buf[0]=2;memcpy(buf+16,ip,4);const uint8_t opts[]={53,1,5,54,4,10,0,0,1,51,4,0,0,0,60,6,4,10,0,0,1,255};
+    memcpy(buf+240,opts,sizeof opts);
+    REQUIRE(dhcp_reply(buf,240+sizeof opts,0x12345678,mac,&lease)&&lease.lease==60&&lease.dns[3]==1);
+    REQUIRE(!dhcp_reply(buf,240+sizeof opts,0x12345679,mac,&lease));
+    REQUIRE(!dhcp_reply(buf,239+sizeof opts,0x12345678,mac,&lease));
+    size_t n=dns_query(buf,sizeof buf,123,"example.test",1);REQUIRE(n);
+    buf[2]=0x81;buf[3]=0x80;buf[7]=1;
+    const uint8_t rr[]={0xc0,12,0,1,0,1,0,0,0,60,0,4,192,0,2,1};
+    memcpy(buf+n,rr,sizeof rr);size_t end=n+sizeof rr;
+    REQUIRE(dns_answer(buf,end,123,"Example.TEST",1,out)&&out[0]==192&&out[3]==1);
+    REQUIRE(!dns_answer(buf,end,124,"example.test",1,out));
+    REQUIRE(!dns_answer(buf,end,123,"other.test",1,out));
+    REQUIRE(!dns_answer(buf,end-1,123,"example.test",1,out));
+    buf[n+1]=(uint8_t)n;REQUIRE(!dns_answer(buf,end,123,"example.test",1,out)); /* self pointer */
+    ArpPacket arp={.opcode=1},decoded;
+    memcpy(arp.sender_mac,mac,6);memcpy(arp.sender_ip,ip,4);memcpy(arp.target_ip,router,4);
+    REQUIRE(arp_encode(&arp,buf,sizeof buf)==28&&arp_decode(buf,28,&decoded)&&decoded.opcode==1&&!memcmp(decoded.target_ip,router,4));
+    REQUIRE(!arp_decode(buf,27,&decoded));buf[4]=5;REQUIRE(!arp_decode(buf,28,&decoded));
+    /* Valid IPv4 TCP SYN: checksum generated independently from pseudoheader. */
+    uint8_t tcp[20]={0x04,0xd2,0,80,0,0,0,1,0,0,0,0,0x50,2,0x10,0,0,0,0,0};
+    unsigned sum=6+20;for(int i=0;i<4;i+=2)sum+=(ip[i]<<8)+ip[i+1]+(router[i]<<8)+router[i+1];
+    for(int i=0;i<20;i+=2)sum+=(tcp[i]<<8)+tcp[i+1];
+    while(sum>>16)sum=(sum&65535)+(sum>>16);
+    tcp[16]=(uint8_t)(~sum>>8);tcp[17]=(uint8_t)~sum;
+    TcpSegment seg;REQUIRE(tcp_segment(ip,router,4,tcp,sizeof tcp,&seg)&&seg.source==1234&&seg.flags==2);
+    tcp[7]^=1;REQUIRE(!tcp_segment(ip,router,4,tcp,sizeof tcp,&seg));
+    uint8_t eapol[]={2,0,0,4,1,2,0,4},type=0;const uint8_t *data=0;size_t count=0;
+    REQUIRE(eapol_frame(eapol,sizeof eapol,&type,&data,&count)&&type==0&&count==4);
+    REQUIRE(!eapol_frame(eapol,sizeof eapol-1,&type,&data,&count));
+    uint8_t keybuf[101]={2,3,0,97,2};EapolKey key;
+    keybuf[4+12]=7;keybuf[4+94]=2;keybuf[99]=0xaa;keybuf[100]=0xbb;
+    REQUIRE(eapol_rsn_key(keybuf,sizeof keybuf,&key)&&key.replay_counter==7&&key.key_data_length==2&&key.key_data[0]==0xaa);
+    keybuf[4+94]=3;REQUIRE(!eapol_rsn_key(keybuf,sizeof keybuf,&key));
+    puts("netcheck: PASS (offline ARP, DHCP, DNS, TCP checksum, EAPOL/RSN framing; no live interface or TLS)");
+    return 0;
+}

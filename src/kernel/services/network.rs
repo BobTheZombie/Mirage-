@@ -152,9 +152,16 @@ pub(crate) fn diagnostics(out:&mut impl core::fmt::Write,registered:bool)->core:
     writeln!(out,"interface: mirage-network-v1\npci_inventory_available: {}\nax200_detected: {ax200}\nintel_wifi_feature: {}\nnetworkd_registered: {registered}",
         DISCOVERED.load(core::sync::atomic::Ordering::Acquire),cfg!(feature="hw-intel-wifi"))?;
     writeln!(out,"wifi_transport: not-initialized\nfirmware_upload: not-started\nassociation: unavailable\nnetwork_sockets: unavailable\nwpa: unavailable")?;
+    writeln!(out,"wifi_dma: not-authorized\ninterface_link: down\naccess_point_scan: unavailable\ndhcp_client: not-bound\ndns_resolver: not-bound\ntls_transport: not-bound")?;
     for d in devices.iter().flatten(){
         writeln!(out,"device: {} {:?} {:04x}:{:04x} subclass={:02x}",
             d.name,d.location,d.vendor_id.unwrap_or(0),d.device_id.unwrap_or(0),d.subclass.unwrap_or(0))?;
+        // PCI BAR inventory only: not a sized, exclusive, or mapped range.
+        if d.vendor_id==Some(intel_wifi::AX200_VENDOR)&&d.device_id==Some(intel_wifi::AX200_DEVICE){
+            for b in d.bars.iter().flatten().filter(|b|b.is_present()){
+                writeln!(out,"ax200_bar{}: base={:#x} mmio={} width={} (inventory only)",b.index,b.base,b.is_mmio,if b.is_64bit{64}else{32})?;
+            }
+        }
     }
     Ok(())
 }

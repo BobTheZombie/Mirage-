@@ -19,6 +19,9 @@ static int status(void){
     const char *const keys[]={"backend:","display:","hardware_acceleration:","physical_dma_submissions:",
         "amdgpu_renoir_detected:","amdgpu_stage3_probe:","amdgpu_stage3_error:","amdgpu_psp_query:",
         "amdgpu_psp_query_last_status:","amdgpu_uma_status:","amdgpu_sdma0_halted:",
+        "amdgpu_bar5_mapping_verified:","amdgpu_psp_query_available:","amdgpu_psp_command_span:",
+        "amdgpu_sdma0_ring_enabled:","amdgpu_ih_ring_enabled:","amdgpu_gfxhub_vm0_enabled:",
+        "amdgpu_mmhub_vm0_enabled:","amdgpu_firmware_staged:","amdgpu_uma_boot_reserved_and_quarantined:",
         "amdgpu_psp_ring_admission:","amdgpu_psp_ring_attempted:","amdgpu_psp_ring_result:","amdgpu_firmware_upload:"};
     char line[512];int found=0;
     while(fgets(line,sizeof line,f)){

@@ -104,6 +104,23 @@ install-amdgpu-firmware:
 	python3 tools/stage-amdgpu-firmware.py "$(FIRMWARE_DIR)" "$(BUILD_DIR)/rootfs/usr/lib/firmware/amdgpu"
 
 WIFI_FIRMWARE ?= 0
+NETWORK_TOOLS ?= 0
+# Optional operator-built *Mirage ABI* WPA supplicant. A static Linux ELF
+# is not sufficient; the operator must supply the native port and license.
+WPA_SUPPLICANT ?= 0
+WPA_SUPPLICANT_BIN ?=
+WPA_SUPPLICANT_LICENSE ?=
+.PHONY: network-tools install-network-tools install-wpa-supplicant
+network-tools: gnu-sysroot
+	+$(MAKE) -C userspace/network SYSROOT="$(abspath $(BUILD_DIR)/sysroot)" OBJDIR="$(abspath $(BUILD_DIR)/network)"
+install-network-tools: network-tools
+	install -Dm755 "$(BUILD_DIR)/network/mirage-netcheck" "$(BUILD_DIR)/rootfs/usr/bin/mirage-netcheck"
+install-wpa-supplicant:
+	@test -n "$(WPA_SUPPLICANT_BIN)" -a -f "$(WPA_SUPPLICANT_BIN)" -a -s "$(WPA_SUPPLICANT_LICENSE)" || { echo "Supply WPA_SUPPLICANT_BIN (native Mirage ABI) and WPA_SUPPLICANT_LICENSE" >&2; exit 1; }
+	python3 tools/check-user-elf.py "$(WPA_SUPPLICANT_BIN)"
+	install -Dm755 "$(WPA_SUPPLICANT_BIN)" "$(BUILD_DIR)/rootfs/usr/sbin/wpa_supplicant"
+	install -Dm644 "$(WPA_SUPPLICANT_LICENSE)" "$(BUILD_DIR)/rootfs/usr/share/doc/wpa_supplicant/LICENSE"
+	@echo "Supplicant binary staged only; no AX200 driver backend or autostart."
 DESKTOP ?= 0
 rootfs-stage: install-spider-rs install-gnu-programs
 ifeq ($(DOOM),1)
@@ -117,6 +134,12 @@ ifeq ($(AMDGPU_FIRMWARE),1)
 endif
 ifeq ($(WIFI_FIRMWARE),1)
 	+$(MAKE) install-intel-firmware
+endif
+ifeq ($(NETWORK_TOOLS),1)
+	+$(MAKE) install-network-tools
+endif
+ifeq ($(WPA_SUPPLICANT),1)
+	+$(MAKE) install-wpa-supplicant
 endif
 	mkdir -p $(BUILD_DIR)/rootfs/etc $(BUILD_DIR)/rootfs/dev
 	@test -e $(BUILD_DIR)/rootfs/etc/passwd || printf '%s\n' 'root:x:0:0:root:/:/bin/sh' > $(BUILD_DIR)/rootfs/etc/passwd
@@ -496,6 +519,13 @@ ifeq ($(DOOM),1)
 endif
 ifeq ($(WIFI_FIRMWARE),1)
 	test -s $(BUILD_DIR)/qfs-staging/usr/lib/firmware/iwlwifi-cc-a0-72.ucode
+endif
+ifeq ($(NETWORK_TOOLS),1)
+	test -x $(BUILD_DIR)/qfs-staging/usr/bin/mirage-netcheck
+endif
+ifeq ($(WPA_SUPPLICANT),1)
+	test -x $(BUILD_DIR)/qfs-staging/usr/sbin/wpa_supplicant
+	test -s $(BUILD_DIR)/qfs-staging/usr/share/doc/wpa_supplicant/LICENSE
 endif
 	mkdir -p $(BUILD_DIR)/qfs-staging/tmp
 	chmod 0777 $(BUILD_DIR)/qfs-staging/tmp

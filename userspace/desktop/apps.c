@@ -10,6 +10,9 @@
 #include <signal.h>
 #include <sys/wait.h>
 #include <sys/stat.h>
+#ifdef __MIRAGE__
+#include <mirage/audio.h>
+#endif
 
 static void copy_text(char *out,size_t cap,const char *s){
     if(!cap)return;
@@ -435,6 +438,50 @@ void network_refresh(Network *n,uint64_t now){
     copy_text(n->supplicant,sizeof n->supplicant,
         access("/usr/sbin/wpa_supplicant",X_OK)==0?"Supplicant file present; driver not ready":"Supplicant not installed; driver not ready");
 }
+static const char *const policy_names[]={"firmware","balanced","performance","powersave","dynamic"};
+static void settings_refresh(Settings *s,uint64_t now){
+    s->updated=now;s->volume_available=0;s->power_available=0;s->policy=-1;
+#ifdef __MIRAGE__
+    unsigned long raw=mirage_pcm_master_get();
+    if(!mirage_error_to_errno(raw)&&(raw&255)<=100&&raw<=356){
+        s->volume=(int)(raw&255);s->muted=(int)((raw>>8)&1);s->volume_available=1;
+    }
+    (void)snapshot("/proc/cpufreq",s->cpu,sizeof s->cpu);
+    const char *p=strstr(s->cpu,"requested_policy: ");
+    if(p){p+=18;for(int i=0;i<5;i++){size_t n=strlen(policy_names[i]);if(!strncmp(p,policy_names[i],n)&&(p[n]=='\n'||!p[n]))s->policy=i;}}
+    s->power_available=s->policy>=0&&strstr(s->cpu,"feature_enabled: true")!=0;
+#else
+    s->cpu[0]=0;(void)policy_names;
+#endif
+}
+static Rect volume_bar(Rect r){return (Rect){r.x+14,r.y+77,r.w-28,26};}
+static Rect mute_button(Rect r){return (Rect){r.x+14,r.y+110,120,34};}
+static Rect profile_button(Rect r,int i){int w=(r.w-38)/2;return (Rect){r.x+14+(i%2)*(w+10),r.y+198+(i/2)*39,w,32};}
+static int settings_click(Settings *s,Rect r,int x,int y){
+    if(!rect_has(r,x,y))return 0;
+    Rect bar=volume_bar(r);
+    if((rect_has(bar,x,y)||rect_has(mute_button(r),x,y))&&s->volume_available){
+        int volume=s->volume,mute=s->muted;
+        if(rect_has(bar,x,y)&&bar.w>1)volume=(x-bar.x)*100/(bar.w-1);else mute=!mute;
+#ifdef __MIRAGE__
+        unsigned long result=mirage_pcm_master_set((unsigned long)volume,(unsigned long)mute);
+        copy_text(s->message,sizeof s->message,mirage_error_to_errno(result)?"Volume change rejected":"Volume updated");
+        settings_refresh(s,s->updated);
+#else
+        (void)volume;(void)mute;
+#endif
+        return 1;
+    }
+    for(int i=0;i<5;i++)if(rect_has(profile_button(r,i),x,y)&&s->power_available){
+#ifdef __MIRAGE__
+        unsigned long result=mirage_syscall6(MIRAGE_SYS_CPUFREQ_CONTROL,(unsigned long)i,0,0,0,0,0);
+        copy_text(s->message,sizeof s->message,mirage_error_to_errno(result)?"CPU policy rejected or unsupported":"CPU policy requested; inspect /proc/cpufreq");
+        settings_refresh(s,s->updated);
+#endif
+        return 1;
+    }
+    return 0;
+}
 void app_init(App *a,enum AppKind kind){
     memset(a,0,sizeof *a);a->kind=kind;
     if(kind==APP_TERMINAL){
@@ -446,6 +493,7 @@ void app_init(App *a,enum AppKind kind){
         copy_text(a->data.files.path,sizeof a->data.files.path,"/");files_list(&a->data.files);
     }else if(kind==APP_SYSTEM)monitor_refresh(&a->data.monitor,0);
     else if(kind==APP_NETWORK)network_refresh(&a->data.network,0);
+    else if(kind==APP_SETTINGS)settings_refresh(&a->data.settings,0);
     else if(kind==APP_DOOM){
         DoomPeer *p=calloc(1,sizeof *p);a->data.doom=p;
         if(p&&doom_peer_open(p,"/usr/bin/doom","/usr/share/games/doom/game.wad"))p->failed=1;
@@ -623,6 +671,21 @@ static void draw_network(Canvas *c,Rect r,const Network *n){
     canvas_text(c,(Rect){r.x+18,r.y+165,r.w-36,23},"Offline - radio transport not initialized",TEXT,1);
     if(r.h>220)canvas_mono(c,(Rect){r.x+12,r.y+205,r.w-24,r.h-217},n->hardware,TEXT);
 }
+static void draw_settings(Canvas *c,Rect r,const Settings *s){
+    canvas_rect(c,r,DARK);
+    canvas_text(c,(Rect){r.x+14,r.y+9,r.w-28,27},"Sound & Power",TEXT,2);
+    char line[96];
+    if(s->volume_available)snprintf(line,sizeof line,"Master volume: %d%%%s",s->volume,s->muted?" (muted)":"");
+    else copy_text(line,sizeof line,"Master volume unavailable");
+    canvas_text(c,(Rect){r.x+14,r.y+47,r.w-28,24},line,TEXT,1);
+    Rect b=volume_bar(r);canvas_round(c,b,8,CARD,255);
+    if(s->volume_available){int w=b.w*s->volume/100;canvas_round(c,(Rect){b.x,b.y,w,b.h},8,ACCENT,s->muted?90:255);}
+    canvas_button(c,mute_button(r),s->muted?"Unmute":"Mute",s->volume_available&&s->muted);
+    canvas_text(c,(Rect){r.x+14,r.y+166,r.w-28,23},s->power_available?"CPU power policy (requested)":"CPU power policy unavailable",TEXT,1);
+    const char *labels[]={"Firmware","Balanced","Performance","Power saver","Dynamic"};
+    for(int i=0;i<5;i++)canvas_button(c,profile_button(r,i),labels[i],s->power_available&&s->policy==i);
+    if(r.h>320)canvas_text(c,(Rect){r.x+14,r.y+320,r.w-28,r.h-326},s->message[0]?s->message:"Changes use kernel hardware policy; not a suspend control.",MUTED,1);
+}
 void app_draw(Canvas *c,Rect r,const App *a){
     Rect prior=c->clip;c->clip=rect_intersect(prior,r);
     if(a->kind==APP_TERMINAL)draw_terminal(c,r,&a->data.terminal);
@@ -630,6 +693,7 @@ void app_draw(Canvas *c,Rect r,const App *a){
     else if(a->kind==APP_SYSTEM)draw_monitor(c,r,&a->data.monitor);
     else if(a->kind==APP_DOOM)draw_doom(c,r,a->data.doom);
     else if(a->kind==APP_NETWORK)draw_network(c,r,&a->data.network);
+    else if(a->kind==APP_SETTINGS)draw_settings(c,r,&a->data.settings);
     else draw_wayland(c,r,a->data.wayland);
     c->clip=prior;
 }
@@ -697,6 +761,7 @@ int app_key(App *a,int ch){
     return 0;
 }
 int app_click(App *a,Rect r,int x,int y){
+    if(a->kind==APP_SETTINGS)return settings_click(&a->data.settings,r,x,y);
     if(a->kind!=APP_FILES)return 0;
     Files *f=&a->data.files;
     if(f->srcfd>=0||f->edit)return 0;
@@ -733,6 +798,7 @@ int app_tick(App *a,uint64_t now){
     }
     if(a->kind==APP_WAYLAND&&a->data.wayland)return peer_tick(a->data.wayland);
     if(a->kind==APP_DOOM&&a->data.doom)return doom_peer_tick(a->data.doom);
+    if(a->kind==APP_SETTINGS&&(now-a->data.settings.updated>=1000||!a->data.settings.updated)){settings_refresh(&a->data.settings,now);return 1;}
     if(a->kind==APP_NETWORK&&(now-a->data.network.updated>=2000||!a->data.network.updated)){network_refresh(&a->data.network,now);return 1;}
     return 0;
 }

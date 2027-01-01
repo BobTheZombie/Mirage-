@@ -13,12 +13,33 @@ static uint32_t blend(uint32_t dst,uint32_t src,unsigned alpha){
 }
 static Rect clipped(Canvas *c,Rect r){return rect_intersect(rect_intersect(r,c->bounds),c->clip);}
 static uint32_t *pixel(Canvas *c,int x,int y){return c->pixels+(y-c->bounds.y)*c->bounds.w+x-c->bounds.x;}
+/* x86-64 baseline SSE2, no AVX or kernel SIMD state assumptions beyond
+ * the existing native userspace ABI. Exact same /256 RGB rounding. */
+#if defined(__SSE2__) && (defined(__GNUC__) || defined(__clang__))
+typedef unsigned char Bytes8 __attribute__((vector_size(8)));
+typedef unsigned short Words8 __attribute__((vector_size(16)));
+static void alpha_pair(uint32_t *dst,uint32_t color,unsigned a){
+    Bytes8 bytes,source;uint32_t colors[2]={color&0xffffffu,color&0xffffffu};
+    __builtin_memcpy(&bytes,dst,8);__builtin_memcpy(&source,colors,8);
+    Words8 d=__builtin_convertvector(bytes,Words8),s=__builtin_convertvector(source,Words8);
+    Words8 v=(d*(unsigned short)(255-a)+s*(unsigned short)a+(unsigned short)128)>>8;
+    Bytes8 result=__builtin_convertvector(v,Bytes8);
+    const Bytes8 mask={255,255,255,0,255,255,255,0};
+    result &= mask;__builtin_memcpy(dst,&result,8);
+}
+#endif
 void canvas_alpha(Canvas *c,Rect r,uint32_t color,unsigned a){
-    r=clipped(c,r);if(r.w<=0||r.h<=0)return;
+    r=clipped(c,r);if(r.w<=0||r.h<=0||!a)return;
     for(int y=r.y;y<r.y+r.h;++y){
         uint32_t *dst=pixel(c,r.x,y);
         if(a>=255)for(int x=0;x<r.w;++x)dst[x]=color&0xffffffu;
-        else for(int x=0;x<r.w;++x)dst[x]=blend(dst[x],color,a);
+        else {
+            int x=0;
+#if defined(__SSE2__) && (defined(__GNUC__) || defined(__clang__))
+            for(;x+1<r.w;x+=2)alpha_pair(dst+x,color,a);
+#endif
+            for(;x<r.w;++x)dst[x]=blend(dst[x],color,a);
+        }
     }
 }
 void canvas_rect(Canvas *c,Rect r,uint32_t color){canvas_alpha(c,r,color,255);}
@@ -102,8 +123,8 @@ void canvas_cursor(Canvas *c,int x,int y){
 }
 static Rect unit(Rect r,int x,int y,int w,int h){return (Rect){r.x+x*r.w/32,r.y+y*r.h/32,max(1,w*r.w/32),max(1,h*r.h/32)};}
 void canvas_icon(Canvas *c,Rect r,enum Icon icon){
-    static const uint32_t colors[]={RGB(72,190,177),RGB(246,179,87),RGB(127,150,252),RGB(232,113,103),RGB(197,125,150),RGB(121,219,208),RGB(120,155,249),RGB(178,146,244),RGB(139,162,194),RGB(112,203,233)};
-    uint32_t bg=colors[icon>=0&&icon<=ICON_NETWORK?icon:ICON_FILE];
+    static const uint32_t colors[]={RGB(72,190,177),RGB(246,179,87),RGB(127,150,252),RGB(232,113,103),RGB(197,125,150),RGB(121,219,208),RGB(120,155,249),RGB(178,146,244),RGB(139,162,194),RGB(112,203,233),RGB(149,200,151)};
+    uint32_t bg=colors[icon>=0&&icon<=ICON_SOUND?icon:ICON_FILE];
     int rad=max(2,r.w/5);
     canvas_round(c,r,rad,bg,255);
     uint32_t ink=RGB(22,32,48),white=RGB(247,249,252);
@@ -115,6 +136,12 @@ void canvas_icon(Canvas *c,Rect r,enum Icon icon){
     else if(icon==ICON_DOOM){canvas_round(c,unit(r,6,11,20,14),3,ink,255);canvas_rect(c,unit(r,10,14,3,8),white);canvas_rect(c,unit(r,7,16,9,3),white);canvas_round(c,unit(r,20,15,4,4),2,white,255);}
     else if(icon==ICON_WALLPAPER){canvas_round(c,unit(r,5,6,22,20),2,ink,255);canvas_round(c,unit(r,18,9,5,5),3,white,255);for(int i=0;i<9;++i)canvas_rect(c,unit(r,7+i,23-i,16-i,1),bg);}
     else if(icon==ICON_WAYLAND){canvas_round(c,unit(r,5,5,22,18),2,ink,255);canvas_round(c,unit(r,8,8,16,12),2,white,220);canvas_rect(c,unit(r,14,23,4,4),ink);canvas_rect(c,unit(r,10,27,12,2),ink);}
+    else if(icon==ICON_SOUND){
+        canvas_round(c,unit(r,5,12,8,9),2,ink,255);
+        for(int i=0;i<8;++i)canvas_rect(c,unit(r,12+i,12-i/2,1,9+i),ink);
+        canvas_round(c,unit(r,22,8,3,17),2,ink,255);
+        canvas_round(c,unit(r,27,5,2,23),1,ink,255);
+    }
     else if(icon==ICON_NETWORK){
         for(int n=0;n<3;++n){
             int size=26-n*8;int x=(32-size)/2,y=5+n*5;

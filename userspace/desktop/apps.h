@@ -45,8 +45,13 @@ typedef struct {
     int present,firmware_ready;
 } Network;
 typedef struct {
+    uint64_t updated;
+    int volume,muted,policy,volume_available,power_available;
+    char message[96],cpu[4096];
+} Settings;
+typedef struct {
     enum AppKind kind;
-    union { Terminal terminal; Files files; Monitor monitor; WlPeer *wayland; DoomPeer *doom; Network network; } data;
+    union { Terminal terminal; Files files; Monitor monitor; WlPeer *wayland; DoomPeer *doom; Network network; Settings settings; } data;
 } App;
 void app_init(App *a,enum AppKind kind);
 void app_draw(Canvas *c,Rect r,const App *a);

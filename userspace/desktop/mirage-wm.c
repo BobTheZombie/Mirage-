@@ -33,8 +33,8 @@ static Rect menu_box(const Desktop *s){
     return (Rect){(s->w.width-350)/2,(s->w.height-height)/2,350,height};
 }
 static Rect launcher_item(Rect r,int n){return (Rect){r.x+12+(n%2)*163,r.y+83+(n/2)*62,158,58};}
-static const char *const launcher_names[]={"Terminal","Files","System","Doom","Wayland","Wallpaper","Network"};
-static const enum Icon launcher_icons[]={ICON_TERMINAL,ICON_FOLDER,ICON_SYSTEM,ICON_DOOM,ICON_WAYLAND,ICON_WALLPAPER,ICON_NETWORK};
+static const char *const launcher_names[]={"Terminal","Files","System","Doom","Wayland","Wallpaper","Network","Sound & Power"};
+static const enum Icon launcher_icons[]={ICON_TERMINAL,ICON_FOLDER,ICON_SYSTEM,ICON_DOOM,ICON_WAYLAND,ICON_WALLPAPER,ICON_NETWORK,ICON_SOUND};
 enum { LAUNCHER_COUNT=sizeof launcher_names/sizeof launcher_names[0] };
 static int launcher_match(const Desktop *s,int index){return wm_launcher_match(launcher_names[index],s->search);}
 static void launcher_open(Desktop *s){s->search[0]=0;s->menu=1;wm_damage(&s->w,full(s));}
@@ -43,7 +43,7 @@ static Rect confirm_item(Rect r,int yes){return (Rect){r.x+18+yes*160,r.y+r.h-60
 static void notice(Desktop *s,const char *message){
     s->notice=message;Rect r=toast(s);wm_damage(&s->w,(Rect){r.x-14,r.y-14,r.w+28,r.h+34});
 }
-static enum Icon app_icon(enum AppKind kind){return kind==APP_TERMINAL?ICON_TERMINAL:kind==APP_FILES?ICON_FOLDER:kind==APP_SYSTEM?ICON_SYSTEM:kind==APP_DOOM?ICON_DOOM:kind==APP_NETWORK?ICON_NETWORK:ICON_WAYLAND;}
+static enum Icon app_icon(enum AppKind kind){return kind==APP_TERMINAL?ICON_TERMINAL:kind==APP_FILES?ICON_FOLDER:kind==APP_SYSTEM?ICON_SYSTEM:kind==APP_DOOM?ICON_DOOM:kind==APP_NETWORK?ICON_NETWORK:kind==APP_SETTINGS?ICON_SOUND:ICON_WAYLAND;}
 static void dock_tile(Canvas *c,Rect r,enum Icon icon,int hover,int running,int focused){
     if(hover||focused)canvas_round(c,r,10,RGB(100,140,164),hover?110:75);
     canvas_icon(c,(Rect){r.x+6,r.y+3,34,34},icon);
@@ -152,8 +152,9 @@ static void paint(Canvas *c,void *ctx){
     canvas_round(c,app,9,RGB(87,116,143),s->menu==1?125:60);
     canvas_icon(c,(Rect){app.x+6,app.y+5,22,22},ICON_APPS);
     canvas_text(c,(Rect){app.x+34,app.y+7,app.w-34,20},"Applications",TEXT,1);
-    if(w->focus>=0)canvas_text(c,(Rect){157,11,w->width-448,20},wm_title(w->windows[w->focus].kind),MUTED,1);
-    if(w->width>=900)canvas_text(c,(Rect){w->width-406,11,118,20},"CPU compositor",MUTED,1);
+    if(w->focus>=0)canvas_text(c,(Rect){157,11,w->width-490,20},wm_title(w->windows[w->focus].kind),MUTED,1);
+    if(w->width>=900)canvas_text(c,(Rect){w->width-457,11,130,20},"CPU / SSE2",MUTED,1);
+    Rect sound=wm_settings_button(w);canvas_round(c,sound,9,CARD,190);canvas_icon(c,(Rect){sound.x+7,sound.y+5,22,22},ICON_SOUND);
     Rect net=wm_network_button(w);canvas_round(c,net,9,CARD,190);canvas_icon(c,(Rect){net.x+7,net.y+5,22,22},ICON_NETWORK);
     Rect clock=wm_clock(w);
     int clock_x=clock.x+clock.w-canvas_text_width(s->clock,1)-8;
@@ -246,6 +247,7 @@ static int handle(Desktop *s,Action a){
     case ACT_SYSTEM:open_app(s,APP_SYSTEM);break;
     case ACT_WAYLAND:open_app(s,APP_WAYLAND);break;
     case ACT_NETWORK:open_app(s,APP_NETWORK);break;
+    case ACT_SETTINGS:open_app(s,APP_SETTINGS);break;
     case ACT_EXIT:s->menu=2;wm_damage(&s->w,full(s));break;
     case ACT_LAUNCHER:launcher_open(s);break;
     case ACT_DOOM:s->menu=7;wm_damage(&s->w,full(s));break;
@@ -265,6 +267,7 @@ static int launch_item(Desktop *s,int i){
     case 4:open_app(s,APP_WAYLAND);break;
     case 5:s->theme=(s->theme+1)%3;break;
     case 6:open_app(s,APP_NETWORK);break;
+    case 7:open_app(s,APP_SETTINGS);break;
     }
     return 0;
 }

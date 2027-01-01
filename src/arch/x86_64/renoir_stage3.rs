@@ -46,6 +46,7 @@ struct State {
     framebuffer:Option<Extent>,
     reservations:Option<atom::Reservations>,
     ring_memory:Option<RingMemory>,
+    command_span:Option<Extent>,
     ring_admission:&'static str,
     ring_attempt:bool,
     ring_report:Option<psp_ring::Report>,
@@ -55,7 +56,7 @@ static STATE:SpinLock<State>=SpinLock::new(State{
     values:[0;hw::REGISTERS.len()],mc:None,uma:None,excluded:None,
     psp_admission:None,uma_status:"not-probed",uma_map:[None;8],uma_map_count:0,nbio_bytes:None,
     query_attempt:false,query_result:None,query_last_status:None,
-    bar0:None,framebuffer:None,reservations:None,ring_memory:None,
+    bar0:None,framebuffer:None,reservations:None,ring_memory:None,command_span:None,
     ring_admission:"not-probed",ring_attempt:false,ring_report:None,
 });
 
@@ -176,6 +177,26 @@ fn prepare_ring(boot:&BootInfo,f:PciProbeFunction,s:&mut State)->Result<(),&'sta
         Some(bar)
     }else{None};
     let fb_offset=atom::framebuffer_offset(uma,bar0,fb).map_err(|_|"framebuffer-outside-vram")?;
+    // Read-only preflight for a future PSP command ring, command buffer,
+    // and fence. Do not map, clear, or publish these candidate pages.
+    // Require every byte to lie in one reserved boot-map range.
+    if let Ok(span)=atom::ring_span(reservations,fb_offset,uma.bytes,3){
+        if let (Some(base),Some(gpu),Some(map))=(uma.base.checked_add(span.base),mc.base.checked_add(span.base),boot.memory_map){
+            let candidate=Extent{base,bytes:span.bytes};
+            if let (Some(end),Some(gpu_end))=(base.checked_add(span.bytes),gpu.checked_add(span.bytes)){
+                let mut covered=false;let mut safe=gpu!=0&&gpu_end<=1u64<<48;
+                for i in 0..map.len(){
+                    let Some(e)=map.entry(i)else{safe=false;break;};
+                    let region=Extent{base:e.base.0,bytes:e.length};
+                    if overlap(candidate,region){
+                        if e.kind!=MemoryRegionKind::Reserved{safe=false;break;}
+                        if base>=region.base&&region.base.checked_add(region.bytes).is_some_and(|r|end<=r){covered=true;}
+                    }
+                }
+                if safe&&covered{s.command_span=Some(candidate);}
+            }
+        }
+    }
     let offset=atom::ring_page(reservations,fb_offset,uma.bytes).map_err(|_|"no-safe-driver-ring-page")?;
     let phys=uma.base.checked_add(offset.base).ok_or("ring-address-overflow")?;
     let gpu=mc.base.checked_add(offset.base).ok_or("ring-address-overflow")?;
@@ -402,6 +423,9 @@ pub(crate) fn diagnostics(out:&mut impl Write)->core::fmt::Result{
         writeln!(out,"amdgpu_atom_vram_usage: {}.{} firmware={:#x}+{:#x} driver={:#x}+{:#x}",
             r.revision.0,r.revision.1,r.firmware.base,r.firmware.bytes,r.driver.base,r.driver.bytes)?;
     }
+    if let Some(span)=s.command_span{
+        writeln!(out,"amdgpu_psp_command_span: reserved-candidate-only cpu_phys={:#x} bytes={}",span.base,span.bytes)?;
+    }else{writeln!(out,"amdgpu_psp_command_span: unavailable")?;}
     if let Some(m)=s.ring_memory{writeln!(out,"amdgpu_psp_ring_page: cpu_phys={:#x} mc={:#x}",m.phys,m.mc)?;}
     if let Some(a)=s.mc{writeln!(out,"amdgpu_mc_candidate: {:#x}+{:#x}",a.base,a.bytes)?;}
     if let Some(a)=s.uma{writeln!(out,"amdgpu_uma_candidate: {:#x}+{:#x}",a.base,a.bytes)?;}
