@@ -43,10 +43,18 @@ typedef struct {
     uint8_t cpu[HISTORY],memory[HISTORY];
     int cpu_valid,mem_valid,qfs_valid;
 } Monitor;
+#define NETWORK_BSS_CAP 16
+typedef struct {
+    char bssid[18],ssid[129],security[8];
+    int channel,rssi;
+} NetworkBss;
 typedef struct {
     uint64_t updated;
-    char hardware[4096],firmware[96],supplicant[96];
-    int present,firmware_ready;
+    char hardware[16384],firmware[96],supplicant[96],stage[96],message[128];
+    NetworkBss bss[NETWORK_BSS_CAP];
+    unsigned count,offset,page;
+    pid_t child;
+    int selected,present,firmware_ready,detected,live,ready,complete,quarantined,job,closing,details;
 } Network;
 typedef struct {
     uint64_t updated;
@@ -77,6 +85,7 @@ void app_presented(App *a,uint32_t ms);
 void monitor_parse(Monitor *m,const char *cpu,const char *mem,const char *qfs,const char *uptime,uint64_t now);
 /* Exposed for regression tests; terminal output is bounded, not a VT emulation. */
 void network_refresh(Network *n,uint64_t now);
+void network_parse(Network *n,const char *snapshot);
 void terminal_append(Terminal *t,const char *data,unsigned len);
 int terminal_run(Terminal *t,const char *command);
 int terminal_tick(Terminal *t);

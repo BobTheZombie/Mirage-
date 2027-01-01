@@ -232,6 +232,46 @@ static int has_event(WlCore *w,uint32_t object,uint16_t opcode){
     }
     return 0;
 }
+static void test_network(void){
+    App *a=calloc(1,sizeof *a);assert(a);a->kind=APP_NETWORK;
+    Network *n=&a->data.network;n->selected=-1;
+    const char *snapshot="ax200_detected: true\nwifi_transport: host-command-ready\n"
+        "access_point_scan: passive-complete\nax200_scan_stage: complete\nax200_scan_count: 3\n"
+        "ax200_bss: 02:11:22:33:44:55 ch=1 rssi=-42 security=RSN ssid=Home hex=486f6d65\n"
+        "ax200_bss: 02:11:22:33:44:66 ch=6 rssi=-71 security=open ssid=<hidden> hex=\n"
+        "ax200_bss: 02:11:22:33:44:77 ch=11 rssi=-128 security=WPA ssid=bad hex=aa hex=1b5c00ff\n";
+    network_parse(n,snapshot);
+    assert(n->detected&&n->live&&n->ready&&n->complete&&n->count==3&&n->selected==-1);
+    assert(!strcmp(n->bss[0].ssid,"Home")&&n->bss[0].rssi==-42&&n->bss[0].channel==1);
+    assert(!strcmp(n->bss[1].ssid,"Hidden network")&&!strcmp(n->bss[1].security,"open"));
+    assert(!strcmp(n->bss[2].ssid,"\\x1b\\x5c\\x00\\xff")&&n->bss[2].rssi==-128);
+    Rect r={0,0,650,400};
+    assert(app_click(a,r,25,100)&&n->selected==0);
+    assert(app_special_key(a,0x5000)&&n->selected==1);
+    network_parse(n,snapshot);assert(n->selected==1); /* retain BSSID */
+    assert(app_click(a,r,20,375)&&n->details);assert(app_click(a,r,20,375)&&!n->details);
+    uint32_t *pixels=calloc((size_t)r.w*r.h+2,sizeof *pixels);assert(pixels);
+    pixels[0]=pixels[(size_t)r.w*r.h+1]=0xdeadbeef;
+    Canvas cv={r,r,pixels+1};app_draw(&cv,r,a);
+    assert(pixels[0]==0xdeadbeef&&pixels[(size_t)r.w*r.h+1]==0xdeadbeef);
+    free(pixels);
+    network_parse(n,"ax200_detected: true\nwifi_transport: not-initialized\n"
+        "access_point_scan: passive-complete\nax200_scan_stage: complete\nax200_scan_count: 1\n"
+        "ax200_bss: 02:11:22:33:44:55 ch=1 rssi=-42 security=RSN ssid=Home hex=486f6d65\n");
+    assert(!n->live&&!n->complete&&!n->count&&n->selected==-1);
+    network_parse(n,"wifi_transport: host-command-ready\naccess_point_scan: passive-complete\n"
+        "ax200_scan_stage: complete\nax200_scan_count: 2\n"
+        "ax200_bss: 02:11:22:33:44:55 ch=1 rssi=-42 security=RSN ssid=Home hex=486f6d65\n");
+    assert(!n->complete&&!n->count); /* incomplete snapshot */
+    network_parse(n,"wifi_transport: host-command-ready\naccess_point_scan: passive-complete\n"
+        "ax200_scan_stage: complete\nax200_scan_count: 1\n"
+        "ax200_bss: 02:11:22:33:44:55 ch=1 rssi=-42 security=RSN ssid=bad hex=zz\n");
+    assert(!n->complete&&!n->count);
+    network_parse(n,"wifi_transport: host-command-ready\naccess_point_scan: passive-complete\n"
+        "ax200_scan_stage: complete\nax200_scan_count: 0\n");
+    assert(n->complete&&!n->count); /* verified empty scan is distinct */
+    free(a);
+}
 static void test_wayland_output_pointer(void){
     WlCore *w=calloc(1,sizeof *w);assert(w);wl_init(w);wl_output_size(w,1024,768);
     uint32_t id=2;wire(w,1,1,&id,1);
@@ -282,7 +322,7 @@ static void test_wayland(const char *demo){
     peer_dispose(p);free(p);
 }
 int main(int argc,char **argv){
-    test_windows();test_canvas();test_keys();test_apps();test_file_actions();test_aurora();test_monitor();test_wayland_output_pointer();test_wayland(argc>1?argv[1]:0);
-    puts("Mirage Aurora host regression: PASS (window/input, alpha/fonts, wallpapers, real telemetry parser, terminal/files, Wayland wire and frame callback)");
+    test_windows();test_canvas();test_keys();test_apps();test_file_actions();test_aurora();test_monitor();test_network();test_wayland_output_pointer();test_wayland(argc>1?argv[1]:0);
+    puts("Mirage Aurora host regression: PASS (window/input, alpha/fonts, wallpapers, real telemetry and Wi-Fi parser/selection, terminal/files, Wayland wire and frame callback)");
     return 0;
 }

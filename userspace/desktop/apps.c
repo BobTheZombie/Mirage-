@@ -474,21 +474,145 @@ static void monitor_refresh(Monitor *m,uint64_t now){
     if(cpu&&snapshot("/proc/mtss",cpu,32768))cpu[0]=0;
     monitor_parse(m,cpu?cpu:"",mem,qfs,up,now);free(cpu);
 }
+/* The proc file is an immutable per-open kernel snapshot. Never interpret
+ * the human-readable SSID column as markup, a command or an identifier.
+ * The final hex column is the authoritative octet string. */
+static const char *network_field(const char *snap,const char *key){
+    size_t len=strlen(key);
+    for(const char *p=snap;*p;){
+        if(!strncmp(p,key,len))return p+len;
+        const char *end=strchr(p,'\n');if(!end)break;p=end+1;
+    }
+    return 0;
+}
+static int network_value(const char *snap,const char *key,const char *value){
+    const char *p=network_field(snap,key);size_t len=strlen(value);
+    return p&&!strncmp(p,value,len)&&(p[len]=='\n'||!p[len]);
+}
+static int network_hex(char c){
+    return c>='0'&&c<='9'?c-'0':c>='a'&&c<='f'?c-'a'+10:c>='A'&&c<='F'?c-'A'+10:-1;
+}
+static int network_bss_line(const char *p,size_t len,NetworkBss *b){
+    char line[512];if(len<18||len>=sizeof line)return 0;
+    memcpy(line,p,len);line[len]=0;p=line;
+    for(int i=0;i<17;++i)if(i%3==2?p[i]!=':':network_hex(p[i])<0)return 0;
+    memcpy(b->bssid,p,17);b->bssid[17]=0;p+=17;
+    if(strncmp(p," ch=",4))return 0;
+    p+=4;char *end;long ch=strtol(p,&end,10);
+    if(end==p||ch<1||ch>11||strncmp(end," rssi=",6))return 0;
+    p=end+6;long rssi=strtol(p,&end,10);
+    if(end==p||rssi<-128||rssi>=0||strncmp(end," security=",10))return 0;
+    p=end+10;const char *sep=strstr(p," ssid=");if(!sep)return 0;
+    size_t sec=(size_t)(sep-p);
+    if(sec>=sizeof b->security)return 0;
+    memcpy(b->security,p,sec);b->security[sec]=0;
+    if(strcmp(b->security,"open")&&strcmp(b->security,"privacy")&&strcmp(b->security,"WPA")&&strcmp(b->security,"RSN"))return 0;
+    p=sep+6;const char *hex=0;
+    while((p=strstr(p," hex="))!=0){hex=p+5;p+=5;}
+    if(!hex)return 0;
+    size_t n=strlen(hex);if(n>64||n%2)return 0;
+    static const char digits[]="0123456789abcdef";
+    size_t out=0;
+    for(size_t i=0;i<n;i+=2){
+        int hi=network_hex(hex[i]),lo=network_hex(hex[i+1]);if(hi<0||lo<0)return 0;
+        unsigned v=(unsigned)(hi*16+lo);
+        if(v>=32&&v<=126&&v!='\\')b->ssid[out++]=(char)v;
+        else{b->ssid[out++]='\\';b->ssid[out++]='x';b->ssid[out++]=digits[v>>4];b->ssid[out++]=digits[v&15];}
+    }
+    b->ssid[out]=0;if(!n)copy_text(b->ssid,sizeof b->ssid,"Hidden network");
+    b->channel=(int)ch;b->rssi=(int)rssi;return 1;
+}
+void network_parse(Network *n,const char *snap){
+    char chosen[18]={0};
+    if(n->selected>=0&&(unsigned)n->selected<n->count)copy_text(chosen,sizeof chosen,n->bss[n->selected].bssid);
+    n->selected=-1;n->count=0;n->complete=0;
+    n->detected=network_value(snap,"ax200_detected: ","true");
+    n->live=network_value(snap,"wifi_transport: ","host-command-ready");
+    n->quarantined=network_value(snap,"ax200_dma_quarantined: ","true");
+    n->ready=n->live&&(network_value(snap,"access_point_scan: ","passive-ready")||network_value(snap,"access_point_scan: ","passive-complete"));
+    const char *stage=network_field(snap,"ax200_scan_stage: ");
+    n->stage[0]=0;
+    if(stage){
+        const char *end=strchr(stage,'\n');size_t len=end?(size_t)(end-stage):strlen(stage);
+        if(len>=sizeof n->stage)len=sizeof n->stage-1;
+        memcpy(n->stage,stage,len);n->stage[len]=0;
+    }
+    if(!n->live||!network_value(snap,"access_point_scan: ","passive-complete")||strcmp(n->stage,"complete")){n->offset=0;return;}
+    const char *expected=network_field(snap,"ax200_scan_count: ");char *end=0;
+    if(!expected)return;
+    long count=strtol(expected,&end,10);
+    if(end==expected||(*end!='\n'&&*end)||count<0||count>NETWORK_BSS_CAP)return;
+    for(const char *p=snap;*p;){
+        const char *line_end=strchr(p,'\n');if(!line_end)break;
+        if(!strncmp(p,"ax200_bss: ",11)){
+            NetworkBss item={0};
+            if(n->count>=NETWORK_BSS_CAP||!network_bss_line(p+11,(size_t)(line_end-p-11),&item)){n->count=0;return;}
+            for(unsigned i=0;i<n->count;++i)if(!strcmp(n->bss[i].bssid,item.bssid)){n->count=0;return;}
+            n->bss[n->count++]=item;
+        }
+        p=line_end+1;
+    }
+    if(n->count!=(unsigned)count){n->count=0;return;}
+    n->complete=1;
+    for(unsigned i=0;i<n->count;++i)if(!strcmp(chosen,n->bss[i].bssid))n->selected=(int)i;
+    if(n->offset>=n->count)n->offset=0;
+}
 void network_refresh(Network *n,uint64_t now){
     n->updated=now;
     n->present=snapshot("/proc/network",n->hardware,sizeof n->hardware)==0;
     if(!n->present)copy_text(n->hardware,sizeof n->hardware,"Kernel network diagnostics unavailable.");
+    network_parse(n,n->hardware);
     const char *fw="/usr/lib/firmware/iwlwifi-cc-a0-72.ucode";
     int fd=open(fw,O_RDONLY|O_NOFOLLOW);
     unsigned char header[88];struct stat st;
     n->firmware_ready=fd>=0&&fstat(fd,&st)==0&&S_ISREG(st.st_mode)&&st.st_size>88&&st.st_size<=16*1024*1024&&
         read(fd,header,sizeof header)==(ssize_t)sizeof header&&!memcmp(header,"\0\0\0\0IWL\n",8);
     if(fd>=0)close(fd);
-    copy_text(n->firmware,sizeof n->firmware,n->firmware_ready?"AX200 ucode staged (header verified)":"AX200 ucode missing or invalid");
-    int alive=strstr(n->hardware,"firmware_upload: alive-verified-stopped")!=0;
-    int running=strstr(n->hardware,"wifi_transport: host-command-ready")!=0;
-    copy_text(n->supplicant,sizeof n->supplicant,running?"AX200 NVM initialized; WPA backend pending":alive?"Firmware ALIVE verified; WPA not bound":
+    copy_text(n->firmware,sizeof n->firmware,n->firmware_ready?"AX200 firmware staged":"AX200 firmware missing or invalid");
+    copy_text(n->supplicant,sizeof n->supplicant,n->live?"Association / WPA backend pending":
         access("/usr/sbin/wpa_supplicant",X_OK)==0?"Supplicant present; transport not ready":access("/usr/bin/wpa_passphrase",X_OK)==0?"WPA key tool installed; backend pending":"WPA supplicant not installed");
+}
+/* Direct fixed argv, no shell and no SSID input. The existing privileged
+ * mirage-wifi ABI remains the sole hardware authorizer. */
+enum NetworkJob{NET_ENABLE=1,NET_SCAN,NET_DISABLE};
+static int network_start(Network *n,int job){
+    if(n->child>0||n->closing||n->quarantined)return 0;
+    if(job==NET_ENABLE&&(!n->detected||n->live||!n->firmware_ready))return 0;
+    if(job==NET_SCAN&&(!n->live||!n->ready))return 0;
+    if(job==NET_DISABLE&&!n->live)return 0;
+#ifdef __MIRAGE__
+    pid_t pid=fork();
+    if(pid==0){
+        int fd=open("/dev/null",O_RDWR);
+        if(fd>=0){(void)dup2(fd,0);(void)dup2(fd,1);(void)dup2(fd,2);if(fd>2)close(fd);}
+        else{close(0);close(1);close(2);}
+        char *argv[]={"mirage-wifi",job==NET_ENABLE?"enable":job==NET_SCAN?"scan":"disable",0};
+        execv("/usr/bin/mirage-wifi",argv);_exit(127);
+    }
+    if(pid<0){copy_text(n->message,sizeof n->message,"Could not start wireless service");return 1;}
+    n->child=pid;n->job=job;n->message[0]=0;
+    if(job==NET_SCAN||job==NET_DISABLE){n->count=0;n->selected=-1;n->complete=0;n->offset=0;}
+#else
+    copy_text(n->message,sizeof n->message,"Wireless commands require Mirage");
+#endif
+    return 1;
+}
+static int network_tick(Network *n,uint64_t now){
+    if(n->child>0){
+        int status=0;pid_t got=waitpid(n->child,&status,WNOHANG);
+        if(got==0||(got<0&&errno==EINTR))return 0;
+        int job=n->job,ok=got==n->child&&WIFEXITED(status)&&WEXITSTATUS(status)==0;
+        n->child=0;n->job=0;
+        if(n->closing)return 1;
+        network_refresh(n,now);
+        if(ok&&job==NET_SCAN&&n->complete)copy_text(n->message,sizeof n->message,n->count?"Scan complete; select a network":"Scan complete; no access points received");
+        else if(ok&&job==NET_ENABLE&&n->live)copy_text(n->message,sizeof n->message,n->ready?"Wi-Fi enabled; ready to scan":"Firmware running; scan API unsupported");
+        else if(ok&&job==NET_DISABLE&&!n->live)copy_text(n->message,sizeof n->message,"Wi-Fi stopped");
+        else copy_text(n->message,sizeof n->message,"Wireless command failed; open Details for driver status");
+        return 1;
+    }
+    if(now-n->updated>=2000||!n->updated){network_refresh(n,now);return 1;}
+    return 0;
 }
 static const char *const policy_names[]={"firmware","balanced","performance","powersave","dynamic"};
 static void settings_refresh(Settings *s,uint64_t now){
@@ -558,7 +682,7 @@ void app_init(App *a,enum AppKind kind){
         a->data.files.srcfd=a->data.files.dstfd=-1;
         copy_text(a->data.files.path,sizeof a->data.files.path,"/");files_list(&a->data.files);
     }else if(kind==APP_SYSTEM)monitor_refresh(&a->data.monitor,0);
-    else if(kind==APP_NETWORK)network_refresh(&a->data.network,0);
+    else if(kind==APP_NETWORK){a->data.network.selected=-1;network_refresh(&a->data.network,0);}
     else if(kind==APP_SETTINGS)settings_refresh(&a->data.settings,0);
     else if(kind==APP_DOOM){
         DoomPeer *p=calloc(1,sizeof *p);a->data.doom=p;
@@ -770,27 +894,78 @@ static void draw_doom(Canvas *c,Rect r,const DoomPeer *p){
     if(h>r.h){h=r.h;w=h*DOOM_WIRE_W/DOOM_WIRE_H;}
     if(w>0&&h>0)canvas_image(c,(Rect){r.x+(r.w-w)/2,r.y+(r.h-h)/2,w,h},p->pixels,DOOM_WIRE_W,DOOM_WIRE_H,0);
 }
+static Rect network_toggle(Rect r){return (Rect){r.x+r.w-114,r.y+8,104,32};}
+static Rect network_scan(Rect r){return (Rect){r.x+r.w-208,r.y+8,86,32};}
+static Rect network_details(Rect r){return (Rect){r.x+10,r.y+r.h-35,98,28};}
+static Rect network_prev(Rect r){return (Rect){r.x+r.w-108,r.y+r.h-35,45,28};}
+static Rect network_next(Rect r){return (Rect){r.x+r.w-57,r.y+r.h-35,47,28};}
+static unsigned network_page(Rect r){return r.h>162?(unsigned)(r.h-162)/37:0;}
+static Rect network_row(Rect r,unsigned row){return (Rect){r.x+10,r.y+93+(int)row*37,r.w-20,34};}
+static void net_button(Canvas *c,Rect r,const char *label,int enabled,int active){
+    if(enabled)canvas_button(c,r,label,active);
+    else{
+        canvas_round(c,r,8,CARD,120);
+        canvas_text(c,(Rect){r.x+8,r.y+7,r.w-16,r.h-10},label,MUTED,1);
+    }
+}
 static void draw_network(Canvas *c,Rect r,const Network *n){
-    canvas_rect(c,r,DARK);
-    canvas_text(c,(Rect){r.x+12,r.y+8,r.w-24,30},"Network & Wi-Fi",TEXT,2);
-    const char *adapter=!n->present?"PCI diagnostics unavailable":
-        strstr(n->hardware,"ax200_detected: true")?"Intel AX200 detected":"Intel AX200 not detected";
-    canvas_text(c,(Rect){r.x+12,r.y+43,r.w-24,24},adapter,ACCENT,1);
-    canvas_text(c,(Rect){r.x+12,r.y+69,r.w-24,42},n->firmware,n->firmware_ready?ACCENT:MUTED,1);
-    canvas_text(c,(Rect){r.x+12,r.y+111,r.w-24,42},n->supplicant,MUTED,1);
-    canvas_round(c,(Rect){r.x+10,r.y+158,r.w-20,34},8,CARD,240);
-    const char *status=strstr(n->hardware,"ax200_dma_quarantined: true")?"DMA quarantined - reboot required":
-        strstr(n->hardware,"ax200_scan_stage: complete")&&strstr(n->hardware,"wifi_transport: host-command-ready")?"Passive scan complete - select results in terminal":
-        strstr(n->hardware,"access_point_scan: passive-ready")?"Ready to discover - mirage-wifi scan":
-        strstr(n->hardware,"wifi_transport: host-command-ready")?"Firmware initialized - not associated":
-        strstr(n->hardware,"firmware_upload: alive-verified-stopped")?"Firmware ALIVE - run mirage-wifi enable":
-        strstr(n->hardware,"firmware_upload: attempt-failed")?"Startup failed - see /proc/network":
-        (strstr(n->hardware,"ax200_dma_prepare: ")&&!strstr(n->hardware,"ax200_dma_prepare: not-attempted")&&
-            !strstr(n->hardware,"ax200_dma_prepare: candidate-domain-verified"))?"DMA startup blocked - see mirage-netcheck --status":
-        strstr(n->hardware,"ax200_csr_probe: csr-verified")?"Run mirage-wifi enable":
-        "Offline - radio transport not initialized";
-    canvas_text(c,(Rect){r.x+18,r.y+165,r.w-36,23},status,TEXT,1);
-    if(r.h>220)canvas_mono(c,(Rect){r.x+12,r.y+205,r.w-24,r.h-217},n->hardware,TEXT);
+    canvas_alpha(c,r,DARK,desktop_style.glass?238:255);
+    canvas_text(c,(Rect){r.x+12,r.y+8,r.w-228,28},"Wi-Fi",TEXT,2);
+    int idle=n->child<=0&&!n->quarantined&&!n->closing;
+    net_button(c,network_scan(r),n->job==NET_SCAN?"Scanning":"Scan",idle&&n->ready,0);
+    net_button(c,network_toggle(r),n->job==NET_ENABLE?"Enabling":n->job==NET_DISABLE?"Stopping":n->live?"Turn off":"Enable",idle&&(n->live||(n->detected&&n->firmware_ready)),n->live);
+    const char *status=n->quarantined?"DMA quarantined; reboot required":
+        n->job==NET_ENABLE?"Starting AX200 firmware...":n->job==NET_SCAN?"Listening for access points on 2.4 GHz...":
+        n->job==NET_DISABLE?"Safely stopping wireless device...":!n->present?"Kernel network diagnostics unavailable":
+        !n->detected?"Intel AX200 not detected":!n->live?n->firmware:"Intel AX200  /  Not connected";
+    canvas_text(c,(Rect){r.x+12,r.y+44,r.w-24,22},status,n->live?ACCENT:TEXT,1);
+    const char *note=n->message[0]?n->message:n->live&&!n->ready?"Firmware scan API unsupported; see Details":n->live?n->supplicant:"Enable the wireless adapter to discover networks";
+    canvas_text(c,(Rect){r.x+12,r.y+66,r.w-24,21},note,MUTED,1);
+    net_button(c,network_details(r),n->details?"Networks":"Details",1,n->details);
+    if(n->details){
+        canvas_mono(c,(Rect){r.x+12,r.y+93,r.w-24,r.h-137},n->hardware,TEXT);
+        return;
+    }
+    unsigned page=network_page(r);
+    for(unsigned row=0;row<page&&n->offset+row<n->count;++row){
+        unsigned i=n->offset+row;const NetworkBss *b=&n->bss[i];Rect rr=network_row(r,row);
+        canvas_round(c,rr,8,(int)i==n->selected?ACCENT:CARD,(int)i==n->selected?80:112);
+        int bars=b->rssi==-128?0:b->rssi>=-55?4:b->rssi>=-67?3:b->rssi>=-80?2:1;
+        for(int j=0;j<4;++j)canvas_round(c,(Rect){rr.x+9+5*j,rr.y+26-(5+j*4),4,5+j*4},1,j<bars?ACCENT:MUTED,j<bars?255:90);
+        canvas_text(c,(Rect){rr.x+36,rr.y+4,rr.w-148,18},b->ssid,TEXT,1);
+        char info[96];snprintf(info,sizeof info,"%s  /  Ch %d",b->bssid,b->channel);
+        canvas_text(c,(Rect){rr.x+36,rr.y+18,rr.w-148,15},info,MUTED,1);
+        char right[48];
+        if(b->rssi==-128)snprintf(right,sizeof right,"%s",b->security);
+        else snprintf(right,sizeof right,"%s %d dBm",b->security,b->rssi);
+        canvas_text(c,(Rect){rr.x+rr.w-110,rr.y+9,104,20},right,TEXT,1);
+    }
+    if(!n->count){
+        const char *empty=n->job==NET_SCAN?"Scanning...":n->complete?"No access points received":n->live?"Choose Scan to discover networks":"Wi-Fi is off";
+        canvas_text(c,(Rect){r.x+16,r.y+106,r.w-32,24},empty,MUTED,1);
+    }
+    if(r.h>=162){
+        char selected[180];
+        if(n->selected>=0&&(unsigned)n->selected<n->count){
+            const NetworkBss *b=&n->bss[n->selected];
+            snprintf(selected,sizeof selected,"Selected: %s  |  Connection backend pending",b->ssid);
+        }else snprintf(selected,sizeof selected,"%u networks  |  %s",n->count,n->complete?"Scan complete":"Not associated");
+        canvas_text(c,(Rect){r.x+12,r.y+r.h-65,r.w-24,22},selected,n->selected>=0?ACCENT:MUTED,1);
+    }
+    net_button(c,network_prev(r),"Prev",n->offset>0,0);
+    net_button(c,network_next(r),"Next",page&&n->offset+page<n->count,0);
+}
+static int network_click(Network *n,Rect r,int x,int y){
+    unsigned page=network_page(r);n->page=page;
+    if(rect_has(network_toggle(r),x,y))return network_start(n,n->live?NET_DISABLE:NET_ENABLE);
+    if(rect_has(network_scan(r),x,y))return network_start(n,NET_SCAN);
+    if(rect_has(network_details(r),x,y)){n->details=!n->details;return 1;}
+    if(n->details||n->child>0)return 0;
+    if(rect_has(network_prev(r),x,y)&&n->offset){n->offset=n->offset>page?n->offset-page:0;return 1;}
+    if(rect_has(network_next(r),x,y)&&page&&n->offset+page<n->count){n->offset+=page;return 1;}
+    for(unsigned row=0;row<page&&n->offset+row<n->count;++row)
+        if(rect_has(network_row(r,row),x,y)){n->selected=(int)(n->offset+row);return 1;}
+    return 0;
 }
 static void draw_settings(Canvas *c,Rect r,const Settings *s){
     canvas_alpha(c,r,DARK,desktop_style.glass?232:255);
@@ -860,6 +1035,18 @@ static void history_add(Terminal *t){
     t->history_cursor=t->history_count;
 }
 int app_special_key(App *a,uint16_t code){
+    if(a->kind==APP_NETWORK){
+        Network *n=&a->data.network;
+        if(n->details||n->child>0||!n->count||(code!=0x4800&&code!=0x5000))return 0;
+        int pos=n->selected+(code==0x4800?-1:1);
+        if(pos<0)pos=0;
+        if(pos>=(int)n->count)pos=(int)n->count-1;
+        n->selected=pos;
+        unsigned page=n->page?n->page:1;
+        if((unsigned)pos<n->offset)n->offset=(unsigned)pos;
+        if((unsigned)pos>=n->offset+page)n->offset=(unsigned)pos-page+1;
+        return 1;
+    }
     if(a->kind==APP_FILES){
         Files *f=&a->data.files;if(f->edit||f->srcfd>=0||f->show_preview)return 0;
         if(code==0x5300)return app_file_action(a,FILE_DELETE);
@@ -954,6 +1141,7 @@ int app_file_context(App *a,Rect r,int x,int y){
 }
 int app_click(App *a,Rect r,int x,int y){
     if(a->kind==APP_SETTINGS)return settings_click(&a->data.settings,r,x,y);
+    if(a->kind==APP_NETWORK)return network_click(&a->data.network,r,x,y);
     if(a->kind!=APP_FILES)return 0;
     Files *f=&a->data.files;if(f->srcfd>=0||f->edit)return 0;
     if(rect_has(nav_button(r,0),x,y)){files_history(f,-1);return 1;}
@@ -993,27 +1181,30 @@ int app_tick(App *a,uint64_t now){
     if(a->kind==APP_WAYLAND&&a->data.wayland)return peer_tick(a->data.wayland);
     if(a->kind==APP_DOOM&&a->data.doom)return doom_peer_tick(a->data.doom);
     if(a->kind==APP_SETTINGS&&(now-a->data.settings.updated>=1000||!a->data.settings.updated)){settings_refresh(&a->data.settings,now);return 1;}
-    if(a->kind==APP_NETWORK&&(now-a->data.network.updated>=2000||!a->data.network.updated)){network_refresh(&a->data.network,now);return 1;}
+    if(a->kind==APP_NETWORK)return network_tick(&a->data.network,now);
     return 0;
 }
 int app_busy(const App *a){
     if(a->kind==APP_DOOM)return a->data.doom&&a->data.doom->pid>0;
     if(a->kind==APP_WAYLAND)return a->data.wayland&&a->data.wayland->pid>0;
     if(a->kind==APP_FILES)return a->data.files.srcfd>=0;
+    if(a->kind==APP_NETWORK)return a->data.network.child>0;
     return a->kind==APP_TERMINAL&&(a->data.terminal.child>0||a->data.terminal.out_fd>=0||a->data.terminal.exited);
 }
-int app_closing(const App *a){if(a->kind==APP_DOOM)return a->data.doom&&a->data.doom->closing;return a->kind==APP_TERMINAL?a->data.terminal.closing:a->kind==APP_FILES?a->data.files.closing:a->kind==APP_WAYLAND&&a->data.wayland&&a->data.wayland->closing;}
+int app_closing(const App *a){if(a->kind==APP_NETWORK)return a->data.network.closing;if(a->kind==APP_DOOM)return a->data.doom&&a->data.doom->closing;return a->kind==APP_TERMINAL?a->data.terminal.closing:a->kind==APP_FILES?a->data.files.closing:a->kind==APP_WAYLAND&&a->data.wayland&&a->data.wayland->closing;}
 void app_presented(App *a,uint32_t ms){
     if(a->kind==APP_WAYLAND&&a->data.wayland&&a->data.wayland->core.ready_callbacks)
         (void)wl_presented(&a->data.wayland->core,ms);
 }
 void app_cancel(App *a,int force){
+    if(a->kind==APP_NETWORK){a->data.network.closing=1;return;} /* bounded kernel operation must finish */
     if(a->kind==APP_DOOM&&a->data.doom){doom_peer_cancel(a->data.doom);return;}
     if(a->kind==APP_FILES){a->data.files.closing=1;if(a->data.files.srcfd>=0)file_copy_end(&a->data.files,0);return;}
     if(a->kind==APP_WAYLAND&&a->data.wayland){peer_cancel(a->data.wayland);return;}
     if(a->kind==APP_TERMINAL){a->data.terminal.closing=1;terminal_signal(&a->data.terminal,force?SIGKILL:SIGTERM);}
 }
 void app_dispose(App *a){
+    if(a->kind==APP_NETWORK){if(a->data.network.child>0){int status;(void)waitpid(a->data.network.child,&status,WNOHANG);}return;}
     if(a->kind==APP_DOOM&&a->data.doom){doom_peer_dispose(a->data.doom);free(a->data.doom);a->data.doom=0;return;}
     if(a->kind==APP_FILES){if(a->data.files.srcfd>=0)file_copy_end(&a->data.files,0);return;}
     if(a->kind==APP_WAYLAND&&a->data.wayland){peer_dispose(a->data.wayland);free(a->data.wayland);a->data.wayland=0;return;}

@@ -164,6 +164,7 @@ pub(crate) fn diagnostics(out:&mut impl Write)->core::fmt::Result{
     writeln!(out,"access_point_scan: {}\nax200_scan_stage: {}\nax200_scan_api: request={} config={} station={} mac={} mcc={} reduced={} lar={} umac={} adaptive2={} max_channels={}",
         if r.live&&d.stage=="complete"{"passive-complete"}else if r.live&&p.admit().is_ok(){"passive-ready"}else if r.live{"passive-unsupported"}else{"offline"},
         d.stage,p.scan_version,p.config_version,p.sta_version,p.mac_version,p.mcc_version,p.reduced,p.lar,p.umac,p.adaptive2,p.n_channels)?;
+    writeln!(out,"ax200_scan_admission: {}\nax200_scan_regulatory_api: multi_mcc={} mcc_ax={}",p.admit().err().unwrap_or("admitted"),p.wifi_mcc,p.mcc_ax)?;
     if d.country!=0{let c=d.country.to_be_bytes();writeln!(out,"ax200_scan_regulatory: {}{} channels={:#05x}",c[0]as char,c[1]as char,d.channels)?;}
     writeln!(out,"ax200_scan_count: {}",d.cache.count)?;
     for b in &d.cache.entries[..d.cache.count]{

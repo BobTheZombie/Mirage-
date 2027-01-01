@@ -59,7 +59,10 @@ impl Profile{
     pub fn admit(self)->Result<()>{
         if !self.umac||!self.lar||!self.reduced{return Err("scan-reduced-umac-lar-required");}
         if !matches!(self.config_version,3..=5|UNKNOWN){return Err("scan-config-version-unsupported");}
-        if !matches!(self.mac_version,0|1|UNKNOWN){return Err("scan-mac-version-unsupported");}
+        // The discrete 22000-family uses MAC_CONTEXT_CMD (0x28) and the
+        // same 148-byte legacy station payload for its advertised v5.
+        // Linux v6.12 mvm/mac-ctxt.c always sends this fixed wire size.
+        if !matches!(self.mac_version,0|1|5|UNKNOWN){return Err("scan-mac-version-unsupported");}
         if !matches!(self.sta_version,8..=12|UNKNOWN){return Err("scan-station-version-unsupported");}
         if !matches!(self.scan_version,8|9|12|14|15|UNKNOWN){return Err("scan-request-version-unsupported");}
         if matches!(self.scan_version,8|9|UNKNOWN)&&(!self.adaptive2||self.n_channels<11){return Err("scan-legacy-layout-unverified");}
@@ -123,6 +126,10 @@ pub fn request(p:Profile,uid:u32,channels:u16,out:&mut[u8;MAX_SCAN_BODY])->Resul
         put32(out,0,uid);put32(out,4,6);
         put16(out,8,(1<<1)|(1<<6)|(1<<11)); // PASS_ALL, RX chains, FORCE_PASSIVE
         out[12]=10;out[13]=10; // active dwell unused in passive scan
+        // Initialized defaults for the v15 general/channel structures;
+        // adaptive dwell remains disabled by the flags.
+        out[14]=2;out[15]=8;out[16]=10;put16(out,18,300);
+        if v12{out[46]=10;}else{out[46]=10;out[47]=2;}
         put32(out,36,6);out[40]=110;out[41]=110;
         out[45]=count;
         (48,sched,sched+12+532+4+680+32+96,true)
@@ -199,6 +206,26 @@ mod tests{
         assert_eq!(u16_at(&b,8),0x842);assert_eq!(b[45],2);assert_eq!(&b[48..56],&[0,0,0,0,1,1,1,0]);
         assert_eq!(b[60],3);assert_eq!(b[602],1);assert!(b[612..n].iter().all(|&x|x==0));
         assert!(request(p,9,0x800,&mut b).is_err());
+    }
+    #[test]fn dell_api72_passive_profile(){
+        let p=Profile{scan_version:15,config_version:5,sta_version:12,mac_version:5,mcc_version:5,
+            n_channels:67,adaptive2:true,wifi_mcc:true,..prof()};
+        assert!(p.admit().is_ok());assert!(!p.aux_needed());
+        assert_eq!(config(p,3,3),[0,0,0,0,3,0,0,0,3,0,0,0]);
+        assert_eq!(&mcc_query(p)[..4],&[0x5a,0x5a,0x10,0]);
+        let mac=mac_context([2,3,4,5,6,7]);assert_eq!(mac.len(),148);
+        assert_eq!(u32_at(&mac,4),1);assert_eq!(u32_at(&mac,8),5);
+        assert_eq!(&mac[16..22],&[2,3,4,5,6,7]);
+        assert_eq!(u32_at(&mac,100),0);assert_eq!(u32_at(&mac,52),0x44);
+        let mut b=[0;MAX_SCAN_BODY];let n=request(p,0,0x7ff,&mut b).unwrap();
+        assert_eq!(n,1940);assert_eq!(u16_at(&b,8),0x842);
+        assert_eq!(b[11],0);assert_eq!(b[17],0);assert_eq!(b[45],11);
+        for i in 0..11{assert_eq!(&b[48+i*8..56+i*8],&[0,0,0,0,(i+1)as u8,1,1,0]);}
+        assert_eq!(b[586],1);assert!(b[596..n].iter().all(|&x|x==0));
+        assert!(Profile{mac_version:6,..p}.admit().is_err());
+        let mut m=[0;20+51*4];put16(&mut m,4,0x5553);put32(&mut m,16,51);
+        put32(&mut m,20,1);put32(&mut m,60,1);
+        assert_eq!(regulatory(p,&m).unwrap().channels,0x401);
     }
     #[test]fn parse_reg_and_beacon(){
         let mut m=[0;20+11*4];put16(&mut m,4,0x5553);put32(&mut m,16,11);put32(&mut m,20,1);

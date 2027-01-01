@@ -56,3 +56,31 @@ pcie/tx-gen2.c. No Linux driver implementation is imported.
 Association, authentication, EAPOL data transport, key installation,
 full wpa_supplicant driver binding, IP sockets, DHCP and DNS remain
 separate tasks. The link is reported down, even after a successful scan.
+
+## Dell API 72 profile and Aurora network panel
+
+A subsequent physical boot reported scan request 15, scan configuration
+5, station 12, MAC context 5, MCC response 5, reduced UMAC and LAR,
+and 67 firmware scan-channel slots. The initial gate was too narrow
+for that MAC-context version. The discrete 22000-family path uses the
+same 148-byte MAC_CONTEXT_CMD payload (Linux v6.12
+mvm/mac-ctxt.c sends a fixed sizeof(struct iwl_mac_ctx_cmd) with no
+version-specific branch). Version 5 is now admitted; station 12 plus
+configuration 5 do not need a deprecated auxiliary station. An offline
+fixture covers the observed combination and the v15 passive scan layout.
+
+The Network desktop app can now enable/disable the adapter and run a
+passive scan using a fixed argument vector for the native
+`/usr/bin/mirage-wifi` helper. A tracked, reaped child handles the bounded
+driver operation; the compositor doesn't execute it directly. Closing
+the panel waits for that operation rather than interrupting DMA.
+The existing capability admission is unchanged.
+
+The list consumes only complete, live `/proc/network` BSS snapshots.
+Each row displays a real BSSID, SSID, channel, security indicator and
+received RSSI; unprintable SSID octets are escaped and no SSID is passed
+to a shell or treated as a command. Selection uses BSSID, preserves a
+matching selected result on refresh and exposes no false Connect
+action. Details shows driver diagnostics. Association, WPA, and IP
+connectivity are still pending. Real scanning through the updated
+firmware profile and the GUI requires a new bare-metal test.

@@ -242,7 +242,7 @@ static void close_app(Desktop *s,int i){
     App *a=s->apps[i];if(!a)return;
     if(app_busy(a)){
         if(a->kind==APP_WAYLAND&&a->data.wayland){peer_request_close(a->data.wayland);notice(s,"Closing client window.");}
-        else{app_cancel(a,1);notice(s,"Stopping active work before closing window.");}
+        else{app_cancel(a,1);notice(s,a->kind==APP_NETWORK?"Waiting for wireless operation to finish.":"Stopping active work before closing window.");}
         changed(s,i);
     }
     else destroy_app(s,i);

@@ -55,8 +55,8 @@ int wm_launcher_match(const char *name,const char *query){
     return 0;
 }
 const char *wm_title(enum AppKind k){switch(k){case APP_TERMINAL:return "Terminal";case APP_FILES:return "Files";case APP_SYSTEM:return "System";case APP_WAYLAND:return "Wayland";case APP_DOOM:return "Doom";case APP_NETWORK:return "Network";case APP_SETTINGS:return "Settings";}return "?";}
-static int min_width(const Wm *s,enum AppKind kind){return min(s->width,kind==APP_FILES||kind==APP_SETTINGS?500:WM_MIN_W);}
-static int min_height(const Wm *s,enum AppKind kind){return min(workspace(s).h,kind==APP_FILES?300:kind==APP_SETTINGS?425:WM_MIN_H);}
+static int min_width(const Wm *s,enum AppKind kind){return min(s->width,kind==APP_FILES||kind==APP_SETTINGS||kind==APP_NETWORK?500:WM_MIN_W);}
+static int min_height(const Wm *s,enum AppKind kind){return min(workspace(s).h,kind==APP_FILES?300:kind==APP_SETTINGS?425:kind==APP_NETWORK?335:WM_MIN_H);}
 static Rect fit(const Wm *s,Rect r,enum AppKind kind){
     Rect a=workspace(s);
     r.w=clamp(r.w,min_width(s,kind),a.w);
@@ -85,7 +85,7 @@ void wm_focus(Wm *s,int i){
 int wm_create(Wm *s,enum AppKind kind){
     if(s->count>=WM_MAX)return -1;
     for(int i=0;i<WM_MAX;++i)if(!s->windows[i].used){
-        Rect box={24+i*34,WM_TOP+22+i*23,kind==APP_DOOM?660:kind==APP_TERMINAL?720:kind==APP_SYSTEM?560:kind==APP_SETTINGS?700:kind==APP_FILES?850:520,kind==APP_DOOM?460:kind==APP_TERMINAL?460:kind==APP_SYSTEM?430:kind==APP_SETTINGS?485:kind==APP_FILES?530:370};
+        Rect box={24+i*34,WM_TOP+22+i*23,kind==APP_DOOM?660:kind==APP_TERMINAL?720:kind==APP_SYSTEM?560:kind==APP_SETTINGS?700:kind==APP_FILES?850:kind==APP_NETWORK?650:520,kind==APP_DOOM?460:kind==APP_TERMINAL?460:kind==APP_SYSTEM?430:kind==APP_SETTINGS?485:kind==APP_FILES?530:kind==APP_NETWORK?500:370};
         s->windows[i]=(Window){.used=1,.kind=kind,.box=fit(s,box,kind)};
         s->z[s->count++]=i;wm_focus(s,i);return i;
     }
