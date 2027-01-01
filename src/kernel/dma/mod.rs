@@ -9,6 +9,7 @@ use crate::arch::x86_64::paging;
 use crate::kernel::{memory, KernelError, KernelResult, fs::VfsError, process::ProcessId};
 use crate::subkernel::{CapabilityObject, CapabilityRight, SecurityKernel};
 mod table;
+mod amdvi;
 const PAGE: usize = table::PAGE;
 static ACTIVE: AtomicU64 = AtomicU64::new(0);
 static ALLOCATED: AtomicU64 = AtomicU64::new(0);
@@ -56,6 +57,38 @@ impl Staging {
             ACTIVE.fetch_add(1, Ordering::Relaxed);
         }
         Ok(Self { pages })
+    }
+    /// Acquire a single physical run for hardware tables/rings. The
+    /// allocator claims all frames atomically before aliases are verified.
+    fn new_contiguous(count:usize,alignment:usize,address_bits:u8)->Result<Self,Error>{
+        if count==0||count>512||!alignment.is_power_of_two()||!(12..=52).contains(&address_bits){return Err(Error::Invalid);}
+        if !cfg!(all(target_os="none",not(test),not(feature="emergency-boot")))||
+            !memory::physical_allocator_initialized(){return Err(Error::Unavailable);}
+        let mut pages=Vec::new();
+        pages.try_reserve_exact(count).map_err(|_|Error::OutOfMemory)?;
+        let base=memory::allocate_contiguous_physical_frames(count,alignment,1u64<<address_bits).ok_or(Error::OutOfMemory)?;
+        for i in 0..count{
+            let phys=base+i as u64*PAGE as u64;
+            let virt=if table::valid_frame(phys){paging::verified_writable_hhdm_frame(phys)}else{None};
+            let Some(virt)=virt else{
+                for j in i..count {memory::deallocate_physical_frame(base+j as u64*PAGE as u64);}
+                return Err(Error::Unavailable);
+            };
+            unsafe{core::ptr::write_bytes(virt as *mut u8,0,PAGE);}
+            pages.push(Page{phys,virt});
+            ALLOCATED.fetch_add(1,Ordering::Relaxed);
+            ACTIVE.fetch_add(1,Ordering::Relaxed);
+        }
+        Ok(Self{pages})
+    }
+    fn authorize<const MAX:usize>(&self,security:&SecurityKernel<MAX>,owner:ProcessId)->KernelResult<()>{
+        for page in &self.pages{
+            let object=CapabilityObject::DmaRegion{base:page.phys,length:PAGE as u64};
+            for right in [CapabilityRight::Read,CapabilityRight::Write,CapabilityRight::Control]{
+                security.check_capability(owner,object,right).map_err(|_|denied())?;
+            }
+        }
+        Ok(())
     }
     pub(crate) fn read(&self, mut offset: usize, mut out: &mut [u8]) {
         assert!(offset <= self.pages.len() * PAGE && out.len() <= self.pages.len() * PAGE - offset);
@@ -182,5 +215,13 @@ pub(crate) fn diagnostics(out: &mut impl Write) -> core::fmt::Result {
     writeln!(out, "interface: mirage-dma-v1\npage_bytes: {}\nactive_staging_pages: {}\nallocated_staging_pages: {}\nreleased_staging_pages: {}\namdvi_offline_selftests_passed: {}\nlive_device_domains: 0\nlive_iommu_mappings: 0\npsp_system_memory_ring: pending-address-domain-validation",
         PAGE, ACTIVE.load(Ordering::Relaxed), ALLOCATED.load(Ordering::Relaxed),
         RELEASED.load(Ordering::Relaxed), TESTS.load(Ordering::Relaxed))?;
+    amdvi::diagnostics(out)?;
     crate::arch::x86_64::dma_remap::diagnostics(out)
+}
+
+pub(crate) fn domain_test<const MAX:usize>(security:&SecurityKernel<MAX>,owner:ProcessId,registers:bool)->KernelResult<u64>{
+    amdvi::gpu_test(security,owner,registers)
+}
+pub(crate) fn ax200_test<const MAX:usize>(security:&SecurityKernel<MAX>,owner:ProcessId,blob:&[u8])->KernelResult<u64>{
+    amdvi::wifi_test(security,owner,blob)
 }

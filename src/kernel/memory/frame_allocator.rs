@@ -309,6 +309,33 @@ impl<const MAX_REGIONS: usize> PhysicalFrameAllocator<MAX_REGIONS> {
         Err(MemoryError::OutOfMemory)
     }
 
+    /// Atomically claim a physically contiguous, aligned run of free frames
+    /// below an exclusive physical limit. Scan at most the ownership database;
+    /// no state changes on failure, and earlier free holes remain available.
+    pub(crate) fn allocate_contiguous(&mut self, count:usize, alignment_pages:usize,
+        limit:u64)->Result<PhysFrame,MemoryError>{
+        if !self.initialized||self.metadata.is_null(){return Err(MemoryError::NotInitialized);}
+        if count==0||!alignment_pages.is_power_of_two(){return Err(MemoryError::UnalignedFrame);}
+        if count>self.free_frames{return Err(MemoryError::OutOfMemory);}
+        let end=self.frame_count.min(usize::try_from(limit/PAGE_SIZE as u64).unwrap_or(usize::MAX));
+        let align=|i:usize|i.checked_add(alignment_pages-1).map(|v|v&!(alignment_pages-1));
+        let mut index=align(self.next_free.max(1)).ok_or(MemoryError::OutOfMemory)?;
+        while index.checked_add(count).is_some_and(|e|e<=end){
+            let mut n=0;
+            while n<count && unsafe{*self.metadata.add(index+n)}==FrameState::Free{n+=1;}
+            if n==count {
+                for j in index..index+count{unsafe{*self.metadata.add(j)=FrameState::Allocated;}}
+                self.free_frames-=count;
+                self.used_frames+=count;
+                if self.next_free==index{self.next_free=index+count;}
+                self.publish_frame_counts();
+                return Ok(PhysFrame{start:index as u64*PAGE_SIZE as u64});
+            }
+            index=align(index+n+1).ok_or(MemoryError::OutOfMemory)?;
+        }
+        Err(MemoryError::OutOfMemory)
+    }
+
     pub fn free_frame(&mut self, frame: PhysFrame) -> Result<(), MemoryError> {
         if !self.initialized || self.metadata.is_null() {
             return Err(MemoryError::NotInitialized);

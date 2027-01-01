@@ -3324,6 +3324,15 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             if (1..6).any(|i|context.arg(i)!=0){return Err(KernelError::InvalidArgument);}
             return dma::self_test(&self.security, context.caller);
         }
+        if context.arg(0)==13 {
+            if context.arg(1)>1||(2..6).any(|i|context.arg(i)!=0){return Err(KernelError::InvalidArgument);}
+            return dma::domain_test(&self.security,context.caller,context.arg(1)==1);
+        }
+        if context.arg(0)==14 {
+            let len=usize::try_from(context.arg(2)).map_err(|_|KernelError::InvalidArgument)?;
+            if !(88..=2*1024*1024).contains(&len)||(3..6).any(|i|context.arg(i)!=0){return Err(KernelError::InvalidArgument);}
+            return dma::ax200_test(&self.security,context.caller,user_slice(context.arg(1),len)?);
+        }
         let max_op=if cfg!(feature="hw-amdgpu-stage3"){11}else{9};
         if context.arg(0)>max_op || (!cfg!(feature="hw-amdgpu") && context.arg(0)>6){return Err(KernelError::InvalidArgument);}
         graphics::control(context.caller.raw(),context.args)

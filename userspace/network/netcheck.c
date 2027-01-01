@@ -2,6 +2,10 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#ifdef __MIRAGE__
+#include <mirage/graphics.h>
+#include <errno.h>
+#endif
 #define REQUIRE(x) do {if(!(x)){fprintf(stderr,"netcheck failure at line %d\n",__LINE__);return 1;}} while(0)
 static uint32_t little(const uint8_t *b){return (uint32_t)b[0]|((uint32_t)b[1]<<8)|((uint32_t)b[2]<<16)|((uint32_t)b[3]<<24);}
 static int firmware(const char *path){
@@ -30,10 +34,37 @@ static int firmware(const char *path){
 bad:
     fclose(f);fputs("AX200 ucode invalid, truncated or outside bounds\n",stderr);return 1;
 }
+#ifdef __MIRAGE__
+static int dma_test(const char *path){
+    const size_t limit=2ul*1024*1024;
+    uint8_t *data=malloc(limit+1);
+    if(!data){perror("firmware buffer");return 1;}
+    FILE *f=fopen(path,"rb");if(!f){perror(path);free(data);return 1;}
+    size_t total=0;
+    while(total<=limit){
+        size_t got=fread(data+total,1,limit+1-total,f);
+        total+=got;if(!got)break;
+    }
+    int failed=ferror(f);
+    if(fclose(f)||failed||total<88||total>limit){free(data);fputs("invalid AX200 firmware size\n",stderr);return 1;}
+    unsigned long result=mirage_gfx(MIRAGE_AX200_DMA_TEST,(unsigned long)data,(unsigned long)total,0,0,0);
+    free(data);
+    int e=mirage_error_to_errno(result);
+    if(e){errno=e;perror("AX200 candidate DMA domain (see /proc/dma)");return 1;}
+    if(result<=4||result>510)return 1;
+    printf("AX200: verified %lu mapped staging pages (firmware payload + four empty queue arenas)\n",result);
+    puts("No NIC DMA/upload, TFD/RFH descriptors, ALIVE, or live IOMMU translation.");
+    return 0;
+}
+#endif
 int main(int argc,char **argv){
+#ifdef __MIRAGE__
+    if(argc==2&&!strcmp(argv[1],"--dma-test"))return dma_test("/usr/lib/firmware/iwlwifi-cc-a0-72.ucode");
+    if(argc==3&&!strcmp(argv[1],"--dma-test"))return dma_test(argv[2]);
+#endif
     if(argc==2&&!strcmp(argv[1],"--firmware"))return firmware("/usr/lib/firmware/iwlwifi-cc-a0-72.ucode");
     if(argc==3&&!strcmp(argv[1],"--firmware"))return firmware(argv[2]);
-    if(argc!=1){fputs("usage: mirage-netcheck [--firmware [file]]\n",stderr);return 2;}
+    if(argc!=1){fputs("usage: mirage-netcheck [--firmware [file]|--dma-test [file]]\n",stderr);return 2;}
     const uint8_t mac[6]={2,1,2,3,4,5},ip[4]={10,0,0,2},router[4]={10,0,0,1};
     uint8_t buf[512],out[16];DhcpReply lease;
     REQUIRE(dhcp_request(buf,sizeof buf,0x12345678,mac,0,0)==300&&buf[242]==1);

@@ -1019,6 +1019,10 @@ pub fn free_frame(frame: PhysFrame) -> Result<(), MemoryError> {
     PHYSICAL_ALLOCATOR.lock().free_frame(frame)
 }
 
+pub(crate) fn allocate_contiguous_physical_frames(count:usize,alignment_pages:usize,limit:u64)->Option<u64>{
+    PHYSICAL_ALLOCATOR.lock().allocate_contiguous(count,alignment_pages,limit).ok().map(PhysFrame::start_address)
+}
+
 pub fn allocate_physical_frame() -> Option<u64> {
     allocate_frame().ok().map(PhysFrame::start_address)
 }
@@ -1579,6 +1583,23 @@ mod tests {
         assert_eq!(allocator.free_frame(frame), Ok(()));
         assert_eq!(allocator.free_frame(frame), Err(MemoryError::DoubleFree));
         assert_eq!(allocator.allocate_frame().unwrap().start_address(), 0x4000);
+    }
+
+    #[test]
+    fn contiguous_frames_align_and_preserve_holes() {
+        let mut allocator:PhysicalFrameAllocator<4>=PhysicalFrameAllocator::new();
+        assert!(allocator.add_region(PhysicalRegion::new(0x1000,0xf000,PhysicalRegionKind::Usable)));
+        let mut metadata=[0u8;16];
+        allocator.initialize_with_metadata(&mut metadata).unwrap();
+        let first=allocator.allocate_frame().unwrap();assert_eq!(first.start_address(),0x1000);
+        let run=allocator.allocate_contiguous(3,4,0x8000).unwrap();
+        assert_eq!(run.start_address(),0x4000);
+        assert_eq!(allocator.allocate_frame().unwrap().start_address(),0x2000);
+        let before=allocator.statistics().allocated_frames;
+        assert_eq!(allocator.allocate_contiguous(4,4,0x8000),Err(MemoryError::OutOfMemory));
+        assert_eq!(allocator.statistics().allocated_frames,before);
+        for i in 0..3{allocator.free_frame(PhysFrame::from_start_address(0x4000+i*4096).unwrap()).unwrap();}
+        assert_eq!(allocator.allocate_contiguous(3,4,0x8000).unwrap().start_address(),0x4000);
     }
 
     #[test]

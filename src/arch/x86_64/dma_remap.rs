@@ -1,8 +1,133 @@
-//! Read-only DMA-remapping admission and hardware inventory, shared by HDA
-//! and future GPU/Wi-Fi domains. Never enables translation or changes tables.
+//! Read-only boot DMA inventory plus explicit disabled-engine base-register
+//! readback/restore diagnostic. Never enables translation or command fetching.
 use super::{boot::{BootInfo,MemoryRegionKind},paging};
 use crate::kernel::{mmio::{self,MmioFlags,PhysAddr},sync::SpinLock};
 use core::fmt::Write;
+mod ivrs;
+extern crate alloc;
+use self::alloc::vec::Vec;
+#[derive(Clone,Copy)]
+struct PciObservation {
+    rid:u16, vendor:u16, device:u16, class:u8, subclass:u8, master:bool,
+    resolved:core::result::Result<ivrs::Resolution,&'static str>,
+}
+struct Inventory { topology:ivrs::Topology, devices:Vec<PciObservation>, truncated:bool }
+static INVENTORY:SpinLock<Option<Inventory>>=SpinLock::new(None);
+static TOPOLOGY_STATUS:SpinLock<&'static str>=SpinLock::new("not-probed");
+#[derive(Clone,Copy,Debug)]
+pub(crate) struct Target {
+    pub rid:u16, pub source:u16, pub unit_base:u64, pub reserved_count:usize,
+    pub special_source:bool, pub shared:bool, pub bus_master:bool,
+    pub flags:u8, pub extended:u32,
+}
+/// Only the two supported endpoint identities may request a staging domain.
+/// Actual PCI device capability IDs belong to the kernel device namespace,
+/// not the PCI RID namespace.
+pub(crate) fn target(vendor:u16,device:u16)->Result<Target>{
+    let inventory=INVENTORY.lock();
+    let inv=inventory.as_ref().ok_or("ivrs-inventory-unavailable")?;
+    if inv.truncated{return Err("ivrs-pci-inventory-truncated");}
+    let mut matching=inv.devices.iter().filter(|d|d.vendor==vendor&&d.device==device&&
+        ((vendor==0x1002&&device==0x1636&&d.class==3)||
+         (vendor==0x8086&&device==0x2723&&d.class==2&&d.subclass==0x80)));
+    let d=matching.next().ok_or("dma-target-not-found")?;
+    if matching.next().is_some(){return Err("dma-target-ambiguous");}
+    let r=d.resolved?;
+    let shared=inv.devices.iter().any(|other|other.rid!=d.rid&&
+        other.resolved.is_ok_and(|o|o.unit==r.unit&&o.source==r.source));
+    Ok(Target{rid:d.rid,source:r.source,unit_base:r.unit.base,reserved_count:r.reserved_count,
+        special_source:r.special_source,shared,bus_master:d.master,flags:r.flags,extended:r.extended})
+}
+#[cfg(all(feature="hw-amd-iommu",not(feature="emergency-boot")))]
+fn inspect_topology(bytes:&[u8]){
+    *INVENTORY.lock()=None;
+    let topology=match ivrs::Topology::parse(bytes){Ok(t)=>t,Err(e)=>{*TOPOLOGY_STATUS.lock()=e;return;}};
+    let mut devices=Vec::new();
+    let mut truncated=false;
+    // Existing bridge-aware PCI scan, before SMP and storage/audio takeover.
+    // This is an observation, not a runtime quiescence or ownership proof.
+    let saved=unsafe{super::io::inl(0xcf8)};
+    super::scan_pci_devices(|d|{
+        if devices.len()>=512 || devices.try_reserve(1).is_err(){truncated=true;return;}
+        let rid=ivrs::requester(d.bus,d.device,d.function);
+        let cmd=super::pci_probe_read_u32(super::PciProbeFunction{bus:d.bus,device:d.device,function:d.function},4);
+        devices.push(PciObservation{rid,vendor:d.vendor_id,device:d.device_id,class:d.class,subclass:d.subclass,
+            master:cmd&4!=0,resolved:topology.resolve(0,rid)});
+    });
+    unsafe{super::io::outl(0xcf8,saved);}
+    *TOPOLOGY_STATUS.lock()=if truncated{"pci-inventory-truncated"}else if !topology.complete(){"ivrs-partial-hid-or-segment"}else{"ivrs-pci-parsed"};
+    *INVENTORY.lock()=Some(Inventory{topology,devices,truncated});
+}
+#[derive(Clone,Copy)]
+struct RegisterPages { base:u64, first:u64, status_page:u64 }
+static REGISTER_PAGES:SpinLock<Option<RegisterPages>>=SpinLock::new(None);
+static REGISTER_RESULT:SpinLock<&'static str>=SpinLock::new("not-attempted");
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) enum RegisterResult {Verified,Rejected,FailedRestored,Quarantine}
+impl RegisterPages{
+    fn read(self,offset:u64)->u64{
+        let addr=if offset<4096{self.first+offset}else{self.status_page+offset-0x2000};
+        unsafe{core::ptr::read_volatile(addr as *const u64)}
+    }
+    fn write_base(self,offset:u64,value:u64){
+        // Only three base registers. Never write enable, W1C status, doorbell
+        // or head/tail registers on the running boot system.
+        assert!(matches!(offset,0|8|16));
+        unsafe{core::ptr::write_volatile((self.first+offset) as *mut u64,value);}
+    }
+    fn idle(self)->bool{
+        let control=self.read(0x18);
+        // Coherent and two passive capability controls seen on Renoir are
+        // allowed. Reject all enable, segment and unrecognized control bits.
+        let passive=(1u64<<10)|(1u64<<41)|(1u64<<45);
+        control&!passive==0 && self.read(0x2020)==0
+    }
+}
+/// Explicit diagnostic: program the three base registers while the IOMMU
+/// and all engines are disabled, verify, restore, verify. No command executes.
+/// Caller retains all frames until a confirmed restore; quarantine otherwise.
+pub(crate) fn register_test(unit:u64,device_table:u64,command_base:u64,event_base:u64)->RegisterResult {
+    let guard=REGISTER_PAGES.lock();
+    if *REGISTER_RESULT.lock()=="quarantined-unconfirmed-restore" {return RegisterResult::Rejected;}
+    let Some(regs)=*guard else{*REGISTER_RESULT.lock()="register-mapping-unavailable";return RegisterResult::Rejected;};
+    if regs.base!=unit || identity_status()!="identity-verified" || !regs.idle() {
+        *REGISTER_RESULT.lock()="register-admission-denied";return RegisterResult::Rejected;
+    }
+    let control=regs.read(0x18);
+    let old=[regs.read(0),regs.read(8),regs.read(16)];
+    if old.contains(&u64::MAX)||old[0]&!0x000f_ffff_ffff_f1ff!=0||old[1..].iter().any(|x|x&!0x0f0f_ffff_ffff_f000!=0){*REGISTER_RESULT.lock()="register-read-failed";return RegisterResult::Rejected;}
+    let values=[device_table,command_base,event_base];
+    let mut verified=true;
+    for (i,&value) in values.iter().enumerate(){
+        if !regs.idle()||regs.read(0x18)!=control{verified=false;break;}
+        regs.write_base(i as u64*8,value);
+        if regs.read(i as u64*8)!=value{verified=false;break;}
+    }
+    verified &= [regs.read(0),regs.read(8),regs.read(16)]==values;
+    // If an unexpected enable appeared, changing bases would be unsafe:
+    // pin the pages forever, do not try to restore while hardware runs.
+    if !regs.idle()||regs.read(0x18)!=control {
+        *REGISTER_RESULT.lock()="quarantined-unconfirmed-restore";
+        *DMA_ADMISSION.lock()="dma-remapping-state-uncertain";return RegisterResult::Quarantine;
+    }
+    for (i,&value) in old.iter().enumerate(){
+        if !regs.idle()||regs.read(0x18)!=control {
+            *REGISTER_RESULT.lock()="quarantined-unconfirmed-restore";
+        *DMA_ADMISSION.lock()="dma-remapping-state-uncertain";return RegisterResult::Quarantine;
+        }
+        regs.write_base(i as u64*8,value);
+    }
+    if [regs.read(0),regs.read(8),regs.read(16)]!=old||!regs.idle()||regs.read(0x18)!=control {
+        *REGISTER_RESULT.lock()="quarantined-unconfirmed-restore";
+        *DMA_ADMISSION.lock()="dma-remapping-state-uncertain";return RegisterResult::Quarantine;
+    }
+    if verified {
+        *REGISTER_RESULT.lock()="base-registers-readback-restored";RegisterResult::Verified
+    }else{
+        *REGISTER_RESULT.lock()="register-readback-failed-restored";RegisterResult::FailedRestored
+    }
+}
+
 type Result<T> = core::result::Result<T,&'static str>;
 #[derive(Clone,Copy)]
 struct Unit { base:u64, amd:bool, control:u64, enabled:bool }
@@ -17,6 +142,34 @@ fn record(base:u64,amd:bool,control:u64,enabled:bool)->Result<()> {
 pub(crate) fn identity_status()->&'static str { *DMA_ADMISSION.lock() }
 pub(crate) fn diagnostics(out:&mut impl Write)->core::fmt::Result {
     writeln!(out,"identity_admission: {}\ntranslation_programming: not-attempted",identity_status())?;
+    writeln!(out,"ivrs_topology_status: {}\niommu_register_test: {}",*TOPOLOGY_STATUS.lock(),*REGISTER_RESULT.lock())?;
+    if let Some(regs)=*REGISTER_PAGES.lock(){
+        writeln!(out,"amdvi_registers: control={:#x} status={:#x} dte={:#x} cmd={:#x} event={:#x}",
+            regs.read(0x18),regs.read(0x2020),regs.read(0),regs.read(8),regs.read(16))?;
+        writeln!(out,"amdvi_queue_pointers: cmd_head={:#x} cmd_tail={:#x} event_head={:#x} event_tail={:#x}",
+            regs.read(0x2000),regs.read(0x2008),regs.read(0x2010),regs.read(0x2018))?;
+    }
+    if let Some(inv)=INVENTORY.lock().as_ref(){
+        writeln!(out,"ivrs_units: {}\nivrs_ivmd_regions: {}\npci_requesters_observed: {}\npci_bus_masters_at_probe: {}",
+            inv.topology.units().count(),inv.topology.memory.len(),inv.devices.len(),inv.devices.iter().filter(|d|d.master).count())?;
+        for u in inv.topology.units(){
+            writeln!(out,"ivhd: segment={} iommu_id={:04x} capability={:#x} type={:#x} base={:#x}",u.segment,u.id,u.capability,u.kind,u.base)?;
+        }
+        for m in &inv.topology.memory{
+            writeln!(out,"ivmd: {:04x}-{:04x} flags={:#x} base={:#x} bytes={:#x}",m.start_id,m.end_id,m.flags,m.base,m.bytes)?;
+        }
+        for (u,d) in inv.topology.special().take(64){
+            writeln!(out,"ivhd_special: unit={:#x} source={:04x} variety={} handle={} flags={:#x}",u.base,d.source,d.variety,d.handle,d.flags)?;
+        }
+        writeln!(out,"pci_requester_lines_omitted: {}",inv.devices.len().saturating_sub(256))?;
+        for d in inv.devices.iter().take(256){
+            match d.resolved{
+                Ok(r)=>writeln!(out,"pci_rid: {:04x} {:04x}:{:04x} class={:02x}:{:02x} source={:04x} unit={:#x} flags={:#x} extended={:#x} ivmd={} special={} boot_master={}",
+                    d.rid,d.vendor,d.device,d.class,d.subclass,r.source,r.unit.base,r.flags,r.extended,r.reserved_count,r.special_source,d.master)?,
+                Err(e)=>writeln!(out,"pci_rid: {:04x} {:04x}:{:04x} unresolved={} boot_master={}",d.rid,d.vendor,d.device,e,d.master)?,
+            }
+        }
+    }
     let units=UNITS.lock();
     writeln!(out,"remapping_units_observed: {}",units.iter().flatten().count())?;
     for u in units.iter().flatten(){
@@ -102,4 +255,27 @@ pub(super) fn probe(boot:&BootInfo){
         Ok(())
     })();
     *DMA_ADMISSION.lock()=status.err().unwrap_or("identity-verified");
+    #[cfg(all(feature="hw-amd-iommu",not(feature="emergency-boot")))]
+    {
+        if let Some([Some(ivrs),dmar])=super::acpi::dma_remapping_tables(){
+            inspect_topology(ivrs);
+            // An explicit register diagnostic is admitted only for a single
+            // AMD unit with complete topology, no competing DMAR, and disabled
+            // remapping. Verify both pages at boot before SMP.
+            if dmar.is_none()&&identity_status()=="identity-verified"{
+                let selection=INVENTORY.lock().as_ref().and_then(|i|{
+                    let mut units=i.topology.units();
+                    let first=units.next()?;
+                    (units.next().is_none()&&i.topology.complete()&&!i.truncated).then_some(first)
+                });
+                if let Some(u)=selection{
+                    if let (Ok(first),Ok(status_page))=(checked_page(boot,u.base,true),checked_page(boot,u.base+0x2000,false)){
+                        let regs=RegisterPages{base:u.base,first,status_page};
+                        if regs.idle(){*REGISTER_PAGES.lock()=Some(regs);}
+                        else{*REGISTER_RESULT.lock()="register-engines-not-idle";}
+                    }else{*REGISTER_RESULT.lock()="register-mmio-unverified";}
+                }
+            }
+        }else{*TOPOLOGY_STATUS.lock()="ivrs-unavailable";}
+    }
 }

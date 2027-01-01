@@ -32,8 +32,34 @@ static int status(void){
     if(!found){fputs("Graphics status unavailable\n",stderr);return 1;}
     return 0;
 }
+static int dma_status(void){
+    FILE *f=fopen("/proc/dma","r");if(!f){perror("/proc/dma");return 1;}
+    const char *const keys[]={"active_staging_pages:","allocated_staging_pages:","released_staging_pages:",
+        "amdvi_offline_selftests_passed:","renoir_domain_plan:","ax200_domain_plan:","ax200_sections_staged:",
+        "ax200_payload_bytes_verified:","amdvi_quarantined_pages:","amdvi_hardware_completions:",
+        "live_device_domains:","live_iommu_mappings:","identity_admission:","ivrs_topology_status:",
+        "iommu_register_test:","amdvi_registers:","ivrs_ivmd_regions:","pci_bus_masters_at_probe:"};
+    char line[512];int found=0;
+    while(fgets(line,sizeof line,f)){
+        for(unsigned i=0;i<sizeof keys/sizeof keys[0];i++){
+            if(!strncmp(line,keys[i],strlen(keys[i]))){fputs(line,stdout);found=1;break;}
+        }
+    }
+    int failed=ferror(f);if(fclose(f)||failed)return 1;
+    return found?0:1;
+}
 int main(int argc,char **argv){
+    if(argc==2&&!strcmp(argv[1],"--dma-status"))return dma_status();
     if(argc==2&&!strcmp(argv[1],"--status"))return status();
+    if(argc==2&&(!strcmp(argv[1],"--iommu-test")||!strcmp(argv[1],"--iommu-register-test"))){
+        int regs=!strcmp(argv[1],"--iommu-register-test");
+        unsigned long result=mirage_gfx(MIRAGE_DMA_DOMAIN_TEST,(unsigned long)regs,0,0,0,0);
+        if(!check(result,"AMD-Vi candidate domain (see /proc/dma)")||result!=8)return 1;
+        puts("AMD-Vi: verified candidate DTE, IOVA/GART/GPUVM pages and queue encodings.");
+        if(regs)puts("Disabled-engine base registers: readback verified and restored.");
+        puts("No live translations, command completions or PSP MC mapping.");
+        return 0;
+    }
     if(argc==2&&!strcmp(argv[1],"--dma-test")){
         unsigned long result=mirage_gfx(MIRAGE_DMA_STAGING_TEST,0,0,0,0,0);
         if(!check(result,"DMA staging test (see /proc/dma)")||result!=3)return 1;
@@ -56,7 +82,7 @@ int main(int argc,char **argv){
         return 0;
     }
     int test=argc==2&&!strcmp(argv[1],"--test");
-    if(argc>1&&!test){fputs("usage: amdgpu-init [--test|--psp-query|--psp-ring-test|--dma-test|--status]\n",stderr);return 2;}
+    if(argc>1&&!test){fputs("usage: amdgpu-init [--test|--psp-query|--psp-ring-test|--dma-test|--dma-status|--iommu-test|--iommu-register-test|--status]\n",stderr);return 2;}
     if(!test){
         unsigned char *data=malloc(MAX_BLOB+1);
         if(!data){perror("firmware buffer");return 1;}
