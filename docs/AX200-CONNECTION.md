@@ -199,3 +199,48 @@ Validation for this change: network and desktop host regression suites
 passed, and the network static target ELF passed validation. The Rust
 codec suite and fresh kernel/image boot are not run in the editing
 environment because rustc/cargo and QEMU are unavailable.
+
+## Physical authentication/association accepted; station update ABI
+
+The next Dell run on the session-protection commit reported 24 commands,
+23 responses, session protection started, two matched management TX
+completions and a firmware software error on group 0x01 opcode 0x18 at
+command slot 23. The last high-level phase was associated-mac-config.
+Since the station update is submitted only after both acknowledged
+management frames, their successful matching AP responses, a fresh DTIM
+beacon and the associated MAC command completion, this demonstrates
+progress past authentication/association on the air. It is not proof of
+WPA authentication, data transport or DHCP.
+
+The old inline station update changed the aggregation-disable mask to
+0xfffe, with the corresponding MODIFY flag set, before the TID-0 queue
+existed and without a block-ack agreement. It also reused the ADD BSSID
+and copied the local AID into the remote AP station record. The reference
+non-QoS station update (Linux v6.1 iwl_mvm_update_sta /
+iwl_mvm_sta_send_to_fw) uses MODIFY, leaves the address zero, sets no
+modify-mask bits, and retains aggregation disabled. The local AID is
+already programmed into MAC_CONTEXT_CMD; the remote AP is not a client
+associated to Mirage. Encode the 48-byte update separately and retain
+all existing command, AP, regulatory, DMA and queue admission checks.
+No aggregation or HT/WMM support is claimed.
+
+The queue-status output now retains independent historical proof of a
+successful AP authentication response, the AP-assigned local AID, MAC
+command completion, station update success and data queue allocation.
+These fields do not change the operational link state on a failed
+connection. The station phase is now independently named
+associated-station-update. Run `mirage-wifi queue-status | head -n 19`
+before retry if a failure remains.
+
+Reference: Linux v6.1
+[station command ABI](https://github.com/torvalds/linux/blob/v6.1/drivers/net/wireless/intel/iwlwifi/fw/api/sta.h),
+[station encoder](https://github.com/torvalds/linux/blob/v6.1/drivers/net/wireless/intel/iwlwifi/mvm/sta.c),
+[update flags](https://github.com/torvalds/linux/blob/v6.1/drivers/net/wireless/intel/iwlwifi/mvm/sta.h),
+[association transition](https://github.com/torvalds/linux/blob/v6.1/drivers/net/wireless/intel/iwlwifi/mvm/mac80211.c)
+and [station MAC context](https://github.com/torvalds/linux/blob/v6.1/drivers/net/wireless/intel/iwlwifi/mvm/mac-ctxt.c).
+
+Validation: network, WPA2 host checks and desktop regressions passed,
+and the network target ELF was rebuilt and verified. The new Rust
+fixture and fresh kernel/image boot remain untested in this environment
+(no rustc/cargo or QEMU); physical station update and data exchange
+still require a Dell run.

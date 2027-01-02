@@ -73,11 +73,28 @@ pub fn binding(p:Profile,out:&mut[u8;28])->usize{
     out.fill(0);put32(out,4,1);put32(out,12,u32::MAX);put32(out,16,u32::MAX);
     if p.binding_cdb{28}else{24}
 }
-pub fn sta(bssid:[u8;6],p:Profile)->[u8;48]{
-    let mut b=[0;48];put16(&mut b,2,0xffff);b[8..14].copy_from_slice(&bssid);
+// The current station path negotiates legacy, SISO, 20 MHz traffic,
+// without QoS or block-ack. Both ADD and MODIFY keep all aggregation
+// disabled. For discrete AX200 ADD_STA v12 the MAC/LMAC and link
+// station type are zero; station ID 1 is owned by this peer session.
+fn sta_base()->[u8;48]{
+    let mut b=[0;48];put16(&mut b,2,0xffff);
     b[16]=1;put32(&mut b,24,(3<<26)|(3<<28)|(1<<17));
-    if p.sta_type{b[35]=0;} // link station; no association ID or key
     b
+}
+pub fn sta(bssid:[u8;6],_p:Profile)->[u8;48]{
+    let mut b=sta_base();b[8..14].copy_from_slice(&bssid);b
+}
+/// ADD_STA MODIFY after an infrastructure AP accepted our association.
+/// Match the non-QoS iwlwifi station-update ABI: no address on MODIFY,
+/// modify_mask=0, no aggregation transition, and no remote station AID.
+/// The AID assigned to *our* interface belongs in MAC_CONTEXT_CMD only.
+/// Enabling AMPDU here would require an allocated TID queue and a
+/// negotiated block-ack session, neither of which exists yet.
+pub fn sta_associated(p:Profile)->Result<[u8;48]>{
+    admit(p)?;
+    let mut b=sta_base();b[0]=1;
+    Ok(b)
 }
 pub fn queue_tid(p:Profile,tfd:u64,bc:u64,tid:u8,out:&mut[u8;36])->Result<(Command,usize)>{
     let management=match tid{15=>true,0=>false,_=>return Err("peer-queue-tid-invalid")};
@@ -163,6 +180,25 @@ mod tests{
         assert!(queue_tid(p(),0x10000,0x12000,15,&mut q).is_err());
         assert!(queue_tid(p(),0x10000,0x12000,0,&mut q).is_err());
         assert_eq!(ring_slot(255,true),15);assert_eq!(ring_slot(255,false),255);
+    }
+    #[test]fn infrastructure_station_update_v12(){
+        let ap=[0x02,0x11,0x22,0x33,0x44,0x55];
+        let add=sta(ap,p());
+        let update=sta_associated(p()).unwrap();
+        assert_eq!(&add[8..14],&ap);
+        assert_eq!(add[0],0);
+        // Exact 48-byte ABI fixture. No BSSID, no AID, no TID state
+        // change, no keys, no aggregation or firmware queue masks.
+        let mut expected=[0u8;48];
+        expected[0]=1;expected[2]=0xff;expected[3]=0xff;
+        expected[16]=1;expected[26]=0x02;expected[27]=0x3c;
+        assert_eq!(update,expected);
+        assert_eq!(u16_at(&update,2),0xffff);
+        assert_eq!(update[17],0);
+        assert_eq!(u16_at(&update,36),0);
+        assert_eq!(u32_at(&update,24),0x3c020000);
+        assert!(sta_associated(Profile{sta_version:11,..p()}).is_err());
+        assert!(sta_associated(Profile{mld:true,..p()}).is_err());
     }
     #[test]fn queue_response(){
         let parse=|b:&[u8]|QueueResponse::capture(b,15,3);

@@ -54,7 +54,7 @@ static int queue_status(void){
     FILE *f=fopen("/proc/network","rb");if(!f){perror("/proc/network");return 1;}
     char line[512];int found=0;
     while(fgets(line,sizeof line,f)){
-        static const char *const fields[]={"wifi_transport:","ax200_dma_quarantined:","ax200_start_stage:","ax200_host_commands:","ax200_host_responses:","ax200_last_registers:","ax200_host_command_last:","ax200_fault_at:","ax200_session_protection:","ax200_protection_api:","ax200_peer_api:","ax200_peer_stage:","ax200_queue_response:","ax200_management_response:","ax200_queue_tx_proof:","ax200_peer_queue:","ax200_link_stage:","ax200_tx_completions:","ax200_aid:","ax200_data_queue:"};
+        static const char *const fields[]={"wifi_transport:","ax200_dma_quarantined:","ax200_start_stage:","ax200_host_commands:","ax200_host_responses:","ax200_last_registers:","ax200_host_command_last:","ax200_fault_at:","ax200_session_protection:","ax200_association_proof:","ax200_protection_api:","ax200_peer_api:","ax200_peer_stage:","ax200_queue_response:","ax200_management_response:","ax200_queue_tx_proof:","ax200_peer_queue:","ax200_link_stage:","ax200_tx_completions:","ax200_aid:","ax200_data_queue:"};
         for(size_t i=0;i<sizeof fields/sizeof fields[0];++i){
             if(!strncmp(line,fields[i],strlen(fields[i]))){fputs(line,stdout);found=1;break;}
         }

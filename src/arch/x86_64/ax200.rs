@@ -25,8 +25,8 @@ const ID:u32=0x2723_8086;
 #[derive(Clone,Copy)]
 struct Board{pci:PciProbeFunction,base:u64,bytes:u64,first:u64,second:u64,command:u16,raw_low:u32,raw_high:u32,revision:u32,rf:u32,gp:u32}
 #[derive(Clone,Copy)]
-struct Report{stage:&'static str,irq:u32,gp:u32,reset:u32,alive:u16,rx:usize,quarantined:bool,live:bool,init:bool,commands:u32,responses:u32,nvm:Option<NvmInfo>,mac:[u8;6],prep:&'static str,peer:[u8;6],channel:u8,queue:u16,queue_wr:u16,link:&'static str,aid:u16,data_q:u16,data_wr:u16,tx_count:u32,tx_status:u8,rx_data:u32,reg_country:u16,reg_valid:u16,reg_station:u16,reg_active:u16,reg_policy:&'static str,reg_hint:u16,reg_source:u8,queue_response:Option<peer::QueueResponse>,management_response:Option<peer::QueueResponse>,management_completed:bool,data_completed:bool,last_cmd:Option<Command>,last_cmd_slot:usize,last_cmd_completed:bool,failure_at:&'static str,protection_started:bool,protection_state:&'static str}
-const EMPTY:Report=Report{stage:"not-attempted",irq:0,gp:0,reset:0,alive:0,rx:0,quarantined:false,live:false,init:false,commands:0,responses:0,nvm:None,mac:[0;6],prep:"not-attempted",peer:[0;6],channel:0,queue:0,queue_wr:0,link:"not-associated",aid:0,data_q:0,data_wr:0,tx_count:0,tx_status:0,rx_data:0,reg_country:0,reg_valid:0,reg_station:0,reg_active:0,reg_policy:"not-attempted",reg_hint:0,reg_source:0,queue_response:None,management_response:None,management_completed:false,data_completed:false,last_cmd:None,last_cmd_slot:0,last_cmd_completed:false,failure_at:"none",protection_started:false,protection_state:"not-requested"};
+struct Report{stage:&'static str,irq:u32,gp:u32,reset:u32,alive:u16,rx:usize,quarantined:bool,live:bool,init:bool,commands:u32,responses:u32,nvm:Option<NvmInfo>,mac:[u8;6],prep:&'static str,peer:[u8;6],channel:u8,queue:u16,queue_wr:u16,link:&'static str,aid:u16,data_q:u16,data_wr:u16,tx_count:u32,tx_status:u8,rx_data:u32,reg_country:u16,reg_valid:u16,reg_station:u16,reg_active:u16,reg_policy:&'static str,reg_hint:u16,reg_source:u8,queue_response:Option<peer::QueueResponse>,management_response:Option<peer::QueueResponse>,management_completed:bool,data_completed:bool,last_cmd:Option<Command>,last_cmd_slot:usize,last_cmd_completed:bool,failure_at:&'static str,protection_started:bool,protection_state:&'static str,auth_accepted:bool,ap_aid:u16,assoc_mac_completed:bool,assoc_sta_completed:bool,assoc_queue_completed:bool}
+const EMPTY:Report=Report{stage:"not-attempted",irq:0,gp:0,reset:0,alive:0,rx:0,quarantined:false,live:false,init:false,commands:0,responses:0,nvm:None,mac:[0;6],prep:"not-attempted",peer:[0;6],channel:0,queue:0,queue_wr:0,link:"not-associated",aid:0,data_q:0,data_wr:0,tx_count:0,tx_status:0,rx_data:0,reg_country:0,reg_valid:0,reg_station:0,reg_active:0,reg_policy:"not-attempted",reg_hint:0,reg_source:0,queue_response:None,management_response:None,management_completed:false,data_completed:false,last_cmd:None,last_cmd_slot:0,last_cmd_completed:false,failure_at:"none",protection_started:false,protection_state:"not-requested",auth_accepted:false,ap_aid:0,assoc_mac_completed:false,assoc_sta_completed:false,assoc_queue_completed:false};
 static BOARD:SpinLock<Option<Board>>=SpinLock::new(None);
 static PROBE:SpinLock<&'static str>=SpinLock::new("not-probed");
 static REPORT:SpinLock<Report>=SpinLock::new(EMPTY);
@@ -169,6 +169,7 @@ pub(crate) fn diagnostics(out:&mut impl Write)->core::fmt::Result{
         writeln!(out,"ax200_host_command_last: group={:#04x} opcode={:#04x} index={} completed={}",group,opcode,r.last_cmd_slot,r.last_cmd_completed)?;
     }
     writeln!(out,"ax200_fault_at: {}\nax200_session_protection: started={} state={}",r.failure_at,r.protection_started,r.protection_state)?;
+    writeln!(out,"ax200_association_proof: auth={} ap_aid={} mac={} sta={} queue={}",r.auth_accepted,r.ap_aid,r.assoc_mac_completed,r.assoc_sta_completed,r.assoc_queue_completed)?;
     let d=*SCAN.lock();let p=d.profile;
     writeln!(out,"ax200_protection_api: capability={} cmd={} notif={} legacy_cmd={} legacy_notif={}",p.session_prot,p.session_prot_cmd,p.session_prot_notif,p.time_event_cmd,p.time_event_notif)?;
     writeln!(out,"access_point_scan: {}\nax200_scan_stage: {}\nax200_scan_api: request={} config={} station={} mac={} mcc={} reduced={} lar={} umac={} adaptive2={} max_channels={}",
@@ -703,6 +704,7 @@ fn wait_mgmt(l:&mut Live,r:&mut Report)->Result<u16>{
 fn connect_peer(l:&mut Live,r:&mut Report,mut b:scan::Bss)->Result<()>{
     let p=l.session.profile;
     r.failure_at="none";r.link="association-api-admission";
+    r.auth_accepted=false;r.ap_aid=0;r.assoc_mac_completed=false;r.assoc_sta_completed=false;r.assoc_queue_completed=false;
     if !matches!(p.tx_version,7|9)||!matches!(p.tx_response,6|7){return Err("association-tx-api-unsupported");}
     let protection=p.protection_api()?;
     // Refresh stale selections with a passive scan; never transmit to a
@@ -763,10 +765,11 @@ fn connect_peer(l:&mut Live,r:&mut Report,mut b:scan::Bss)->Result<()>{
         }
     }
     r.link="open-system-authentication";l.session.mgmt_wait=1;l.session.mgmt_reply=None;
-    let auth=conn::auth(r.mac,r.peer,1);transmit(l,r,&auth,true)?;wait_mgmt(l,r)?;
+    let auth=conn::auth(r.mac,r.peer,1);transmit(l,r,&auth,true)?;wait_mgmt(l,r)?;r.auth_accepted=true;
     r.link="association-request";l.session.mgmt_wait=2;l.session.mgmt_reply=None;l.session.beacon=None;l.session.capture=true;
     let mut frame=[0;128];let len=conn::assoc(r.mac,b,2,&mut frame)?;
-    transmit(l,r,&frame[..len],true)?;let aid=wait_mgmt(l,r)?;
+    transmit(l,r,&frame[..len],true)?;let aid=wait_mgmt(l,r)?;r.ap_aid=aid;
+    r.link="associated-dtim-beacon";
     // Use a fresh, actually received DTIM beacon to seed the associated MAC.
     let mut fault=None;
     let done=wait(1_000_000_000,||{
@@ -786,10 +789,12 @@ fn connect_peer(l:&mut Live,r:&mut Report,mut b:scan::Bss)->Result<()>{
     mac[136..140].copy_from_slice(&u32::from(aid).to_le_bytes());mac[140..144].copy_from_slice(&fresh.gp2.to_le_bytes());
     r.link="associated-mac-config";
     send_long(l.board,&mut l.data,l.base,&mut l.session,r,Command::MacContext,&mac)?;
-    let mut station=peer::sta(r.peer,p);station[0]=1;station[17]=2;station[2..4].copy_from_slice(&0xfffeu16.to_le_bytes());
-    station[36..38].copy_from_slice(&aid.to_le_bytes());
+    r.assoc_mac_completed=true;
+    r.link="associated-station-update";
+    let station=peer::sta_associated(p)?;
     let reply=send_long(l.board,&mut l.data,l.base,&mut l.session,r,Command::PeerSta,&station)?;
     if !peer::station_ok(&reply.bytes[..reply.len]){return Err("associated-station-rejected");}
+    r.assoc_sta_completed=true;
     r.link="associated-data-queue-allocate";
     let layout=peer::DmaLayout::from_total(l.data.pages.len()).ok_or("associated-dma-layout-invalid")?;
     let ring=layout.data;let tfd=l.base+(ring*PAGE)as u64;let bc=l.base+(layout.data_bc*PAGE)as u64;
@@ -800,6 +805,7 @@ fn connect_peer(l:&mut Live,r:&mut Report,mut b:scan::Bss)->Result<()>{
     r.queue_response=Some(response);
     let (q,wr)=response.decode()?;
     if q==r.queue{return Err("associated-data-queue-conflict");}
+    r.assoc_queue_completed=true;
     r.aid=aid;r.data_q=q;r.data_wr=wr;r.data_completed=false;
     r.link=if response.legacy_flag_one(){"associated-eapol-queue-awaiting-tx-proof"}else{"associated-eapol-ready"};
     Ok(())
