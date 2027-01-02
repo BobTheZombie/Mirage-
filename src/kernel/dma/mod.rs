@@ -246,4 +246,4 @@ pub(crate) fn ax200_test<const MAX:usize>(security:&SecurityKernel<MAX>,owner:Pr
     amdvi::wifi_test(security,owner,blob,mode)
 }
 
-pub(crate) fn ax200_control<const MAX:usize>(security:&SecurityKernel<MAX>,owner:ProcessId,mode:u8)->KernelResult<u64>{amdvi::wifi_control(security,owner,mode)}
+pub(crate) fn ax200_control<const MAX:usize>(security:&SecurityKernel<MAX>,owner:ProcessId,mode:u8,selector:u64)->KernelResult<u64>{amdvi::wifi_control(security,owner,mode,selector)}

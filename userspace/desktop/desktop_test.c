@@ -255,10 +255,16 @@ static void test_network(void){
     Canvas cv={r,r,pixels+1};app_draw(&cv,r,a);
     assert(pixels[0]==0xdeadbeef&&pixels[(size_t)r.w*r.h+1]==0xdeadbeef);
     free(pixels);
+    char prepared[2048];
+    snprintf(prepared,sizeof prepared,"%sax200_peer_stage: management-queue-ready-unassociated\nax200_peer_bssid: 02:11:22:33:44:55\n",snapshot);
+    network_parse(n,prepared);assert(n->prepared&&n->selected==0);
+    assert(!app_click(a,r,25,140)&&n->selected==0);
+    assert(!app_special_key(a,0x5000)&&n->selected==0);
+    assert(!app_click(a,r,140,375));
     network_parse(n,"ax200_detected: true\nwifi_transport: not-initialized\n"
         "access_point_scan: passive-complete\nax200_scan_stage: complete\nax200_scan_count: 1\n"
         "ax200_bss: 02:11:22:33:44:55 ch=1 rssi=-42 security=RSN ssid=Home hex=486f6d65\n");
-    assert(!n->live&&!n->complete&&!n->count&&n->selected==-1);
+    assert(!n->live&&!n->prepared&&!n->complete&&!n->count&&n->selected==-1);
     network_parse(n,"wifi_transport: host-command-ready\naccess_point_scan: passive-complete\n"
         "ax200_scan_stage: complete\nax200_scan_count: 2\n"
         "ax200_bss: 02:11:22:33:44:55 ch=1 rssi=-42 security=RSN ssid=Home hex=486f6d65\n");

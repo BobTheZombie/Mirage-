@@ -46,7 +46,7 @@ typedef struct {
 #define NETWORK_BSS_CAP 16
 typedef struct {
     char bssid[18],ssid[129],security[8];
-    int channel,rssi;
+    int channel,rssi,hidden;
 } NetworkBss;
 typedef struct {
     uint64_t updated;
@@ -54,7 +54,7 @@ typedef struct {
     NetworkBss bss[NETWORK_BSS_CAP];
     unsigned count,offset,page;
     pid_t child;
-    int selected,present,firmware_ready,detected,live,ready,complete,quarantined,job,closing,details;
+    int selected,present,firmware_ready,detected,live,ready,complete,prepared,quarantined,job,closing,details;
 } Network;
 typedef struct {
     uint64_t updated;

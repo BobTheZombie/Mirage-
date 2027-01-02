@@ -14,13 +14,15 @@ pub struct Profile{
     pub ext_channels:bool,pub adaptive:bool,pub adaptive2:bool,
     pub sta_type:bool,pub lar:bool,pub umac:bool,pub wifi_mcc:bool,
     pub mcc_ax:bool,pub reduced:bool,
+    pub phy_version:u8,pub binding_version:u8,pub rlc_version:u8,pub queue_version:u8,
+    pub ultra:bool,pub binding_cdb:bool,pub mld:bool,
 }
 impl Profile{
     pub const fn empty()->Self{Self{scan_version:UNKNOWN,config_version:UNKNOWN,sta_version:UNKNOWN,mcc_version:UNKNOWN,mac_version:UNKNOWN,
-        n_channels:0,ext_channels:false,adaptive:false,adaptive2:false,sta_type:false,lar:false,umac:false,wifi_mcc:false,mcc_ax:false,reduced:false}}
+        n_channels:0,ext_channels:false,adaptive:false,adaptive2:false,sta_type:false,lar:false,umac:false,wifi_mcc:false,mcc_ax:false,reduced:false,phy_version:UNKNOWN,binding_version:UNKNOWN,rlc_version:UNKNOWN,queue_version:UNKNOWN,ultra:false,binding_cdb:false,mld:false}}
     pub fn parse(blob:&[u8])->Result<Self>{
         let fw=Firmware::parse(blob).map_err(|_|"scan-firmware-invalid")?;
-        let mut p=Self::empty();let mut versions=false;let mut wide=[false;5];
+        let mut p=Self::empty();let mut versions=false;let mut wide=[false;9];
         for rec in fw.records(){
             let r=rec.map_err(|_|"scan-firmware-tlv-invalid")?;
             match r.kind{
@@ -32,7 +34,9 @@ impl Profile{
                         if index==1{p.adaptive|=bits&1!=0;p.adaptive2|=bits&(1<<10)!=0;p.reduced|=bits&(1<<24)!=0;p.ext_channels|=bits&(1<<26)!=0;}
                     }else{
                         if index==0{p.lar|=bits&(1<<1)!=0;p.umac|=bits&(1<<2)!=0;p.wifi_mcc|=bits&(1<<29)!=0;}
+                        if index==1{p.binding_cdb|=bits&(1<<7)!=0;p.ultra|=bits&(1<<16)!=0;}
                         if index==2{p.mcc_ax|=bits&(1<<25)!=0;}
+                        if index==3{p.mld|=bits&(1<<14)!=0;}
                     }
                 }
                 31=>{if r.bytes.len()!=4{return Err("scan-channel-tlv-shape");}let n=u32_at(r.bytes,0);if n>67||n==0{return Err("scan-channel-capacity");}p.n_channels=n as u8;}
@@ -40,9 +44,13 @@ impl Profile{
                     if versions||r.bytes.len()%4!=0{return Err("scan-command-version-tlv-shape");}
                     versions=true;
                     for v in r.bytes.chunks_exact(4){
+                        if v[1]==5{
+                            match v[0]{8=>p.rlc_version=v[2],0x17=>p.queue_version=v[2],_=>{}}
+                            continue;
+                        }
                         if v[1]!=0&&v[1]!=1{continue;}
                         let (i,slot)=match v[0]{0x0c=>(0,&mut p.config_version),0x0d=>(1,&mut p.scan_version),0x18=>(2,&mut p.sta_version),
-                            0xc8=>(3,&mut p.mcc_version),0x28=>(4,&mut p.mac_version),_=>continue};
+                            0xc8=>(3,&mut p.mcc_version),0x28=>(4,&mut p.mac_version),8=>(5,&mut p.phy_version),0x2b=>(6,&mut p.binding_version),_=>continue};
                         let ver=if v[0]==0xc8{v[3]}else{v[2]};
                         if ver==UNKNOWN||wide[i]&&v[1]==0{continue;}
                         if *slot!=UNKNOWN&&wide[i]==(v[1]==1)&&*slot!=ver{return Err("scan-command-version-conflict");}

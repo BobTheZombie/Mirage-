@@ -3330,10 +3330,11 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         }
         if context.arg(0)==14 {
             let mode=context.arg(3);
-            if mode>5||(4..6).any(|i|context.arg(i)!=0){return Err(KernelError::InvalidArgument);}
+            if mode>6||(4..6).any(|i|context.arg(i)!=0){return Err(KernelError::InvalidArgument);}
             if mode>=3{
-                if context.arg(1)!=0||context.arg(2)!=0{return Err(KernelError::InvalidArgument);}
-                return dma::ax200_control(&self.security,context.caller,mode as u8);
+                let selector=context.arg(1);
+                if context.arg(2)!=0||(mode!=6&&selector!=0)||(mode==6&&(selector==0||selector>>48!=0||selector&(1<<40)!=0)){return Err(KernelError::InvalidArgument);}
+                return dma::ax200_control(&self.security,context.caller,mode as u8,selector);
             }
             let len=usize::try_from(context.arg(2)).map_err(|_|KernelError::InvalidArgument)?;
             if !(88..=2*1024*1024).contains(&len){return Err(KernelError::InvalidArgument);}

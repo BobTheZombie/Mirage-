@@ -309,7 +309,7 @@ pub(super) fn wifi_test<const MAX:usize>(security:&SecurityKernel<MAX>,owner:Pro
         };
         return Err(KernelError::InvalidArgument);
     }};
-    let pages=plan.pages+if mode==2{1}else{0};
+    let pages=plan.pages+if mode==2{crate::kernel::services::network::ax200_peer::EXTRA_PAGES}else{0};
     if mode>2||pages>ax::MAX_PAGES{return Err(KernelError::InvalidArgument);}
     let revision=if live{
         #[cfg(all(feature="hw-intel-wifi",target_os="none",not(test),not(feature="emergency-boot")))]
@@ -383,7 +383,7 @@ pub(super) fn wifi_test<const MAX:usize>(security:&SecurityKernel<MAX>,owner:Pro
     for direction in &mut directions[ax::RX_FIRST..ax::FW_FIRST]{*direction=table::Direction::ToMemory;}
     exercise(security,owner,target,2,data,&directions,false,&WIFI)
 }
-pub(super) fn wifi_control<const MAX:usize>(security:&SecurityKernel<MAX>,owner:ProcessId,mode:u8)->KernelResult<u64>{
+pub(super) fn wifi_control<const MAX:usize>(security:&SecurityKernel<MAX>,owner:ProcessId,mode:u8,selector:u64)->KernelResult<u64>{
     let _guard=TEST_LOCK.lock();
     privileged(security,owner)?;
     #[cfg(all(feature="hw-intel-wifi",target_os="none",not(test),not(feature="emergency-boot")))]
@@ -395,13 +395,13 @@ pub(super) fn wifi_control<const MAX:usize>(security:&SecurityKernel<MAX>,owner:
             security.check_capability(owner,CapabilityObject::MmioRegion{base:mmio,length:8192},right).map_err(|_|denied())?;
             for i in 0..pages{security.check_capability(owner,CapabilityObject::DmaRegion{base:base+i as u64*PAGE as u64,length:PAGE as u64},right).map_err(|_|denied())?;}
         }
-        let (ok,pin)=ax200::control_live(mode);
+        let (ok,pin)=ax200::control_live(mode,selector);
         if pin!=0{QUARANTINED.fetch_add(pin as u64,Ordering::Relaxed);}
         WIFI.lock().status=if pin!=0{"identity-dma-quarantined"}else if ok&&mode==3{"identity-initialized-stopped"}else if ax200::is_live(){"identity-host-command-running"}else{"identity-transport-failed"};
         if ok{Ok(0)}else{Err(failed())}
     }
     #[cfg(not(all(feature="hw-intel-wifi",target_os="none",not(test),not(feature="emergency-boot"))))]
-    {let _=mode;Err(failed())}
+    {let _=(mode,selector);Err(failed())}
 }
 pub(super) fn wifi_status(out:&mut impl Write)->core::fmt::Result{
     let report=*WIFI.lock();

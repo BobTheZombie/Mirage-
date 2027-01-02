@@ -131,6 +131,7 @@ pub mod intel_wifi;
 pub(crate) mod ax200_context;
 pub(crate) mod ax200_hcmd;
 pub(crate) mod ax200_scan;
+pub(crate) mod ax200_peer;
 
 
 // Boot-time read-only PCI inventory. Reuse the validated registry, never

@@ -9,9 +9,9 @@ pub const MAX_REPLY:usize=512;
 pub const CSR_TX_DOORBELL:u64=0x460;
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub enum Command{InitConfig,NvmComplete,NvmInfo,TxAnt,Mcc,AuxSta,ScanConfig,MacContext,ScanRequest}
+pub enum Command{InitConfig,NvmComplete,NvmInfo,TxAnt,Mcc,AuxSta,ScanConfig,MacContext,ScanRequest,Phy,Binding,PeerSta,QueueLegacy,QueueV3,Rlc}
 impl Command{
-    pub fn id(self)->(u8,u8){match self{Self::InitConfig=>(2,3),Self::NvmComplete=>(12,0),Self::NvmInfo=>(12,2),Self::TxAnt=>(1,0x98),Self::Mcc=>(1,0xc8),Self::AuxSta=>(1,0x18),Self::ScanConfig=>(1,0x0c),Self::MacContext=>(1,0x28),Self::ScanRequest=>(1,0x0d)}}
+    pub fn id(self)->(u8,u8){match self{Self::InitConfig=>(2,3),Self::NvmComplete=>(12,0),Self::NvmInfo=>(12,2),Self::TxAnt=>(1,0x98),Self::Mcc=>(1,0xc8),Self::AuxSta=>(1,0x18),Self::ScanConfig=>(1,0x0c),Self::MacContext=>(1,0x28),Self::ScanRequest=>(1,0x0d),Self::Phy=>(1,8),Self::Binding=>(1,0x2b),Self::PeerSta=>(1,0x18),Self::QueueLegacy=>(1,0x1d),Self::QueueV3=>(5,0x17),Self::Rlc=>(5,8)}}
     pub fn encode(self,index:usize)->Option<[u8;12]>{
         if index>=TX_ENTRIES||!matches!(self,Self::InitConfig|Self::NvmComplete|Self::NvmInfo){return None;}
         let (group,opcode)=self.id();
@@ -29,6 +29,7 @@ pub fn long_command(cmd:Command,index:usize,body:&[u8],out:&mut [u8])->Option<us
     let (group,opcode)=cmd.id();out[..8].fill(0);
     out[0]=opcode;out[1]=group;out[2..4].copy_from_slice(&(index as u16).to_le_bytes());
     out[4..6].copy_from_slice(&(body.len()as u16).to_le_bytes());
+    if cmd==Command::Rlc{out[7]=2;}
     out[8..8+body.len()].copy_from_slice(body);Some(8+body.len())
 }
 pub fn long_descriptor(base:u64,len:usize)->Option<[u8;super::ax200_context::TX_DESCRIPTOR_BYTES]>{

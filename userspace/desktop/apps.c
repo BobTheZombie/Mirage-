@@ -519,7 +519,7 @@ static int network_bss_line(const char *p,size_t len,NetworkBss *b){
         if(v>=32&&v<=126&&v!='\\')b->ssid[out++]=(char)v;
         else{b->ssid[out++]='\\';b->ssid[out++]='x';b->ssid[out++]=digits[v>>4];b->ssid[out++]=digits[v&15];}
     }
-    b->ssid[out]=0;if(!n)copy_text(b->ssid,sizeof b->ssid,"Hidden network");
+    b->ssid[out]=0;b->hidden=!n;if(!n)copy_text(b->ssid,sizeof b->ssid,"Hidden network");
     b->channel=(int)ch;b->rssi=(int)rssi;return 1;
 }
 void network_parse(Network *n,const char *snap){
@@ -529,6 +529,11 @@ void network_parse(Network *n,const char *snap){
     n->detected=network_value(snap,"ax200_detected: ","true");
     n->live=network_value(snap,"wifi_transport: ","host-command-ready");
     n->quarantined=network_value(snap,"ax200_dma_quarantined: ","true");
+    n->prepared=n->live&&network_value(snap,"ax200_peer_stage: ","management-queue-ready-unassociated");
+    if(n->prepared){
+        const char *peer=network_field(snap,"ax200_peer_bssid: ");
+        if(peer&&strlen(peer)>=18&&peer[17]=='\n'){memcpy(chosen,peer,17);chosen[17]=0;}else chosen[0]=0;
+    }
     n->ready=n->live&&(network_value(snap,"access_point_scan: ","passive-ready")||network_value(snap,"access_point_scan: ","passive-complete"));
     const char *stage=network_field(snap,"ax200_scan_stage: ");
     n->stage[0]=0;
@@ -574,19 +579,20 @@ void network_refresh(Network *n,uint64_t now){
 }
 /* Direct fixed argv, no shell and no SSID input. The existing privileged
  * mirage-wifi ABI remains the sole hardware authorizer. */
-enum NetworkJob{NET_ENABLE=1,NET_SCAN,NET_DISABLE};
+enum NetworkJob{NET_ENABLE=1,NET_SCAN,NET_DISABLE,NET_PREPARE};
 static int network_start(Network *n,int job){
     if(n->child>0||n->closing||n->quarantined)return 0;
     if(job==NET_ENABLE&&(!n->detected||n->live||!n->firmware_ready))return 0;
-    if(job==NET_SCAN&&(!n->live||!n->ready))return 0;
+    if(job==NET_SCAN&&(!n->live||!n->ready||n->prepared))return 0;
     if(job==NET_DISABLE&&!n->live)return 0;
+    if(job==NET_PREPARE&&(!n->live||!n->complete||n->prepared||n->selected<0||(unsigned)n->selected>=n->count||n->bss[n->selected].hidden))return 0;
 #ifdef __MIRAGE__
     pid_t pid=fork();
     if(pid==0){
         int fd=open("/dev/null",O_RDWR);
         if(fd>=0){(void)dup2(fd,0);(void)dup2(fd,1);(void)dup2(fd,2);if(fd>2)close(fd);}
         else{close(0);close(1);close(2);}
-        char *argv[]={"mirage-wifi",job==NET_ENABLE?"enable":job==NET_SCAN?"scan":"disable",0};
+        char *argv[]={"mirage-wifi",job==NET_ENABLE?"enable":job==NET_SCAN?"scan":job==NET_PREPARE?"prepare":"disable",job==NET_PREPARE?n->bss[n->selected].bssid:0,0};
         execv("/usr/bin/mirage-wifi",argv);_exit(127);
     }
     if(pid<0){copy_text(n->message,sizeof n->message,"Could not start wireless service");return 1;}
@@ -607,6 +613,7 @@ static int network_tick(Network *n,uint64_t now){
         network_refresh(n,now);
         if(ok&&job==NET_SCAN&&n->complete)copy_text(n->message,sizeof n->message,n->count?"Scan complete; select a network":"Scan complete; no access points received");
         else if(ok&&job==NET_ENABLE&&n->live)copy_text(n->message,sizeof n->message,n->ready?"Wi-Fi enabled; ready to scan":"Firmware running; scan API unsupported");
+        else if(ok&&job==NET_PREPARE&&n->prepared)copy_text(n->message,sizeof n->message,"Management queue ready; authentication pending");
         else if(ok&&job==NET_DISABLE&&!n->live)copy_text(n->message,sizeof n->message,"Wi-Fi stopped");
         else copy_text(n->message,sizeof n->message,"Wireless command failed; open Details for driver status");
         return 1;
@@ -897,6 +904,7 @@ static void draw_doom(Canvas *c,Rect r,const DoomPeer *p){
 static Rect network_toggle(Rect r){return (Rect){r.x+r.w-114,r.y+8,104,32};}
 static Rect network_scan(Rect r){return (Rect){r.x+r.w-208,r.y+8,86,32};}
 static Rect network_details(Rect r){return (Rect){r.x+10,r.y+r.h-35,98,28};}
+static Rect network_prepare(Rect r){return (Rect){r.x+116,r.y+r.h-35,108,28};}
 static Rect network_prev(Rect r){return (Rect){r.x+r.w-108,r.y+r.h-35,45,28};}
 static Rect network_next(Rect r){return (Rect){r.x+r.w-57,r.y+r.h-35,47,28};}
 static unsigned network_page(Rect r){return r.h>162?(unsigned)(r.h-162)/37:0;}
@@ -912,14 +920,14 @@ static void draw_network(Canvas *c,Rect r,const Network *n){
     canvas_alpha(c,r,DARK,desktop_style.glass?238:255);
     canvas_text(c,(Rect){r.x+12,r.y+8,r.w-228,28},"Wi-Fi",TEXT,2);
     int idle=n->child<=0&&!n->quarantined&&!n->closing;
-    net_button(c,network_scan(r),n->job==NET_SCAN?"Scanning":"Scan",idle&&n->ready,0);
+    net_button(c,network_scan(r),n->job==NET_SCAN?"Scanning":"Scan",idle&&n->ready&&!n->prepared,0);
     net_button(c,network_toggle(r),n->job==NET_ENABLE?"Enabling":n->job==NET_DISABLE?"Stopping":n->live?"Turn off":"Enable",idle&&(n->live||(n->detected&&n->firmware_ready)),n->live);
     const char *status=n->quarantined?"DMA quarantined; reboot required":
         n->job==NET_ENABLE?"Starting AX200 firmware...":n->job==NET_SCAN?"Listening for access points on 2.4 GHz...":
-        n->job==NET_DISABLE?"Safely stopping wireless device...":!n->present?"Kernel network diagnostics unavailable":
+        n->job==NET_PREPARE?"Preparing selected peer...":n->job==NET_DISABLE?"Safely stopping wireless device...":!n->present?"Kernel network diagnostics unavailable":
         !n->detected?"Intel AX200 not detected":!n->live?n->firmware:"Intel AX200  /  Not connected";
     canvas_text(c,(Rect){r.x+12,r.y+44,r.w-24,22},status,n->live?ACCENT:TEXT,1);
-    const char *note=n->message[0]?n->message:n->live&&!n->ready?"Firmware scan API unsupported; see Details":n->live?n->supplicant:"Enable the wireless adapter to discover networks";
+    const char *note=n->message[0]?n->message:n->prepared?"Management queue ready; authentication pending":n->live&&!n->ready?"Firmware scan API unsupported; see Details":n->live?n->supplicant:"Enable the wireless adapter to discover networks";
     canvas_text(c,(Rect){r.x+12,r.y+66,r.w-24,21},note,MUTED,1);
     net_button(c,network_details(r),n->details?"Networks":"Details",1,n->details);
     if(n->details){
@@ -948,10 +956,11 @@ static void draw_network(Canvas *c,Rect r,const Network *n){
         char selected[180];
         if(n->selected>=0&&(unsigned)n->selected<n->count){
             const NetworkBss *b=&n->bss[n->selected];
-            snprintf(selected,sizeof selected,"Selected: %s  |  Connection backend pending",b->ssid);
+            snprintf(selected,sizeof selected,"Selected: %s  |  %s",b->ssid,n->prepared?"Authentication pending":"Not associated");
         }else snprintf(selected,sizeof selected,"%u networks  |  %s",n->count,n->complete?"Scan complete":"Not associated");
         canvas_text(c,(Rect){r.x+12,r.y+r.h-65,r.w-24,22},selected,n->selected>=0?ACCENT:MUTED,1);
     }
+    if(r.w>=350)net_button(c,network_prepare(r),n->prepared?"Prepared":"Prepare",idle&&n->live&&n->complete&&!n->prepared&&n->selected>=0&&(unsigned)n->selected<n->count&&!n->bss[n->selected].hidden,n->prepared);
     net_button(c,network_prev(r),"Prev",n->offset>0,0);
     net_button(c,network_next(r),"Next",page&&n->offset+page<n->count,0);
 }
@@ -961,8 +970,10 @@ static int network_click(Network *n,Rect r,int x,int y){
     if(rect_has(network_scan(r),x,y))return network_start(n,NET_SCAN);
     if(rect_has(network_details(r),x,y)){n->details=!n->details;return 1;}
     if(n->details||n->child>0)return 0;
+    if(r.w>=350&&rect_has(network_prepare(r),x,y))return network_start(n,NET_PREPARE);
     if(rect_has(network_prev(r),x,y)&&n->offset){n->offset=n->offset>page?n->offset-page:0;return 1;}
     if(rect_has(network_next(r),x,y)&&page&&n->offset+page<n->count){n->offset+=page;return 1;}
+    if(n->prepared)return 0;
     for(unsigned row=0;row<page&&n->offset+row<n->count;++row)
         if(rect_has(network_row(r,row),x,y)){n->selected=(int)(n->offset+row);return 1;}
     return 0;
@@ -1037,7 +1048,7 @@ static void history_add(Terminal *t){
 int app_special_key(App *a,uint16_t code){
     if(a->kind==APP_NETWORK){
         Network *n=&a->data.network;
-        if(n->details||n->child>0||!n->count||(code!=0x4800&&code!=0x5000))return 0;
+        if(n->details||n->child>0||n->prepared||!n->count||(code!=0x4800&&code!=0x5000))return 0;
         int pos=n->selected+(code==0x4800?-1:1);
         if(pos<0)pos=0;
         if(pos>=(int)n->count)pos=(int)n->count-1;

@@ -7,6 +7,7 @@ use crate::kernel::{dma::Staging,sync::SpinLock,time::KERNEL_TIME};
 use crate::kernel::services::network::ax200_context::{self as wire,PAGE};
 use crate::kernel::services::network::ax200_hcmd::{self as hcmd,Command,NvmInfo,RxCursor};
 use crate::kernel::services::network::ax200_scan::{self as scan,Profile,Cache};
+use crate::kernel::services::network::ax200_peer as peer;
 use core::{fmt::Write,sync::atomic::{fence,Ordering}};
 
 const HW_IF:u64=0;const INT:u64=8;const INT_MASK:u64=12;
@@ -22,8 +23,8 @@ const ID:u32=0x2723_8086;
 #[derive(Clone,Copy)]
 struct Board{pci:PciProbeFunction,base:u64,bytes:u64,first:u64,second:u64,command:u16,raw_low:u32,raw_high:u32,revision:u32,rf:u32,gp:u32}
 #[derive(Clone,Copy)]
-struct Report{stage:&'static str,irq:u32,gp:u32,reset:u32,alive:u16,rx:usize,quarantined:bool,live:bool,init:bool,commands:u32,responses:u32,nvm:Option<NvmInfo>,mac:[u8;6]}
-const EMPTY:Report=Report{stage:"not-attempted",irq:0,gp:0,reset:0,alive:0,rx:0,quarantined:false,live:false,init:false,commands:0,responses:0,nvm:None,mac:[0;6]};
+struct Report{stage:&'static str,irq:u32,gp:u32,reset:u32,alive:u16,rx:usize,quarantined:bool,live:bool,init:bool,commands:u32,responses:u32,nvm:Option<NvmInfo>,mac:[u8;6],prep:&'static str,peer:[u8;6],channel:u8,queue:u16,queue_wr:u16}
+const EMPTY:Report=Report{stage:"not-attempted",irq:0,gp:0,reset:0,alive:0,rx:0,quarantined:false,live:false,init:false,commands:0,responses:0,nvm:None,mac:[0;6],prep:"not-attempted",peer:[0;6],channel:0,queue:0,queue_wr:0};
 static BOARD:SpinLock<Option<Board>>=SpinLock::new(None);
 static PROBE:SpinLock<&'static str>=SpinLock::new("not-probed");
 static REPORT:SpinLock<Report>=SpinLock::new(EMPTY);
@@ -165,6 +166,9 @@ pub(crate) fn diagnostics(out:&mut impl Write)->core::fmt::Result{
         if r.live&&d.stage=="complete"{"passive-complete"}else if r.live&&p.admit().is_ok(){"passive-ready"}else if r.live{"passive-unsupported"}else{"offline"},
         d.stage,p.scan_version,p.config_version,p.sta_version,p.mac_version,p.mcc_version,p.reduced,p.lar,p.umac,p.adaptive2,p.n_channels)?;
     writeln!(out,"ax200_scan_admission: {}\nax200_scan_regulatory_api: multi_mcc={} mcc_ax={}",p.admit().err().unwrap_or("admitted"),p.wifi_mcc,p.mcc_ax)?;
+    writeln!(out,"ax200_peer_api: phy={} binding={} rlc={} queue={} ultra={} binding_cdb={} mld={}",p.phy_version,p.binding_version,p.rlc_version,p.queue_version,p.ultra,p.binding_cdb,p.mld)?;
+    writeln!(out,"ax200_peer_stage: {}\nax200_peer_channel: {}\nax200_peer_queue: {} write={} descriptors_published=0",r.prep,r.channel,r.queue,r.queue_wr)?;
+    if r.peer!=[0;6]{let m=r.peer;writeln!(out,"ax200_peer_bssid: {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",m[0],m[1],m[2],m[3],m[4],m[5])?;}
     if d.country!=0{let c=d.country.to_be_bytes();writeln!(out,"ax200_scan_regulatory: {}{} channels={:#05x}",c[0]as char,c[1]as char,d.channels)?;}
     writeln!(out,"ax200_scan_count: {}",d.cache.count)?;
     for b in &d.cache.entries[..d.cache.count]{
@@ -414,7 +418,7 @@ fn send_long(board:Board,data:&mut Staging,base:u64,s:&mut Session,r:&mut Report
     if !owns(board){return Err("pci-command-owner-changed");}
     dma_remap::ax200_identity_admission()?;
     if board.read(GP)&(1<<27)==0{return Err("scan-rfkill-active");}
-    let index=s.tx;let offset=(data.pages.len()-1)*PAGE;
+    let index=s.tx;let offset=data.pages.len().checked_sub(peer::EXTRA_PAGES).ok_or("peer-command-page-missing")?*PAGE;
     // The ALIVE path uses separate small slots. For this opt-in path there
     // is still exactly one outstanding command; a matched completion is
     // required before reusing the scratch page.
@@ -435,7 +439,7 @@ fn submit(board:Board,data:&mut Staging,base:u64,s:&mut Session,r:&mut Report,cm
         reply.received
     });
     if let Some(e)=fault{return Err(e);}
-    if !done{return Err(match cmd{Command::InitConfig=>"init-config-response-timeout",Command::NvmComplete=>"nvm-complete-response-timeout",Command::NvmInfo=>"nvm-info-response-timeout",Command::TxAnt=>"scan-tx-antenna-response-timeout",Command::Mcc=>"scan-mcc-response-timeout",Command::AuxSta=>"scan-aux-station-response-timeout",Command::ScanConfig=>"scan-config-response-timeout",Command::MacContext=>"scan-mac-response-timeout",Command::ScanRequest=>"scan-request-response-timeout"});}
+    if !done{return Err(match cmd{Command::InitConfig=>"init-config-response-timeout",Command::NvmComplete=>"nvm-complete-response-timeout",Command::NvmInfo=>"nvm-info-response-timeout",Command::TxAnt=>"scan-tx-antenna-response-timeout",Command::Mcc=>"scan-mcc-response-timeout",Command::AuxSta=>"scan-aux-station-response-timeout",Command::ScanConfig=>"scan-config-response-timeout",Command::MacContext=>"scan-mac-response-timeout",Command::ScanRequest=>"scan-request-response-timeout",Command::Phy=>"peer-phy-response-timeout",Command::Binding=>"peer-binding-response-timeout",Command::PeerSta=>"peer-station-response-timeout",Command::QueueLegacy|Command::QueueV3=>"peer-queue-response-timeout",Command::Rlc=>"peer-rlc-response-timeout"});}
     Ok(reply)
 }
 fn initialize(board:Board,data:&mut Staging,base:u64,page:usize,s:&mut Session,r:&mut Report)->Result<()>{
@@ -503,16 +507,71 @@ fn discover(l:&mut Live,r:&mut Report)->Result<()>{
     scan_report("complete",s);
     Ok(())
 }
+/// Provision a selected, actually received BSSID. The channel profile is
+/// refreshed before programming. A success is a firmware allocated empty
+/// management queue, NOT authentication, association or link-up.
+fn prepare_peer(l:&mut Live,r:&mut Report,b:scan::Bss)->Result<()>{
+    let board=l.board;let base=l.base;let s=&mut l.session;let data=&mut l.data;
+    let p=s.profile;let n=r.nvm.ok_or("peer-nvm-missing")?;
+    r.peer=b.bssid;r.channel=b.channel;r.prep="regulatory-refresh";
+    let reply=send_long(board,data,base,s,r,Command::Mcc,&scan::mcc_query(p))?;
+    let reg=scan::regulatory(p,&reply.bytes[..reply.len])?;
+    if (n.passive_2g&reg.channels)&(1<<(b.channel-1))==0{return Err("peer-channel-no-longer-admitted");}
+    r.prep="phy-add";
+    let mut phy=[0;40];let len=peer::phy(p,b.channel,n.tx,n.rx,&mut phy)?;
+    send_long(board,data,base,s,r,Command::Phy,&phy[..len])?;
+    if p.rlc_version==2{
+        r.prep="rx-chain-config";send_long(board,data,base,s,r,Command::Rlc,&peer::rlc(n.rx)?)?;
+    }
+    r.prep="binding-add";
+    let mut binding=[0;28];let len=peer::binding(p,&mut binding);
+    let reply=send_long(board,data,base,s,r,Command::Binding,&binding[..len])?;
+    if !peer::binding_ok(&reply.bytes[..reply.len]){return Err("peer-binding-rejected");}
+    r.prep="mac-select";
+    let mut mac=scan::mac_context(r.mac);mac[4]=2;mac[24..30].copy_from_slice(&b.bssid);
+    send_long(board,data,base,s,r,Command::MacContext,&mac)?;
+    r.prep="station-add";
+    let reply=send_long(board,data,base,s,r,Command::PeerSta,&peer::sta(b.bssid,p))?;
+    if !peer::station_ok(&reply.bytes[..reply.len]){return Err("peer-station-rejected");}
+    r.prep="management-queue-allocate";
+    let ring=data.pages.len().checked_sub(3).ok_or("peer-queue-pages-missing")?;
+    // Entire ring and byte-count table are zero; no queue write pointer
+    // doorbell, TFD or packet is ever published by this preparation path.
+    for page in ring..ring+3{data.write(page*PAGE,&ZERO_PAGE);}
+    let tfd=base+(ring*PAGE)as u64;let bc=tfd+2*PAGE as u64;
+    let mut payload=[0;36];let (cmd,len)=peer::queue(p,tfd,bc,&mut payload)?;
+    let reply=send_long(board,data,base,s,r,cmd,&payload[..len])?;
+    let (id,wr)=peer::queue_reply(&reply.bytes[..reply.len])?;
+    r.queue=id;r.queue_wr=wr;r.prep="management-queue-ready-unassociated";
+    Ok(())
+}
 /// Called only through the capability-checked DMA service. On error retire
 /// the entire session or pin it if ownership/quiescence cannot be proved.
-pub(crate) fn control_live(mode:u8)->(bool,usize){
+pub(crate) fn control_live(mode:u8,selector:u64)->(bool,usize){
     let stop=mode==3;
     let _serial=RUN.lock();
     let active={LIVE.lock().take()};
     let Some(mut l)=active else{return(false,0);};
     let mut r=*REPORT.lock();
     let owned=owns(l.board);
+    let mut selected=None;
+    if mode==6&&owned{
+        let bytes=selector.to_be_bytes();
+        let bssid:[u8;6]=bytes[2..].try_into().unwrap();
+        let preflight=peer::admit(l.session.profile).and_then(|()|{
+            if r.queue!=0{return Err("peer-already-prepared-disable-first");}
+            if l.board.read(GP)&(1<<27)==0{return Err("peer-rfkill-active");}
+            if l.session.scan_complete!=Some(1)||!l.session.configured{return Err("peer-completed-scan-required");}
+            l.session.cache.entries[..l.session.cache.count].iter().find(|b|b.bssid==bssid&&b.len!=0)
+                .copied().ok_or("peer-bssid-not-in-scan")
+        });
+        match preflight{
+            Ok(b)=>selected=Some(b),
+            Err(e)=>{if r.queue==0{r.prep=e;}*REPORT.lock()=r;*LIVE.lock()=Some(l);return(false,0);}
+        }
+    }
     if mode==5&&owned{
+        if r.queue!=0{*LIVE.lock()=Some(l);return(false,0);}
         let preflight=l.session.profile.admit().and_then(|()|{
             if l.board.read(GP)&(1<<27)==0{Err("scan-rfkill-active")}
             else if r.nvm.is_none_or(|n|!n.lar||n.sku&1==0||n.passive_2g==0){Err("scan-nvm-2g-lar-required")}
@@ -523,11 +582,14 @@ pub(crate) fn control_live(mode:u8)->(bool,usize){
     let result=if !owned{Err("pci-command-owner-changed")}
         else if stop{Ok(())}
         else if mode==5{dma_remap::ax200_identity_admission().and_then(|()|discover(&mut l,&mut r))}
+        else if mode==6{dma_remap::ax200_identity_admission().and_then(|()|prepare_peer(&mut l,&mut r,selected.ok_or("peer-selection-invalid")?))}
         else{dma_remap::ax200_identity_admission().and_then(|()|drain(l.board,&mut l.data,l.base,&mut l.session,&mut r,None,&mut Reply::new()))};
     if !stop&&result.is_ok(){
         *REPORT.lock()=r;*LIVE.lock()=Some(l);return(true,0);
     }
     if mode==5{scan_report(result.err().unwrap_or("scan-stopped"),&l.session);}
+    if mode==6{r.prep=result.err().unwrap_or("peer-stopped");}
+    if r.queue!=0{r.queue=0;r.queue_wr=0;r.prep="peer-session-stopped";}
     r.live=false;
     r.quarantined=!owned||!owns(l.board)||!stop_dma(l.board);
     let pinned=if r.quarantined{let n=l.data.pages.len();core::mem::forget(l.data);n}else{0};

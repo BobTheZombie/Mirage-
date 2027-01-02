@@ -99,6 +99,26 @@ static int wifi_control(int mode){
     if(mode==5){puts("AX200 passive scan completed. Link remains unassociated.");return scan_results();}
     return startup_status();
 }
+static int wifi_prepare(const char *bssid){
+    unsigned long packed=0;
+    if(strlen(bssid)!=17)goto invalid;
+    for(int i=0;i<17;++i){
+        unsigned char c=(unsigned char)bssid[i];
+        if(i%3==2){if(c!=':')goto invalid;continue;}
+        int digit=c>='0'&&c<='9'?c-'0':c>='a'&&c<='f'?c-'a'+10:c>='A'&&c<='F'?c-'A'+10:-1;
+        if(digit<0)goto invalid;
+        packed=(packed<<4)|(unsigned long)digit;
+    }
+    if(!packed||(packed&(1ul<<40)))goto invalid;
+    unsigned long result=mirage_gfx(MIRAGE_AX200_DMA_TEST,packed,0,6,0,0);
+    int e=mirage_error_to_errno(result);
+    if(e){errno=e;perror("AX200 peer preparation");(void)startup_status();return 1;}
+    puts("Management queue allocated; authentication and association not attempted.");
+    return startup_status();
+invalid:
+    fputs("Expected a scanned unicast BSSID (xx:xx:xx:xx:xx:xx)\n",stderr);
+    return 2;
+}
 static int wifi_cli(int argc,char **argv){
     const char *fw="/usr/lib/firmware/iwlwifi-cc-a0-72.ucode";
     if(argc==2&&!strcmp(argv[1],"status"))return startup_status();
@@ -108,7 +128,8 @@ static int wifi_cli(int argc,char **argv){
     if(argc==2&&!strcmp(argv[1],"poll"))return wifi_control(4);
     if(argc==2&&!strcmp(argv[1],"scan"))return wifi_control(5);
     if(argc==2&&!strcmp(argv[1],"results"))return scan_results();
-    fputs("usage: mirage-wifi status|enable [firmware]|disable|poll|scan|results\n",stderr);
+    if(argc==3&&!strcmp(argv[1],"prepare"))return wifi_prepare(argv[2]);
+    fputs("usage: mirage-wifi status|enable [firmware]|disable|poll|scan|results|prepare BSSID\n",stderr);
     return 2;
 }
 
