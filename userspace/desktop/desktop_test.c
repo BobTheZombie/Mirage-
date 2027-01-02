@@ -258,6 +258,8 @@ static void test_network(void){
     char prepared[2048];
     snprintf(prepared,sizeof prepared,"%sax200_peer_stage: management-queue-ready-unassociated\nax200_peer_bssid: 02:11:22:33:44:55\n",snapshot);
     network_parse(n,prepared);assert(n->prepared&&n->selected==0);
+    snprintf(prepared,sizeof prepared,"%sax200_peer_stage: management-queue-awaiting-tx-proof\nax200_peer_bssid: 02:11:22:33:44:55\n",snapshot);
+    network_parse(n,prepared);assert(n->prepared&&n->selected==0);
     assert(!app_click(a,r,25,140)&&n->selected==0);
     assert(!app_special_key(a,0x5000)&&n->selected==0);
     assert(app_click(a,r,140,375)&&n->password_prompt);

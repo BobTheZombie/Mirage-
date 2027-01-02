@@ -70,7 +70,9 @@ pub fn tx(frame:&[u8],queue:u16,index:u16,rate:u32,base:u64,
     p16(&mut tfd,0,3);Ok((tfd,frame.len().div_ceil(4)as u16))
 }
 pub fn tx_result(payload:&[u8],q:u16,next:u16)->Option<u8>{
-    if payload.len()!=48||payload[0]!=1||u16_at(payload,36)!=q||u32_at(payload,44)&0xfff!=u32::from(next){return None;}
+    // The SCD reports a 12-bit SSN, while 22000 consumes pointers in
+    // a 256-entry space. Match the queue and normalized consumer index.
+    if payload.len()!=48||payload[0]!=1||u16_at(payload,36)!=q||next>=256||u32_at(payload,44)&255!=u32::from(next){return None;}
     Some(payload[40])
 }
 /// RX descriptor v1: never take corrupt/padded/aggregated frames or
@@ -95,6 +97,14 @@ pub fn data_tx(f:&[u8],mac:[u8;6],ap:[u8;6])->bool{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn completion_matching(){
+        let mut b=[0;48];b[0]=1;p16(&mut b,36,1);b[40]=1;p32(&mut b,44,0x100);
+        assert_eq!(tx_result(&b,1,0),Some(1));
+        assert_eq!(tx_result(&b,2,0),None);
+        assert_eq!(tx_result(&b,1,1),None);
+        assert_eq!(tx_result(&b[..47],1,0),None);
+        b[0]=2;assert_eq!(tx_result(&b,1,0),None);
+    }
     #[test]fn frames(){
         let a=[2,1,2,3,4,5];let b=[4,1,2,3,4,5];let f=auth(a,b,2);
         let mut tmp=[0;2048];let (t,bc)=tx(&f,1,31,0x4000,0x2000,&mut tmp).unwrap();

@@ -95,8 +95,12 @@ pub fn queue_tid(p:Profile,tfd:u64,bc:u64,tid:u8,out:&mut[u8;36])->Result<(Comma
     }else{Err("peer-queue-api-unsupported")}
 }
 pub fn queue(p:Profile,tfd:u64,bc:u64,out:&mut[u8;36])->Result<(Command,usize)>{queue_tid(p,tfd,bc,15,out)}
-/// Keep the matched response even if allocation failed. Reserved bits
-/// are not status; never manufacture a queue ID or accept failure flags.
+/// Preserve the actual firmware reply, including ambiguous legacy flags.
+/// The AX200 API-72 host path is gated at firmware startup. Linux v6.1's
+/// iwl_txq_alloc_response uses response shape and unique queue ownership,
+/// not the flags field, to admit a TX queue. Our observed legacy reply has
+/// flag bit 0 set and a valid queue ID. Admit only that exact flag pattern
+/// provisionally; it is not proof that the firmware can transmit.
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct QueueResponse{pub len:usize,pub id:u16,pub flags:u16,pub pointer:u16,pub reserved:u16,pub tid:u8,pub api:u8}
 impl QueueResponse{
@@ -104,12 +108,16 @@ impl QueueResponse{
         let word=|at:usize|b.get(at..at+2).map_or(0,|v|u16_at(v,0));
         Self{len:b.len(),id:word(0),flags:word(2),pointer:word(4),reserved:word(6),tid,api}
     }
+    pub fn legacy_flag_one(self)->bool{
+        self.api==0&&matches!(self.tid,0|15)&&self.flags==1&&self.reserved==0
+    }
     pub fn decode(self)->Result<(u16,u16)>{
         if self.len!=8{return Err("peer-queue-response-size");}
-        if self.flags!=0{return Err("peer-queue-firmware-flags");}
+        if !matches!(self.api,0|3)||!matches!(self.tid,0|15){return Err("peer-queue-response-api");}
         // Queue zero belongs to the host command transport. AX200 has
         // 512 scheduler queues and a 256-entry hardware pointer space.
         if self.id==0||self.id>=512{return Err("peer-queue-id-invalid");}
+        if self.flags!=0&&!self.legacy_flag_one(){return Err("peer-queue-firmware-flags");}
         Ok((self.id,self.pointer&255))
     }
 }
@@ -163,5 +171,18 @@ mod tests{
         assert_eq!(parse(&[4,0,0,0]).decode(),Err("peer-queue-response-size"));
         assert_eq!(parse(&[0;8]).decode(),Err("peer-queue-id-invalid"));
         assert_eq!(parse(&[0,2,0,0,0,0,0,0]).decode(),Err("peer-queue-id-invalid"));
+        // Exact response observed on AX200 API 72, legacy TID 15.
+        let observed=[1,0,1,0,0,0,0,0];
+        let q=QueueResponse::capture(&observed,15,0);
+        assert!(q.legacy_flag_one());
+        assert_eq!(q.decode(),Ok((1,0)));
+        // Same compatibility policy for the data queue, not a hard-coded ID.
+        assert_eq!(QueueResponse::capture(&[2,0,1,0,255,0,0,0],0,0).decode(),Ok((2,255)));
+        assert_eq!(QueueResponse::capture(&observed,15,3).decode(),Err("peer-queue-firmware-flags"));
+        assert_eq!(QueueResponse::capture(&[1,0,3,0,0,0,0,0],15,0).decode(),Err("peer-queue-firmware-flags"));
+        assert_eq!(QueueResponse::capture(&[1,0,1,0,0,0,1,0],15,0).decode(),Err("peer-queue-firmware-flags"));
+        assert_eq!(QueueResponse::capture(&[0,0,1,0,0,0,0,0],15,0).decode(),Err("peer-queue-id-invalid"));
+        assert_eq!(QueueResponse::capture(&[0,2,1,0,0,0,0,0],15,0).decode(),Err("peer-queue-id-invalid"));
+        assert_eq!(QueueResponse::capture(&observed,1,0).decode(),Err("peer-queue-response-api"));
     }
 }

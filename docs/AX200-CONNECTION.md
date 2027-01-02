@@ -132,3 +132,25 @@ Reference: Linux v6.1 iwlwifi
 and [`cfg/22000.c`](https://github.com/torvalds/linux/blob/v6.1/drivers/net/wireless/intel/iwlwifi/cfg/22000.c).
 This is an ABI correction, not hardware confirmation of a successful
 association. The original screenshot did not provide the exact queue reply.
+
+## Legacy response flag 1 compatibility
+
+The next physical Dell run returned API 0, TID 15, length 8, queue 1,
+flags 0x0001, write pointer 0, reserved 0. Linux v6.1
+[`iwl_txq_alloc_response`](https://github.com/torvalds/linux/blob/v6.1/drivers/net/wireless/intel/iwlwifi/queue/tx.c)
+does not reject the response flags; it validates the size, queue number
+and uniqueness, then initializes the scheduler pointer. The header describes
+flags as set on failure but does not define the actual flag values. Do not
+assert that bit 0 implies success. For this specific API-72 legacy interface
+only, admit exactly flag 1 with zero reserved word and a valid, unused,
+non-command queue, provisionally. All other nonzero flags remain rejected.
+No change to DMA authority, regulatory checks, timeout or quarantine behavior.
+
+The first actual unicast authentication TX must complete with the matched
+queue/consumer index and successful acknowledgement status. Only an actual
+AP reply can advance authentication and association, and only then may the
+data queue be provisioned. The SCD consumer SSN is normalized to the
+256-entry pointer space as in the reference transport. Data TX similarly
+requires matching completion; WPA2 and DHCP still require their real responses.
+`mirage-wifi queue-status` retains the management reply and reports separate
+management/data TX proof, even if a later stage stops the adapter.

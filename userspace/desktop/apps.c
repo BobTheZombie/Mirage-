@@ -530,7 +530,8 @@ void network_parse(Network *n,const char *snap){
     n->live=network_value(snap,"wifi_transport: ","host-command-ready");
     if(!n->live)n->connected=0;
     n->quarantined=network_value(snap,"ax200_dma_quarantined: ","true");
-    n->prepared=n->live&&network_value(snap,"ax200_peer_stage: ","management-queue-ready-unassociated");
+    n->prepared=n->live&&(network_value(snap,"ax200_peer_stage: ","management-queue-ready-unassociated")||
+        network_value(snap,"ax200_peer_stage: ","management-queue-awaiting-tx-proof"));
     if(n->prepared){
         const char *peer=network_field(snap,"ax200_peer_bssid: ");
         if(peer&&strlen(peer)>=18&&peer[17]=='\n'){memcpy(chosen,peer,17);chosen[17]=0;}else chosen[0]=0;
@@ -669,7 +670,7 @@ static int network_tick(Network *n,uint64_t now){
         if(job==NET_CONNECT){if(strncmp(n->message,"ERROR ",6))copy_text(n->message,sizeof n->message,ok?"Disconnected":"Connection ended; see Details");}
         else if(ok&&job==NET_SCAN&&n->complete)copy_text(n->message,sizeof n->message,n->count?"Scan complete; select a network":"Scan complete; no access points received");
         else if(ok&&job==NET_ENABLE&&n->live)copy_text(n->message,sizeof n->message,n->ready?"Wi-Fi enabled; ready to scan":"Firmware running; scan API unsupported");
-        else if(ok&&job==NET_PREPARE&&n->prepared)copy_text(n->message,sizeof n->message,"Management queue ready; authentication pending");
+        else if(ok&&job==NET_PREPARE&&n->prepared)copy_text(n->message,sizeof n->message,"Peer selected; authentication and TX verification pending");
         else if(ok&&job==NET_DISABLE&&!n->live)copy_text(n->message,sizeof n->message,"Wi-Fi stopped");
         else copy_text(n->message,sizeof n->message,"Wireless command failed; open Details for driver status");
         return 1;
@@ -983,7 +984,7 @@ static void draw_network(Canvas *c,Rect r,const Network *n){
         n->job==NET_PREPARE?"Preparing selected peer...":n->job==NET_DISABLE?"Safely stopping wireless device...":!n->present?"Kernel network diagnostics unavailable":
         !n->detected?"Intel AX200 not detected":!n->live?n->firmware:"Intel AX200  /  Not connected";
     canvas_text(c,(Rect){r.x+12,r.y+44,r.w-24,22},status,n->live?ACCENT:TEXT,1);
-    const char *note=n->message[0]?n->message:n->prepared?"Management queue ready; authentication pending":n->live&&!n->ready?"Firmware scan API unsupported; see Details":n->live?n->supplicant:"Enable the wireless adapter to discover networks";
+    const char *note=n->message[0]?n->message:n->prepared?"Peer selected; authentication and TX verification pending":n->live&&!n->ready?"Firmware scan API unsupported; see Details":n->live?n->supplicant:"Enable the wireless adapter to discover networks";
     canvas_text(c,(Rect){r.x+12,r.y+66,r.w-24,21},note,MUTED,1);
     net_button(c,network_details(r),n->details?"Networks":"Details",1,n->details);
     if(n->details){

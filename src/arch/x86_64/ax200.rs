@@ -25,8 +25,8 @@ const ID:u32=0x2723_8086;
 #[derive(Clone,Copy)]
 struct Board{pci:PciProbeFunction,base:u64,bytes:u64,first:u64,second:u64,command:u16,raw_low:u32,raw_high:u32,revision:u32,rf:u32,gp:u32}
 #[derive(Clone,Copy)]
-struct Report{stage:&'static str,irq:u32,gp:u32,reset:u32,alive:u16,rx:usize,quarantined:bool,live:bool,init:bool,commands:u32,responses:u32,nvm:Option<NvmInfo>,mac:[u8;6],prep:&'static str,peer:[u8;6],channel:u8,queue:u16,queue_wr:u16,link:&'static str,aid:u16,data_q:u16,data_wr:u16,tx_count:u32,tx_status:u8,rx_data:u32,reg_country:u16,reg_valid:u16,reg_station:u16,reg_active:u16,reg_policy:&'static str,reg_hint:u16,reg_source:u8,queue_response:Option<peer::QueueResponse>}
-const EMPTY:Report=Report{stage:"not-attempted",irq:0,gp:0,reset:0,alive:0,rx:0,quarantined:false,live:false,init:false,commands:0,responses:0,nvm:None,mac:[0;6],prep:"not-attempted",peer:[0;6],channel:0,queue:0,queue_wr:0,link:"not-associated",aid:0,data_q:0,data_wr:0,tx_count:0,tx_status:0,rx_data:0,reg_country:0,reg_valid:0,reg_station:0,reg_active:0,reg_policy:"not-attempted",reg_hint:0,reg_source:0,queue_response:None};
+struct Report{stage:&'static str,irq:u32,gp:u32,reset:u32,alive:u16,rx:usize,quarantined:bool,live:bool,init:bool,commands:u32,responses:u32,nvm:Option<NvmInfo>,mac:[u8;6],prep:&'static str,peer:[u8;6],channel:u8,queue:u16,queue_wr:u16,link:&'static str,aid:u16,data_q:u16,data_wr:u16,tx_count:u32,tx_status:u8,rx_data:u32,reg_country:u16,reg_valid:u16,reg_station:u16,reg_active:u16,reg_policy:&'static str,reg_hint:u16,reg_source:u8,queue_response:Option<peer::QueueResponse>,management_response:Option<peer::QueueResponse>,management_completed:bool,data_completed:bool}
+const EMPTY:Report=Report{stage:"not-attempted",irq:0,gp:0,reset:0,alive:0,rx:0,quarantined:false,live:false,init:false,commands:0,responses:0,nvm:None,mac:[0;6],prep:"not-attempted",peer:[0;6],channel:0,queue:0,queue_wr:0,link:"not-associated",aid:0,data_q:0,data_wr:0,tx_count:0,tx_status:0,rx_data:0,reg_country:0,reg_valid:0,reg_station:0,reg_active:0,reg_policy:"not-attempted",reg_hint:0,reg_source:0,queue_response:None,management_response:None,management_completed:false,data_completed:false};
 static BOARD:SpinLock<Option<Board>>=SpinLock::new(None);
 static PROBE:SpinLock<&'static str>=SpinLock::new("not-probed");
 static REPORT:SpinLock<Report>=SpinLock::new(EMPTY);
@@ -173,6 +173,10 @@ pub(crate) fn diagnostics(out:&mut impl Write)->core::fmt::Result{
     if let Some(q)=r.queue_response{
         writeln!(out,"ax200_queue_response: api={} tid={} len={} id={} flags={:#06x} pointer={:#06x} reserved={:#06x}",q.api,q.tid,q.len,q.id,q.flags,q.pointer,q.reserved)?;
     }
+    if let Some(q)=r.management_response{
+        writeln!(out,"ax200_management_response: id={} flags={:#06x} legacy_flag1={}",q.id,q.flags,q.legacy_flag_one())?;
+    }
+    writeln!(out,"ax200_queue_tx_proof: management={} data={}",r.management_completed,r.data_completed)?;
     writeln!(out,"ax200_peer_stage: {}\nax200_peer_channel: {}\nax200_peer_queue: {} write={} matched_tx_completions={}",r.prep,r.channel,r.queue,r.queue_wr,r.tx_count)?;
     writeln!(out,"ax200_link_stage: {}\nax200_aid: {}\nax200_data_queue: {}\nax200_tx_completions: {} last={:#04x}\nax200_data_rx: {}",r.link,r.aid,r.data_q,r.tx_count,r.tx_status,r.rx_data)?;
     if r.peer!=[0;6]{let m=r.peer;writeln!(out,"ax200_peer_bssid: {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",m[0],m[1],m[2],m[3],m[4],m[5])?;}
@@ -578,8 +582,9 @@ fn discover(l:&mut Live,r:&mut Report)->Result<()>{
     Ok(())
 }
 /// Provision a selected, actually received BSSID. The channel profile is
-/// refreshed before programming. A success is a firmware allocated empty
-/// management queue, NOT authentication, association or link-up.
+/// refreshed before programming. A success is admission of an empty
+/// management queue; legacy flag-one responses require a matched TX
+/// completion. Neither path establishes authentication or association.
 fn prepare_peer(l:&mut Live,r:&mut Report,b:scan::Bss)->Result<()>{
     let board=l.board;let base=l.base;let s=&mut l.session;let data=&mut l.data;
     let p=s.profile;let n=r.nvm.ok_or("peer-nvm-missing")?;
@@ -612,9 +617,10 @@ fn prepare_peer(l:&mut Live,r:&mut Report,b:scan::Bss)->Result<()>{
     r.queue_response=None;let mut payload=[0;36];let (cmd,len)=peer::queue(p,tfd,bc,&mut payload)?;
     let reply=send_long(board,data,base,s,r,cmd,&payload[..len])?;
     let response=peer::QueueResponse::capture(&reply.bytes[..reply.len],15,if cmd==Command::QueueV3{3}else{0});
-    r.queue_response=Some(response);
+    r.queue_response=Some(response);r.management_response=Some(response);
     let (id,wr)=response.decode()?;
-    r.queue=id;r.queue_wr=wr;r.prep="management-queue-ready-unassociated";
+    r.queue=id;r.queue_wr=wr;r.management_completed=false;
+    r.prep=if response.legacy_flag_one(){"management-queue-awaiting-tx-proof"}else{"management-queue-ready-unassociated"};
     Ok(())
 }
 /// One outstanding MPDU at a time. Reuse packet DMA only after matching
@@ -652,7 +658,10 @@ fn transmit(l:&mut Live,r:&mut Report,frame:&[u8],management:bool)->Result<()>{
     let status=l.session.tx_done.take().ok_or("tx-completion-missing")?;l.session.tx_wait=None;
     if management{r.queue_wr=next;}else{r.data_wr=next;}
     r.tx_count=r.tx_count.saturating_add(1);r.tx_status=status;
-    if !matches!(status,1|2){return Err("tx-not-acknowledged");}Ok(())
+    // A matched scheduler completion alone is not proof of an ACK.
+    if !matches!(status,1|2){return Err("tx-not-acknowledged");}
+    if management{r.management_completed=true;r.prep="management-queue-ready-unassociated";}else{r.data_completed=true;if r.link=="associated-eapol-queue-awaiting-tx-proof"{r.link="associated-eapol-ready";}}
+    Ok(())
 }
 fn wait_mgmt(l:&mut Live,r:&mut Report)->Result<u16>{
     let mut fault=None;let done=wait(1_500_000_000,||{
@@ -738,7 +747,8 @@ fn connect_peer(l:&mut Live,r:&mut Report,mut b:scan::Bss)->Result<()>{
     r.queue_response=Some(response);
     let (q,wr)=response.decode()?;
     if q==r.queue{return Err("associated-data-queue-conflict");}
-    r.aid=aid;r.data_q=q;r.data_wr=wr;r.link="associated-eapol-ready";
+    r.aid=aid;r.data_q=q;r.data_wr=wr;r.data_completed=false;
+    r.link=if response.legacy_flag_one(){"associated-eapol-queue-awaiting-tx-proof"}else{"associated-eapol-ready"};
     Ok(())
 }
 pub(crate) fn association_ready()->bool{let r=REPORT.lock();r.live&&r.aid!=0&&r.data_q!=0}

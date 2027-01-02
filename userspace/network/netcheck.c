@@ -54,7 +54,7 @@ static int queue_status(void){
     FILE *f=fopen("/proc/network","rb");if(!f){perror("/proc/network");return 1;}
     char line[512];int found=0;
     while(fgets(line,sizeof line,f)){
-        static const char *const fields[]={"wifi_transport:","ax200_dma_quarantined:","ax200_start_stage:","ax200_peer_api:","ax200_peer_stage:","ax200_queue_response:","ax200_peer_queue:","ax200_link_stage:","ax200_tx_completions:","ax200_data_queue:"};
+        static const char *const fields[]={"wifi_transport:","ax200_dma_quarantined:","ax200_start_stage:","ax200_peer_api:","ax200_peer_stage:","ax200_queue_response:","ax200_management_response:","ax200_queue_tx_proof:","ax200_peer_queue:","ax200_link_stage:","ax200_tx_completions:","ax200_aid:","ax200_data_queue:"};
         for(size_t i=0;i<sizeof fields/sizeof fields[0];++i){
             if(!strncmp(line,fields[i],strlen(fields[i]))){fputs(line,stdout);found=1;break;}
         }
@@ -126,7 +126,7 @@ static int wifi_prepare(const char *bssid){
     unsigned long result=mirage_gfx(MIRAGE_AX200_DMA_TEST,packed,0,6,0,0);
     int e=mirage_error_to_errno(result);
     if(e){errno=e;perror("AX200 peer preparation");(void)startup_status();return 1;}
-    puts("Management queue allocated; authentication and association not attempted.");
+    puts("Management queue admitted; TX verification, authentication and association not attempted.");
     return startup_status();
 invalid:
     fputs("Expected a scanned unicast BSSID (xx:xx:xx:xx:xx:xx)\n",stderr);
