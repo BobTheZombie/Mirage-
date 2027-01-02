@@ -25,8 +25,8 @@ const ID:u32=0x2723_8086;
 #[derive(Clone,Copy)]
 struct Board{pci:PciProbeFunction,base:u64,bytes:u64,first:u64,second:u64,command:u16,raw_low:u32,raw_high:u32,revision:u32,rf:u32,gp:u32}
 #[derive(Clone,Copy)]
-struct Report{stage:&'static str,irq:u32,gp:u32,reset:u32,alive:u16,rx:usize,quarantined:bool,live:bool,init:bool,commands:u32,responses:u32,nvm:Option<NvmInfo>,mac:[u8;6],prep:&'static str,peer:[u8;6],channel:u8,queue:u16,queue_wr:u16,link:&'static str,aid:u16,data_q:u16,data_wr:u16,tx_count:u32,tx_status:u8,rx_data:u32,reg_country:u16,reg_valid:u16,reg_station:u16,reg_active:u16,reg_policy:&'static str,reg_hint:u16,reg_source:u8}
-const EMPTY:Report=Report{stage:"not-attempted",irq:0,gp:0,reset:0,alive:0,rx:0,quarantined:false,live:false,init:false,commands:0,responses:0,nvm:None,mac:[0;6],prep:"not-attempted",peer:[0;6],channel:0,queue:0,queue_wr:0,link:"not-associated",aid:0,data_q:0,data_wr:0,tx_count:0,tx_status:0,rx_data:0,reg_country:0,reg_valid:0,reg_station:0,reg_active:0,reg_policy:"not-attempted",reg_hint:0,reg_source:0};
+struct Report{stage:&'static str,irq:u32,gp:u32,reset:u32,alive:u16,rx:usize,quarantined:bool,live:bool,init:bool,commands:u32,responses:u32,nvm:Option<NvmInfo>,mac:[u8;6],prep:&'static str,peer:[u8;6],channel:u8,queue:u16,queue_wr:u16,link:&'static str,aid:u16,data_q:u16,data_wr:u16,tx_count:u32,tx_status:u8,rx_data:u32,reg_country:u16,reg_valid:u16,reg_station:u16,reg_active:u16,reg_policy:&'static str,reg_hint:u16,reg_source:u8,queue_response:Option<peer::QueueResponse>}
+const EMPTY:Report=Report{stage:"not-attempted",irq:0,gp:0,reset:0,alive:0,rx:0,quarantined:false,live:false,init:false,commands:0,responses:0,nvm:None,mac:[0;6],prep:"not-attempted",peer:[0;6],channel:0,queue:0,queue_wr:0,link:"not-associated",aid:0,data_q:0,data_wr:0,tx_count:0,tx_status:0,rx_data:0,reg_country:0,reg_valid:0,reg_station:0,reg_active:0,reg_policy:"not-attempted",reg_hint:0,reg_source:0,queue_response:None};
 static BOARD:SpinLock<Option<Board>>=SpinLock::new(None);
 static PROBE:SpinLock<&'static str>=SpinLock::new("not-probed");
 static REPORT:SpinLock<Report>=SpinLock::new(EMPTY);
@@ -170,6 +170,9 @@ pub(crate) fn diagnostics(out:&mut impl Write)->core::fmt::Result{
         d.stage,p.scan_version,p.config_version,p.sta_version,p.mac_version,p.mcc_version,p.reduced,p.lar,p.umac,p.adaptive2,p.n_channels)?;
     writeln!(out,"ax200_scan_admission: {}\nax200_scan_regulatory_api: multi_mcc={} mcc_ax={}",p.admit().err().unwrap_or("admitted"),p.wifi_mcc,p.mcc_ax)?;
     writeln!(out,"ax200_peer_api: phy={} binding={} rlc={} queue={} ultra={} binding_cdb={} mld={}",p.phy_version,p.binding_version,p.rlc_version,p.queue_version,p.ultra,p.binding_cdb,p.mld)?;
+    if let Some(q)=r.queue_response{
+        writeln!(out,"ax200_queue_response: api={} tid={} len={} id={} flags={:#06x} pointer={:#06x} reserved={:#06x}",q.api,q.tid,q.len,q.id,q.flags,q.pointer,q.reserved)?;
+    }
     writeln!(out,"ax200_peer_stage: {}\nax200_peer_channel: {}\nax200_peer_queue: {} write={} matched_tx_completions={}",r.prep,r.channel,r.queue,r.queue_wr,r.tx_count)?;
     writeln!(out,"ax200_link_stage: {}\nax200_aid: {}\nax200_data_queue: {}\nax200_tx_completions: {} last={:#04x}\nax200_data_rx: {}",r.link,r.aid,r.data_q,r.tx_count,r.tx_status,r.rx_data)?;
     if r.peer!=[0;6]{let m=r.peer;writeln!(out,"ax200_peer_bssid: {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",m[0],m[1],m[2],m[3],m[4],m[5])?;}
@@ -600,14 +603,17 @@ fn prepare_peer(l:&mut Live,r:&mut Report,b:scan::Bss)->Result<()>{
     let reply=send_long(board,data,base,s,r,Command::PeerSta,&peer::sta(b.bssid,p))?;
     if !peer::station_ok(&reply.bytes[..reply.len]){return Err("peer-station-rejected");}
     r.prep="management-queue-allocate";
-    let ring=peer::DmaLayout::from_total(data.pages.len()).ok_or("peer-queue-pages-missing")?.management;
+    let layout=peer::DmaLayout::from_total(data.pages.len()).ok_or("peer-queue-pages-missing")?;
+    let ring=layout.management;
     // Entire ring and byte-count table are zero; no queue write pointer
     // doorbell, TFD or packet is ever published by this preparation path.
-    for page in ring..ring+3{data.write(page*PAGE,&ZERO_PAGE);}
-    let tfd=base+(ring*PAGE)as u64;let bc=tfd+2*PAGE as u64;
-    let mut payload=[0;36];let (cmd,len)=peer::queue(p,tfd,bc,&mut payload)?;
+    for page in ring..=layout.management_bc{data.write(page*PAGE,&ZERO_PAGE);}
+    let tfd=base+(ring*PAGE)as u64;let bc=base+(layout.management_bc*PAGE)as u64;
+    r.queue_response=None;let mut payload=[0;36];let (cmd,len)=peer::queue(p,tfd,bc,&mut payload)?;
     let reply=send_long(board,data,base,s,r,cmd,&payload[..len])?;
-    let (id,wr)=peer::queue_reply(&reply.bytes[..reply.len])?;
+    let response=peer::QueueResponse::capture(&reply.bytes[..reply.len],15,if cmd==Command::QueueV3{3}else{0});
+    r.queue_response=Some(response);
+    let (id,wr)=response.decode()?;
     r.queue=id;r.queue_wr=wr;r.prep="management-queue-ready-unassociated";
     Ok(())
 }
@@ -619,7 +625,7 @@ fn transmit(l:&mut Live,r:&mut Report,frame:&[u8],management:bool)->Result<()>{
     if !l.session.tx_admitted{return Err("tx-station-not-admitted");}
     drain(l.board,&mut l.data,l.base,&mut l.session,r,None,&mut Reply::new())?;
     let layout=peer::DmaLayout::from_total(l.data.pages.len()).ok_or("tx-dma-layout-invalid")?;
-    let (queue,wr,ring)=if management{(r.queue,r.queue_wr,layout.management)}else{(r.data_q,r.data_wr,layout.data)};
+    let (queue,wr,ring,bc_page)=if management{(r.queue,r.queue_wr,layout.management,layout.management_bc)}else{(r.data_q,r.data_wr,layout.data,layout.data_bc)};
     if queue==0{return Err("tx-queue-unavailable");}
     let n=r.nvm.ok_or("tx-nvm-unavailable")?;
     let b=l.session.cache.entries[..l.session.cache.count].iter().find(|b|b.bssid==r.peer).ok_or("tx-peer-unavailable")?;
@@ -629,11 +635,11 @@ fn transmit(l:&mut Live,r:&mut Report,frame:&[u8],management:bool)->Result<()>{
         if l.session.profile.tx_response>6{0x100}else{0x0d}
     }else{return Err("tx-basic-rate-unsupported");};
     let antenna=1u32<<n.tx.trailing_zeros();let mut buf=[0;2048];
-    let page=layout.payload;let (desc,bc)=conn::tx(frame,queue,wr,rate|(antenna<<14),l.base+(page*PAGE)as u64,&mut buf)?;
-    let slot=usize::from(wr)&31;
+    let page=layout.payload;let slot=peer::ring_slot(wr,management);
+    let (desc,bc)=conn::tx(frame,queue,slot as u16,rate|(antenna<<14),l.base+(page*PAGE)as u64,&mut buf)?;
     l.data.write(page*PAGE,&buf[..frame.len()+24]);
     l.data.write(ring*PAGE+slot*wire::TX_DESCRIPTOR_BYTES,&desc);
-    l.data.write((ring+2)*PAGE+slot*2,&bc.to_le_bytes());
+    l.data.write(bc_page*PAGE+slot*2,&bc.to_le_bytes());
     let next=(wr+1)&255;l.session.tx_wait=Some((queue,next));l.session.tx_done=None;
     fence(Ordering::Release);l.board.write(hcmd::CSR_TX_DOORBELL,u32::from(next)|(u32::from(queue)<<16));
     let mut fault=None;
@@ -676,7 +682,7 @@ fn connect_peer(l:&mut Live,r:&mut Report,mut b:scan::Bss)->Result<()>{
     r.reg_policy="checking";
     let reg=refresh_regulatory(l.board,&mut l.data,l.base,&mut l.session,r)?;
     r.reg_policy=scan::station_admit(reg,n.station_2g,b)?;
-    if r.queue==0{prepare_peer(l,r,b)?;}else if r.peer!=b.bssid{return Err("association-peer-mismatch");}
+    if r.queue==0{if let Err(e)=prepare_peer(l,r,b){r.prep=e;return Err(e);}}else if r.peer!=b.bssid{return Err("association-peer-mismatch");}
     // Preparation performs another MCC exchange; use the final firmware
     // profile for admission before requesting radio time.
     let reg=refresh_regulatory(l.board,&mut l.data,l.base,&mut l.session,r)?;
@@ -722,11 +728,15 @@ fn connect_peer(l:&mut Live,r:&mut Report,mut b:scan::Bss)->Result<()>{
     station[36..38].copy_from_slice(&aid.to_le_bytes());
     let reply=send_long(l.board,&mut l.data,l.base,&mut l.session,r,Command::PeerSta,&station)?;
     if !peer::station_ok(&reply.bytes[..reply.len]){return Err("associated-station-rejected");}
-    let ring=peer::DmaLayout::from_total(l.data.pages.len()).ok_or("associated-dma-layout-invalid")?.data;let tfd=l.base+(ring*PAGE)as u64;let bc=tfd+2*PAGE as u64;
-    for i in ring..ring+3{l.data.write(i*PAGE,&ZERO_PAGE);}
-    let mut payload=[0;36];let (cmd,len)=peer::queue_tid(p,tfd,bc,0,&mut payload)?;
+    r.link="associated-data-queue-allocate";
+    let layout=peer::DmaLayout::from_total(l.data.pages.len()).ok_or("associated-dma-layout-invalid")?;
+    let ring=layout.data;let tfd=l.base+(ring*PAGE)as u64;let bc=l.base+(layout.data_bc*PAGE)as u64;
+    for i in ring..=layout.data_bc{l.data.write(i*PAGE,&ZERO_PAGE);}
+    r.queue_response=None;let mut payload=[0;36];let (cmd,len)=peer::queue_tid(p,tfd,bc,0,&mut payload)?;
     let reply=send_long(l.board,&mut l.data,l.base,&mut l.session,r,cmd,&payload[..len])?;
-    let (q,wr)=peer::queue_reply(&reply.bytes[..reply.len])?;
+    let response=peer::QueueResponse::capture(&reply.bytes[..reply.len],0,if cmd==Command::QueueV3{3}else{0});
+    r.queue_response=Some(response);
+    let (q,wr)=response.decode()?;
     if q==r.queue{return Err("associated-data-queue-conflict");}
     r.aid=aid;r.data_q=q;r.data_wr=wr;r.link="associated-eapol-ready";
     Ok(())

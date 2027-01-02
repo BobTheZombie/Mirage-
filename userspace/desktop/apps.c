@@ -977,7 +977,7 @@ static void draw_network(Canvas *c,Rect r,const Network *n){
     canvas_text(c,(Rect){r.x+12,r.y+8,r.w-228,28},"Wi-Fi",TEXT,2);
     int idle=n->child<=0&&!n->quarantined&&!n->closing&&!n->password_prompt;
     net_button(c,network_scan(r),n->connected?"Test":n->job==NET_SCAN?"Scanning":"Scan",(n->connected&&n->control_fd>=0)||(idle&&n->ready&&!n->prepared),0);
-    net_button(c,network_toggle(r),n->job==NET_CONNECT?"Disconnect":n->job==NET_ENABLE?"Enabling":n->job==NET_DISABLE?"Stopping":n->live?"Turn off":"Enable",(n->job==NET_CONNECT&&n->control_fd>=0)||(idle&&(n->live||(n->detected&&n->firmware_ready))),n->live);
+    net_button(c,network_toggle(r),n->job==NET_CONNECT?"Disconnect":n->job==NET_ENABLE?"Enabling":n->job==NET_DISABLE?"Stopping":n->live?"Turn off":!strncmp(n->message,"ERROR ",6)?"Retry":"Enable",(n->job==NET_CONNECT&&n->control_fd>=0)||(idle&&(n->live||(n->detected&&n->firmware_ready))),n->live);
     const char *status=n->connected?"Intel AX200 / Connected":n->job==NET_CONNECT?"Intel AX200 / Connecting":n->quarantined?"DMA quarantined; reboot required":
         n->job==NET_ENABLE?"Starting AX200 firmware...":n->job==NET_SCAN?"Listening for access points on 2.4 GHz...":
         n->job==NET_PREPARE?"Preparing selected peer...":n->job==NET_DISABLE?"Safely stopping wireless device...":!n->present?"Kernel network diagnostics unavailable":
@@ -1015,7 +1015,7 @@ static void draw_network(Canvas *c,Rect r,const Network *n){
         canvas_text(c,(Rect){rr.x+rr.w-110,rr.y+9,104,20},right,TEXT,1);
     }
     if(!n->count){
-        const char *empty=n->job==NET_SCAN?"Scanning...":n->complete?"No access points received":n->live?"Choose Scan to discover networks":"Wi-Fi is off";
+        const char *empty=n->job==NET_SCAN?"Scanning...":n->complete?"No access points received":n->live?"Choose Scan to discover networks":n->quarantined?"DMA quarantined; reboot required":!strncmp(n->message,"ERROR ",6)?"Adapter stopped after failure; press Retry, then Scan":"Wi-Fi is off";
         canvas_text(c,(Rect){r.x+16,r.y+106,r.w-32,24},empty,MUTED,1);
     }
     if(r.h>=162){

@@ -49,6 +49,18 @@ static int startup_status(void){
     if(fclose(f)||error||!found)return 1;
     return 0;
 }
+// Short, password-free hardware report suitable for a terminal screenshot.
+static int queue_status(void){
+    FILE *f=fopen("/proc/network","rb");if(!f){perror("/proc/network");return 1;}
+    char line[512];int found=0;
+    while(fgets(line,sizeof line,f)){
+        static const char *const fields[]={"wifi_transport:","ax200_dma_quarantined:","ax200_start_stage:","ax200_peer_api:","ax200_peer_stage:","ax200_queue_response:","ax200_peer_queue:","ax200_link_stage:","ax200_tx_completions:","ax200_data_queue:"};
+        for(size_t i=0;i<sizeof fields/sizeof fields[0];++i){
+            if(!strncmp(line,fields[i],strlen(fields[i]))){fputs(line,stdout);found=1;break;}
+        }
+    }
+    int error=ferror(f);return fclose(f)||error||!found;
+}
 static int dma_test(const char *path,int live){
     const size_t limit=2ul*1024*1024;
     uint8_t *data=malloc(limit+1);
@@ -123,6 +135,7 @@ invalid:
 static int wifi_cli(int argc,char **argv){
     const char *fw="/usr/lib/firmware/iwlwifi-cc-a0-72.ucode";
     if(argc==2&&!strcmp(argv[1],"status"))return startup_status();
+    if(argc==2&&!strcmp(argv[1],"queue-status"))return queue_status();
     if(argc==2&&!strcmp(argv[1],"enable"))return dma_test(fw,2);
     if(argc==3&&!strcmp(argv[1],"enable"))return dma_test(argv[2],2);
     if(argc==2&&!strcmp(argv[1],"disable"))return wifi_control(3);
@@ -131,7 +144,7 @@ static int wifi_cli(int argc,char **argv){
     if(argc==2&&!strcmp(argv[1],"results"))return scan_results();
     if(argc==3&&!strcmp(argv[1],"connect"))return wifi_connect(argv[2]);
     if(argc==3&&!strcmp(argv[1],"prepare"))return wifi_prepare(argv[2]);
-    fputs("usage: mirage-wifi status|enable [firmware]|disable|poll|scan|results|prepare BSSID|connect BSSID\n",stderr);
+    fputs("usage: mirage-wifi status|queue-status|enable [firmware]|disable|poll|scan|results|prepare BSSID|connect BSSID\n",stderr);
     return 2;
 }
 

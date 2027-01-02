@@ -59,7 +59,7 @@ pub fn time_event()->[u8;36]{
 pub fn tx(frame:&[u8],queue:u16,index:u16,rate:u32,base:u64,
           buf:&mut[u8;2048])->Result<([u8;TX_DESCRIPTOR_BYTES],u16)>{
     if !(25..=MAX_FRAME).contains(&frame.len())||queue==0||queue>=512||index>=256||base%4096!=0{return Err("tx-buffer-invalid");}
-    buf.fill(0);buf[0]=0x1c;p16(buf,2,((queue&31)<<8)|(index&31));p16(buf,4,frame.len()as u16);
+    buf.fill(0);buf[0]=0x1c;p16(buf,2,((queue&31)<<8)|index);p16(buf,4,frame.len()as u16);
     p32(buf,8,3); // explicit host rate; encryption disabled (software CCMP)
     p32(buf,20,rate);buf[24..48].copy_from_slice(&frame[..24]);buf[48..48+frame.len()-24].copy_from_slice(&frame[24..]);
     let mut tfd=ctx::command_descriptor(base,20).map_err(|_|"tx-tfd-address")?;
@@ -99,6 +99,7 @@ mod tests{
         let a=[2,1,2,3,4,5];let b=[4,1,2,3,4,5];let f=auth(a,b,2);
         let mut tmp=[0;2048];let (t,bc)=tx(&f,1,31,0x4000,0x2000,&mut tmp).unwrap();
         assert_eq!(bc,8);assert_eq!(u16_at(&t,0),3);assert_eq!(tmp[0],0x1c);assert_eq!(u16_at(&tmp,2),0x11f);
+        tx(&f,1,255,0x4000,0x2000,&mut tmp).unwrap();assert_eq!(u16_at(&tmp,2),0x1ff);
         assert!(rsn_psk(&RSN[2..]));let mut x=RSN;x[20]=64;assert!(!rsn_psk(&x[2..]));
     }
 }

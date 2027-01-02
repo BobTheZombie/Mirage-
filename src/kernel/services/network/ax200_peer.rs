@@ -3,16 +3,31 @@
 //! fw/api/{phy-ctxt,binding,sta,txq,datapath}.h). No TX descriptors are
 //! published, no data doorbell is written and no key is installed.
 use super::{ax200_scan::Profile,ax200_hcmd::{Command,u16_at,u32_at}};
-pub const EXTRA_PAGES:usize=8; // command scratch, management/data TFD and BC, TX payload page
+// AX200 (22000) TVQM: management rings use 16 entries; the normal data
+// ring uses the transport maximum of 256. The scheduler pointer is 8-bit,
+// independent of the ring's number of allocated descriptors.
+pub const MANAGEMENT_ENTRIES:usize=16;
+pub const DATA_ENTRIES:usize=256;
+const PAGE:usize=super::ax200_context::PAGE;
+const TFD_BYTES:usize=super::ax200_context::TX_DESCRIPTOR_BYTES;
+const MANAGEMENT_PAGES:usize=MANAGEMENT_ENTRIES*TFD_BYTES/PAGE;
+const DATA_PAGES:usize=DATA_ENTRIES*TFD_BYTES/PAGE;
+pub const EXTRA_PAGES:usize=1+MANAGEMENT_PAGES+1+DATA_PAGES+1+1;
+pub fn ring_entries(management:bool)->usize{if management{MANAGEMENT_ENTRIES}else{DATA_ENTRIES}}
+pub fn ring_slot(pointer:u16,management:bool)->usize{usize::from(pointer)&(ring_entries(management)-1)}
 /// All indexes are relative to the same owned contiguous staging span.
 /// Firmware occupies [0, command); no queue may overlap the firmware map.
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub struct DmaLayout{pub command:usize,pub management:usize,pub data:usize,pub payload:usize}
+pub struct DmaLayout{pub command:usize,pub management:usize,pub management_bc:usize,pub data:usize,pub data_bc:usize,pub payload:usize}
 impl DmaLayout{
     pub fn from_total(total:usize)->Option<Self>{
         let command=total.checked_sub(EXTRA_PAGES)?;
         if command<super::ax200_context::FW_FIRST||total>super::ax200_context::MAX_PAGES{return None;}
-        Some(Self{command,management:command+1,data:command+4,payload:command+7})
+        let management=command+1;
+        let management_bc=management+MANAGEMENT_PAGES;
+        let data=management_bc+1;
+        let data_bc=data+DATA_PAGES;
+        Some(Self{command,management,management_bc,data,data_bc,payload:data_bc+1})
     }
     pub fn for_firmware(total:usize,firmware_end:usize)->Option<Self>{
         let layout=Self::from_total(total)?;
@@ -65,23 +80,38 @@ pub fn sta(bssid:[u8;6],p:Profile)->[u8;48]{
     b
 }
 pub fn queue_tid(p:Profile,tfd:u64,bc:u64,tid:u8,out:&mut[u8;36])->Result<(Command,usize)>{
-    if tfd==0||bc==0||tfd%4096!=0||bc%4096!=0||tfd.checked_add(8192)!=Some(bc)||bc.checked_add(4096).is_none_or(|end|end>1u64<<39){return Err("peer-queue-address-invalid");}
+    let management=match tid{15=>true,0=>false,_=>return Err("peer-queue-tid-invalid")};
+    let bytes=(ring_entries(management)*TFD_BYTES)as u64;
+    if tfd==0||bc==0||tfd%PAGE as u64!=0||bc%PAGE as u64!=0||tfd.checked_add(bytes)!=Some(bc)||bc.checked_add(PAGE as u64).is_none_or(|end|end>1u64<<39){return Err("peer-queue-address-invalid");}
+    let size_code=ring_entries(management).trailing_zeros()-3;
     out.fill(0);
     if p.queue_version==3{
-        // operation ADD=0, station mask, management TID 15, exponent 2
-        put32(out,4,1<<1);out[8]=tid;put32(out,16,2);put64(out,20,bc);put64(out,28,tfd);
+        // operation ADD=0, station mask, TID and log2(entries)-3
+        put32(out,4,1<<1);out[8]=tid;put32(out,16,size_code);put64(out,20,bc);put64(out,28,tfd);
         Ok((Command::QueueV3,36))
     }else if matches!(p.queue_version,0|UNKNOWN){
-        out[0]=1;out[1]=tid;put16(out,2,1);put32(out,4,2);put64(out,8,bc);put64(out,16,tfd);
+        out[0]=1;out[1]=tid;put16(out,2,1);put32(out,4,size_code);put64(out,8,bc);put64(out,16,tfd);
         Ok((Command::QueueLegacy,24))
     }else{Err("peer-queue-api-unsupported")}
 }
 pub fn queue(p:Profile,tfd:u64,bc:u64,out:&mut[u8;36])->Result<(Command,usize)>{queue_tid(p,tfd,bc,15,out)}
-pub fn queue_reply(b:&[u8])->Result<(u16,u16)>{
-    if b.len()!=8||u16_at(b,2)!=0{return Err("peer-queue-response-rejected");}
-    let id=u16_at(b,0);let wr=u16_at(b,4);
-    if id==0||id>=512||wr>=256||u16_at(b,6)!=0{return Err("peer-queue-response-invalid");}
-    Ok((id,wr))
+/// Keep the matched response even if allocation failed. Reserved bits
+/// are not status; never manufacture a queue ID or accept failure flags.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct QueueResponse{pub len:usize,pub id:u16,pub flags:u16,pub pointer:u16,pub reserved:u16,pub tid:u8,pub api:u8}
+impl QueueResponse{
+    pub fn capture(b:&[u8],tid:u8,api:u8)->Self{
+        let word=|at:usize|b.get(at..at+2).map_or(0,|v|u16_at(v,0));
+        Self{len:b.len(),id:word(0),flags:word(2),pointer:word(4),reserved:word(6),tid,api}
+    }
+    pub fn decode(self)->Result<(u16,u16)>{
+        if self.len!=8{return Err("peer-queue-response-size");}
+        if self.flags!=0{return Err("peer-queue-firmware-flags");}
+        // Queue zero belongs to the host command transport. AX200 has
+        // 512 scheduler queues and a 256-entry hardware pointer space.
+        if self.id==0||self.id>=512{return Err("peer-queue-id-invalid");}
+        Ok((self.id,self.pointer&255))
+    }
 }
 pub fn binding_ok(b:&[u8])->bool{b.len()==4&&u32_at(b,0)==0}
 pub fn station_ok(b:&[u8])->bool{b.len()==4&&u32_at(b,0)&255==1}
@@ -96,8 +126,11 @@ mod tests{
         let l=DmaLayout::for_firmware(total,firmware_end).unwrap();
         assert_eq!(l.command,firmware_end);
         assert_eq!(l.management,l.command+1);
-        assert_eq!(l.data,l.management+3);
-        assert_eq!(l.payload,l.data+3);
+        assert_eq!(l.management_bc,l.management+1);
+        assert_eq!(l.data,l.management_bc+1);
+        assert_eq!(l.data_bc,l.data+16);
+        assert_eq!(l.payload,l.data_bc+1);
+        assert_eq!(EXTRA_PAGES,21);
         assert_eq!(l.payload,total-1);
         assert_eq!(DmaLayout::from_total(total),Some(l));
         // The former last-page check mistakes payload for command scratch.
@@ -110,8 +143,25 @@ mod tests{
         let mut b=[0;40];assert_eq!(phy(p(),11,3,3,&mut b).unwrap(),32);
         assert_eq!(u32_at(&b,8),11);assert_eq!(b[12],1);assert_eq!(u32_at(&b,20),0);
         assert_eq!(u32_at(&rlc(3).unwrap(),4),0x2806);
-        let mut q=[0;36];assert_eq!(queue(p(),0x10000,0x12000,&mut q).unwrap(),(Command::QueueV3,36));
-        assert_eq!(u32_at(&q,4),2);assert_eq!(q[8],15);assert_eq!(u32_at(&q,16),2);
-        assert_eq!(queue_reply(&[4,0,0,0,7,0,0,0]).unwrap(),(4,7));assert!(queue_reply(&[0;8]).is_err());
+        let mut q=[0;36];assert_eq!(queue(p(),0x10000,0x11000,&mut q).unwrap(),(Command::QueueV3,36));
+        assert_eq!(u32_at(&q,4),2);assert_eq!(q[8],15);assert_eq!(u32_at(&q,16),1);
+        let legacy=Profile{queue_version:UNKNOWN,..p()};
+        assert_eq!(queue(legacy,0x10000,0x11000,&mut q).unwrap(),(Command::QueueLegacy,24));
+        assert_eq!(&q[..8],&[1,15,1,0,1,0,0,0]);
+        assert_eq!(queue_tid(p(),0x10000,0x20000,0,&mut q).unwrap(),(Command::QueueV3,36));
+        assert_eq!(u32_at(&q,16),5);
+        assert_eq!(queue_tid(legacy,0x10000,0x20000,0,&mut q).unwrap(),(Command::QueueLegacy,24));
+        assert_eq!(u32_at(&q,4),5);
+        assert!(queue_tid(p(),0x10000,0x12000,15,&mut q).is_err());
+        assert!(queue_tid(p(),0x10000,0x12000,0,&mut q).is_err());
+        assert_eq!(ring_slot(255,true),15);assert_eq!(ring_slot(255,false),255);
+    }
+    #[test]fn queue_response(){
+        let parse=|b:&[u8]|QueueResponse::capture(b,15,3);
+        assert_eq!(parse(&[4,0,0,0,7,1,9,0]).decode(),Ok((4,7)));
+        assert_eq!(parse(&[4,0,1,0,0,0,0,0]).decode(),Err("peer-queue-firmware-flags"));
+        assert_eq!(parse(&[4,0,0,0]).decode(),Err("peer-queue-response-size"));
+        assert_eq!(parse(&[0;8]).decode(),Err("peer-queue-id-invalid"));
+        assert_eq!(parse(&[0,2,0,0,0,0,0,0]).decode(),Err("peer-queue-id-invalid"));
     }
 }

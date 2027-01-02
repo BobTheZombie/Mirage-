@@ -102,3 +102,33 @@ Additional diagnostics: ax200_nvm_2g, ax200_reg_tx and the exact
 ax200_link_stage in Aurora and mirage-wifi. Host coverage includes world AP
 station admission, non-world passive denial, invalid/indoor/radar/unsupported
 bandwidth denial, beacon origin check and MCC notification decoding.
+
+## AX200 TVQM allocation and recovery correction
+
+After the world-profile fix the Dell reached the management queue response but
+reported `peer-queue-response-rejected`, which previously combined bad payload
+size and nonzero firmware flags. Match the v6.1 22000 transport: 16-entry
+management TFD ring (size code 1), 256-entry data ring (size code 5). Both
+legacy and version 3 commands use their respective ABI and the shared DMA
+layout reserves the full ring extents, separate byte-count tables and payload.
+The management descriptor index wraps at 16 and data at 256; the scheduler
+write pointer wraps at 256 and the TX command sequence uses the descriptor
+index. A matched reply must be eight bytes, have no failure flags and identify
+a valid non-command queue. Mask the initial scheduler pointer to eight bits;
+the reserved word is not a status field.
+
+The driver captures the actual reply before validation and retains it across
+safe stop/quarantine. Run `mirage-wifi queue-status` **before** re-enabling
+after a failed attempt to get the API, TID, payload length, queue ID, flags,
+pointer, reserved word and exact failing stage. The UI now distinguishes a
+failed adapter from a user-disabled adapter and offers Retry when safe; this
+re-enables the firmware but does not reuse credentials or claim a connection.
+DMA ownership and stop/quarantine checks remain unchanged.
+
+Reference: Linux v6.1 iwlwifi
+[`fw/api/txq.h`](https://github.com/torvalds/linux/blob/v6.1/drivers/net/wireless/intel/iwlwifi/fw/api/txq.h),
+[`queue/tx.c`](https://github.com/torvalds/linux/blob/v6.1/drivers/net/wireless/intel/iwlwifi/queue/tx.c),
+[`mvm/sta.c`](https://github.com/torvalds/linux/blob/v6.1/drivers/net/wireless/intel/iwlwifi/mvm/sta.c),
+and [`cfg/22000.c`](https://github.com/torvalds/linux/blob/v6.1/drivers/net/wireless/intel/iwlwifi/cfg/22000.c).
+This is an ABI correction, not hardware confirmation of a successful
+association. The original screenshot did not provide the exact queue reply.

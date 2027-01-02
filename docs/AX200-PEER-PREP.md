@@ -17,9 +17,9 @@ with zero published TX descriptors. Disable then enable to select another
 peer or scan again. Do not use another person's network without permission.
 
 The existing root/capability checks and identity-DMA admission still apply;
-no translated domain is claimed. A live boot reserves three additional pages
-(two 32-entry TFH TFD pages and one byte-count page), plus the previous command
-scratch page. No ring doorbell is written. Recheck firmware profile, actual
+no translated domain is claimed. A live boot reserves a 21-page tail: command scratch, one 16-entry
+management TFD page, management byte-count page, 16 pages for a 256-entry
+data ring, data byte-count page, and one TX payload page. No ring doorbell is written. Recheck firmware profile, actual
 scan cache and refreshed NVM/MCC 2.4 GHz channel admission before provisioning
 PHY, binding, unassociated MAC, station and management TX queue. Errors stop
 the device or keep DMA memory quarantined if quiescence cannot be proved.
