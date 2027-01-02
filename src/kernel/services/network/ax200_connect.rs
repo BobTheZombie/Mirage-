@@ -54,6 +54,26 @@ pub fn time_event()->[u8;36]{
     let mut b=[0;36];p32(&mut b,4,1);p32(&mut b,16,500);p32(&mut b,24,1);
     p32(&mut b,28,9800);b[32]=1;p16(&mut b,34,0x803);b
 }
+/// API 72 SESSION_PROTECTION_CMD v1 (MAC_CONF group 3, command 5).
+/// BSS MAC context zero/color zero, association configuration zero, ADD,
+/// 900 ms converted to TU. No repeat or interval for association.
+pub fn session_protection()->[u8;24]{
+    let mut b=[0;24];p32(&mut b,4,1);p32(&mut b,12,900_000/1024);b
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum ProtectionNotice{Started,Ended,Denied}
+/// Notification v2 has four little-endian u32 values:
+/// MAC ID, status, start, configuration ID. Match our only MAC and
+/// association configuration before using it as proof of radio time.
+pub fn protection_notice(b:&[u8])->Option<ProtectionNotice>{
+    if b.len()!=16||u32_at(b,0)!=0||u32_at(b,12)!=0{return None;}
+    match (u32_at(b,4),u32_at(b,8)){
+        (1,1)=>Some(ProtectionNotice::Started),
+        (1,0)=>Some(ProtectionNotice::Ended),
+        (0,0|1)=>Some(ProtectionNotice::Denied),
+        _=>None
+    }
+}
 /// Three transfer buffers: 20-byte command prefix (device scratch),
 /// 28-byte command/MAC remainder, body. No DMA outside owned page.
 pub fn tx(frame:&[u8],queue:u16,index:u16,rate:u32,base:u64,
@@ -97,6 +117,15 @@ pub fn data_tx(f:&[u8],mac:[u8;6],ap:[u8;6])->bool{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn session_protection_wire(){
+        assert_eq!(session_protection(),[0,0,0,0,1,0,0,0,0,0,0,0,0x6e,3,0,0,0,0,0,0,0,0,0,0]);
+        let mut n=[0u8;16];p32(&mut n,4,1);p32(&mut n,8,1);
+        assert_eq!(protection_notice(&n),Some(ProtectionNotice::Started));
+        p32(&mut n,8,0);assert_eq!(protection_notice(&n),Some(ProtectionNotice::Ended));
+        p32(&mut n,4,0);assert_eq!(protection_notice(&n),Some(ProtectionNotice::Denied));
+        p32(&mut n,0,1);assert_eq!(protection_notice(&n),None);
+        assert_eq!(protection_notice(&n[..15]),None);
+    }
     #[test]fn completion_matching(){
         let mut b=[0;48];b[0]=1;p16(&mut b,36,1);b[40]=1;p32(&mut b,44,0x100);
         assert_eq!(tx_result(&b,1,0),Some(1));

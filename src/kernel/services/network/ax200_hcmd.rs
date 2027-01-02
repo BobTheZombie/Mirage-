@@ -9,9 +9,9 @@ pub const MAX_REPLY:usize=512;
 pub const CSR_TX_DOORBELL:u64=0x460;
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub enum Command{InitConfig,NvmComplete,NvmInfo,TxAnt,Mcc,AuxSta,ScanConfig,MacContext,ScanRequest,Phy,Binding,PeerSta,QueueLegacy,QueueV3,Rlc,TimeEvent}
+pub enum Command{InitConfig,NvmComplete,NvmInfo,TxAnt,Mcc,AuxSta,ScanConfig,MacContext,ScanRequest,Phy,Binding,PeerSta,QueueLegacy,QueueV3,Rlc,TimeEvent,SessionProtection}
 impl Command{
-    pub fn id(self)->(u8,u8){match self{Self::InitConfig=>(2,3),Self::NvmComplete=>(12,0),Self::NvmInfo=>(12,2),Self::TxAnt=>(1,0x98),Self::Mcc=>(1,0xc8),Self::AuxSta=>(1,0x18),Self::ScanConfig=>(1,0x0c),Self::MacContext=>(1,0x28),Self::ScanRequest=>(1,0x0d),Self::Phy=>(1,8),Self::Binding=>(1,0x2b),Self::PeerSta=>(1,0x18),Self::QueueLegacy=>(1,0x1d),Self::QueueV3=>(5,0x17),Self::Rlc=>(5,8),Self::TimeEvent=>(1,0x29)}}
+    pub fn id(self)->(u8,u8){match self{Self::InitConfig=>(2,3),Self::NvmComplete=>(12,0),Self::NvmInfo=>(12,2),Self::TxAnt=>(1,0x98),Self::Mcc=>(1,0xc8),Self::AuxSta=>(1,0x18),Self::ScanConfig=>(1,0x0c),Self::MacContext=>(1,0x28),Self::ScanRequest=>(1,0x0d),Self::Phy=>(1,8),Self::Binding=>(1,0x2b),Self::PeerSta=>(1,0x18),Self::QueueLegacy=>(1,0x1d),Self::QueueV3=>(5,0x17),Self::Rlc=>(5,8),Self::TimeEvent=>(1,0x29),Self::SessionProtection=>(3,5)}}
     pub fn encode(self,index:usize)->Option<[u8;12]>{
         if index>=TX_ENTRIES||!matches!(self,Self::InitConfig|Self::NvmComplete|Self::NvmInfo){return None;}
         let (group,opcode)=self.id();
@@ -151,6 +151,11 @@ mod tests{
         let d=long_descriptor(0x2000,n).unwrap();
         assert_eq!(u16_at(&d,0),2);assert_eq!(u16_at(&d,2),20);assert_eq!(u16_at(&d,12),20);
         assert_eq!(u32_at(&d,14),0x2014);assert!(long_descriptor(0x2001,n).is_none());
+        let n=long_command(Command::SessionProtection,21,&[0;24],&mut b).unwrap();
+        assert_eq!(n,32);assert_eq!(&b[..8],&[5,3,21,0,24,0,0,0]);
+        let p=Packet::parse(&[4,0,0,0,5,3,21,0],PAGE).unwrap().unwrap();
+        assert!(p.completes(Command::SessionProtection,21));
+        assert!(!p.completes(Command::TimeEvent,21));
     }
     #[test]fn owned_rx_repost_and_wrap(){
         let mut r=RxCursor::new();assert_eq!(r.count(8),Ok(8));

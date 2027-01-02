@@ -7,6 +7,8 @@ pub const MAX_BSS:usize=16;
 const UNKNOWN:u8=255;
 type Result<T>=core::result::Result<T,&'static str>;
 
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum ProtectionApi{SessionV1,LegacyTimeEvent}
 #[derive(Clone,Copy)]
 pub struct Profile{
     pub scan_version:u8,pub config_version:u8,pub sta_version:u8,
@@ -16,10 +18,13 @@ pub struct Profile{
     pub mcc_ax:bool,pub reduced:bool,
     pub phy_version:u8,pub binding_version:u8,pub rlc_version:u8,pub queue_version:u8,
     pub ultra:bool,pub binding_cdb:bool,pub mld:bool,pub tx_version:u8,pub tx_response:u8,
+    pub session_prot:bool,pub session_prot_cmd:u8,pub session_prot_notif:u8,
+    pub time_event_cmd:u8,pub time_event_notif:u8,
 }
 impl Profile{
     pub const fn empty()->Self{Self{scan_version:UNKNOWN,config_version:UNKNOWN,sta_version:UNKNOWN,mcc_version:UNKNOWN,mac_version:UNKNOWN,
-        n_channels:0,ext_channels:false,adaptive:false,adaptive2:false,sta_type:false,lar:false,umac:false,wifi_mcc:false,mcc_ax:false,reduced:false,phy_version:UNKNOWN,binding_version:UNKNOWN,rlc_version:UNKNOWN,queue_version:UNKNOWN,ultra:false,binding_cdb:false,mld:false,tx_version:UNKNOWN,tx_response:UNKNOWN}}
+        n_channels:0,ext_channels:false,adaptive:false,adaptive2:false,sta_type:false,lar:false,umac:false,wifi_mcc:false,mcc_ax:false,reduced:false,phy_version:UNKNOWN,binding_version:UNKNOWN,rlc_version:UNKNOWN,queue_version:UNKNOWN,ultra:false,binding_cdb:false,mld:false,tx_version:UNKNOWN,tx_response:UNKNOWN,
+        session_prot:false,session_prot_cmd:UNKNOWN,session_prot_notif:UNKNOWN,time_event_cmd:UNKNOWN,time_event_notif:UNKNOWN}}
     pub fn parse(blob:&[u8])->Result<Self>{
         let fw=Firmware::parse(blob).map_err(|_|"scan-firmware-invalid")?;
         let mut p=Self::empty();let mut versions=false;let mut wide=[false;9];
@@ -34,7 +39,7 @@ impl Profile{
                         if index==1{p.adaptive|=bits&1!=0;p.adaptive2|=bits&(1<<10)!=0;p.reduced|=bits&(1<<24)!=0;p.ext_channels|=bits&(1<<26)!=0;}
                     }else{
                         if index==0{p.lar|=bits&(1<<1)!=0;p.umac|=bits&(1<<2)!=0;p.wifi_mcc|=bits&(1<<29)!=0;}
-                        if index==1{p.binding_cdb|=bits&(1<<7)!=0;p.ultra|=bits&(1<<16)!=0;}
+                        if index==1{p.binding_cdb|=bits&(1<<7)!=0;p.ultra|=bits&(1<<16)!=0;p.session_prot|=bits&(1<<22)!=0;}
                         if index==2{p.mcc_ax|=bits&(1<<25)!=0;}
                         if index==3{p.mld|=bits&(1<<14)!=0;}
                     }
@@ -44,11 +49,17 @@ impl Profile{
                     if versions||r.bytes.len()%4!=0{return Err("scan-command-version-tlv-shape");}
                     versions=true;
                     for v in r.bytes.chunks_exact(4){
+                        if v[1]==3{
+                            match v[0]{5=>p.session_prot_cmd=v[2],0xfb=>p.session_prot_notif=v[3],_=>{}}
+                            continue;
+                        }
                         if v[1]==5{
                             match v[0]{8=>p.rlc_version=v[2],0x17=>p.queue_version=v[2],_=>{}}
                             continue;
                         }
                         if v[1]!=0&&v[1]!=1{continue;}
+                        if v[0]==0x29{p.time_event_cmd=v[2];continue;}
+                        if v[0]==0x2a{p.time_event_notif=v[3];continue;}
                         if v[0]==0x1c{if v[1]==1||p.tx_version==UNKNOWN{p.tx_version=v[2];p.tx_response=v[3];}continue;}
                         let (i,slot)=match v[0]{0x0c=>(0,&mut p.config_version),0x0d=>(1,&mut p.scan_version),0x18=>(2,&mut p.sta_version),
                             0xc8=>(3,&mut p.mcc_version),0x28=>(4,&mut p.mac_version),8=>(5,&mut p.phy_version),0x2b=>(6,&mut p.binding_version),_=>continue};
@@ -76,6 +87,17 @@ impl Profile{
         if !matches!(self.scan_version,8|9|12|14|15|UNKNOWN){return Err("scan-request-version-unsupported");}
         if matches!(self.scan_version,8|9|UNKNOWN)&&(!self.adaptive2||self.n_channels<11){return Err("scan-legacy-layout-unverified");}
         Ok(())
+    }
+    /// Firmware advertises capability 54 for the new MAC_CONF session
+    /// command. Never fall back to the obsolete command when that bit is
+    /// set or the old API is absent; fail before programming a peer.
+    pub fn protection_api(self)->Result<ProtectionApi>{
+        if self.session_prot{
+            if self.session_prot_cmd==1&&self.session_prot_notif==2{Ok(ProtectionApi::SessionV1)}
+            else{Err("association-session-protection-api-unsupported")}
+        }else if self.time_event_cmd==2&&matches!(self.time_event_notif,1|2){
+            Ok(ProtectionApi::LegacyTimeEvent)
+        }else{Err("association-time-event-api-unsupported")}
     }
     pub fn aux_needed(self)->bool{self.sta_version<12||self.sta_version==UNKNOWN}
 }
@@ -251,6 +273,20 @@ mod tests{
         assert_eq!(u16_at(&b,8),0x842);assert_eq!(b[45],2);assert_eq!(&b[48..56],&[0,0,0,0,1,1,1,0]);
         assert_eq!(b[60],3);assert_eq!(b[602],1);assert!(b[612..n].iter().all(|&x|x==0));
         assert!(request(p,9,0x800,&mut b).is_err());
+    }
+    #[test]fn api72_session_protection_tlv(){
+        // The matching cc-a0 API-72 release advertises capability word
+        // 1 bit 22 and these exact command/notification version tuples.
+        let mut fw=[0u8;124];put32(&mut fw,4,0x0a4c5749);put32(&mut fw,72,72);
+        put32(&mut fw,88,30);put32(&mut fw,92,8);put32(&mut fw,96,1);put32(&mut fw,100,0xbf7ffaee);
+        put32(&mut fw,104,48);put32(&mut fw,108,12);
+        fw[112..124].copy_from_slice(&[5,3,1,0,0xfb,3,99,2,0x2a,0,99,2]);
+        let p=Profile::parse(&fw).unwrap();
+        assert_eq!(p.protection_api(),Ok(ProtectionApi::SessionV1));
+        assert_eq!(p.time_event_cmd,UNKNOWN);
+        assert!(Profile{session_prot_notif:1,..p}.protection_api().is_err());
+        assert!(Profile{session_prot:false,..p}.protection_api().is_err());
+        assert_eq!(Profile{session_prot:false,time_event_cmd:2,..p}.protection_api(),Ok(ProtectionApi::LegacyTimeEvent));
     }
     #[test]fn dell_api72_passive_profile(){
         let p=Profile{scan_version:15,config_version:5,sta_version:12,mac_version:5,mcc_version:5,

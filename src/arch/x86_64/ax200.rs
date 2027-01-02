@@ -25,14 +25,14 @@ const ID:u32=0x2723_8086;
 #[derive(Clone,Copy)]
 struct Board{pci:PciProbeFunction,base:u64,bytes:u64,first:u64,second:u64,command:u16,raw_low:u32,raw_high:u32,revision:u32,rf:u32,gp:u32}
 #[derive(Clone,Copy)]
-struct Report{stage:&'static str,irq:u32,gp:u32,reset:u32,alive:u16,rx:usize,quarantined:bool,live:bool,init:bool,commands:u32,responses:u32,nvm:Option<NvmInfo>,mac:[u8;6],prep:&'static str,peer:[u8;6],channel:u8,queue:u16,queue_wr:u16,link:&'static str,aid:u16,data_q:u16,data_wr:u16,tx_count:u32,tx_status:u8,rx_data:u32,reg_country:u16,reg_valid:u16,reg_station:u16,reg_active:u16,reg_policy:&'static str,reg_hint:u16,reg_source:u8,queue_response:Option<peer::QueueResponse>,management_response:Option<peer::QueueResponse>,management_completed:bool,data_completed:bool}
-const EMPTY:Report=Report{stage:"not-attempted",irq:0,gp:0,reset:0,alive:0,rx:0,quarantined:false,live:false,init:false,commands:0,responses:0,nvm:None,mac:[0;6],prep:"not-attempted",peer:[0;6],channel:0,queue:0,queue_wr:0,link:"not-associated",aid:0,data_q:0,data_wr:0,tx_count:0,tx_status:0,rx_data:0,reg_country:0,reg_valid:0,reg_station:0,reg_active:0,reg_policy:"not-attempted",reg_hint:0,reg_source:0,queue_response:None,management_response:None,management_completed:false,data_completed:false};
+struct Report{stage:&'static str,irq:u32,gp:u32,reset:u32,alive:u16,rx:usize,quarantined:bool,live:bool,init:bool,commands:u32,responses:u32,nvm:Option<NvmInfo>,mac:[u8;6],prep:&'static str,peer:[u8;6],channel:u8,queue:u16,queue_wr:u16,link:&'static str,aid:u16,data_q:u16,data_wr:u16,tx_count:u32,tx_status:u8,rx_data:u32,reg_country:u16,reg_valid:u16,reg_station:u16,reg_active:u16,reg_policy:&'static str,reg_hint:u16,reg_source:u8,queue_response:Option<peer::QueueResponse>,management_response:Option<peer::QueueResponse>,management_completed:bool,data_completed:bool,last_cmd:Option<Command>,last_cmd_slot:usize,last_cmd_completed:bool,failure_at:&'static str,protection_started:bool,protection_state:&'static str}
+const EMPTY:Report=Report{stage:"not-attempted",irq:0,gp:0,reset:0,alive:0,rx:0,quarantined:false,live:false,init:false,commands:0,responses:0,nvm:None,mac:[0;6],prep:"not-attempted",peer:[0;6],channel:0,queue:0,queue_wr:0,link:"not-associated",aid:0,data_q:0,data_wr:0,tx_count:0,tx_status:0,rx_data:0,reg_country:0,reg_valid:0,reg_station:0,reg_active:0,reg_policy:"not-attempted",reg_hint:0,reg_source:0,queue_response:None,management_response:None,management_completed:false,data_completed:false,last_cmd:None,last_cmd_slot:0,last_cmd_completed:false,failure_at:"none",protection_started:false,protection_state:"not-requested"};
 static BOARD:SpinLock<Option<Board>>=SpinLock::new(None);
 static PROBE:SpinLock<&'static str>=SpinLock::new("not-probed");
 static REPORT:SpinLock<Report>=SpinLock::new(EMPTY);
 static RUN:SpinLock<()>=SpinLock::new(());
 struct Session{cursor:RxCursor,tx:usize,init:bool,profile:Profile,configured:bool,uid:u32,scan_active:bool,
-    scan_complete:Option<u8>,channels:u16,cache:Cache,regulatory:u16,te:Option<(u32,u32,u32)>,tx_wait:Option<(u16,u16)>,tx_done:Option<u8>,mgmt_wait:u8,mgmt_reply:Option<Result<u16>>,beacon:Option<scan::Bss>,capture:bool,inbox:Vec<Vec<u8>>,pending_mcc:Option<(u16,u8)>,tx_admitted:bool,scan_finished_at:u64}
+    scan_complete:Option<u8>,channels:u16,cache:Cache,regulatory:u16,te:Option<(u32,u32,u32)>,tx_wait:Option<(u16,u16)>,tx_done:Option<u8>,mgmt_wait:u8,mgmt_reply:Option<Result<u16>>,beacon:Option<scan::Bss>,capture:bool,inbox:Vec<Vec<u8>>,pending_mcc:Option<(u16,u8)>,tx_admitted:bool,scan_finished_at:u64,session_protection_requested:bool,protection_notice:Option<conn::ProtectionNotice>}
 #[derive(Clone,Copy)]
 struct Discovery{stage:&'static str,profile:Profile,country:u16,channels:u16,cache:Cache}
 const SCAN_EMPTY:Discovery=Discovery{stage:"not-attempted",profile:Profile::empty(),country:0,channels:0,cache:Cache::new()};
@@ -164,7 +164,13 @@ pub(crate) fn diagnostics(out:&mut impl Write)->core::fmt::Result{
     if let Some(b)=*BOARD.lock(){writeln!(out,"ax200_csr: hw_rev={:#x} rf_id={:#x} gp={:#x} bar={:#x}+{:#x} pci_command={:#x}",
         b.revision,b.rf,b.gp,b.base,b.bytes,b.command)?;}
     writeln!(out,"ax200_last_registers: irq={:#x} gp={:#x} reset={:#x}",r.irq,r.gp,r.reset)?;
+    if let Some(cmd)=r.last_cmd{
+        let (group,opcode)=cmd.id();
+        writeln!(out,"ax200_host_command_last: group={:#04x} opcode={:#04x} index={} completed={}",group,opcode,r.last_cmd_slot,r.last_cmd_completed)?;
+    }
+    writeln!(out,"ax200_fault_at: {}\nax200_session_protection: started={} state={}",r.failure_at,r.protection_started,r.protection_state)?;
     let d=*SCAN.lock();let p=d.profile;
+    writeln!(out,"ax200_protection_api: capability={} cmd={} notif={} legacy_cmd={} legacy_notif={}",p.session_prot,p.session_prot_cmd,p.session_prot_notif,p.time_event_cmd,p.time_event_notif)?;
     writeln!(out,"access_point_scan: {}\nax200_scan_stage: {}\nax200_scan_api: request={} config={} station={} mac={} mcc={} reduced={} lar={} umac={} adaptive2={} max_channels={}",
         if r.live&&d.stage=="complete"{"passive-complete"}else if r.live&&p.admit().is_ok(){"passive-ready"}else if r.live{"passive-unsupported"}else{"offline"},
         d.stage,p.scan_version,p.config_version,p.sta_version,p.mac_version,p.mcc_version,p.reduced,p.lar,p.umac,p.adaptive2,p.n_channels)?;
@@ -259,7 +265,7 @@ fn boot_core(data:&mut Staging,physical:u64,command_page:Option<usize>)->(bool,b
     }
     // Check live remapping before exposing a physical address.
     if let Err(e)=dma_remap::ax200_identity_admission(){r.stage=e;*REPORT.lock()=r;return(false,false,None);}
-    let mut session=Session{cursor:RxCursor::new(),tx:0,init:false,profile:Profile::empty(),configured:false,uid:0,scan_active:false,scan_complete:None,channels:0,cache:Cache::new(),regulatory:0,te:None,tx_wait:None,tx_done:None,mgmt_wait:0,mgmt_reply:None,beacon:None,capture:false,inbox:Vec::new(),pending_mcc:None,tx_admitted:false,scan_finished_at:0};
+    let mut session=Session{cursor:RxCursor::new(),tx:0,init:false,profile:Profile::empty(),configured:false,uid:0,scan_active:false,scan_complete:None,channels:0,cache:Cache::new(),regulatory:0,te:None,tx_wait:None,tx_done:None,mgmt_wait:0,mgmt_reply:None,beacon:None,capture:false,inbox:Vec::new(),pending_mcc:None,tx_admitted:false,scan_finished_at:0,session_protection_requested:false,protection_notice:None};
     let mut attempted=false;let mut enabled=false;let mut started=false;let mut touched=false;
     let result=(||->Result<()>{
         board.enable(false)?;enabled=true;
@@ -383,7 +389,13 @@ impl Reply{fn new()->Self{Self{bytes:[0;hcmd::MAX_REPLY],len:0,received:false}}}
 fn drain(board:Board,data:&mut Staging,base:u64,s:&mut Session,r:&mut Report,
          expected:Option<(Command,usize)>,reply:&mut Reply)->Result<()>{
     r.irq=board.read(INT);
-    if r.irq==u32::MAX||r.irq&IRQ_ERROR!=0{return Err("host-command-hardware-error");}
+    if r.irq==u32::MAX||r.irq&IRQ_ERROR!=0{
+        r.gp=board.read(GP);r.reset=board.read(RESET);
+        return Err(if r.irq==u32::MAX{"host-command-mmio-unavailable"}
+            else if r.irq&(1<<29)!=0{"host-command-dma-hardware-error"}
+            else if r.irq&(1<<25)!=0{"host-command-firmware-assertion"}
+            else{"host-command-critical-temperature"});
+    }
     let closed=(data.volatile_u16(wire::STATUS_PAGE*PAGE)&0xfff)as usize;
     fence(Ordering::Acquire);
     let count=s.cursor.count(closed%wire::RX_ENTRIES)?;
@@ -421,6 +433,18 @@ fn drain(board:Board,data:&mut Staging,base:u64,s:&mut Session,r:&mut Report,
                     }
                 }else if s.tx_admitted{return Err("regulatory-location-notification-unverified");}
             }
+            if s.session_protection_requested&&(p.group,p.opcode)==(3,0xfb)&&(p.sequence&0x8000)!=0{
+                let mut n=[0;16];
+                if p.payload!=n.len(){return Err("association-session-notification-invalid");}
+                data.volatile_read(offset+at+8,&mut n);
+                let notice=conn::protection_notice(&n).ok_or("association-session-notification-invalid")?;
+                s.protection_notice=Some(notice);
+                r.protection_state=match notice{
+                    conn::ProtectionNotice::Started=>{r.protection_started=true;"started"},
+                    conn::ProtectionNotice::Ended=>"ended",
+                    conn::ProtectionNotice::Denied=>"denied",
+                };
+            }
             if (p.group==0||p.group==1)&&p.opcode==0x2a&&p.payload==24{
                 let mut n=[0;24];data.volatile_read(offset+at+8,&mut n);
                 s.te=Some((hcmd::u32_at(&n,8),hcmd::u32_at(&n,16),hcmd::u32_at(&n,20)));
@@ -450,7 +474,7 @@ fn drain(board:Board,data:&mut Staging,base:u64,s:&mut Session,r:&mut Report,
                 if p.completes(cmd,index){
                     if reply.received||p.payload>reply.bytes.len(){return Err("host-command-reply-invalid");}
                     data.volatile_read(offset+at+8,&mut reply.bytes[..p.payload]);
-                    reply.len=p.payload;reply.received=true;r.responses=r.responses.saturating_add(1);
+                    reply.len=p.payload;reply.received=true;r.responses=r.responses.saturating_add(1);r.last_cmd_completed=true;
                 }
             }
             at+=p.padded;
@@ -489,6 +513,7 @@ fn send_long(board:Board,data:&mut Staging,base:u64,s:&mut Session,r:&mut Report
 fn submit(board:Board,data:&mut Staging,base:u64,s:&mut Session,r:&mut Report,cmd:Command,index:usize)->Result<Reply>{
     fence(Ordering::Release);
     s.tx=(index+1)%wire::TX_ENTRIES;r.commands=r.commands.saturating_add(1);
+    r.last_cmd=Some(cmd);r.last_cmd_slot=index;r.last_cmd_completed=false;
     board.write(hcmd::CSR_TX_DOORBELL,s.tx as u32);
     let mut reply=Reply::new();let mut fault=None;
     let done=wait(700_000_000,||{
@@ -496,7 +521,7 @@ fn submit(board:Board,data:&mut Staging,base:u64,s:&mut Session,r:&mut Report,cm
         reply.received
     });
     if let Some(e)=fault{return Err(e);}
-    if !done{return Err(match cmd{Command::InitConfig=>"init-config-response-timeout",Command::NvmComplete=>"nvm-complete-response-timeout",Command::NvmInfo=>"nvm-info-response-timeout",Command::TxAnt=>"scan-tx-antenna-response-timeout",Command::Mcc=>"scan-mcc-response-timeout",Command::AuxSta=>"scan-aux-station-response-timeout",Command::ScanConfig=>"scan-config-response-timeout",Command::MacContext=>"scan-mac-response-timeout",Command::ScanRequest=>"scan-request-response-timeout",Command::Phy=>"peer-phy-response-timeout",Command::Binding=>"peer-binding-response-timeout",Command::PeerSta=>"peer-station-response-timeout",Command::QueueLegacy|Command::QueueV3=>"peer-queue-response-timeout",Command::Rlc=>"peer-rlc-response-timeout",Command::TimeEvent=>"association-time-event-timeout"});}
+    if !done{return Err(match cmd{Command::InitConfig=>"init-config-response-timeout",Command::NvmComplete=>"nvm-complete-response-timeout",Command::NvmInfo=>"nvm-info-response-timeout",Command::TxAnt=>"scan-tx-antenna-response-timeout",Command::Mcc=>"scan-mcc-response-timeout",Command::AuxSta=>"scan-aux-station-response-timeout",Command::ScanConfig=>"scan-config-response-timeout",Command::MacContext=>"scan-mac-response-timeout",Command::ScanRequest=>"scan-request-response-timeout",Command::Phy=>"peer-phy-response-timeout",Command::Binding=>"peer-binding-response-timeout",Command::PeerSta=>"peer-station-response-timeout",Command::QueueLegacy|Command::QueueV3=>"peer-queue-response-timeout",Command::Rlc=>"peer-rlc-response-timeout",Command::TimeEvent=>"association-time-event-timeout",Command::SessionProtection=>"association-session-protection-response-timeout"});}
     Ok(reply)
 }
 fn initialize(board:Board,data:&mut Staging,base:u64,page:usize,s:&mut Session,r:&mut Report)->Result<()>{
@@ -630,6 +655,9 @@ fn transmit(l:&mut Live,r:&mut Report,frame:&[u8],management:bool)->Result<()>{
     dma_remap::ax200_identity_admission()?;
     if !l.session.tx_admitted{return Err("tx-station-not-admitted");}
     drain(l.board,&mut l.data,l.base,&mut l.session,r,None,&mut Reply::new())?;
+    if management&&l.session.session_protection_requested&&l.session.protection_notice!=Some(conn::ProtectionNotice::Started){
+        return Err("association-session-protection-not-running");
+    }
     let layout=peer::DmaLayout::from_total(l.data.pages.len()).ok_or("tx-dma-layout-invalid")?;
     let (queue,wr,ring,bc_page)=if management{(r.queue,r.queue_wr,layout.management,layout.management_bc)}else{(r.data_q,r.data_wr,layout.data,layout.data_bc)};
     if queue==0{return Err("tx-queue-unavailable");}
@@ -674,7 +702,9 @@ fn wait_mgmt(l:&mut Live,r:&mut Report)->Result<u16>{
 }
 fn connect_peer(l:&mut Live,r:&mut Report,mut b:scan::Bss)->Result<()>{
     let p=l.session.profile;
+    r.failure_at="none";r.link="association-api-admission";
     if !matches!(p.tx_version,7|9)||!matches!(p.tx_response,6|7){return Err("association-tx-api-unsupported");}
+    let protection=p.protection_api()?;
     // Refresh stale selections with a passive scan; never transmit to a
     // stale or changed BSSID/SSID based only on the prior UI selection.
     if l.session.scan_finished_at==0||now().saturating_sub(l.session.scan_finished_at)>30_000_000_000{
@@ -691,24 +721,47 @@ fn connect_peer(l:&mut Live,r:&mut Report,mut b:scan::Bss)->Result<()>{
     r.reg_policy="checking";
     let reg=refresh_regulatory(l.board,&mut l.data,l.base,&mut l.session,r)?;
     r.reg_policy=scan::station_admit(reg,n.station_2g,b)?;
-    if r.queue==0{if let Err(e)=prepare_peer(l,r,b){r.prep=e;return Err(e);}}else if r.peer!=b.bssid{return Err("association-peer-mismatch");}
+    r.link="association-peer-prepare";
+    if r.queue==0{if let Err(e)=prepare_peer(l,r,b){r.failure_at=r.prep;r.prep=e;return Err(e);}}else if r.peer!=b.bssid{return Err("association-peer-mismatch");}
     // Preparation performs another MCC exchange; use the final firmware
     // profile for admission before requesting radio time.
+    r.link="association-final-regulatory-refresh";
     let reg=refresh_regulatory(l.board,&mut l.data,l.base,&mut l.session,r)?;
     r.reg_policy=scan::station_admit(reg,n.station_2g,b)?;
     l.session.tx_admitted=true;
-    r.link="session-protection";
-    l.session.te=None;
-    let reply=send_long(l.board,&mut l.data,l.base,&mut l.session,r,Command::TimeEvent,&conn::time_event())?;
-    if reply.len!=16||hcmd::u32_at(&reply.bytes,0)&1==0{return Err("association-time-event-rejected");}
-    let uid=hcmd::u32_at(&reply.bytes,8);
-    let mut fault=None;
-    let done=wait(800_000_000,||{
-        if let Err(e)=drain(l.board,&mut l.data,l.base,&mut l.session,r,None,&mut Reply::new()){fault=Some(e);return true;}
-        l.session.te.is_some_and(|(id,act,status)|id==uid&&act&1!=0&&status!=0)
-    });
-    if let Some(e)=fault{return Err(e);}
-    if !done{return Err("association-radio-time-not-granted");}
+    match protection{
+        scan::ProtectionApi::SessionV1=>{
+            r.link="association-session-protection-command";r.protection_state="requested";
+            l.session.session_protection_requested=true;l.session.protection_notice=None;
+            send_long(l.board,&mut l.data,l.base,&mut l.session,r,Command::SessionProtection,&conn::session_protection())?;
+            r.link="association-session-protection-start";
+            let mut fault=None;
+            let done=wait(800_000_000,||{
+                if l.session.protection_notice.is_some(){return true;}
+                if let Err(e)=drain(l.board,&mut l.data,l.base,&mut l.session,r,None,&mut Reply::new()){fault=Some(e);return true;}
+                l.session.protection_notice.is_some()
+            });
+            if let Some(e)=fault{return Err(e);}
+            if !done||l.session.protection_notice!=Some(conn::ProtectionNotice::Started){
+                return Err("association-session-protection-not-granted");
+            }
+        }
+        scan::ProtectionApi::LegacyTimeEvent=>{
+            r.link="association-legacy-time-event";r.protection_state="legacy-requested";
+            l.session.te=None;
+            let reply=send_long(l.board,&mut l.data,l.base,&mut l.session,r,Command::TimeEvent,&conn::time_event())?;
+            if reply.len!=16||hcmd::u32_at(&reply.bytes,0)&1==0{return Err("association-time-event-rejected");}
+            let uid=hcmd::u32_at(&reply.bytes,8);
+            let mut fault=None;
+            let done=wait(800_000_000,||{
+                if let Err(e)=drain(l.board,&mut l.data,l.base,&mut l.session,r,None,&mut Reply::new()){fault=Some(e);return true;}
+                l.session.te.is_some_and(|(id,act,status)|id==uid&&act&1!=0&&status!=0)
+            });
+            if let Some(e)=fault{return Err(e);}
+            if !done{return Err("association-radio-time-not-granted");}
+            r.protection_started=true;r.protection_state="legacy-started";
+        }
+    }
     r.link="open-system-authentication";l.session.mgmt_wait=1;l.session.mgmt_reply=None;
     let auth=conn::auth(r.mac,r.peer,1);transmit(l,r,&auth,true)?;wait_mgmt(l,r)?;
     r.link="association-request";l.session.mgmt_wait=2;l.session.mgmt_reply=None;l.session.beacon=None;l.session.capture=true;
@@ -795,6 +848,10 @@ pub(crate) fn control_live(mode:u8,selector:u64)->(bool,usize){
     if !stop&&result.is_ok(){
         *REPORT.lock()=r;*LIVE.lock()=Some(l);return(true,0);
     }
+    if result.is_err(){
+        if r.failure_at=="none"||mode!=7{r.failure_at=match mode{7=>r.link,6=>r.prep,5=>"scan",_=>"poll"};}
+        if owned&&owns(l.board){r.gp=l.board.read(GP);r.reset=l.board.read(RESET);}
+    }
     if mode==5{scan_report(result.err().unwrap_or("scan-stopped"),&l.session);}
     if mode==6{r.prep=result.err().unwrap_or("peer-stopped");}
     if mode==7{
@@ -805,7 +862,7 @@ pub(crate) fn control_live(mode:u8,selector:u64)->(bool,usize){
             "association-nvm-station-channel-denied"|"association-mcc-station-channel-denied"|
             "association-mcc-active-channel-denied"|"association-infrastructure-beacon-required"|
             "association-channel-outside-2g"|"association-requires-wpa2-psk-ccmp-beacon"|
-            "association-tx-api-unsupported"|"association-peer-no-longer-visible"){
+            "association-tx-api-unsupported"|"association-session-protection-api-unsupported"|"association-time-event-api-unsupported"|"association-peer-no-longer-visible"){
             r.reg_policy="station-denied";*REPORT.lock()=r;*LIVE.lock()=Some(l);return(false,0);
         }
     }
@@ -838,7 +895,7 @@ pub(crate) fn link_io(tx:Option<&[u8]>,rx:Option<&mut[u8]>)->(Result<usize>,usiz
         out[..f.len()].copy_from_slice(&f);Ok(f.len())
     })();
     if result.is_ok(){*REPORT.lock()=r;*LIVE.lock()=Some(l);return(result,0);}
-    r.link=result.err().unwrap_or("link-failed");r.aid=0;r.data_q=0;r.live=false;
+    r.failure_at=r.link;r.link=result.err().unwrap_or("link-failed");r.aid=0;r.data_q=0;r.live=false;
     r.quarantined=!owns(l.board)||!stop_dma(l.board);
     let pinned=if r.quarantined{let n=l.data.pages.len();core::mem::forget(l.data);n}else{0};
     *REPORT.lock()=r;(result,pinned)

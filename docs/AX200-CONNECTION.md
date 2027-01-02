@@ -154,3 +154,48 @@ data queue be provisioned. The SCD consumer SSN is normalized to the
 requires matching completion; WPA2 and DHCP still require their real responses.
 `mirage-wifi queue-status` retains the management reply and reports separate
 management/data TX proof, even if a later stage stops the adapter.
+
+## API 72 session protection and firmware fault tracing
+
+The Dell report showed ALIVE 0xcafe, completed passive scan, 22 host commands,
+21 responses and CSR_INT 0x82000000. According to Intel's CSR definitions this
+is FH_RX (bit 31) plus uCode software error (bit 25), not the DMA hardware
+error bit (29). The old report did not preserve the outstanding command;
+the exact trigger is not proven by the aggregate counters.
+
+The matching 1,329,780-byte iwlwifi-cc-a0-72.ucode sample (Git blob
+05285d845d8afd5e7890766d248b2c6c4e6aafd6) advertises capability 54,
+SESSION_PROTECTION_CMD, MAC_CONF group 3 opcode 5 version 1, and group 3
+opcode 0xfb notification version 2. It does not advertise the old
+0x29 TIME_EVENT_CMD. Select the new API using firmware TLVs, not device
+identity or an assumed API version. Refuse unverified layouts before
+starting peer initialization.
+
+Send the 24-byte association session protection request, wait for the
+matching command completion and a successful start notification for MAC 0
+and association configuration 0, then allow management TX. Reject a
+denial, timeout, invalid notification or ended session. The separately
+admitted legacy path is retained only for explicit matching legacy
+command/notification versions. No regulatory, DMA or TX acknowledgement
+gate is removed. Successful session protection is not proof of association.
+
+On failure, run `mirage-wifi queue-status | head -n 18` before Retry.
+The report includes the last command group/opcode/index, matched completion,
+the failing association phase, protection API and start state, and raw CSR
+snapshot. A uCode error still stops the adapter and releases or quarantines
+DMA only under the existing ownership/quiescence rules.
+
+References: Linux v6.1
+[CSR definitions](https://github.com/torvalds/linux/blob/v6.1/drivers/net/wireless/intel/iwlwifi/iwl-csr.h),
+[firmware capabilities](https://github.com/torvalds/linux/blob/v6.1/drivers/net/wireless/intel/iwlwifi/fw/file.h),
+[MAC configuration opcodes](https://github.com/torvalds/linux/blob/v6.1/drivers/net/wireless/intel/iwlwifi/fw/api/mac-cfg.h),
+[session protection structures](https://github.com/torvalds/linux/blob/v6.1/drivers/net/wireless/intel/iwlwifi/fw/api/time-event.h),
+and [session scheduling](https://github.com/torvalds/linux/blob/v6.1/drivers/net/wireless/intel/iwlwifi/mvm/time-event.c).
+The codecs have regression fixtures for the observed capability/version
+records, the request layout and notification validation. Physical AX200
+association, WPA, DHCP and internet connectivity must still be tested.
+
+Validation for this change: network and desktop host regression suites
+passed, and the network static target ELF passed validation. The Rust
+codec suite and fresh kernel/image boot are not run in the editing
+environment because rustc/cargo and QEMU are unavailable.
