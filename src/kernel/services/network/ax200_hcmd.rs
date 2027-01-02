@@ -95,9 +95,13 @@ impl RxCursor{
         }else{Ok(None)}
     }
 }
+// Firmware channel flags: valid, active-scan, radar, indoor, uniform,
+/// and supported 20 MHz bandwidth. Ad-hoc/IBSS permission is independent.
+pub fn station_20mhz(flags:u32)->bool{flags&0x1b1==0x101}
+pub fn active_20mhz(flags:u32)->bool{station_20mhz(flags)&&flags&8!=0}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct NvmInfo{pub version:u16,pub board:u8,pub addresses:u8,pub sku:u32,pub tx:u32,pub rx:u32,
-    pub lar:bool,pub channels:u16,pub valid:u16,pub passive_2g:u16,pub active_2g:u16}
+    pub lar:bool,pub channels:u16,pub valid:u16,pub passive_2g:u16,pub active_2g:u16,pub station_2g:u16}
 impl NvmInfo{
     pub fn parse(b:&[u8])->Result<Self,&'static str>{
         // API v3: 51 16-bit channel profiles. v4: 110 32-bit profiles.
@@ -105,15 +109,15 @@ impl NvmInfo{
             128=>(51,24,2),468=>{let n=u32_at(b,24)as usize;if n>110{return Err("nvm-channel-count-invalid");}(n,28,4)},
             _=>return Err("nvm-response-length-invalid"),
         };
-        let mut valid=0;let mut passive_2g=0;let mut active_2g=0;
+        let mut valid=0;let mut passive_2g=0;let mut active_2g=0;let mut station_2g=0;
         for i in 0..count{
             let at=offset+i*width;
             let flags=if width==2{u32::from(u16_at(b,at))}else{u32_at(b,at)};
             if flags&1!=0{valid+=1;if i<11{passive_2g|=1<<i;}}
-            if i<11&&flags&0x3b==0x0b{active_2g|=1<<i;}
+            if i<11{if station_20mhz(flags){station_2g|=1<<i;}if active_20mhz(flags){active_2g|=1<<i;}}
         }
         let out=Self{version:u16_at(b,4),board:b[6],addresses:b[7],sku:u32_at(b,8),tx:u32_at(b,12),rx:u32_at(b,16),
-            lar:u32_at(b,20)!=0,channels:count as u16,valid,passive_2g,active_2g};
+            lar:u32_at(b,20)!=0,channels:count as u16,valid,passive_2g,active_2g,station_2g};
         if u32_at(b,0)&1!=0||out.version==0||out.addresses==0||out.sku&3==0||out.tx==0||out.rx==0||out.valid==0{
             return Err("nvm-capabilities-incomplete");
         }
@@ -159,6 +163,12 @@ mod tests{
         assert_eq!(r.count(0),Ok(8));
         for i in 1..=8{r.consume(i).unwrap();assert_eq!(r.repost(i).unwrap(),if i==8{Some(0)}else{None});}
         assert_eq!(r.read,0);
+    }
+    #[test]fn station_channel_permissions(){
+        assert!(station_20mhz(0x101));assert!(active_20mhz(0x109));
+        assert!(!active_20mhz(0x101));assert!(!station_20mhz(0x1));
+        assert!(!station_20mhz(0x111));assert!(!station_20mhz(0x121));
+        assert!(!station_20mhz(0x181));assert!(!station_20mhz(0x100));
     }
     #[test]fn validate_nvm_and_mac(){
         let mut p=[0;468];p[4]=1;p[7]=1;p[8]=3;p[12]=3;p[16]=3;p[24]=1;p[28]=1;

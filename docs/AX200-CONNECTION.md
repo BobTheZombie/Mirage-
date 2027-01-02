@@ -28,8 +28,9 @@ persistence, no association or address reported solely from scan results.
 The Rust driver uses an explicit firmware-version allow-list, fresh regulatory
 MCC/NVM TX admission, a time event, management and data TFH queues, matched
 TX completion and AP authentication/association response, and an associated
-MAC/DTIM/station update. Unknown firmware variants, passive-only channels,
-world regulatory state, invalid replies, and DMA ownership failures are rejected.
+MAC/DTIM/station update. Unknown firmware variants, invalid regulatory
+profiles, denied station channels, invalid replies, and DMA ownership failures
+are rejected.
 The 2.4 GHz path is experimental. DMA remains identity/untranslated, not IOMMU
 isolated. On unrecoverable hardware failures the existing stop/quarantine path
 is used. The raw link interface requires existing privileged DMA/MMIO authority
@@ -74,3 +75,30 @@ command page to be the final allocated page, rejecting the expanded layout
 after receiving ALIVE. Startup now validates the common layout before
 programming hardware, and the Rust host test covers matching and mismatching
 firmware boundaries. No DMA authorization checks are bypassed.
+
+
+## World-profile station admission
+
+A Dell scan reported MCC 00, channels 1–11, and association was denied
+before any frame was posted. The original admission mistakenly required a
+non-world MCC and IBSS permission (an ad-hoc role this driver does not use).
+The station path now distinguishes the valid, 20 MHz and active-scan bits
+in the NVM and applied MCC profile from IBSS, radar, indoor and uniform
+spreading flags. It admits a selected **actual infrastructure AP beacon**
+on enabled 2.4 GHz channels 1–11 with both profiles permitting the channel.
+A world roaming profile may use the station-only beacon path; this does not
+enable active scanning, an AP, mesh, IBSS, wider bandwidth or other channels.
+A stale scan is refreshed passively before association (30-second freshness
+limit). Firmware CHUB MCC notices are applied by the firmware MCC command;
+unknown/conflicting location notifications while TX is admitted terminate the
+session. No user or hard-coded country override, RF power change, firmware
+patch, radar/DFS relaxation or override of invalid channels is implemented.
+When the host denies a join before preparing a queue, the radio and scans
+stay available. Linux wireless regulatory processing documentation and
+Intel's fw/api/nvm-reg.h and iwl-nvm-parse channel definitions were consulted:
+https://wireless.docs.kernel.org/en/latest/en/developers/regulatory/processing_rules.html
+
+Additional diagnostics: ax200_nvm_2g, ax200_reg_tx and the exact
+ax200_link_stage in Aurora and mirage-wifi. Host coverage includes world AP
+station admission, non-world passive denial, invalid/indoor/radar/unsupported
+bandwidth denial, beacon origin check and MCC notification decoding.

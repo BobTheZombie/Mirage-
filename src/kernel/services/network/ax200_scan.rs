@@ -1,7 +1,7 @@
 //! Receive-only AX200 UMAC discovery. Original Mirage wire codecs, based on
 //! the Intel interface definitions in Linux v6.12 (fw/api/scan.h, rx.h,
 //! nvm-reg.h, mac.h and fw/file.h). No TX frame, key, or raw command ABI.
-use super::{ax200_hcmd::{u16_at,u32_at},intel_wifi::Firmware};
+use super::{ax200_hcmd::{u16_at,u32_at,station_20mhz,active_20mhz},intel_wifi::Firmware};
 pub const MAX_SCAN_BODY:usize=2048;
 pub const MAX_BSS:usize=16;
 const UNKNOWN:u8=255;
@@ -82,10 +82,21 @@ impl Profile{
 fn put16(b:&mut[u8],at:usize,n:u16){b[at..at+2].copy_from_slice(&n.to_le_bytes())}
 fn put32(b:&mut[u8],at:usize,n:u32){b[at..at+4].copy_from_slice(&n.to_le_bytes())}
 
-// Query the device's existing/default profile: no country override.
+// Query the device's existing/default profile. A location update may only
+// come from a firmware CHUB notification, never a user-selected country.
 pub fn mcc_query(p:Profile)->[u8;28]{let mut b=[0;28];b[..2].copy_from_slice(&0x5a5au16.to_le_bytes());b[2]=if p.wifi_mcc{0x10}else{0};b}
+fn country_valid(c:u16)->bool{c==0x3030||(c!=0x5a5a&&c.to_be_bytes().iter().all(|x|x.is_ascii_uppercase()))}
+pub fn mcc_notification(bytes:&[u8])->Option<(u16,u8)>{
+    if bytes.len()!=4{return None;}
+    let country=u16_at(bytes,0);let source=bytes[2];
+    // Firmware-owned location sources only. No host override or test mode.
+    (country_valid(country)&&matches!(source,1|2|4|5|7)).then_some((country,source))
+}
+pub fn mcc_location(hint:(u16,u8))->[u8;28]{
+    let mut b=[0;28];put16(&mut b,0,hint.0);b[2]=hint.1;b
+}
 #[derive(Clone,Copy)]
-pub struct Regulatory{pub country:u16,pub channels:u16,pub active:u16}
+pub struct Regulatory{pub country:u16,pub channels:u16,pub active:u16,pub station:u16}
 pub fn regulatory(p:Profile,b:&[u8])->Result<Regulatory>{
     let header=if p.mcc_version>=8&&p.mcc_version!=UNKNOWN{24}else if p.mcc_ax{20}else{16};
     if b.len()<header||u32_at(b,0)>1{return Err("scan-regulatory-response-rejected");}
@@ -93,11 +104,25 @@ pub fn regulatory(p:Profile,b:&[u8])->Result<Regulatory>{
     if count<11||count>110||b.len()!=header+count*4{return Err("scan-regulatory-profile-shape");}
     let country=u16_at(b,4);
     let c=if country==0{0x3030}else{country};
-    if c!=0x3030&&!c.to_be_bytes().iter().all(|x|x.is_ascii_uppercase()){return Err("scan-regulatory-country-invalid");}
-    let mut channels=0;let mut active=0;
-    for i in 0..11{let f=u32_at(b,header+i*4);if f&1!=0{channels|=1<<i;}if f&0x3b==0x0b{active|=1<<i;}}
+    if !country_valid(c){return Err("scan-regulatory-country-invalid");}
+    let mut channels=0;let mut active=0;let mut station=0;
+    for i in 0..11{let f=u32_at(b,header+i*4);if f&1!=0{channels|=1<<i;}if station_20mhz(f){station|=1<<i;}if active_20mhz(f){active|=1<<i;}}
     if channels==0{return Err("scan-regulatory-no-channels");}
-    Ok(Regulatory{country:c,channels,active})
+    Ok(Regulatory{country:c,channels,active,station})
+}
+/// No active-probe or beaconing permission is inferred from passive
+/// discovery. In world roaming, a freshly heard infrastructure AP on
+/// non-DFS channels 1–11 can be joined as a station; both NVM and firmware
+/// must permit this 20 MHz channel, with no radar/indoor/uniform condition.
+pub fn station_admit(reg:Regulatory,nvm_station:u16,b:Bss)->Result<&'static str>{
+    if !(1..=11).contains(&b.channel){return Err("association-channel-outside-2g");}
+    if !b.infrastructure_beacon{return Err("association-infrastructure-beacon-required");}
+    let bit=1u16<<(b.channel-1);
+    if nvm_station&bit==0{return Err("association-nvm-station-channel-denied");}
+    if reg.station&bit==0{return Err("association-mcc-station-channel-denied");}
+    if reg.active&bit!=0{return Ok("mcc-active-station");}
+    if reg.country==0x3030{return Ok("world-beacon-station");}
+    Err("association-mcc-active-channel-denied")
 }
 
 pub fn aux_station(p:Profile)->[u8;48]{
@@ -164,8 +189,8 @@ pub fn request(p:Profile,uid:u32,channels:u16,out:&mut[u8;MAX_SCAN_BODY])->Resul
 }
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub struct Bss{pub bssid:[u8;6],pub ssid:[u8;32],pub len:u8,pub channel:u8,pub dbm:i16,pub security:u8,pub capability:u16,pub beacon_int:u16,pub dtim:u8,pub dtim_count:u8,pub tsf:u64,pub gp2:u32,pub rates:[u8;12],pub rate_len:u8,pub psk:bool}
-impl Bss{pub const EMPTY:Self=Self{bssid:[0;6],ssid:[0;32],len:0,channel:0,dbm:-128,security:0,capability:0,beacon_int:0,dtim:0,dtim_count:0,tsf:0,gp2:0,rates:[0;12],rate_len:0,psk:false};}
+pub struct Bss{pub bssid:[u8;6],pub ssid:[u8;32],pub len:u8,pub channel:u8,pub dbm:i16,pub security:u8,pub capability:u16,pub beacon_int:u16,pub dtim:u8,pub dtim_count:u8,pub tsf:u64,pub gp2:u32,pub rates:[u8;12],pub rate_len:u8,pub psk:bool,pub infrastructure_beacon:bool}
+impl Bss{pub const EMPTY:Self=Self{bssid:[0;6],ssid:[0;32],len:0,channel:0,dbm:-128,security:0,capability:0,beacon_int:0,dtim:0,dtim_count:0,tsf:0,gp2:0,rates:[0;12],rate_len:0,psk:false,infrastructure_beacon:false};}
 /// AX200 RX descriptor V1 tail, then unencrypted beacon/probe-response.
 /// Invalid/CRC-bad/non-management frames never enter the scan cache.
 pub fn beacon(payload:&[u8],channels:u16)->Option<Bss>{
@@ -179,7 +204,9 @@ pub fn beacon(payload:&[u8],channels:u16)->Option<Bss>{
     let bssid:[u8;6]=frame[16..22].try_into().ok()?;
     if bssid[0]&1!=0||bssid==[0;6]{return None;}
     let mut b=Bss{bssid,channel,security:if u16_at(frame,34)&0x10!=0{1}else{0},..Bss::EMPTY};
-    b.capability=u16_at(frame,34);b.beacon_int=u16_at(frame,32);b.tsf=u64::from_le_bytes(frame[24..32].try_into().ok()?);b.gp2=u32_at(payload,36);
+    b.capability=u16_at(frame,34);
+    b.infrastructure_beacon=fc&0xfc==0x80&&b.capability&3==1&&frame[4..10]==[255;6]&&frame[10..16]==bssid;
+    b.beacon_int=u16_at(frame,32);b.tsf=u64::from_le_bytes(frame[24..32].try_into().ok()?);b.gp2=u32_at(payload,36);
     let a=payload[32];let c=payload[33];let e=if a==0{c}else if c==0{a}else{a.min(c)};
     if (1..=127).contains(&e){b.dbm=-(e as i16);}
     let mut at=36;let mut saw=false;
@@ -204,7 +231,12 @@ impl Cache{
     pub const fn new()->Self{Self{entries:[Bss::EMPTY;MAX_BSS],count:0}}
     pub fn insert(&mut self,mut b:Bss){
         if let Some(prev)=self.entries[..self.count].iter_mut().find(|x|x.bssid==b.bssid){
-            if b.len==0{b.ssid=prev.ssid;b.len=prev.len;}*prev=b;
+            if b.len==0{b.ssid=prev.ssid;b.len=prev.len;}
+            if prev.infrastructure_beacon&&!b.infrastructure_beacon{
+                if prev.len==0&&b.len!=0{prev.ssid=b.ssid;prev.len=b.len;}
+                return;
+            }
+            *prev=b;
         }else if self.count<MAX_BSS{self.entries[self.count]=b;self.count+=1;}
         else if let Some(weak)=self.entries.iter_mut().min_by_key(|x|x.dbm){if b.dbm>weak.dbm{*weak=b;}}
     }
@@ -240,12 +272,29 @@ mod tests{
         put32(&mut m,20,1);put32(&mut m,60,1);
         assert_eq!(regulatory(p,&m).unwrap().channels,0x401);
     }
+    #[test]fn world_station_and_regulatory_notice(){
+        let mut m=[0;20+11*4];put16(&mut m,4,0x3030);put32(&mut m,16,11);
+        put32(&mut m,20,0x101);put32(&mut m,60,0x109);
+        let r=regulatory(prof(),&m).unwrap();
+        let mut b=Bss{channel:1,infrastructure_beacon:true,..Bss::EMPTY};
+        assert_eq!(station_admit(r,0x401,b),Ok("world-beacon-station"));
+        b.infrastructure_beacon=false;assert!(station_admit(r,0x401,b).is_err());
+        b.infrastructure_beacon=true;b.channel=11;assert_eq!(station_admit(r,0x401,b),Ok("mcc-active-station"));
+        assert!(station_admit(r,1,b).is_err());
+        b.channel=12;assert!(station_admit(r,0xffff,b).is_err());
+        b.channel=1;let mut denied=r;denied.country=0x5553;assert!(station_admit(denied,0x401,b).is_err());
+        for flags in [1,0x111,0x121,0x181]{put32(&mut m,20,flags);assert!(station_admit(regulatory(prof(),&m).unwrap(),0x401,b).is_err());}
+        assert_eq!(mcc_notification(&[b'S',b'U',5,0]),Some((0x5553,5)));
+        assert!(mcc_notification(&[b'S',b'U',9,0]).is_none());
+        assert!(mcc_notification(&[b'Z',b'Z',5,0]).is_none());
+        assert_eq!(&mcc_location((0x5553,5))[..4],&[b'S',b'U',5,0]);
+    }
     #[test]fn parse_reg_and_beacon(){
         let mut m=[0;20+11*4];put16(&mut m,4,0x5553);put32(&mut m,16,11);put32(&mut m,20,1);
         assert_eq!(regulatory(prof(),&m).unwrap().channels,1);assert!(regulatory(prof(),&m[..40]).is_err());
         let mut p=[0u8;48+41];put16(&mut p,0,41);put32(&mut p,12,3);p[32]=42;p[34]=1;
-        p[48]=0x80;p[64..70].copy_from_slice(&[2,3,4,5,6,7]);p[84..89].copy_from_slice(&[0,3,b'A',b'P',b'1']);
-        let b=beacon(&p,1).unwrap();assert_eq!(b.dbm,-42);assert_eq!(&b.ssid[..3],b"AP1");
+        p[48]=0x80;p[52..58].fill(255);p[58..64].copy_from_slice(&[2,3,4,5,6,7]);p[64..70].copy_from_slice(&[2,3,4,5,6,7]);p[82]=1;p[84..89].copy_from_slice(&[0,3,b'A',b'P',b'1']);
+        let b=beacon(&p,1).unwrap();assert_eq!(b.dbm,-42);assert!(b.infrastructure_beacon);assert_eq!(&b.ssid[..3],b"AP1");
         let mut c=Cache::new();c.insert(b);c.insert(b);assert_eq!(c.count,1);p[12]=0;assert!(beacon(&p,1).is_none());
     }
 }

@@ -25,14 +25,14 @@ const ID:u32=0x2723_8086;
 #[derive(Clone,Copy)]
 struct Board{pci:PciProbeFunction,base:u64,bytes:u64,first:u64,second:u64,command:u16,raw_low:u32,raw_high:u32,revision:u32,rf:u32,gp:u32}
 #[derive(Clone,Copy)]
-struct Report{stage:&'static str,irq:u32,gp:u32,reset:u32,alive:u16,rx:usize,quarantined:bool,live:bool,init:bool,commands:u32,responses:u32,nvm:Option<NvmInfo>,mac:[u8;6],prep:&'static str,peer:[u8;6],channel:u8,queue:u16,queue_wr:u16,link:&'static str,aid:u16,data_q:u16,data_wr:u16,tx_count:u32,tx_status:u8,rx_data:u32}
-const EMPTY:Report=Report{stage:"not-attempted",irq:0,gp:0,reset:0,alive:0,rx:0,quarantined:false,live:false,init:false,commands:0,responses:0,nvm:None,mac:[0;6],prep:"not-attempted",peer:[0;6],channel:0,queue:0,queue_wr:0,link:"not-associated",aid:0,data_q:0,data_wr:0,tx_count:0,tx_status:0,rx_data:0};
+struct Report{stage:&'static str,irq:u32,gp:u32,reset:u32,alive:u16,rx:usize,quarantined:bool,live:bool,init:bool,commands:u32,responses:u32,nvm:Option<NvmInfo>,mac:[u8;6],prep:&'static str,peer:[u8;6],channel:u8,queue:u16,queue_wr:u16,link:&'static str,aid:u16,data_q:u16,data_wr:u16,tx_count:u32,tx_status:u8,rx_data:u32,reg_country:u16,reg_valid:u16,reg_station:u16,reg_active:u16,reg_policy:&'static str,reg_hint:u16,reg_source:u8}
+const EMPTY:Report=Report{stage:"not-attempted",irq:0,gp:0,reset:0,alive:0,rx:0,quarantined:false,live:false,init:false,commands:0,responses:0,nvm:None,mac:[0;6],prep:"not-attempted",peer:[0;6],channel:0,queue:0,queue_wr:0,link:"not-associated",aid:0,data_q:0,data_wr:0,tx_count:0,tx_status:0,rx_data:0,reg_country:0,reg_valid:0,reg_station:0,reg_active:0,reg_policy:"not-attempted",reg_hint:0,reg_source:0};
 static BOARD:SpinLock<Option<Board>>=SpinLock::new(None);
 static PROBE:SpinLock<&'static str>=SpinLock::new("not-probed");
 static REPORT:SpinLock<Report>=SpinLock::new(EMPTY);
 static RUN:SpinLock<()>=SpinLock::new(());
 struct Session{cursor:RxCursor,tx:usize,init:bool,profile:Profile,configured:bool,uid:u32,scan_active:bool,
-    scan_complete:Option<u8>,channels:u16,cache:Cache,regulatory:u16,te:Option<(u32,u32,u32)>,tx_wait:Option<(u16,u16)>,tx_done:Option<u8>,mgmt_wait:u8,mgmt_reply:Option<Result<u16>>,beacon:Option<scan::Bss>,capture:bool,inbox:Vec<Vec<u8>>}
+    scan_complete:Option<u8>,channels:u16,cache:Cache,regulatory:u16,te:Option<(u32,u32,u32)>,tx_wait:Option<(u16,u16)>,tx_done:Option<u8>,mgmt_wait:u8,mgmt_reply:Option<Result<u16>>,beacon:Option<scan::Bss>,capture:bool,inbox:Vec<Vec<u8>>,pending_mcc:Option<(u16,u8)>,tx_admitted:bool,scan_finished_at:u64}
 #[derive(Clone,Copy)]
 struct Discovery{stage:&'static str,profile:Profile,country:u16,channels:u16,cache:Cache}
 const SCAN_EMPTY:Discovery=Discovery{stage:"not-attempted",profile:Profile::empty(),country:0,channels:0,cache:Cache::new()};
@@ -157,6 +157,7 @@ pub(crate) fn diagnostics(out:&mut impl Write)->core::fmt::Result{
         *PROBE.lock(),r.stage,r.alive,r.rx,r.quarantined)?;
     writeln!(out,"ax200_host_commands: {}\nax200_host_responses: {}\nax200_init_complete: {}",r.commands,r.responses,r.init)?;
     if let Some(n)=r.nvm{
+        writeln!(out,"ax200_nvm_2g: valid={:#05x} station20={:#05x} active20={:#05x}",n.passive_2g,n.station_2g,n.active_2g)?;
         writeln!(out,"ax200_nvm: version={} board={} addresses={} sku={:#x} tx={:#x} rx={:#x} lar={} valid_channels={}/{}",n.version,n.board,n.addresses,n.sku,n.tx,n.rx,n.lar,n.valid,n.channels)?;
         let m=r.mac;writeln!(out,"ax200_mac: {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",m[0],m[1],m[2],m[3],m[4],m[5])?;
     }
@@ -172,6 +173,7 @@ pub(crate) fn diagnostics(out:&mut impl Write)->core::fmt::Result{
     writeln!(out,"ax200_peer_stage: {}\nax200_peer_channel: {}\nax200_peer_queue: {} write={} matched_tx_completions={}",r.prep,r.channel,r.queue,r.queue_wr,r.tx_count)?;
     writeln!(out,"ax200_link_stage: {}\nax200_aid: {}\nax200_data_queue: {}\nax200_tx_completions: {} last={:#04x}\nax200_data_rx: {}",r.link,r.aid,r.data_q,r.tx_count,r.tx_status,r.rx_data)?;
     if r.peer!=[0;6]{let m=r.peer;writeln!(out,"ax200_peer_bssid: {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",m[0],m[1],m[2],m[3],m[4],m[5])?;}
+    writeln!(out,"ax200_reg_tx: country={:#06x} valid={:#05x} station20={:#05x} active20={:#05x} policy={} hint={:#06x}/{}",r.reg_country,r.reg_valid,r.reg_station,r.reg_active,r.reg_policy,r.reg_hint,r.reg_source)?;
     if d.country!=0{let c=d.country.to_be_bytes();writeln!(out,"ax200_scan_regulatory: {}{} channels={:#05x}",c[0]as char,c[1]as char,d.channels)?;}
     writeln!(out,"ax200_scan_count: {}",d.cache.count)?;
     for b in &d.cache.entries[..d.cache.count]{
@@ -250,7 +252,7 @@ fn boot_core(data:&mut Staging,physical:u64,command_page:Option<usize>)->(bool,b
     }
     // Check live remapping before exposing a physical address.
     if let Err(e)=dma_remap::ax200_identity_admission(){r.stage=e;*REPORT.lock()=r;return(false,false,None);}
-    let mut session=Session{cursor:RxCursor::new(),tx:0,init:false,profile:Profile::empty(),configured:false,uid:0,scan_active:false,scan_complete:None,channels:0,cache:Cache::new(),regulatory:0,te:None,tx_wait:None,tx_done:None,mgmt_wait:0,mgmt_reply:None,beacon:None,capture:false,inbox:Vec::new()};
+    let mut session=Session{cursor:RxCursor::new(),tx:0,init:false,profile:Profile::empty(),configured:false,uid:0,scan_active:false,scan_complete:None,channels:0,cache:Cache::new(),regulatory:0,te:None,tx_wait:None,tx_done:None,mgmt_wait:0,mgmt_reply:None,beacon:None,capture:false,inbox:Vec::new(),pending_mcc:None,tx_admitted:false,scan_finished_at:0};
     let mut attempted=false;let mut enabled=false;let mut started=false;let mut touched=false;
     let result=(||->Result<()>{
         board.enable(false)?;enabled=true;
@@ -398,6 +400,20 @@ fn drain(board:Board,data:&mut Staging,base:u64,s:&mut Session,r:&mut Report,
                     if hcmd::u32_at(&b,0)==s.uid{s.scan_complete=Some(b[6]);s.scan_active=false;}
                 }
             }
+            // CHUB location notifications come from the firmware, not an
+            // externally supplied regulatory override. Never continue TX on
+            // a changed/unknown profile: stop and require fresh admission.
+            if (p.group==0||p.group==1)&&p.opcode==0xc9&&(p.sequence&0x8000)!=0{
+                let mut n=[0;4];
+                let hint=if p.payload==4{data.volatile_read(offset+at+8,&mut n);scan::mcc_notification(&n)}else{None};
+                if let Some((country,source))=hint{
+                    r.reg_hint=country;r.reg_source=source;
+                    if country!=s.regulatory{
+                        s.pending_mcc=Some((country,source));
+                        if s.tx_admitted{return Err("regulatory-location-changed-stop");}
+                    }
+                }else if s.tx_admitted{return Err("regulatory-location-notification-unverified");}
+            }
             if (p.group==0||p.group==1)&&p.opcode==0x2a&&p.payload==24{
                 let mut n=[0;24];data.volatile_read(offset+at+8,&mut n);
                 s.te=Some((hcmd::u32_at(&n,8),hcmd::u32_at(&n,16),hcmd::u32_at(&n,20)));
@@ -493,6 +509,23 @@ fn initialize(board:Board,data:&mut Staging,base:u64,page:usize,s:&mut Session,r
         .or_else(||hcmd::mac_from_csr(board.read(0x380),board.read(0x384))).ok_or("nvm-mac-invalid")?;
     r.nvm=Some(nvm);r.mac=mac;Ok(())
 }
+fn refresh_regulatory(board:Board,data:&mut Staging,base:u64,s:&mut Session,r:&mut Report)->Result<scan::Regulatory>{
+    let n=r.nvm.ok_or("regulatory-nvm-missing")?;
+    for _ in 0..3{
+        let body=match s.pending_mcc.take(){
+            Some(hint)=>scan::mcc_location(hint),
+            None=>scan::mcc_query(s.profile),
+        };
+        let reply=send_long(board,data,base,s,r,Command::Mcc,&body)?;
+        let reg=scan::regulatory(s.profile,&reply.bytes[..reply.len])?;
+        s.regulatory=reg.country;s.channels=reg.channels&n.passive_2g;
+        r.reg_country=reg.country;r.reg_valid=reg.channels;
+        r.reg_station=reg.station;r.reg_active=reg.active;
+        if s.pending_mcc.is_some_and(|h|h.0==reg.country){s.pending_mcc=None;}
+        if s.pending_mcc.is_none(){return Ok(reg);}
+    }
+    Err("regulatory-location-unstable")
+}
 fn discover(l:&mut Live,r:&mut Report)->Result<()>{
     let s=&mut l.session;let board=l.board;let base=l.base;let data=&mut l.data;
     let p=s.profile;let nvm=r.nvm.ok_or("scan-nvm-missing")?;
@@ -501,9 +534,7 @@ fn discover(l:&mut Live,r:&mut Report)->Result<()>{
         scan_report("tx-antenna-config",s);
         send_long(board,data,base,s,r,Command::TxAnt,&nvm.tx.to_le_bytes())?;
         scan_report("regulatory-query",s);
-        let reply=send_long(board,data,base,s,r,Command::Mcc,&scan::mcc_query(p))?;
-        let reg=scan::regulatory(p,&reply.bytes[..reply.len])?;
-        s.channels=reg.channels&nvm.passive_2g;s.regulatory=reg.country;
+        refresh_regulatory(board,data,base,s,r)?;
         if s.channels==0{return Err("scan-no-common-regulatory-channels");}
         if p.aux_needed(){
             scan_report("aux-station-add",s);
@@ -518,14 +549,12 @@ fn discover(l:&mut Live,r:&mut Report)->Result<()>{
     }
     // Refresh regulatory profile on EVERY scan, including subsequent scans.
     scan_report("regulatory-refresh",s);
-    let reply=send_long(board,data,base,s,r,Command::Mcc,&scan::mcc_query(p))?;
-    let reg=scan::regulatory(p,&reply.bytes[..reply.len])?;
-    s.channels=reg.channels&nvm.passive_2g;s.regulatory=reg.country;
+    refresh_regulatory(board,data,base,s,r)?;
     if s.channels==0{return Err("scan-no-common-regulatory-channels");}
     s.uid=0; // one retained scan slot; prior completion or device stop required
     let mut request=[0;scan::MAX_SCAN_BODY];
     let len=scan::request(p,s.uid,s.channels,&mut request)?;
-    s.cache=Cache::new();s.scan_complete=None;s.scan_active=true;
+    s.cache=Cache::new();s.scan_complete=None;s.scan_active=true;s.scan_finished_at=0;
     scan_report("passive-request",s);
     send_long(board,data,base,s,r,Command::ScanRequest,&request[..len])?;
     scan_report("awaiting-scan-complete",s);
@@ -538,6 +567,10 @@ fn discover(l:&mut Live,r:&mut Report)->Result<()>{
     if let Some(e)=fault{return Err(e);}
     if !done{return Err("passive-scan-completion-timeout");}
     if s.scan_complete!=Some(1){return Err("passive-scan-firmware-aborted");}
+    // A location notification during passive scanning must be reflected in
+    // the accepted profile before the next connection attempt.
+    if s.pending_mcc.is_some(){refresh_regulatory(board,data,base,s,r)?;}
+    s.scan_finished_at=now();
     scan_report("complete",s);
     Ok(())
 }
@@ -548,8 +581,7 @@ fn prepare_peer(l:&mut Live,r:&mut Report,b:scan::Bss)->Result<()>{
     let board=l.board;let base=l.base;let s=&mut l.session;let data=&mut l.data;
     let p=s.profile;let n=r.nvm.ok_or("peer-nvm-missing")?;
     r.peer=b.bssid;r.channel=b.channel;r.prep="regulatory-refresh";
-    let reply=send_long(board,data,base,s,r,Command::Mcc,&scan::mcc_query(p))?;
-    let reg=scan::regulatory(p,&reply.bytes[..reply.len])?;
+    let reg=refresh_regulatory(board,data,base,s,r)?;
     if (n.passive_2g&reg.channels)&(1<<(b.channel-1))==0{return Err("peer-channel-no-longer-admitted");}
     r.prep="phy-add";
     let mut phy=[0;40];let len=peer::phy(p,b.channel,n.tx,n.rx,&mut phy)?;
@@ -584,6 +616,8 @@ fn prepare_peer(l:&mut Live,r:&mut Report,b:scan::Bss)->Result<()>{
 fn transmit(l:&mut Live,r:&mut Report,frame:&[u8],management:bool)->Result<()>{
     if !owns(l.board)||l.board.read(GP)&(1<<27)==0{return Err("tx-radio-unavailable");}
     dma_remap::ax200_identity_admission()?;
+    if !l.session.tx_admitted{return Err("tx-station-not-admitted");}
+    drain(l.board,&mut l.data,l.base,&mut l.session,r,None,&mut Reply::new())?;
     let layout=peer::DmaLayout::from_total(l.data.pages.len()).ok_or("tx-dma-layout-invalid")?;
     let (queue,wr,ring)=if management{(r.queue,r.queue_wr,layout.management)}else{(r.data_q,r.data_wr,layout.data)};
     if queue==0{return Err("tx-queue-unavailable");}
@@ -623,16 +657,31 @@ fn wait_mgmt(l:&mut Live,r:&mut Report)->Result<u16>{
     if !done{return Err("ap-management-response-timeout");}
     l.session.mgmt_wait=0;l.session.mgmt_reply.take().ok_or("ap-response-missing")?
 }
-fn connect_peer(l:&mut Live,r:&mut Report,b:scan::Bss)->Result<()>{
+fn connect_peer(l:&mut Live,r:&mut Report,mut b:scan::Bss)->Result<()>{
     let p=l.session.profile;
     if !matches!(p.tx_version,7|9)||!matches!(p.tx_response,6|7){return Err("association-tx-api-unsupported");}
+    // Refresh stale selections with a passive scan; never transmit to a
+    // stale or changed BSSID/SSID based only on the prior UI selection.
+    if l.session.scan_finished_at==0||now().saturating_sub(l.session.scan_finished_at)>30_000_000_000{
+        if r.queue!=0{return Err("association-prepared-scan-stale");}
+        r.link="association-passive-refresh";
+        discover(l,r)?;
+        let fresh=l.session.cache.entries[..l.session.cache.count].iter().find(|ap|ap.bssid==b.bssid&&ap.ssid==b.ssid&&ap.len==b.len&&ap.channel==b.channel)
+            .copied().ok_or("association-peer-no-longer-visible")?;
+        b=fresh;
+    }
     if b.security!=3||!b.psk||b.rate_len==0||b.dtim==0{return Err("association-requires-wpa2-psk-ccmp-beacon");}
     let n=r.nvm.ok_or("association-nvm-missing")?;
     r.link="regulatory-tx-admission";
-    let reply=send_long(l.board,&mut l.data,l.base,&mut l.session,r,Command::Mcc,&scan::mcc_query(p))?;
-    let reg=scan::regulatory(p,&reply.bytes[..reply.len])?;
-    if reg.country==0x3030||(reg.active&n.active_2g)&(1<<(b.channel-1))==0{return Err("association-channel-transmit-not-admitted");}
+    r.reg_policy="checking";
+    let reg=refresh_regulatory(l.board,&mut l.data,l.base,&mut l.session,r)?;
+    r.reg_policy=scan::station_admit(reg,n.station_2g,b)?;
     if r.queue==0{prepare_peer(l,r,b)?;}else if r.peer!=b.bssid{return Err("association-peer-mismatch");}
+    // Preparation performs another MCC exchange; use the final firmware
+    // profile for admission before requesting radio time.
+    let reg=refresh_regulatory(l.board,&mut l.data,l.base,&mut l.session,r)?;
+    r.reg_policy=scan::station_admit(reg,n.station_2g,b)?;
+    l.session.tx_admitted=true;
     r.link="session-protection";
     l.session.te=None;
     let reply=send_long(l.board,&mut l.data,l.base,&mut l.session,r,Command::TimeEvent,&conn::time_event())?;
@@ -728,7 +777,18 @@ pub(crate) fn control_live(mode:u8,selector:u64)->(bool,usize){
     }
     if mode==5{scan_report(result.err().unwrap_or("scan-stopped"),&l.session);}
     if mode==6{r.prep=result.err().unwrap_or("peer-stopped");}
-    if mode==7{r.link=result.err().unwrap_or("association-stopped");}
+    if mode==7{
+        r.link=result.err().unwrap_or("association-stopped");
+        // These are host policy refusals before peer initialization or TX,
+        // not transport faults. Preserve passive scan/diagnostic access.
+        if owned&&r.queue==0&&matches!(r.link,
+            "association-nvm-station-channel-denied"|"association-mcc-station-channel-denied"|
+            "association-mcc-active-channel-denied"|"association-infrastructure-beacon-required"|
+            "association-channel-outside-2g"|"association-requires-wpa2-psk-ccmp-beacon"|
+            "association-tx-api-unsupported"|"association-peer-no-longer-visible"){
+            r.reg_policy="station-denied";*REPORT.lock()=r;*LIVE.lock()=Some(l);return(false,0);
+        }
+    }
     r.aid=0;r.data_q=0;r.data_wr=0;
     if r.queue!=0{r.queue=0;r.queue_wr=0;r.prep="peer-session-stopped";}
     r.live=false;

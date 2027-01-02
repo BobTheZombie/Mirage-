@@ -175,6 +175,24 @@ static int tcp_probe(Link *l,const uint8_t dest[4],uint16_t port){
     }return 0;
 }
 static void status(const char *s){puts(s);fflush(stdout);}
+// Report the kernel's exact failure instead of hiding it behind a generic
+// error in Aurora. Only print the fixed diagnostic stage token, never keys.
+static void association_error(void){
+    FILE *f=fopen("/proc/network","r");
+    char line[512];const char prefix[]="ax200_link_stage: ";
+    if(f){
+        while(fgets(line,sizeof line,f)){
+            if(strncmp(line,prefix,sizeof prefix-1))continue;
+            char *p=line+sizeof prefix-1;size_t z=strcspn(p,"\r\n");p[z]=0;
+            int safe=z>0&&z<90;
+            for(size_t i=0;i<z;++i)if(!((p[i]>='a'&&p[i]<='z')||(p[i]>='0'&&p[i]<='9')||p[i]=='-'))safe=0;
+            if(safe){printf("ERROR %s\n",p);fflush(stdout);fclose(f);return;}
+            break;
+        }
+        fclose(f);
+    }
+    status("ERROR association failed; see /proc/network");
+}
 static void ip_string(const uint8_t a[4]){printf("%u.%u.%u.%u",a[0],a[1],a[2],a[3]);}
 static int password(char out[65]){
     struct termios old,masked;int tty=isatty(0);if(tty){if(tcgetattr(0,&old))return 0;masked=old;masked.c_lflag&=~ECHO;if(tcsetattr(0,TCSANOW,&masked))return 0;fputs("Wi-Fi password: ",stderr);fflush(stderr);}
@@ -189,7 +207,7 @@ int wifi_connect(const char *bssid){
     uint64_t packed=0;for(int i=0;i<6;++i)packed=(packed<<8)|l.w.ap[i];
     status("ASSOCIATING");
     unsigned long result=mirage_gfx(MIRAGE_AX200_DMA_TEST,packed,0,7,0,0);
-    if(mirage_error_to_errno(result)){status("ERROR association failed; see /proc/network");goto end;}
+    if(mirage_error_to_errno(result)){association_error();goto end;}
     l.active=1;status("AUTHENTICATING WPA2");
     if(!handshake(&l,pmk)){status("ERROR WPA2 handshake failed");goto end;}
     status("WPA2 AUTHENTICATED; DHCP");
