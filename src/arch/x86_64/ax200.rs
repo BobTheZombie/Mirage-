@@ -241,6 +241,13 @@ fn boot_core(data:&mut Staging,physical:u64,command_page:Option<usize>)->(bool,b
     let Some(board)=*BOARD.lock()else{REPORT.lock().stage="csr-probe-required";return(false,false,None);};
     let mut r=EMPTY;
     *SCAN.lock()=SCAN_EMPTY;
+    // Validate the firmware boundary before touching hardware. Eight extra
+    // pages follow it: command scratch, two queue/BC spans, then TX payload.
+    if let Some(page)=command_page{
+        if peer::DmaLayout::for_firmware(data.pages.len(),page).is_none(){
+            r.stage="command-page-layout-invalid";*REPORT.lock()=r;return(false,false,None);
+        }
+    }
     // Check live remapping before exposing a physical address.
     if let Err(e)=dma_remap::ax200_identity_admission(){r.stage=e;*REPORT.lock()=r;return(false,false,None);}
     let mut session=Session{cursor:RxCursor::new(),tx:0,init:false,profile:Profile::empty(),configured:false,uid:0,scan_active:false,scan_complete:None,channels:0,cache:Cache::new(),regulatory:0,te:None,tx_wait:None,tx_done:None,mgmt_wait:0,mgmt_reply:None,beacon:None,capture:false,inbox:Vec::new()};
@@ -304,7 +311,6 @@ fn boot_core(data:&mut Staging,physical:u64,command_page:Option<usize>)->(bool,b
         if !rx{return Err("alive-notification-timeout");}
         if r.alive!=0xcafe{return Err("firmware-alive-rejected");}
         if let Some(page)=command_page{
-            if page!=data.pages.len()-1||page<wire::FW_FIRST{return Err("command-page-invalid");}
             if alive_len>alive.len()||hcmd::pnvm_required(&alive[..alive_len])?{return Err("pnvm-required-or-unknown");}
             for &id in &ids[..consumed]{
                 session.cursor.consume(id)?;
@@ -446,7 +452,7 @@ fn send_long(board:Board,data:&mut Staging,base:u64,s:&mut Session,r:&mut Report
     if !owns(board){return Err("pci-command-owner-changed");}
     dma_remap::ax200_identity_admission()?;
     if board.read(GP)&(1<<27)==0{return Err("scan-rfkill-active");}
-    let index=s.tx;let offset=data.pages.len().checked_sub(peer::EXTRA_PAGES).ok_or("peer-command-page-missing")?*PAGE;
+    let index=s.tx;let offset=peer::DmaLayout::from_total(data.pages.len()).ok_or("peer-command-page-missing")?.command*PAGE;
     // The ALIVE path uses separate small slots. For this opt-in path there
     // is still exactly one outstanding command; a matched completion is
     // required before reusing the scratch page.
@@ -562,7 +568,7 @@ fn prepare_peer(l:&mut Live,r:&mut Report,b:scan::Bss)->Result<()>{
     let reply=send_long(board,data,base,s,r,Command::PeerSta,&peer::sta(b.bssid,p))?;
     if !peer::station_ok(&reply.bytes[..reply.len]){return Err("peer-station-rejected");}
     r.prep="management-queue-allocate";
-    let ring=data.pages.len().checked_sub(7).ok_or("peer-queue-pages-missing")?;
+    let ring=peer::DmaLayout::from_total(data.pages.len()).ok_or("peer-queue-pages-missing")?.management;
     // Entire ring and byte-count table are zero; no queue write pointer
     // doorbell, TFD or packet is ever published by this preparation path.
     for page in ring..ring+3{data.write(page*PAGE,&ZERO_PAGE);}
@@ -578,7 +584,8 @@ fn prepare_peer(l:&mut Live,r:&mut Report,b:scan::Bss)->Result<()>{
 fn transmit(l:&mut Live,r:&mut Report,frame:&[u8],management:bool)->Result<()>{
     if !owns(l.board)||l.board.read(GP)&(1<<27)==0{return Err("tx-radio-unavailable");}
     dma_remap::ax200_identity_admission()?;
-    let (queue,wr,ring)=if management{(r.queue,r.queue_wr,l.data.pages.len()-7)}else{(r.data_q,r.data_wr,l.data.pages.len()-4)};
+    let layout=peer::DmaLayout::from_total(l.data.pages.len()).ok_or("tx-dma-layout-invalid")?;
+    let (queue,wr,ring)=if management{(r.queue,r.queue_wr,layout.management)}else{(r.data_q,r.data_wr,layout.data)};
     if queue==0{return Err("tx-queue-unavailable");}
     let n=r.nvm.ok_or("tx-nvm-unavailable")?;
     let b=l.session.cache.entries[..l.session.cache.count].iter().find(|b|b.bssid==r.peer).ok_or("tx-peer-unavailable")?;
@@ -588,7 +595,7 @@ fn transmit(l:&mut Live,r:&mut Report,frame:&[u8],management:bool)->Result<()>{
         if l.session.profile.tx_response>6{0x100}else{0x0d}
     }else{return Err("tx-basic-rate-unsupported");};
     let antenna=1u32<<n.tx.trailing_zeros();let mut buf=[0;2048];
-    let page=l.data.pages.len()-1;let (desc,bc)=conn::tx(frame,queue,wr,rate|(antenna<<14),l.base+(page*PAGE)as u64,&mut buf)?;
+    let page=layout.payload;let (desc,bc)=conn::tx(frame,queue,wr,rate|(antenna<<14),l.base+(page*PAGE)as u64,&mut buf)?;
     let slot=usize::from(wr)&31;
     l.data.write(page*PAGE,&buf[..frame.len()+24]);
     l.data.write(ring*PAGE+slot*wire::TX_DESCRIPTOR_BYTES,&desc);
@@ -666,7 +673,7 @@ fn connect_peer(l:&mut Live,r:&mut Report,b:scan::Bss)->Result<()>{
     station[36..38].copy_from_slice(&aid.to_le_bytes());
     let reply=send_long(l.board,&mut l.data,l.base,&mut l.session,r,Command::PeerSta,&station)?;
     if !peer::station_ok(&reply.bytes[..reply.len]){return Err("associated-station-rejected");}
-    let ring=l.data.pages.len()-4;let tfd=l.base+(ring*PAGE)as u64;let bc=tfd+2*PAGE as u64;
+    let ring=peer::DmaLayout::from_total(l.data.pages.len()).ok_or("associated-dma-layout-invalid")?.data;let tfd=l.base+(ring*PAGE)as u64;let bc=tfd+2*PAGE as u64;
     for i in ring..ring+3{l.data.write(i*PAGE,&ZERO_PAGE);}
     let mut payload=[0;36];let (cmd,len)=peer::queue_tid(p,tfd,bc,0,&mut payload)?;
     let reply=send_long(l.board,&mut l.data,l.base,&mut l.session,r,cmd,&payload[..len])?;

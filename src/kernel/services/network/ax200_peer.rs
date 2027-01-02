@@ -4,6 +4,21 @@
 //! published, no data doorbell is written and no key is installed.
 use super::{ax200_scan::Profile,ax200_hcmd::{Command,u16_at,u32_at}};
 pub const EXTRA_PAGES:usize=8; // command scratch, management/data TFD and BC, TX payload page
+/// All indexes are relative to the same owned contiguous staging span.
+/// Firmware occupies [0, command); no queue may overlap the firmware map.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct DmaLayout{pub command:usize,pub management:usize,pub data:usize,pub payload:usize}
+impl DmaLayout{
+    pub fn from_total(total:usize)->Option<Self>{
+        let command=total.checked_sub(EXTRA_PAGES)?;
+        if command<super::ax200_context::FW_FIRST||total>super::ax200_context::MAX_PAGES{return None;}
+        Some(Self{command,management:command+1,data:command+4,payload:command+7})
+    }
+    pub fn for_firmware(total:usize,firmware_end:usize)->Option<Self>{
+        let layout=Self::from_total(total)?;
+        (layout.command==firmware_end).then_some(layout)
+    }
+}
 const UNKNOWN:u8=255;
 type Result<T>=core::result::Result<T,&'static str>;
 fn put16(b:&mut[u8],at:usize,n:u16){b[at..at+2].copy_from_slice(&n.to_le_bytes());}
@@ -75,6 +90,22 @@ mod tests{
     use super::*;
     fn p()->Profile{Profile{scan_version:15,config_version:5,sta_version:12,mac_version:5,phy_version:3,rlc_version:2,
         queue_version:3,binding_version:2,umac:true,lar:true,reduced:true,ultra:true,binding_cdb:true,n_channels:67,..Profile::empty()}}
+    #[test]fn dma_layout_boot_and_queue_agreement(){
+        let firmware_end=369;
+        let total=firmware_end+EXTRA_PAGES;
+        let l=DmaLayout::for_firmware(total,firmware_end).unwrap();
+        assert_eq!(l.command,firmware_end);
+        assert_eq!(l.management,l.command+1);
+        assert_eq!(l.data,l.management+3);
+        assert_eq!(l.payload,l.data+3);
+        assert_eq!(l.payload,total-1);
+        assert_eq!(DmaLayout::from_total(total),Some(l));
+        // The former last-page check mistakes payload for command scratch.
+        assert!(DmaLayout::for_firmware(total,total-1).is_none());
+        assert!(DmaLayout::for_firmware(total-1,firmware_end).is_none());
+        assert!(DmaLayout::from_total(EXTRA_PAGES-1).is_none());
+        assert!(DmaLayout::from_total(super::super::ax200_context::MAX_PAGES+1).is_none());
+    }
     #[test]fn peer_layout(){
         let mut b=[0;40];assert_eq!(phy(p(),11,3,3,&mut b).unwrap(),32);
         assert_eq!(u32_at(&b,8),11);assert_eq!(b[12],1);assert_eq!(u32_at(&b,20),0);

@@ -62,3 +62,15 @@ mac.h, sta.h, commands.h, time-event.h; pcie/tx-gen2.c; mvm/tx.c,
 mvm/mac-ctxt.c, mvm/time-event.c; iwl-csr.h and iwl-nvm-parse.c.
 The Mirage Rust encoders and control code are original; no Linux implementation
 was imported. Upstream reference files retain their respective SPDX licenses.
+
+
+## Firmware-enable regression fix
+
+Live startup receives the parsed firmware end as its command scratch page.
+The eight-page tail layout is command scratch, two management TFD pages and
+one management byte-count page, two data TFD pages and one data byte-count
+page, then TX payload. The previous startup guard incorrectly expected the
+command page to be the final allocated page, rejecting the expanded layout
+after receiving ALIVE. Startup now validates the common layout before
+programming hardware, and the Rust host test covers matching and mismatching
+firmware boundaries. No DMA authorization checks are bypassed.
