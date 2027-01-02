@@ -1,4 +1,4 @@
-//! Opt-in AX200 firmware self-load diagnostic. No association or RF TX.
+//! AX200 firmware transport, passive scan, and explicitly requested station connection.
 //! PCI config probing happens pre-SMP; runtime control is serialized and
 //! uses the existing PCI mechanism with local interrupts disabled.
 //! Hardware interface references documented in docs/AX200-FIRMWARE-BOOT.md.
@@ -8,6 +8,8 @@ use crate::kernel::services::network::ax200_context::{self as wire,PAGE};
 use crate::kernel::services::network::ax200_hcmd::{self as hcmd,Command,NvmInfo,RxCursor};
 use crate::kernel::services::network::ax200_scan::{self as scan,Profile,Cache};
 use crate::kernel::services::network::ax200_peer as peer;
+use crate::kernel::services::network::ax200_connect as conn;
+use alloc::vec::Vec;
 use core::{fmt::Write,sync::atomic::{fence,Ordering}};
 
 const HW_IF:u64=0;const INT:u64=8;const INT_MASK:u64=12;
@@ -23,14 +25,14 @@ const ID:u32=0x2723_8086;
 #[derive(Clone,Copy)]
 struct Board{pci:PciProbeFunction,base:u64,bytes:u64,first:u64,second:u64,command:u16,raw_low:u32,raw_high:u32,revision:u32,rf:u32,gp:u32}
 #[derive(Clone,Copy)]
-struct Report{stage:&'static str,irq:u32,gp:u32,reset:u32,alive:u16,rx:usize,quarantined:bool,live:bool,init:bool,commands:u32,responses:u32,nvm:Option<NvmInfo>,mac:[u8;6],prep:&'static str,peer:[u8;6],channel:u8,queue:u16,queue_wr:u16}
-const EMPTY:Report=Report{stage:"not-attempted",irq:0,gp:0,reset:0,alive:0,rx:0,quarantined:false,live:false,init:false,commands:0,responses:0,nvm:None,mac:[0;6],prep:"not-attempted",peer:[0;6],channel:0,queue:0,queue_wr:0};
+struct Report{stage:&'static str,irq:u32,gp:u32,reset:u32,alive:u16,rx:usize,quarantined:bool,live:bool,init:bool,commands:u32,responses:u32,nvm:Option<NvmInfo>,mac:[u8;6],prep:&'static str,peer:[u8;6],channel:u8,queue:u16,queue_wr:u16,link:&'static str,aid:u16,data_q:u16,data_wr:u16,tx_count:u32,tx_status:u8,rx_data:u32}
+const EMPTY:Report=Report{stage:"not-attempted",irq:0,gp:0,reset:0,alive:0,rx:0,quarantined:false,live:false,init:false,commands:0,responses:0,nvm:None,mac:[0;6],prep:"not-attempted",peer:[0;6],channel:0,queue:0,queue_wr:0,link:"not-associated",aid:0,data_q:0,data_wr:0,tx_count:0,tx_status:0,rx_data:0};
 static BOARD:SpinLock<Option<Board>>=SpinLock::new(None);
 static PROBE:SpinLock<&'static str>=SpinLock::new("not-probed");
 static REPORT:SpinLock<Report>=SpinLock::new(EMPTY);
 static RUN:SpinLock<()>=SpinLock::new(());
 struct Session{cursor:RxCursor,tx:usize,init:bool,profile:Profile,configured:bool,uid:u32,scan_active:bool,
-    scan_complete:Option<u8>,channels:u16,cache:Cache,regulatory:u16}
+    scan_complete:Option<u8>,channels:u16,cache:Cache,regulatory:u16,te:Option<(u32,u32,u32)>,tx_wait:Option<(u16,u16)>,tx_done:Option<u8>,mgmt_wait:u8,mgmt_reply:Option<Result<u16>>,beacon:Option<scan::Bss>,capture:bool,inbox:Vec<Vec<u8>>}
 #[derive(Clone,Copy)]
 struct Discovery{stage:&'static str,profile:Profile,country:u16,channels:u16,cache:Cache}
 const SCAN_EMPTY:Discovery=Discovery{stage:"not-attempted",profile:Profile::empty(),country:0,channels:0,cache:Cache::new()};
@@ -167,7 +169,8 @@ pub(crate) fn diagnostics(out:&mut impl Write)->core::fmt::Result{
         d.stage,p.scan_version,p.config_version,p.sta_version,p.mac_version,p.mcc_version,p.reduced,p.lar,p.umac,p.adaptive2,p.n_channels)?;
     writeln!(out,"ax200_scan_admission: {}\nax200_scan_regulatory_api: multi_mcc={} mcc_ax={}",p.admit().err().unwrap_or("admitted"),p.wifi_mcc,p.mcc_ax)?;
     writeln!(out,"ax200_peer_api: phy={} binding={} rlc={} queue={} ultra={} binding_cdb={} mld={}",p.phy_version,p.binding_version,p.rlc_version,p.queue_version,p.ultra,p.binding_cdb,p.mld)?;
-    writeln!(out,"ax200_peer_stage: {}\nax200_peer_channel: {}\nax200_peer_queue: {} write={} descriptors_published=0",r.prep,r.channel,r.queue,r.queue_wr)?;
+    writeln!(out,"ax200_peer_stage: {}\nax200_peer_channel: {}\nax200_peer_queue: {} write={} matched_tx_completions={}",r.prep,r.channel,r.queue,r.queue_wr,r.tx_count)?;
+    writeln!(out,"ax200_link_stage: {}\nax200_aid: {}\nax200_data_queue: {}\nax200_tx_completions: {} last={:#04x}\nax200_data_rx: {}",r.link,r.aid,r.data_q,r.tx_count,r.tx_status,r.rx_data)?;
     if r.peer!=[0;6]{let m=r.peer;writeln!(out,"ax200_peer_bssid: {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",m[0],m[1],m[2],m[3],m[4],m[5])?;}
     if d.country!=0{let c=d.country.to_be_bytes();writeln!(out,"ax200_scan_regulatory: {}{} channels={:#05x}",c[0]as char,c[1]as char,d.channels)?;}
     writeln!(out,"ax200_scan_count: {}",d.cache.count)?;
@@ -240,7 +243,7 @@ fn boot_core(data:&mut Staging,physical:u64,command_page:Option<usize>)->(bool,b
     *SCAN.lock()=SCAN_EMPTY;
     // Check live remapping before exposing a physical address.
     if let Err(e)=dma_remap::ax200_identity_admission(){r.stage=e;*REPORT.lock()=r;return(false,false,None);}
-    let mut session=Session{cursor:RxCursor::new(),tx:0,init:false,profile:Profile::empty(),configured:false,uid:0,scan_active:false,scan_complete:None,channels:0,cache:Cache::new(),regulatory:0};
+    let mut session=Session{cursor:RxCursor::new(),tx:0,init:false,profile:Profile::empty(),configured:false,uid:0,scan_active:false,scan_complete:None,channels:0,cache:Cache::new(),regulatory:0,te:None,tx_wait:None,tx_done:None,mgmt_wait:0,mgmt_reply:None,beacon:None,capture:false,inbox:Vec::new()};
     let mut attempted=false;let mut enabled=false;let mut started=false;let mut touched=false;
     let result=(||->Result<()>{
         board.enable(false)?;enabled=true;
@@ -389,6 +392,31 @@ fn drain(board:Board,data:&mut Staging,base:u64,s:&mut Session,r:&mut Report,
                     if hcmd::u32_at(&b,0)==s.uid{s.scan_complete=Some(b[6]);s.scan_active=false;}
                 }
             }
+            if (p.group==0||p.group==1)&&p.opcode==0x2a&&p.payload==24{
+                let mut n=[0;24];data.volatile_read(offset+at+8,&mut n);
+                s.te=Some((hcmd::u32_at(&n,8),hcmd::u32_at(&n,16),hcmd::u32_at(&n,20)));
+            }
+            if (p.group==0||p.group==1)&&p.opcode==0x1c&&p.payload==48{
+                let mut n=[0;48];data.volatile_read(offset+at+8,&mut n);
+                if let Some((q,next))=s.tx_wait{if let Some(status)=conn::tx_result(&n,q,next){s.tx_done=Some(status);}}
+            }
+            if !s.scan_active&&r.peer!=[0;6]&&(p.group,p.opcode)==(0,0xc1)&&p.payload<=2048{
+                let mut n=[0;2048];data.volatile_read(offset+at+8,&mut n[..p.payload]);
+                if let Some(f)=conn::rx(&n[..p.payload],r.channel){
+                    if s.mgmt_wait!=0&&s.mgmt_reply.is_none(){s.mgmt_reply=conn::response(f,r.mac,r.peer,s.mgmt_wait==1);}
+                    if let Some(b)=scan::beacon(&n[..p.payload],1<<(r.channel-1)){if b.bssid==r.peer&&b.dtim!=0{s.beacon=Some(b);}}
+                    if s.capture&&conn::data_rx(f,r.mac,r.peer)&&s.inbox.len()<8{
+                        let mut packet=Vec::new();
+                        if packet.try_reserve_exact(f.len()).is_ok()&&s.inbox.try_reserve(1).is_ok(){packet.extend_from_slice(f);s.inbox.push(packet);r.rx_data=r.rx_data.saturating_add(1);}
+                    }
+                    // Only accept a deauthentication for an open BSS here.
+                    // Protected networks are disconnected by their supplicant;
+                    // an unauthenticated disconnect can never authorize traffic.
+                    if f.len()>=26&&f[4..10]==r.mac&&f[10..16]==r.peer&&f[16..22]==r.peer&&matches!(hcmd::u16_at(f,0)&0xfc,0xa0|0xc0){
+                        return Err("ap-disassociated");
+                    }
+                }
+            }
             if let Some((cmd,index))=expected{
                 if p.completes(cmd,index){
                     if reply.received||p.payload>reply.bytes.len(){return Err("host-command-reply-invalid");}
@@ -439,7 +467,7 @@ fn submit(board:Board,data:&mut Staging,base:u64,s:&mut Session,r:&mut Report,cm
         reply.received
     });
     if let Some(e)=fault{return Err(e);}
-    if !done{return Err(match cmd{Command::InitConfig=>"init-config-response-timeout",Command::NvmComplete=>"nvm-complete-response-timeout",Command::NvmInfo=>"nvm-info-response-timeout",Command::TxAnt=>"scan-tx-antenna-response-timeout",Command::Mcc=>"scan-mcc-response-timeout",Command::AuxSta=>"scan-aux-station-response-timeout",Command::ScanConfig=>"scan-config-response-timeout",Command::MacContext=>"scan-mac-response-timeout",Command::ScanRequest=>"scan-request-response-timeout",Command::Phy=>"peer-phy-response-timeout",Command::Binding=>"peer-binding-response-timeout",Command::PeerSta=>"peer-station-response-timeout",Command::QueueLegacy|Command::QueueV3=>"peer-queue-response-timeout",Command::Rlc=>"peer-rlc-response-timeout"});}
+    if !done{return Err(match cmd{Command::InitConfig=>"init-config-response-timeout",Command::NvmComplete=>"nvm-complete-response-timeout",Command::NvmInfo=>"nvm-info-response-timeout",Command::TxAnt=>"scan-tx-antenna-response-timeout",Command::Mcc=>"scan-mcc-response-timeout",Command::AuxSta=>"scan-aux-station-response-timeout",Command::ScanConfig=>"scan-config-response-timeout",Command::MacContext=>"scan-mac-response-timeout",Command::ScanRequest=>"scan-request-response-timeout",Command::Phy=>"peer-phy-response-timeout",Command::Binding=>"peer-binding-response-timeout",Command::PeerSta=>"peer-station-response-timeout",Command::QueueLegacy|Command::QueueV3=>"peer-queue-response-timeout",Command::Rlc=>"peer-rlc-response-timeout",Command::TimeEvent=>"association-time-event-timeout"});}
     Ok(reply)
 }
 fn initialize(board:Board,data:&mut Staging,base:u64,page:usize,s:&mut Session,r:&mut Report)->Result<()>{
@@ -534,7 +562,7 @@ fn prepare_peer(l:&mut Live,r:&mut Report,b:scan::Bss)->Result<()>{
     let reply=send_long(board,data,base,s,r,Command::PeerSta,&peer::sta(b.bssid,p))?;
     if !peer::station_ok(&reply.bytes[..reply.len]){return Err("peer-station-rejected");}
     r.prep="management-queue-allocate";
-    let ring=data.pages.len().checked_sub(3).ok_or("peer-queue-pages-missing")?;
+    let ring=data.pages.len().checked_sub(7).ok_or("peer-queue-pages-missing")?;
     // Entire ring and byte-count table are zero; no queue write pointer
     // doorbell, TFD or packet is ever published by this preparation path.
     for page in ring..ring+3{data.write(page*PAGE,&ZERO_PAGE);}
@@ -545,6 +573,109 @@ fn prepare_peer(l:&mut Live,r:&mut Report,b:scan::Bss)->Result<()>{
     r.queue=id;r.queue_wr=wr;r.prep="management-queue-ready-unassociated";
     Ok(())
 }
+/// One outstanding MPDU at a time. Reuse packet DMA only after matching
+/// queue + scheduler consumer index; a timeout retires the whole session.
+fn transmit(l:&mut Live,r:&mut Report,frame:&[u8],management:bool)->Result<()>{
+    if !owns(l.board)||l.board.read(GP)&(1<<27)==0{return Err("tx-radio-unavailable");}
+    dma_remap::ax200_identity_admission()?;
+    let (queue,wr,ring)=if management{(r.queue,r.queue_wr,l.data.pages.len()-7)}else{(r.data_q,r.data_wr,l.data.pages.len()-4)};
+    if queue==0{return Err("tx-queue-unavailable");}
+    let n=r.nvm.ok_or("tx-nvm-unavailable")?;
+    let b=l.session.cache.entries[..l.session.cache.count].iter().find(|b|b.bssid==r.peer).ok_or("tx-peer-unavailable")?;
+    let rate=if b.rates[..b.rate_len as usize].iter().any(|v|v&127==2){
+        if l.session.profile.tx_response>6{0}else{0x20a}
+    }else if b.rates[..b.rate_len as usize].iter().any(|v|v&127==12){
+        if l.session.profile.tx_response>6{0x100}else{0x0d}
+    }else{return Err("tx-basic-rate-unsupported");};
+    let antenna=1u32<<n.tx.trailing_zeros();let mut buf=[0;2048];
+    let page=l.data.pages.len()-1;let (desc,bc)=conn::tx(frame,queue,wr,rate|(antenna<<14),l.base+(page*PAGE)as u64,&mut buf)?;
+    let slot=usize::from(wr)&31;
+    l.data.write(page*PAGE,&buf[..frame.len()+24]);
+    l.data.write(ring*PAGE+slot*wire::TX_DESCRIPTOR_BYTES,&desc);
+    l.data.write((ring+2)*PAGE+slot*2,&bc.to_le_bytes());
+    let next=(wr+1)&255;l.session.tx_wait=Some((queue,next));l.session.tx_done=None;
+    fence(Ordering::Release);l.board.write(hcmd::CSR_TX_DOORBELL,u32::from(next)|(u32::from(queue)<<16));
+    let mut fault=None;
+    let done=wait(1_000_000_000,||{
+        if let Err(e)=drain(l.board,&mut l.data,l.base,&mut l.session,r,None,&mut Reply::new()){fault=Some(e);return true;}
+        l.session.tx_done.is_some()
+    });
+    if let Some(e)=fault{return Err(e);}
+    if !done{return Err("tx-completion-timeout");}
+    let status=l.session.tx_done.take().ok_or("tx-completion-missing")?;l.session.tx_wait=None;
+    if management{r.queue_wr=next;}else{r.data_wr=next;}
+    r.tx_count=r.tx_count.saturating_add(1);r.tx_status=status;
+    if !matches!(status,1|2){return Err("tx-not-acknowledged");}Ok(())
+}
+fn wait_mgmt(l:&mut Live,r:&mut Report)->Result<u16>{
+    let mut fault=None;let done=wait(1_500_000_000,||{
+        if let Err(e)=drain(l.board,&mut l.data,l.base,&mut l.session,r,None,&mut Reply::new()){fault=Some(e);return true;}
+        l.session.mgmt_reply.is_some()
+    });
+    if let Some(e)=fault{return Err(e);}
+    if !done{return Err("ap-management-response-timeout");}
+    l.session.mgmt_wait=0;l.session.mgmt_reply.take().ok_or("ap-response-missing")?
+}
+fn connect_peer(l:&mut Live,r:&mut Report,b:scan::Bss)->Result<()>{
+    let p=l.session.profile;
+    if !matches!(p.tx_version,7|9)||!matches!(p.tx_response,6|7){return Err("association-tx-api-unsupported");}
+    if b.security!=3||!b.psk||b.rate_len==0||b.dtim==0{return Err("association-requires-wpa2-psk-ccmp-beacon");}
+    let n=r.nvm.ok_or("association-nvm-missing")?;
+    r.link="regulatory-tx-admission";
+    let reply=send_long(l.board,&mut l.data,l.base,&mut l.session,r,Command::Mcc,&scan::mcc_query(p))?;
+    let reg=scan::regulatory(p,&reply.bytes[..reply.len])?;
+    if reg.country==0x3030||(reg.active&n.active_2g)&(1<<(b.channel-1))==0{return Err("association-channel-transmit-not-admitted");}
+    if r.queue==0{prepare_peer(l,r,b)?;}else if r.peer!=b.bssid{return Err("association-peer-mismatch");}
+    r.link="session-protection";
+    l.session.te=None;
+    let reply=send_long(l.board,&mut l.data,l.base,&mut l.session,r,Command::TimeEvent,&conn::time_event())?;
+    if reply.len!=16||hcmd::u32_at(&reply.bytes,0)&1==0{return Err("association-time-event-rejected");}
+    let uid=hcmd::u32_at(&reply.bytes,8);
+    let mut fault=None;
+    let done=wait(800_000_000,||{
+        if let Err(e)=drain(l.board,&mut l.data,l.base,&mut l.session,r,None,&mut Reply::new()){fault=Some(e);return true;}
+        l.session.te.is_some_and(|(id,act,status)|id==uid&&act&1!=0&&status!=0)
+    });
+    if let Some(e)=fault{return Err(e);}
+    if !done{return Err("association-radio-time-not-granted");}
+    r.link="open-system-authentication";l.session.mgmt_wait=1;l.session.mgmt_reply=None;
+    let auth=conn::auth(r.mac,r.peer,1);transmit(l,r,&auth,true)?;wait_mgmt(l,r)?;
+    r.link="association-request";l.session.mgmt_wait=2;l.session.mgmt_reply=None;l.session.beacon=None;l.session.capture=true;
+    let mut frame=[0;128];let len=conn::assoc(r.mac,b,2,&mut frame)?;
+    transmit(l,r,&frame[..len],true)?;let aid=wait_mgmt(l,r)?;
+    // Use a fresh, actually received DTIM beacon to seed the associated MAC.
+    let mut fault=None;
+    let done=wait(1_000_000_000,||{
+        if let Err(e)=drain(l.board,&mut l.data,l.base,&mut l.session,r,None,&mut Reply::new()){fault=Some(e);return true;}
+        l.session.beacon.is_some()
+    });
+    if let Some(e)=fault{return Err(e);}
+    if !done{return Err("associated-dtim-beacon-timeout");}
+    let fresh=l.session.beacon.ok_or("associated-beacon-missing")?;
+    let mut mac=scan::mac_context(r.mac);mac[4]=2;mac[24..30].copy_from_slice(&r.peer);
+    let delta=u32::from(fresh.dtim_count)*u32::from(fresh.beacon_int)*1024;
+    mac[100..104].copy_from_slice(&1u32.to_le_bytes());
+    mac[104..108].copy_from_slice(&fresh.gp2.wrapping_add(delta).to_le_bytes());
+    mac[108..116].copy_from_slice(&fresh.tsf.wrapping_add(u64::from(delta)).to_le_bytes());
+    mac[116..120].copy_from_slice(&u32::from(fresh.beacon_int).to_le_bytes());
+    mac[124..128].copy_from_slice(&(u32::from(fresh.dtim)*u32::from(fresh.beacon_int)).to_le_bytes());
+    mac[136..140].copy_from_slice(&u32::from(aid).to_le_bytes());mac[140..144].copy_from_slice(&fresh.gp2.to_le_bytes());
+    r.link="associated-mac-config";
+    send_long(l.board,&mut l.data,l.base,&mut l.session,r,Command::MacContext,&mac)?;
+    let mut station=peer::sta(r.peer,p);station[0]=1;station[17]=2;station[2..4].copy_from_slice(&0xfffeu16.to_le_bytes());
+    station[36..38].copy_from_slice(&aid.to_le_bytes());
+    let reply=send_long(l.board,&mut l.data,l.base,&mut l.session,r,Command::PeerSta,&station)?;
+    if !peer::station_ok(&reply.bytes[..reply.len]){return Err("associated-station-rejected");}
+    let ring=l.data.pages.len()-4;let tfd=l.base+(ring*PAGE)as u64;let bc=tfd+2*PAGE as u64;
+    for i in ring..ring+3{l.data.write(i*PAGE,&ZERO_PAGE);}
+    let mut payload=[0;36];let (cmd,len)=peer::queue_tid(p,tfd,bc,0,&mut payload)?;
+    let reply=send_long(l.board,&mut l.data,l.base,&mut l.session,r,cmd,&payload[..len])?;
+    let (q,wr)=peer::queue_reply(&reply.bytes[..reply.len])?;
+    if q==r.queue{return Err("associated-data-queue-conflict");}
+    r.aid=aid;r.data_q=q;r.data_wr=wr;r.link="associated-eapol-ready";
+    Ok(())
+}
+pub(crate) fn association_ready()->bool{let r=REPORT.lock();r.live&&r.aid!=0&&r.data_q!=0}
 /// Called only through the capability-checked DMA service. On error retire
 /// the entire session or pin it if ownership/quiescence cannot be proved.
 pub(crate) fn control_live(mode:u8,selector:u64)->(bool,usize){
@@ -555,11 +686,11 @@ pub(crate) fn control_live(mode:u8,selector:u64)->(bool,usize){
     let mut r=*REPORT.lock();
     let owned=owns(l.board);
     let mut selected=None;
-    if mode==6&&owned{
+    if matches!(mode,6|7)&&owned{
         let bytes=selector.to_be_bytes();
         let bssid:[u8;6]=bytes[2..].try_into().unwrap();
         let preflight=peer::admit(l.session.profile).and_then(|()|{
-            if r.queue!=0{return Err("peer-already-prepared-disable-first");}
+            if r.aid!=0||mode==6&&r.queue!=0{return Err("peer-already-prepared-disable-first");}
             if l.board.read(GP)&(1<<27)==0{return Err("peer-rfkill-active");}
             if l.session.scan_complete!=Some(1)||!l.session.configured{return Err("peer-completed-scan-required");}
             l.session.cache.entries[..l.session.cache.count].iter().find(|b|b.bssid==bssid&&b.len!=0)
@@ -567,7 +698,7 @@ pub(crate) fn control_live(mode:u8,selector:u64)->(bool,usize){
         });
         match preflight{
             Ok(b)=>selected=Some(b),
-            Err(e)=>{if r.queue==0{r.prep=e;}*REPORT.lock()=r;*LIVE.lock()=Some(l);return(false,0);}
+            Err(e)=>{if r.queue==0{r.prep=e;}if mode==7{r.link=e;}*REPORT.lock()=r;*LIVE.lock()=Some(l);return(false,0);}
         }
     }
     if mode==5&&owned{
@@ -582,6 +713,7 @@ pub(crate) fn control_live(mode:u8,selector:u64)->(bool,usize){
     let result=if !owned{Err("pci-command-owner-changed")}
         else if stop{Ok(())}
         else if mode==5{dma_remap::ax200_identity_admission().and_then(|()|discover(&mut l,&mut r))}
+        else if mode==7{dma_remap::ax200_identity_admission().and_then(|()|connect_peer(&mut l,&mut r,selected.ok_or("peer-selection-invalid")?))}
         else if mode==6{dma_remap::ax200_identity_admission().and_then(|()|prepare_peer(&mut l,&mut r,selected.ok_or("peer-selection-invalid")?))}
         else{dma_remap::ax200_identity_admission().and_then(|()|drain(l.board,&mut l.data,l.base,&mut l.session,&mut r,None,&mut Reply::new()))};
     if !stop&&result.is_ok(){
@@ -589,10 +721,38 @@ pub(crate) fn control_live(mode:u8,selector:u64)->(bool,usize){
     }
     if mode==5{scan_report(result.err().unwrap_or("scan-stopped"),&l.session);}
     if mode==6{r.prep=result.err().unwrap_or("peer-stopped");}
+    if mode==7{r.link=result.err().unwrap_or("association-stopped");}
+    r.aid=0;r.data_q=0;r.data_wr=0;
     if r.queue!=0{r.queue=0;r.queue_wr=0;r.prep="peer-session-stopped";}
     r.live=false;
     r.quarantined=!owned||!owns(l.board)||!stop_dma(l.board);
     let pinned=if r.quarantined{let n=l.data.pages.len();core::mem::forget(l.data);n}else{0};
     r.stage=if pinned!=0{"dma-stop-unconfirmed-quarantined"}else{result.err().unwrap_or("initialized-device-stopped")};
     *REPORT.lock()=r;(stop&&result.is_ok()&&pinned==0,pinned)
+}
+
+/// Root/capability-checked path, limited to the associated BSSID. Returns
+/// 0 on a bounded empty receive poll. Never forwards arbitrary host commands.
+pub(crate) fn link_io(tx:Option<&[u8]>,rx:Option<&mut[u8]>)->(Result<usize>,usize){
+    let _serial=RUN.lock();
+    let active={LIVE.lock().take()};
+    let Some(mut l)=active else{return(Err("link-not-running"),0);};
+    let mut r=*REPORT.lock();
+    if r.aid==0||r.data_q==0{*LIVE.lock()=Some(l);return(Err("link-not-associated"),0);}
+    if let Some(f)=tx{if !conn::data_tx(f,r.mac,r.peer){*LIVE.lock()=Some(l);return(Err("link-frame-invalid"),0);}}
+    let result=(||{
+        if !owns(l.board){return Err("link-owner-changed");}
+        dma_remap::ax200_identity_admission()?;
+        if let Some(f)=tx{transmit(&mut l,&mut r,f,false)?;return Ok(f.len());}
+        drain(l.board,&mut l.data,l.base,&mut l.session,&mut r,None,&mut Reply::new())?;
+        if l.session.inbox.is_empty(){return Ok(0);}
+        let f=l.session.inbox.remove(0);let out=rx.ok_or("link-output-missing")?;
+        if f.len()>out.len(){return Err("link-output-too-short");}
+        out[..f.len()].copy_from_slice(&f);Ok(f.len())
+    })();
+    if result.is_ok(){*REPORT.lock()=r;*LIVE.lock()=Some(l);return(result,0);}
+    r.link=result.err().unwrap_or("link-failed");r.aid=0;r.data_q=0;r.live=false;
+    r.quarantined=!owns(l.board)||!stop_dma(l.board);
+    let pinned=if r.quarantined{let n=l.data.pages.len();core::mem::forget(l.data);n}else{0};
+    *REPORT.lock()=r;(result,pinned)
 }

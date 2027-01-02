@@ -3330,10 +3330,20 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
         }
         if context.arg(0)==14 {
             let mode=context.arg(3);
-            if mode>6||(4..6).any(|i|context.arg(i)!=0){return Err(KernelError::InvalidArgument);}
+            if mode>9||(4..6).any(|i|context.arg(i)!=0){return Err(KernelError::InvalidArgument);}
+            if mode==8||mode==9{
+                let len=usize::try_from(context.arg(2)).map_err(|_|KernelError::InvalidArgument)?;
+                if mode==8{
+                    if !(32..=1800).contains(&len){return Err(KernelError::InvalidArgument);}
+                    let mut copy=[0u8;1800];copy[..len].copy_from_slice(user_slice(context.arg(1),len)?);
+                    return dma::ax200_link_io(&self.security,context.caller,Some(&copy[..len]),None);
+                }
+                if len!=1800{return Err(KernelError::InvalidArgument);}
+                return dma::ax200_link_io(&self.security,context.caller,None,Some(user_slice_mut(context.arg(1),len)?));
+            }
             if mode>=3{
                 let selector=context.arg(1);
-                if context.arg(2)!=0||(mode!=6&&selector!=0)||(mode==6&&(selector==0||selector>>48!=0||selector&(1<<40)!=0)){return Err(KernelError::InvalidArgument);}
+                if context.arg(2)!=0||(!matches!(mode,6|7)&&selector!=0)||(matches!(mode,6|7)&&(selector==0||selector>>48!=0||selector&(1<<40)!=0)){return Err(KernelError::InvalidArgument);}
                 return dma::ax200_control(&self.security,context.caller,mode as u8,selector);
             }
             let len=usize::try_from(context.arg(2)).map_err(|_|KernelError::InvalidArgument)?;

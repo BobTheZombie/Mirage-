@@ -1,0 +1,64 @@
+# AX200 experimental WPA2 connection path
+
+After enabling and scanning on the AX200 API 72 branch, select a visible
+WPA2-Personal/CCMP access point in Aurora, press Connect and enter its password.
+The desktop sends the password through a private pipe, clears the input buffer,
+and shows association, WPA authentication, DHCP, then the assigned IPv4, DNS
+and gateway only after the relevant checks pass. The Test button performs an
+explicit DNS query for example.com and a TCP handshake on port 443; it does not
+perform TLS or HTTP. Minimize the Network window to retain the session. Closing
+it or pressing Disconnect stops the session. On failure, Details and
+/proc/network show the firmware stage and completion count. Re-enable and scan
+again after stopping.
+
+Equivalent terminal commands (run only against a network you can access):
+
+    mirage-wifi enable
+    mirage-wifi scan
+    mirage-wifi results
+    mirage-wifi connect <BSSID>
+
+Enter the passphrase on standard input (TTY echo is disabled if a TTY is
+available). After CONNECTED, the session accepts `test`, `resolve example.com`,
+`tcp example.com 443`, and `disconnect`. No passwords on argv, no key
+persistence, no association or address reported solely from scan results.
+
+## Scope and limitations
+
+The Rust driver uses an explicit firmware-version allow-list, fresh regulatory
+MCC/NVM TX admission, a time event, management and data TFH queues, matched
+TX completion and AP authentication/association response, and an associated
+MAC/DTIM/station update. Unknown firmware variants, passive-only channels,
+world regulatory state, invalid replies, and DMA ownership failures are rejected.
+The 2.4 GHz path is experimental. DMA remains identity/untranslated, not IOMMU
+isolated. On unrecoverable hardware failures the existing stop/quarantine path
+is used. The raw link interface requires existing privileged DMA/MMIO authority
+and is intentionally restricted to the selected BSSID and EAPOL or protected
+non-QoS frames. It is not a general network-device ABI or per-process socket.
+
+The native C WPA2 session uses the existing hostap-derived PBKDF2/HMAC SHA1
+implementation, WPA2-PSK PTK, MIC/replay checks, AES key unwrap, software CCMP
+and separate GTK receive keys. This is a native narrow supplicant backend,
+not a port of the complete upstream wpa_supplicant daemon. Only visible
+WPA2-PSK/CCMP without required PMF is supported. WPA3, enterprise, TKIP, QoS,
+rekey/roaming, automatic renewal, IPv6 and TLS are not implemented. The session
+stops at lease expiration, rekey or loss of transport. Keys remain in the
+single controlling process. The DHCP DORA, ARP, IPv4, UDP, DNS A and TCP
+handshake probe are userspace functionality; no AF_INET POSIX socket service,
+TCP stream transfer, systemwide DNS or TLS is claimed. No hardware crypto or
+DMA isolation is claimed. Do not treat this as a production security stack.
+
+## Validation
+
+`make -C userspace/network host-check` exercises offline framing, WPA passphrase,
+AES, EAPOL/PTK/MIC/key unwrap, independent CCMP vectors, tampering and replay.
+`make -C userspace/desktop host-check` exercises UI/selection/password input
+and desktop regressions. Native C utilities and desktop can be built against the
+Mirage sysroot. A full Rust kernel build and live radio validation are still
+required on the actual target before claiming a working connection.
+
+Intel interface facts referenced: Linux v6.12 iwlwifi fw/api/tx.h, rs.h, rx.h,
+mac.h, sta.h, commands.h, time-event.h; pcie/tx-gen2.c; mvm/tx.c,
+mvm/mac-ctxt.c, mvm/time-event.c; iwl-csr.h and iwl-nvm-parse.c.
+The Mirage Rust encoders and control code are original; no Linux implementation
+was imported. Upstream reference files retain their respective SPDX licenses.

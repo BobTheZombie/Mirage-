@@ -132,6 +132,7 @@ pub(crate) mod ax200_context;
 pub(crate) mod ax200_hcmd;
 pub(crate) mod ax200_scan;
 pub(crate) mod ax200_peer;
+pub(crate) mod ax200_connect;
 
 
 // Boot-time read-only PCI inventory. Reuse the validated registry, never
@@ -159,7 +160,12 @@ pub(crate) fn diagnostics(out:&mut impl core::fmt::Write,registered:bool)->core:
     let live=crate::arch::x86_64::ax200::is_live();
     #[cfg(not(all(feature="hw-intel-wifi",target_os="none",not(test),not(feature="emergency-boot"))))]
     let live=false;
-    writeln!(out,"wifi_transport: {}\nassociation: unavailable\nnetwork_sockets: unavailable\nwpa: unavailable",if live{"host-command-ready"}else{"not-initialized"})?;
+    #[cfg(all(feature="hw-intel-wifi",target_os="none",not(test),not(feature="emergency-boot")))]
+    let associated=crate::arch::x86_64::ax200::association_ready();
+    #[cfg(not(all(feature="hw-intel-wifi",target_os="none",not(test),not(feature="emergency-boot"))))]
+    let associated=false;
+    writeln!(out,"wifi_transport: {}\nassociation: {}\nnetwork_sockets: unavailable\nwpa: {}",if live{"host-command-ready"}else{"not-initialized"},
+        if associated{"ap-response-verified"}else{"not-associated"},if associated{"userspace-eapol-ready"}else{"not-bound"})?;
     #[cfg(all(feature="hw-intel-wifi",target_os="none",not(test),not(feature="emergency-boot")))]
     crate::arch::x86_64::ax200::diagnostics(out)?;
     #[cfg(not(all(feature="hw-intel-wifi",target_os="none",not(test),not(feature="emergency-boot"))))]
@@ -167,7 +173,7 @@ pub(crate) fn diagnostics(out:&mut impl core::fmt::Write,registered:bool)->core:
     crate::kernel::dma::ax200_status(out)?;
     #[cfg(not(all(feature="hw-intel-wifi",target_os="none",not(test),not(feature="emergency-boot"))))]
     writeln!(out,"access_point_scan: unavailable")?;
-    writeln!(out,"wifi_dma: {}\ninterface_link: down\ndhcp_client: not-bound\ndns_resolver: not-bound\ntls_transport: not-bound",if live{"identity-active-untranslated"}else{"not-active"})?;
+    writeln!(out,"wifi_dma: {}\ninterface_link: {}\ndhcp_client: not-bound\ndns_resolver: not-bound\ntls_transport: not-bound",if live{"identity-active-untranslated"}else{"not-active"},if associated{"associated-wpa-userspace"}else{"down"})?;
     for d in devices.iter().flatten(){
         writeln!(out,"device: {} {:?} {:04x}:{:04x} subclass={:02x}",
             d.name,d.location,d.vendor_id.unwrap_or(0),d.device_id.unwrap_or(0),d.subclass.unwrap_or(0))?;

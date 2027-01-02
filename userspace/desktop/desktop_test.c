@@ -260,7 +260,8 @@ static void test_network(void){
     network_parse(n,prepared);assert(n->prepared&&n->selected==0);
     assert(!app_click(a,r,25,140)&&n->selected==0);
     assert(!app_special_key(a,0x5000)&&n->selected==0);
-    assert(!app_click(a,r,140,375));
+    assert(app_click(a,r,140,375)&&n->password_prompt);
+    assert(app_key(a,'p')&&n->password_len==1);assert(app_key(a,27)&&!n->password_prompt&&!n->password_len&&n->password[0]==0);
     network_parse(n,"ax200_detected: true\nwifi_transport: not-initialized\n"
         "access_point_scan: passive-complete\nax200_scan_stage: complete\nax200_scan_count: 1\n"
         "ax200_bss: 02:11:22:33:44:55 ch=1 rssi=-42 security=RSN ssid=Home hex=486f6d65\n");

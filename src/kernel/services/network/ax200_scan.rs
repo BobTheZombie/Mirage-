@@ -15,11 +15,11 @@ pub struct Profile{
     pub sta_type:bool,pub lar:bool,pub umac:bool,pub wifi_mcc:bool,
     pub mcc_ax:bool,pub reduced:bool,
     pub phy_version:u8,pub binding_version:u8,pub rlc_version:u8,pub queue_version:u8,
-    pub ultra:bool,pub binding_cdb:bool,pub mld:bool,
+    pub ultra:bool,pub binding_cdb:bool,pub mld:bool,pub tx_version:u8,pub tx_response:u8,
 }
 impl Profile{
     pub const fn empty()->Self{Self{scan_version:UNKNOWN,config_version:UNKNOWN,sta_version:UNKNOWN,mcc_version:UNKNOWN,mac_version:UNKNOWN,
-        n_channels:0,ext_channels:false,adaptive:false,adaptive2:false,sta_type:false,lar:false,umac:false,wifi_mcc:false,mcc_ax:false,reduced:false,phy_version:UNKNOWN,binding_version:UNKNOWN,rlc_version:UNKNOWN,queue_version:UNKNOWN,ultra:false,binding_cdb:false,mld:false}}
+        n_channels:0,ext_channels:false,adaptive:false,adaptive2:false,sta_type:false,lar:false,umac:false,wifi_mcc:false,mcc_ax:false,reduced:false,phy_version:UNKNOWN,binding_version:UNKNOWN,rlc_version:UNKNOWN,queue_version:UNKNOWN,ultra:false,binding_cdb:false,mld:false,tx_version:UNKNOWN,tx_response:UNKNOWN}}
     pub fn parse(blob:&[u8])->Result<Self>{
         let fw=Firmware::parse(blob).map_err(|_|"scan-firmware-invalid")?;
         let mut p=Self::empty();let mut versions=false;let mut wide=[false;9];
@@ -49,6 +49,7 @@ impl Profile{
                             continue;
                         }
                         if v[1]!=0&&v[1]!=1{continue;}
+                        if v[0]==0x1c{if v[1]==1||p.tx_version==UNKNOWN{p.tx_version=v[2];p.tx_response=v[3];}continue;}
                         let (i,slot)=match v[0]{0x0c=>(0,&mut p.config_version),0x0d=>(1,&mut p.scan_version),0x18=>(2,&mut p.sta_version),
                             0xc8=>(3,&mut p.mcc_version),0x28=>(4,&mut p.mac_version),8=>(5,&mut p.phy_version),0x2b=>(6,&mut p.binding_version),_=>continue};
                         let ver=if v[0]==0xc8{v[3]}else{v[2]};
@@ -84,7 +85,7 @@ fn put32(b:&mut[u8],at:usize,n:u32){b[at..at+4].copy_from_slice(&n.to_le_bytes()
 // Query the device's existing/default profile: no country override.
 pub fn mcc_query(p:Profile)->[u8;28]{let mut b=[0;28];b[..2].copy_from_slice(&0x5a5au16.to_le_bytes());b[2]=if p.wifi_mcc{0x10}else{0};b}
 #[derive(Clone,Copy)]
-pub struct Regulatory{pub country:u16,pub channels:u16}
+pub struct Regulatory{pub country:u16,pub channels:u16,pub active:u16}
 pub fn regulatory(p:Profile,b:&[u8])->Result<Regulatory>{
     let header=if p.mcc_version>=8&&p.mcc_version!=UNKNOWN{24}else if p.mcc_ax{20}else{16};
     if b.len()<header||u32_at(b,0)>1{return Err("scan-regulatory-response-rejected");}
@@ -93,10 +94,10 @@ pub fn regulatory(p:Profile,b:&[u8])->Result<Regulatory>{
     let country=u16_at(b,4);
     let c=if country==0{0x3030}else{country};
     if c!=0x3030&&!c.to_be_bytes().iter().all(|x|x.is_ascii_uppercase()){return Err("scan-regulatory-country-invalid");}
-    let mut channels=0;
-    for i in 0..11{if u32_at(b,header+i*4)&1!=0{channels|=1<<i;}}
+    let mut channels=0;let mut active=0;
+    for i in 0..11{let f=u32_at(b,header+i*4);if f&1!=0{channels|=1<<i;}if f&0x3b==0x0b{active|=1<<i;}}
     if channels==0{return Err("scan-regulatory-no-channels");}
-    Ok(Regulatory{country:c,channels})
+    Ok(Regulatory{country:c,channels,active})
 }
 
 pub fn aux_station(p:Profile)->[u8;48]{
@@ -163,8 +164,8 @@ pub fn request(p:Profile,uid:u32,channels:u16,out:&mut[u8;MAX_SCAN_BODY])->Resul
 }
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub struct Bss{pub bssid:[u8;6],pub ssid:[u8;32],pub len:u8,pub channel:u8,pub dbm:i16,pub security:u8}
-impl Bss{pub const EMPTY:Self=Self{bssid:[0;6],ssid:[0;32],len:0,channel:0,dbm:-128,security:0};}
+pub struct Bss{pub bssid:[u8;6],pub ssid:[u8;32],pub len:u8,pub channel:u8,pub dbm:i16,pub security:u8,pub capability:u16,pub beacon_int:u16,pub dtim:u8,pub dtim_count:u8,pub tsf:u64,pub gp2:u32,pub rates:[u8;12],pub rate_len:u8,pub psk:bool}
+impl Bss{pub const EMPTY:Self=Self{bssid:[0;6],ssid:[0;32],len:0,channel:0,dbm:-128,security:0,capability:0,beacon_int:0,dtim:0,dtim_count:0,tsf:0,gp2:0,rates:[0;12],rate_len:0,psk:false};}
 /// AX200 RX descriptor V1 tail, then unencrypted beacon/probe-response.
 /// Invalid/CRC-bad/non-management frames never enter the scan cache.
 pub fn beacon(payload:&[u8],channels:u16)->Option<Bss>{
@@ -178,6 +179,7 @@ pub fn beacon(payload:&[u8],channels:u16)->Option<Bss>{
     let bssid:[u8;6]=frame[16..22].try_into().ok()?;
     if bssid[0]&1!=0||bssid==[0;6]{return None;}
     let mut b=Bss{bssid,channel,security:if u16_at(frame,34)&0x10!=0{1}else{0},..Bss::EMPTY};
+    b.capability=u16_at(frame,34);b.beacon_int=u16_at(frame,32);b.tsf=u64::from_le_bytes(frame[24..32].try_into().ok()?);b.gp2=u32_at(payload,36);
     let a=payload[32];let c=payload[33];let e=if a==0{c}else if c==0{a}else{a.min(c)};
     if (1..=127).contains(&e){b.dbm=-(e as i16);}
     let mut at=36;let mut saw=false;
@@ -188,7 +190,10 @@ pub fn beacon(payload:&[u8],channels:u16)->Option<Bss>{
         let ie=&frame[at..at+n];at+=n;
         if id==0{
             if saw||n>32{return None;}saw=true;b.len=n as u8;b.ssid[..n].copy_from_slice(ie);
-        }else if id==48&&n>=2&&u16_at(ie,0)==1{b.security=3;}
+        }else if id==1||id==50{
+            for &rate in ie{if [2,4,11,22,12,18,24,36,48,72,96,108].contains(&(rate&127))&&!b.rates[..b.rate_len as usize].contains(&rate)&&b.rate_len<12{b.rates[b.rate_len as usize]=rate;b.rate_len+=1;}}
+        }else if id==5&&n>=4&&ie[1]>0&&ie[0]<ie[1]{b.dtim_count=ie[0];b.dtim=ie[1];}
+        else if id==48&&n>=2&&u16_at(ie,0)==1{b.security=3;b.psk=super::ax200_connect::rsn_psk(ie);}
         else if id==221&&n>=6&&ie[..4]==[0,0x50,0xf2,1]&&b.security<2{b.security=2;}
     }
     saw.then_some(b)

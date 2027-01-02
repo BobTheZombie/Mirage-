@@ -1,5 +1,5 @@
 //! Original byte encoders for AX200 API 72 unified initialization.
-//! Small fixed allow-list: no arbitrary commands, key installation or RF TX.
+//! Small fixed allow-list: no arbitrary commands or firmware key installation.
 use super::ax200_context::{RX_ENTRIES,RX_POSTED,TX_ENTRIES};
 #[cfg(test)]
 use super::ax200_context::PAGE;
@@ -9,9 +9,9 @@ pub const MAX_REPLY:usize=512;
 pub const CSR_TX_DOORBELL:u64=0x460;
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub enum Command{InitConfig,NvmComplete,NvmInfo,TxAnt,Mcc,AuxSta,ScanConfig,MacContext,ScanRequest,Phy,Binding,PeerSta,QueueLegacy,QueueV3,Rlc}
+pub enum Command{InitConfig,NvmComplete,NvmInfo,TxAnt,Mcc,AuxSta,ScanConfig,MacContext,ScanRequest,Phy,Binding,PeerSta,QueueLegacy,QueueV3,Rlc,TimeEvent}
 impl Command{
-    pub fn id(self)->(u8,u8){match self{Self::InitConfig=>(2,3),Self::NvmComplete=>(12,0),Self::NvmInfo=>(12,2),Self::TxAnt=>(1,0x98),Self::Mcc=>(1,0xc8),Self::AuxSta=>(1,0x18),Self::ScanConfig=>(1,0x0c),Self::MacContext=>(1,0x28),Self::ScanRequest=>(1,0x0d),Self::Phy=>(1,8),Self::Binding=>(1,0x2b),Self::PeerSta=>(1,0x18),Self::QueueLegacy=>(1,0x1d),Self::QueueV3=>(5,0x17),Self::Rlc=>(5,8)}}
+    pub fn id(self)->(u8,u8){match self{Self::InitConfig=>(2,3),Self::NvmComplete=>(12,0),Self::NvmInfo=>(12,2),Self::TxAnt=>(1,0x98),Self::Mcc=>(1,0xc8),Self::AuxSta=>(1,0x18),Self::ScanConfig=>(1,0x0c),Self::MacContext=>(1,0x28),Self::ScanRequest=>(1,0x0d),Self::Phy=>(1,8),Self::Binding=>(1,0x2b),Self::PeerSta=>(1,0x18),Self::QueueLegacy=>(1,0x1d),Self::QueueV3=>(5,0x17),Self::Rlc=>(5,8),Self::TimeEvent=>(1,0x29)}}
     pub fn encode(self,index:usize)->Option<[u8;12]>{
         if index>=TX_ENTRIES||!matches!(self,Self::InitConfig|Self::NvmComplete|Self::NvmInfo){return None;}
         let (group,opcode)=self.id();
@@ -97,7 +97,7 @@ impl RxCursor{
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct NvmInfo{pub version:u16,pub board:u8,pub addresses:u8,pub sku:u32,pub tx:u32,pub rx:u32,
-    pub lar:bool,pub channels:u16,pub valid:u16,pub passive_2g:u16}
+    pub lar:bool,pub channels:u16,pub valid:u16,pub passive_2g:u16,pub active_2g:u16}
 impl NvmInfo{
     pub fn parse(b:&[u8])->Result<Self,&'static str>{
         // API v3: 51 16-bit channel profiles. v4: 110 32-bit profiles.
@@ -105,14 +105,15 @@ impl NvmInfo{
             128=>(51,24,2),468=>{let n=u32_at(b,24)as usize;if n>110{return Err("nvm-channel-count-invalid");}(n,28,4)},
             _=>return Err("nvm-response-length-invalid"),
         };
-        let mut valid=0;let mut passive_2g=0;
+        let mut valid=0;let mut passive_2g=0;let mut active_2g=0;
         for i in 0..count{
             let at=offset+i*width;
             let flags=if width==2{u32::from(u16_at(b,at))}else{u32_at(b,at)};
             if flags&1!=0{valid+=1;if i<11{passive_2g|=1<<i;}}
+            if i<11&&flags&0x3b==0x0b{active_2g|=1<<i;}
         }
         let out=Self{version:u16_at(b,4),board:b[6],addresses:b[7],sku:u32_at(b,8),tx:u32_at(b,12),rx:u32_at(b,16),
-            lar:u32_at(b,20)!=0,channels:count as u16,valid,passive_2g};
+            lar:u32_at(b,20)!=0,channels:count as u16,valid,passive_2g,active_2g};
         if u32_at(b,0)&1!=0||out.version==0||out.addresses==0||out.sku&3==0||out.tx==0||out.rx==0||out.valid==0{
             return Err("nvm-capabilities-incomplete");
         }

@@ -3,7 +3,7 @@
 //! fw/api/{phy-ctxt,binding,sta,txq,datapath}.h). No TX descriptors are
 //! published, no data doorbell is written and no key is installed.
 use super::{ax200_scan::Profile,ax200_hcmd::{Command,u16_at,u32_at}};
-pub const EXTRA_PAGES:usize=4; // command scratch, two 32-entry TFD pages, BC page
+pub const EXTRA_PAGES:usize=8; // command scratch, management/data TFD and BC, TX payload page
 const UNKNOWN:u8=255;
 type Result<T>=core::result::Result<T,&'static str>;
 fn put16(b:&mut[u8],at:usize,n:u16){b[at..at+2].copy_from_slice(&n.to_le_bytes());}
@@ -49,18 +49,19 @@ pub fn sta(bssid:[u8;6],p:Profile)->[u8;48]{
     if p.sta_type{b[35]=0;} // link station; no association ID or key
     b
 }
-pub fn queue(p:Profile,tfd:u64,bc:u64,out:&mut[u8;36])->Result<(Command,usize)>{
+pub fn queue_tid(p:Profile,tfd:u64,bc:u64,tid:u8,out:&mut[u8;36])->Result<(Command,usize)>{
     if tfd==0||bc==0||tfd%4096!=0||bc%4096!=0||tfd.checked_add(8192)!=Some(bc)||bc.checked_add(4096).is_none_or(|end|end>1u64<<39){return Err("peer-queue-address-invalid");}
     out.fill(0);
     if p.queue_version==3{
         // operation ADD=0, station mask, management TID 15, exponent 2
-        put32(out,4,1<<1);out[8]=15;put32(out,16,2);put64(out,20,bc);put64(out,28,tfd);
+        put32(out,4,1<<1);out[8]=tid;put32(out,16,2);put64(out,20,bc);put64(out,28,tfd);
         Ok((Command::QueueV3,36))
     }else if matches!(p.queue_version,0|UNKNOWN){
-        out[0]=1;out[1]=15;put16(out,2,1);put32(out,4,2);put64(out,8,bc);put64(out,16,tfd);
+        out[0]=1;out[1]=tid;put16(out,2,1);put32(out,4,2);put64(out,8,bc);put64(out,16,tfd);
         Ok((Command::QueueLegacy,24))
     }else{Err("peer-queue-api-unsupported")}
 }
+pub fn queue(p:Profile,tfd:u64,bc:u64,out:&mut[u8;36])->Result<(Command,usize)>{queue_tid(p,tfd,bc,15,out)}
 pub fn queue_reply(b:&[u8])->Result<(u16,u16)>{
     if b.len()!=8||u16_at(b,2)!=0{return Err("peer-queue-response-rejected");}
     let id=u16_at(b,0);let wr=u16_at(b,4);

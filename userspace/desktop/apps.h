@@ -55,6 +55,9 @@ typedef struct {
     unsigned count,offset,page;
     pid_t child;
     int selected,present,firmware_ready,detected,live,ready,complete,prepared,quarantined,job,closing,details;
+    int password_prompt,connected,control_fd,status_fd;
+    unsigned password_len,status_len;
+    char password[65],status_line[160],lease_line[160];
 } Network;
 typedef struct {
     uint64_t updated;

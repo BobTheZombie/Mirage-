@@ -1,4 +1,5 @@
 #include "netproto.h"
+#include "wifi_session.h"
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -128,8 +129,9 @@ static int wifi_cli(int argc,char **argv){
     if(argc==2&&!strcmp(argv[1],"poll"))return wifi_control(4);
     if(argc==2&&!strcmp(argv[1],"scan"))return wifi_control(5);
     if(argc==2&&!strcmp(argv[1],"results"))return scan_results();
+    if(argc==3&&!strcmp(argv[1],"connect"))return wifi_connect(argv[2]);
     if(argc==3&&!strcmp(argv[1],"prepare"))return wifi_prepare(argv[2]);
-    fputs("usage: mirage-wifi status|enable [firmware]|disable|poll|scan|results|prepare BSSID\n",stderr);
+    fputs("usage: mirage-wifi status|enable [firmware]|disable|poll|scan|results|prepare BSSID|connect BSSID\n",stderr);
     return 2;
 }
 

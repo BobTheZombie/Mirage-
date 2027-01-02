@@ -439,3 +439,23 @@ mod tests{
         assert_eq!(decode_event([0;16]),None);
     }
 }
+
+pub(super) fn wifi_link_io<const MAX:usize>(security:&SecurityKernel<MAX>,owner:ProcessId,tx:Option<&[u8]>,rx:Option<&mut[u8]>)->KernelResult<u64>{
+    let _guard=TEST_LOCK.lock();privileged(security,owner)?;
+    #[cfg(all(feature="hw-intel-wifi",target_os="none",not(test),not(feature="emergency-boot")))]
+    {
+        use crate::arch::x86_64::ax200;
+        let (base,pages)=ax200::live_span().ok_or_else(failed)?;
+        let (mmio,_)=ax200::identity().ok_or_else(failed)?;
+        for right in [CapabilityRight::Read,CapabilityRight::Write,CapabilityRight::Control]{
+            security.check_capability(owner,CapabilityObject::MmioRegion{base:mmio,length:8192},right).map_err(|_|denied())?;
+            for i in 0..pages{security.check_capability(owner,CapabilityObject::DmaRegion{base:base+i as u64*PAGE as u64,length:PAGE as u64},right).map_err(|_|denied())?;}
+        }
+        let (result,pinned)=ax200::link_io(tx,rx);
+        if pinned!=0{QUARANTINED.fetch_add(pinned as u64,Ordering::Relaxed);}
+        WIFI.lock().status=if pinned!=0{"identity-dma-quarantined"}else if ax200::is_live(){"identity-host-command-running"}else{"identity-transport-failed"};
+        result.map(|n|n as u64).map_err(|_|failed())
+    }
+    #[cfg(not(all(feature="hw-intel-wifi",target_os="none",not(test),not(feature="emergency-boot"))))]
+    {let _=(tx,rx);Err(failed())}
+}
