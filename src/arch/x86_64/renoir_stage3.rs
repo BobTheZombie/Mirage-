@@ -1,11 +1,12 @@
-//! Experimental hardware probe, deliberately before SMP and PCI drivers.
-//! No GPU engine initialization, DMA, PCI bus-master enable, or display
-//! modesetting is performed. Explicit PSP query and empty-ring lifecycle
-//! operations require root authority and independent resource admission.
+//! Renoir discovery is read-only before SMP. Explicit privileged startup
+//! owns only a bounded local UMA arena and the existing scanout.
 use super::{boot::{BootInfo,MemoryMapEntry,MemoryRegionKind}, interrupts, io, paging,
     pci_config_address,pci_probe_read_u32,scan_pci_devices,PciProbeFunction};
 use crate::kernel::{mmio::{self,MmioFlags,MmioRegion,PhysAddr},sync::SpinLock};
 use core::fmt::Write;
+#[path="renoir_live.rs"]
+mod live;
+pub(crate) use live::{accelerate, present, acceleration_stats};
 use mirage_amdgpu::{atom_reservations as atom,memory::{Extent,Vram},psp_ring,renoir as hw};
 
 struct Config(PciProbeFunction);
@@ -50,6 +51,7 @@ struct State {
     ring_admission:&'static str,
     ring_attempt:bool,
     ring_report:Option<psp_ring::Report>,
+    live:Option<live::Device>,
 }
 static STATE:SpinLock<State>=SpinLock::new(State{
     status:"not-probed",pci:None,error:None,aperture:None,mapping:None,mailbox:None,
@@ -57,7 +59,7 @@ static STATE:SpinLock<State>=SpinLock::new(State{
     psp_admission:None,uma_status:"not-probed",uma_map:[None;8],uma_map_count:0,nbio_bytes:None,
     query_attempt:false,query_result:None,query_last_status:None,
     bar0:None,framebuffer:None,reservations:None,ring_memory:None,command_span:None,
-    ring_admission:"not-probed",ring_attempt:false,ring_report:None,
+    ring_admission:"not-probed",ring_attempt:false,ring_report:None,live:None,
 });
 
 fn overlap(a:Extent,b:Extent)->bool {
@@ -147,24 +149,18 @@ fn boot_framebuffer(boot:&BootInfo)->Option<Extent>{
     if paging::kernel_mapped_phys(v.checked_add(bytes-1)?)!=Some(base.checked_add(bytes-1)?){return None;}
     Some(Extent{base,bytes})
 }
-/// Reserve a single driver-designated local VRAM page. No allocation from
-/// the rest of UMA; no mapping of firmware-owned or scanout memory.
+/// Verify a candidate arena against the boot map. Unlike the old ATOM
+/// driver scratch test, this allocates a bounded part of proven APU VRAM.
 fn prepare_ring(boot:&BootInfo,f:PciProbeFunction,s:&mut State)->Result<(),&'static str>{
     if s.excluded.is_none(){return Err("uma-not-quarantined");}
-    let (Some(mc),Some(uma),Some(mmio))=(s.mc,s.uma,s.mapping)else{return Err("missing-aperture");};
-    if s.mailbox.is_none(){return Err("psp-mailbox-unavailable");}
+    let (Some(mc),Some(uma),Some(regs),Some(aperture))=(s.mc,s.uma,s.mapping,s.aperture)else{return Err("missing-aperture");};
+    let mailbox=s.mailbox.ok_or("psp-mailbox-unavailable")?;
     let vfct=super::acpi::vfct().ok_or("no-unique-vfct")?;
     let rom=atom::vfct_rom(vfct,f.bus,f.device,f.function).map_err(|_|"vfct-rom-rejected")?;
-    let reservations=atom::reservations(rom,uma.bytes).map_err(|e|match e{
-        atom::Error::NoDriverRegion=>"atom-no-driver-reservation",
-        atom::Error::Missing=>"atom-reservation-missing",
-        atom::Error::Unsupported=>"atom-reservation-version-unsupported",
-        _=>"atom-reservation-rejected",
-    })?;
+    let reservations=atom::reservations(rom,uma.bytes).map_err(|_|"atom-reservation-rejected")?;
     s.reservations=Some(reservations);
     let fb=boot_framebuffer(boot).ok_or("framebuffer-physical-unverified")?;
     s.framebuffer=Some(fb);
-    // Size BAR0 only if it is needed to translate the actual boot display.
     let bar0=if atom::framebuffer_offset(uma,None,fb).is_err(){
         let result=interrupts::without_interrupts(||{
             let saved=unsafe{io::inl(0xcf8)};
@@ -177,58 +173,57 @@ fn prepare_ring(boot:&BootInfo,f:PciProbeFunction,s:&mut State)->Result<(),&'sta
         Some(bar)
     }else{None};
     let fb_offset=atom::framebuffer_offset(uma,bar0,fb).map_err(|_|"framebuffer-outside-vram")?;
-    // Read-only preflight for a future PSP command ring, command buffer,
-    // and fence. Do not map, clear, or publish these candidate pages.
-    // Require every byte to lie in one reserved boot-map range.
-    if let Ok(span)=atom::ring_span(reservations,fb_offset,uma.bytes,3){
-        if let (Some(base),Some(gpu),Some(map))=(uma.base.checked_add(span.base),mc.base.checked_add(span.base),boot.memory_map){
-            let candidate=Extent{base,bytes:span.bytes};
-            if let (Some(end),Some(gpu_end))=(base.checked_add(span.bytes),gpu.checked_add(span.bytes)){
-                let mut covered=false;let mut safe=gpu!=0&&gpu_end<=1u64<<48;
-                for i in 0..map.len(){
-                    let Some(e)=map.entry(i)else{safe=false;break;};
-                    let region=Extent{base:e.base.0,bytes:e.length};
-                    if overlap(candidate,region){
-                        if e.kind!=MemoryRegionKind::Reserved{safe=false;break;}
-                        if base>=region.base&&region.base.checked_add(region.bytes).is_some_and(|r|end<=r){covered=true;}
-                    }
-                }
-                if safe&&covered{s.command_span=Some(candidate);}
+    let map=boot.memory_map.ok_or("missing-memory-map")?;
+    let mut start=0;
+    let arena=loop{
+        let a=atom::local_arena(reservations,fb_offset,uma.bytes,start).map_err(|_|"no-safe-local-arena")?;
+        let base=uma.base.checked_add(a.base).ok_or("arena-address-overflow")?;
+        let candidate=Extent{base,bytes:a.bytes};
+        let end=base.checked_add(a.bytes).ok_or("arena-address-overflow")?;
+        let mut covered=false;let mut safe=true;
+        for i in 0..map.len(){
+            let e=map.entry(i).ok_or("invalid-memory-map")?;
+            let region=Extent{base:e.base.0,bytes:e.length};
+            if overlap(candidate,region){
+                if e.kind!=MemoryRegionKind::Reserved{safe=false;break;}
+                if base>=region.base&&region.base.checked_add(region.bytes).is_some_and(|v|end<=v){covered=true;}
             }
         }
+        if safe&&covered{break a;}
+        start=a.base.checked_add(atom::ARENA_ALIGN).ok_or("arena-address-overflow")?;
+    };
+    let tmr_phys=uma.base.checked_add(arena.base).ok_or("arena-address-overflow")?;
+    let tmr_mc=mc.base.checked_add(arena.base).ok_or("arena-address-overflow")?;
+    if tmr_mc==0||tmr_mc%atom::ARENA_ALIGN!=0||tmr_phys%atom::ARENA_ALIGN!=0||
+        tmr_mc.checked_add(arena.bytes).is_none_or(|e|e>1u64<<48){return Err("arena-mc-range");}
+    // TMR is PSP-owned after setup; no CPU mapping or clearing of it.
+    let data=Extent{base:tmr_phys+live::TMR_BYTES,bytes:arena.bytes-live::TMR_BYTES};
+    let mut all_direct=true;let mut any_direct=false;
+    for off in (0..data.bytes).step_by(4096){
+        let phys=data.base+off;
+        let mapped=paging::hhdm_virt_for_phys(phys).is_some_and(|v|paging::kernel_mapped_phys(v).is_some());
+        any_direct|=mapped;
+        all_direct&=mapped&&paging::verified_writable_hhdm_frame(phys).is_some();
     }
-    let offset=atom::ring_page(reservations,fb_offset,uma.bytes).map_err(|_|"no-safe-driver-ring-page")?;
-    let phys=uma.base.checked_add(offset.base).ok_or("ring-address-overflow")?;
-    let gpu=mc.base.checked_add(offset.base).ok_or("ring-address-overflow")?;
-    let page=Extent{base:phys,bytes:4096};
-    let map=boot.memory_map.ok_or("missing-memory-map")?;
-    // The exact ring page must be wholly marked Reserved, never Framebuffer.
-    let mut contained=false;
-    for i in 0..map.len(){
-        let e=map.entry(i).ok_or("invalid-memory-map")?;
-        let r=Extent{base:e.base.0,bytes:e.length};
-        if overlap(page,r){
-            if e.kind!=MemoryRegionKind::Reserved{return Err("ring-page-not-reserved");}
-            if phys>=r.base&&phys+4096<=r.base.checked_add(r.bytes).ok_or("range-overflow")?{contained=true;}
-        }
-    }
-    if !contained{return Err("ring-page-not-reserved");}
-    // Prefer an existing supervisor direct-map alias to avoid conflicting
-    // cache types. Flush its cache lines before publishing to the device.
-    let hhdm=paging::hhdm_virt_for_phys(phys);
-    let (virt,flush_line)=if let Some(v)=hhdm.filter(|&v|paging::kernel_mapped_phys(v).is_some()){
-        if paging::verified_writable_hhdm_frame(phys)!=Some(v){return Err("ring-hhdm-not-writable");}
+    let (virt,flush_line)=if all_direct{
+        let v=paging::verified_writable_hhdm_frame(data.base).ok_or("arena-hhdm")?;
         let id=unsafe{core::arch::x86_64::__cpuid(1)};
         let line=((id.ebx>>8)&255)as usize*8;
-        if id.edx&(1<<19)==0||line==0||line>4096||!line.is_power_of_two(){return Err("ring-cache-flush-unavailable");}
+        if id.edx&(1<<19)==0||line==0||line>4096||!line.is_power_of_two(){return Err("arena-cache-flush");}
         (v,line)
     }else{
-        let mapped=map_checked(page,true).ok_or("ring-page-map-failed")?;
+        if any_direct{return Err("arena-mixed-cache-alias");}
+        let mapped=map_checked(data,true).ok_or("arena-map-failed")?;
         (mapped.virt.0,0)
     };
-    // Confirm direct local MC geometry is unchanged. Do not modify GMC.
-    if !local_path_idle(mmio,mc,uma){return Err("local-path-not-idle");}
-    s.ring_memory=Some(RingMemory{mc:gpu,phys,virt,flush_line});
+    if !local_path_idle(regs,mc,uma){return Err("local-path-not-idle");}
+    let sdma_base=(u64::from(hw::SDMA0)*4)&!4095;
+    if sdma_base+8192>aperture.bytes{return Err("sdma-mmio-bounds");}
+    let sdma=map_checked(Extent{base:aperture.base+sdma_base,bytes:8192},true).ok_or("sdma-map-failed")?;
+    let mem=RingMemory{mc:tmr_mc+live::TMR_BYTES,phys:data.base,virt,flush_line};
+    s.command_span=Some(Extent{base:data.base,bytes:data.bytes});
+    s.ring_memory=Some(mem);
+    s.live=Some(live::Device::new(mem,tmr_mc,tmr_phys,regs,mailbox,sdma,fb,mc.base+fb_offset.base));
     Ok(())
 }
 fn local_path_idle(m:MmioRegion,mc:Extent,uma:Extent)->bool{
@@ -300,7 +295,7 @@ pub(crate) fn probe(boot:&BootInfo){
     if psp.is_ok() && page+4096<=a.bytes{
         s.mailbox=map_checked(Extent{base:a.base+page,bytes:4096},true);
     }
-    s.ring_admission=match prepare_ring(boot,f,&mut s){Ok(())=>"driver-page-verified",Err(reason)=>reason};
+    s.ring_admission=match prepare_ring(boot,f,&mut s){Ok(())=>"local-vram-arena-verified",Err(reason)=>reason};
     if s.ring_admission=="bar0-restore-failed"{
         s.status="bar0-restore-failed";s.mailbox=None;s.mapping=None;
     }
@@ -404,11 +399,12 @@ pub(crate) fn diagnostics(out:&mut impl Write)->core::fmt::Result{
         s.mapping.is_some(),s.mailbox.is_some()&&!s.query_attempt)?;
     writeln!(out,"amdgpu_psp_admission: {:?}\namdgpu_uma_status: {}\namdgpu_nbio_vram_bytes: {:?}",
         s.psp_admission,s.uma_status,s.nbio_bytes)?;
-    if s.mapping.is_some(){
+    if let Some(m)=s.mapping{
         let snapshot=hw::Snapshot{values:&s.values};
         writeln!(out,"amdgpu_sdma_registers_observed: {}",snapshot.sdma_observed())?;
         writeln!(out,"amdgpu_sdma0_halted: {:?}\namdgpu_sdma0_ring_enabled: {:?}\namdgpu_ih_ring_enabled: {:?}\namdgpu_gfxhub_vm0_enabled: {:?}\namdgpu_mmhub_vm0_enabled: {:?}",
-            snapshot.bit0(hw::SDMA0+0x2a),snapshot.bit0(hw::SDMA0+0x80),
+            {let v=read(m,hw::SDMA0+0x2a);(v!=u32::MAX).then_some(v&1!=0)},
+            {let v=read(m,hw::SDMA0+0x80);(v!=u32::MAX).then_some(v&1!=0)},
             snapshot.bit0(hw::IH+0x80),snapshot.bit0(hw::GC+0x0880),
             snapshot.bit0(hw::MMHUB+0x06c0))?;
         for (i,&(name,_)) in hw::REGISTERS.iter().enumerate(){
@@ -423,8 +419,11 @@ pub(crate) fn diagnostics(out:&mut impl Write)->core::fmt::Result{
         writeln!(out,"amdgpu_atom_vram_usage: {}.{} firmware={:#x}+{:#x} driver={:#x}+{:#x}",
             r.revision.0,r.revision.1,r.firmware.base,r.firmware.bytes,r.driver.base,r.driver.bytes)?;
     }
+    if let Some(device)=s.live.as_ref(){device.diagnostics(out)?;}else{
+        writeln!(out,"amdgpu_live_stage: arena-unavailable\namdgpu_firmware_upload: not-started\namdgpu_sdma_firmware_authenticated: false\namdgpu_sdma_polled_ready: false")?;
+    }
     if let Some(span)=s.command_span{
-        writeln!(out,"amdgpu_psp_command_span: reserved-candidate-only cpu_phys={:#x} bytes={}",span.base,span.bytes)?;
+        writeln!(out,"amdgpu_psp_command_span: local-vram-control-arena cpu_phys={:#x} bytes={}",span.base,span.bytes)?;
     }else{writeln!(out,"amdgpu_psp_command_span: unavailable")?;}
     if let Some(m)=s.ring_memory{writeln!(out,"amdgpu_psp_ring_page: cpu_phys={:#x} mc={:#x}",m.phys,m.mc)?;}
     if let Some(a)=s.mc{writeln!(out,"amdgpu_mc_candidate: {:#x}+{:#x}",a.base,a.bytes)?;}
@@ -433,6 +432,6 @@ pub(crate) fn diagnostics(out:&mut impl Write)->core::fmt::Result{
         writeln!(out,"amdgpu_uma_boot_map: {:#x}+{:#x} {:?}",e.base.0,e.length,e.kind)?;
     }
     writeln!(out,"amdgpu_uma_boot_map_overlaps: {}",s.uma_map_count)?;
-    writeln!(out,"amdgpu_uma_boot_reserved_and_quarantined: {}\namdgpu_vram_allocatable: 0",
+    writeln!(out,"amdgpu_uma_boot_reserved_and_quarantined: {}\namdgpu_vram_general_allocatable: 0",
         s.excluded.is_some())
 }

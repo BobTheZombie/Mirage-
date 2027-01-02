@@ -11,6 +11,7 @@
 #include <time.h>
 #include <fcntl.h>
 #include <mirage/syscall.h>
+#include <mirage/graphics.h>
 
 typedef struct {
     Display d;
@@ -19,6 +20,8 @@ typedef struct {
     App *apps[WM_MAX];
     int running,menu,restart,fullscreen,game_capture,doom_smoke;
     int context_slot,context_kind,context_x,context_y;
+    int gpu_active;
+    pid_t gpu_child;
     const char *notice;
     char clock[40],search[24];
     uint64_t clock_checked;
@@ -172,7 +175,7 @@ static void paint(Canvas *c,void *ctx){
     canvas_icon(c,(Rect){app.x+6,app.y+5,22,22},ICON_APPS);
     canvas_text(c,(Rect){app.x+34,app.y+7,app.w-34,20},"Applications",TEXT,1);
     if(w->focus>=0)canvas_text(c,(Rect){157,11,w->width-490,20},wm_title(w->windows[w->focus].kind),MUTED,1);
-    if(w->width>=900)canvas_text(c,(Rect){w->width-457,11,130,20},"CPU / SSE2",MUTED,1);
+    if(w->width>=900)canvas_text(c,(Rect){w->width-457,11,130,20},s->gpu_active?"SDMA / SSE2":"CPU / SSE2",MUTED,1);
     Rect sound=wm_settings_button(w);canvas_round(c,sound,9,CARD,190);canvas_icon(c,(Rect){sound.x+7,sound.y+5,22,22},ICON_SETTINGS);
     Rect net=wm_network_button(w);canvas_round(c,net,9,CARD,190);canvas_icon(c,(Rect){net.x+7,net.y+5,22,22},ICON_NETWORK);
     Rect clock=wm_clock(w);
@@ -359,7 +362,10 @@ static int menu_click(Desktop *s){
 }
 static void tick(Desktop *s){
     uint64_t now=desktop_ticks();
+    if(s->gpu_child>0){int status;if(waitpid(s->gpu_child,&status,WNOHANG)!=0)s->gpu_child=0;}
     if(!s->clock[0]||now-s->clock_checked>=1000){
+        int gpu=mirage_gfx(MIRAGE_AMDGPU_ACTIVE,0,0,0,0,0)==1;
+        if(gpu!=s->gpu_active){s->gpu_active=gpu;wm_damage(&s->w,(Rect){0,0,s->w.width,WM_TOP});}
         char value[40]="Clock unavailable";
         struct timespec ts;struct tm tm;
         if(!clock_gettime(CLOCK_REALTIME,&ts)&&gmtime_r(&ts.tv_sec,&tm)){
@@ -416,6 +422,21 @@ int main(int argc,char **argv){
     if(geteuid()!=0){fprintf(stderr,"mirage-wm: native graphics currently requires root\n");return 1;}
     signal(SIGINT,stop);signal(SIGTERM,stop);signal(SIGPIPE,SIG_IGN);
     Desktop s={0};s.running=1;s.fullscreen=s.game_capture=-1;s.doom_smoke=doom_smoke;
+    // Start the opt-in stage3 hardware path only in a normal session.
+    // Never run it during emulator smoke checks, and do not block the UI
+    // waiting for firmware. Rootfs must actually contain the SDMA blob.
+    if(!smoke&&!wl_smoke&&!doom_smoke&&
+        mirage_gfx(MIRAGE_AMDGPU_ACTIVE,0,0,0,0,0)==0&&
+        !access("/usr/lib/firmware/amdgpu/renoir_sdma.bin",R_OK)){
+        s.gpu_child=fork();
+        if(s.gpu_child==0){
+            int fd=open("/dev/null",O_WRONLY);
+            if(fd>=0){(void)dup2(fd,1);(void)dup2(fd,2);if(fd>2)close(fd);}
+            else{close(1);close(2);}
+            char *args[]={"amdgpu-init","--accelerate",0};
+            execv("/usr/bin/amdgpu-init",args);_exit(127);
+        }
+    }
     if(display_open(&s.d)){fprintf(stderr,"mirage-wm: cannot acquire native display/input\n");return 1;}
     wm_init(&s.w,s.d.width,s.d.height);style_load();
     int buffered=s.d.front!=0;

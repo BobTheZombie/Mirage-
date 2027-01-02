@@ -41,6 +41,23 @@ pub(super) fn control(args:[u64;6])->KernelResult<u64>{
         10 if args[1..].iter().all(|&v|v==0)=>crate::arch::x86_64::renoir_stage3::query().map(u64::from).map_err(|_|K::Filesystem(V::Unsupported)),
         #[cfg(all(feature="hw-amdgpu-stage3",target_os="none",not(test),not(feature="emergency-boot")))]
         11 if args[1..].iter().all(|&v|v==0)=>crate::arch::x86_64::renoir_stage3::ring_test().map_err(|_|K::Filesystem(V::Unsupported)),
+        #[cfg(all(feature="hw-amdgpu-stage3",target_os="none",not(test),not(feature="emergency-boot")))]
+        15 if args[1..].iter().all(|&v|v==0)=>{
+            let payload={
+                let fw=FIRMWARE.lock();
+                let blob=fw[1].as_ref().ok_or(K::Filesystem(V::Unsupported))?;
+                if blob.header.header_version.0!=1||blob.header.ip_version.0!=4||
+                    blob.header.payload_bytes>1024*1024{return Err(K::InvalidArgument);}
+                let mut payload=zeroed(blob.header.payload_bytes).map_err(map_error)?;
+                payload.copy_from_slice(blob.payload());
+                payload
+            };
+            crate::arch::x86_64::renoir_stage3::accelerate(&payload).map_err(|_|K::Filesystem(V::Unsupported))
+        },
+        #[cfg(all(feature="hw-amdgpu-stage3",target_os="none",not(test),not(feature="emergency-boot")))]
+        16 if args[1..].iter().all(|&v|v==0)=>{
+            Ok(crate::arch::x86_64::renoir_stage3::acceleration_stats().0 as u64)
+        },
         _=>Err(K::InvalidArgument)
     }
 }
@@ -84,7 +101,7 @@ fn staging_test()->KernelResult<u64>{
 pub(super) fn reset(){*FIRMWARE.lock()=[const {None};8];STAGING_TESTS.store(0,Ordering::Relaxed);}
 pub(super) fn diagnostics(out:&mut impl Write)->core::fmt::Result{
     let present=supported();
-    writeln!(out,"amdgpu_renoir_detected: {present}\namdgpu_firmware_upload: not-started\namdgpu_gmc: not-programmed\namdgpu_gart: offline-builder\namdgpu_gpuvm: offline-builder\namdgpu_vram: no-verified-carveout\namdgpu_sdma: unbound\namdgpu_ih: unbound\namdgpu_staging_tests: {}",STAGING_TESTS.load(Ordering::Relaxed))?;
+    writeln!(out,"amdgpu_renoir_detected: {present}\namdgpu_gmc: firmware-local-aperture\namdgpu_gart: offline-builder\namdgpu_gpuvm: offline-builder\namdgpu_ih: unbound\namdgpu_staging_tests: {}",STAGING_TESTS.load(Ordering::Relaxed))?;
     #[cfg(all(feature="hw-amdgpu-stage3",target_os="none",not(test),not(feature="emergency-boot")))]
     crate::arch::x86_64::renoir_stage3::diagnostics(out)?;
     #[cfg(not(all(feature="hw-amdgpu-stage3",target_os="none",not(test),not(feature="emergency-boot"))))]

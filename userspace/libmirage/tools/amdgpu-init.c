@@ -1,5 +1,4 @@
-/* Native Renoir firmware staging and offline page-table verification.
- * Never claims hardware firmware upload or a successful SDMA transfer. */
+/* Native Renoir firmware staging and authenticated SDMA startup. */
 #include <mirage/graphics.h>
 #include <stdio.h>
 #include <string.h>
@@ -22,7 +21,9 @@ static int status(void){
         "amdgpu_bar5_mapping_verified:","amdgpu_psp_query_available:","amdgpu_psp_command_span:",
         "amdgpu_sdma0_ring_enabled:","amdgpu_ih_ring_enabled:","amdgpu_gfxhub_vm0_enabled:",
         "amdgpu_mmhub_vm0_enabled:","amdgpu_firmware_staged:","amdgpu_uma_boot_reserved_and_quarantined:",
-        "amdgpu_psp_ring_admission:","amdgpu_psp_ring_attempted:","amdgpu_psp_ring_result:","amdgpu_firmware_upload:"};
+        "amdgpu_live_stage:","amdgpu_live_error:","amdgpu_psp_mailbox_status:","amdgpu_psp_command_status:","amdgpu_psp_fence:",
+        "amdgpu_sdma_firmware_authenticated:","amdgpu_sdma_polled_ready:","amdgpu_sdma_live_halt:","amdgpu_sdma_live_rb:","amdgpu_sdma_live_rptr:","amdgpu_sdma_live_wptr:",
+        "amdgpu_sdma_present_count:","amdgpu_sdma_present_bytes:","amdgpu_psp_ring_admission:","amdgpu_psp_ring_attempted:","amdgpu_psp_ring_result:","amdgpu_firmware_upload:"};
     char line[512];int found=0;
     while(fgets(line,sizeof line,f)){
         for(unsigned i=0;i<sizeof keys/sizeof keys[0];++i)
@@ -81,12 +82,13 @@ int main(int argc,char **argv){
         puts("No command frames submitted; firmware upload and SDMA NOT ACTIVE");
         return 0;
     }
+    int accelerate=argc==2&&!strcmp(argv[1],"--accelerate");
     int test=argc==2&&!strcmp(argv[1],"--test");
-    if(argc>1&&!test){fputs("usage: amdgpu-init [--test|--psp-query|--psp-ring-test|--dma-test|--dma-status|--iommu-test|--iommu-register-test|--status]\n",stderr);return 2;}
+    if(argc>1&&!test&&!accelerate){fputs("usage: amdgpu-init [--accelerate|--test|--psp-query|--psp-ring-test|--dma-test|--dma-status|--iommu-test|--iommu-register-test|--status]\n",stderr);return 2;}
     if(!test){
         unsigned char *data=malloc(MAX_BLOB+1);
         if(!data){perror("firmware buffer");return 1;}
-        for(unsigned i=0;i<sizeof names/sizeof names[0];i++){
+        for(unsigned i=accelerate?1:0;i<(accelerate?2:sizeof names/sizeof names[0]);i++){
             char path[96];
             snprintf(path,sizeof path,"/usr/lib/firmware/amdgpu/renoir_%s.bin",names[i]);
             FILE *f=fopen(path,"rb");
@@ -107,7 +109,14 @@ int main(int argc,char **argv){
         }
         free(data);
         unsigned long mask=mirage_gfx(MIRAGE_AMDGPU_FIRMWARE_MASK,0,0,0,0,0);
-        if(!check(mask,"firmware mask")||mask!=255)return 1;
+        if(!check(mask,"firmware mask")||(accelerate?!(mask&2):mask!=255))return 1;
+        if(accelerate){
+            unsigned long r=mirage_gfx(MIRAGE_AMDGPU_ACCELERATE,0,0,0,0,0);
+            if(!check(r,"Renoir SDMA startup (see amdgpu-init --status)")||r!=1){status();return 1;}
+            puts("Renoir SDMA local VRAM copy: device fence, read pointer and byte readback verified.");
+            puts("Desktop scanout uses hardware SDMA; 3D rendering and GPU IRQ remain unavailable.");
+            return 0;
+        }
     }
     unsigned long pages=mirage_gfx(MIRAGE_AMDGPU_STAGING_TEST,0,0,0,0,0);
     if(!check(pages,"AMDGPU staging test")||pages!=5)return 1;

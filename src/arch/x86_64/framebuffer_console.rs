@@ -310,6 +310,15 @@ fn graphics_overlay(c:&mut FramebufferConsole,x:usize,y:usize,w:usize,h:usize,by
     if !valid_graphics_tile(c,x,y,w,h,bytes){return false;}
     let pitch=c.mode.pitch();
     let stride=c.mode.width();
+    #[cfg(all(feature="hw-amdgpu-stage3",target_os="none",not(test),not(feature="emergency-boot")))]
+    let accelerated=match super::renoir_stage3::present(c.base as u64,x,y,w,h,pitch,bytes,
+        |b|c.encode((b[2],b[1],b[0]))){
+        Some(true)=>true,
+        Some(false)=>{if let Some(shadow)=c.shadow.as_mut(){shadow.valid=false;}return false;},
+        None=>false,
+    };
+    #[cfg(not(all(feature="hw-amdgpu-stage3",target_os="none",not(test),not(feature="emergency-boot"))))]
+    let accelerated=false;
     for yy in 0..h{for xx in 0..w{
         let i=(yy*w+xx)*4;
         let word=c.encode((bytes[i+2],bytes[i+1],bytes[i]));
@@ -322,7 +331,7 @@ fn graphics_overlay(c:&mut FramebufferConsole,x:usize,y:usize,w:usize,h:usize,by
                 !shadow.valid || old!=word
             }else{true}
         }else{true};
-        if changed{unsafe{write_mmio_pixel(c.base,(y+yy)*pitch+(x+xx)*4,word);}}
+        if changed&&!accelerated{unsafe{write_mmio_pixel(c.base,(y+yy)*pitch+(x+xx)*4,word);}}
     }}
     true
 }

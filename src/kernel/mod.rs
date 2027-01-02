@@ -3350,7 +3350,7 @@ impl<const MAX_PROC: usize, const MSG_DEPTH: usize> Kernel<MAX_PROC, MSG_DEPTH> 
             if !(88..=2*1024*1024).contains(&len){return Err(KernelError::InvalidArgument);}
             return dma::ax200_test(&self.security,context.caller,user_slice(context.arg(1),len)?,mode as u8);
         }
-        let max_op=if cfg!(feature="hw-amdgpu-stage3"){11}else{9};
+        let max_op=if cfg!(feature="hw-amdgpu-stage3"){16}else{9};
         if context.arg(0)>max_op || (!cfg!(feature="hw-amdgpu") && context.arg(0)>6){return Err(KernelError::InvalidArgument);}
         graphics::control(context.caller.raw(),context.args)
     }

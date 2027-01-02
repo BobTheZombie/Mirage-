@@ -1,10 +1,9 @@
 # Renoir hardware bring-up: Stage 3, first hardware checkpoint
 
-Target: AMD Renoir 1002:1636 (Ryzen 4500U). This is experimental, opt-in
-hardware probing, not a working accelerated display driver. The existing
-CPU-transfer framebuffer/QFS/USB configuration remains the default. No
-GPU reset, modeset, firmware upload, GPU-side allocation, DMA or MSI
-configuration is performed at this checkpoint.
+Target: AMD Renoir 1002:1636 (Ryzen 4500U). The initial probe below is
+read-only. The new experimental local-VRAM PSP/SDMA startup and desktop
+scanout path is documented under Renoir local-VRAM hardware acceleration.
+CPU transfer remains the fallback until the hardware copy is proven.
 
 ## Test on the existing bootable USB
 
@@ -65,87 +64,66 @@ per boot. Busy/unsupported/error/timeout results leave DMA disabled.
 The last observed status appears in /proc/graphics. This is not
 firmware authentication, a PSP ring, or a GPU DMA transfer.
 
-## Dell hardware checkpoint: empty PSP ring
+## Renoir local-VRAM hardware acceleration
 
-On the Dell Renoir (1002:1636), the BAR5 aperture was verified and the
-PSP CAN_INIT_RINGS response was 0x80040000. Both hubs and NBIO agreed
-on 512 MiB, with the CPU physical UMA range 0x410000000–0x430000000
-covered by a firmware Reserved boot-map region. This establishes CPU
-allocator exclusion, not general VRAM availability.
+Renoir 1002:1636 on the Dell reported BAR5 read-only verified, a live
+PSP with CAN_INIT_RINGS response 0x80040000, 512 MiB of UMA reserved
+by firmware, and disabled SDMA0/IH/VM0. The earlier gate incorrectly
+required an ATOM v2.1 driver scratch reservation. The driver now
+admits a 12 MiB private arena only inside independently verified
+firmware-reserved UMA. It excludes the first and last 16 MiB, actual
+boot scanout, and ATOM firmware/driver extents; each byte must be in
+a Reserved boot-map entry. CPU physical and GPU MC addresses are
+derived separately from the agreeing MMHUB/GFXHUB and NBIO geometry.
+Mappings must be supervisor-only and cache-consistent.
 
-The next opt-in root operation, `amdgpu-init --psp-ring-test`, attempts
-one empty GPCOM ring create/destroy lifecycle per boot. A validated,
-unique ACPI VFCT PCI-matched ATOM ROM must explicitly designate a
-driver reservation of sufficient size, disjoint from firmware memory
-and the actual boot framebuffer. The entire UMA remains quarantined.
-The kernel verifies the local page mapping, clears one 4 KiB page,
-flushes CPU cache if needed, and requires inactive SDMA/IH/VM0 and an
-empty PSP ring. It publishes only that page's GPU MC address and size.
-No ring write pointer increment or command frame submission occurs.
-Both create and destroy need matching ready/zero-status responses.
-On uncertainty the operation fails closed; no automatic retry or DMA.
-If VFCT/ATOM admission fails, send the new diagnostic fields rather
-than bypassing the gate.
+The privileged startup path, `amdgpu-init --accelerate`, stages the
+Renoir SDMA container, performs the PSP GPCOM ring create, publishes
+SETUP_TMR (4 MiB naturally aligned) and LOAD_IP_FW (SDMA0, type 9)
+commands with distinct hardware fences, then retires the command
+ring. This is a real PSP firmware request, not a CPU microcode loader.
+An unknown or rejected PSP response or timeout permanently retains
+the arena and prevents another attempt until a cold boot.
 
-Rebuild the full USB image for this change because the kernel and
-`amdgpu-init` userspace command both changed. Select the removable
-whole device using lsblk, unmount its partitions, and confirm the path
-before writing (this erases that USB):
+After PSP completion, configure a private halted SDMA0 graphics
+queue for local VRAM (VMID0, direct MMIO WPTR, no doorbell, no IB or
+interrupt delivery). A 4096-byte patterned copy must complete with a
+device-written fence, read pointer advancement and exact destination
+readback before the scanout path is enabled. There is no CPU copy
+fallback in this test. Unlike the older IRQ-specific proof target,
+this specific path intentionally uses bounded polling; it does NOT
+claim GPU IH/MSI or general GPUVM readiness.
 
-```sh
-make usb-qfs-image GNU_FULL_PORTS="coreutils bash" AMDGPU_FIRMWARE=1 AMDGPU_STAGE3=1 USB_DISK_BYTES="$(sudo blockdev --getsize64 "$USB")"
-make qfsflash
-sudo build/qfsflash --image build/mirage-usb.img --device "$USB" --fast --verify
-```
+The normal desktop session starts the accelerator automatically if
+stage3 and the Renoir SDMA firmware are available, in a child process
+before obtaining the display/input lease. Foreground presentation
+uses only validated tiles, converted to the actual framebuffer format
+in the arena, and SDMA local copies into the existing GOP scanout.
+The terminal shadow and CPU/SSE2 compositor remain intact. The top
+bar reports SDMA / SSE2 only after the hardware copy proof; on a
+transfer fault the queue is halted and acceleration cleared. No
+arbitrary submissions or addresses are accepted from userspace. No
+system-RAM DMA, IOMMU, AX200, display modeset or 3D/compute engine
+programming is included. This is 2D scanout acceleration, with CPU
+rasterization and composition retained.
 
-After reboot:
+On a cold boot the desktop attempts the accelerator itself.
+Use `amdgpu-init --status` to inspect the actual outcome. If not
+using the desktop, run `amdgpu-init --accelerate` once, then status.
+Do not run the empty-ring diagnostic first: it shares the one-attempt
+guard. A successful hardware run reports `sdma-copy-verified`,
+`sdma0-psp-accepted`, `amdgpu_sdma_polled_ready: true`,
+and positive `physical_dma_submissions`. After desktop presentation,
+`amdgpu_sdma_present_count` and `amdgpu_sdma_present_bytes` must grow.
+A failure retains the CPU backend and reports the actual live phase,
+PSP status, and fence / SDMA pointers.
 
-```sh
-amdgpu-init
-amdgpu-init --psp-query
-amdgpu-init --psp-ring-test
-cat /proc/graphics
-```
-
-Expected admission is `driver-page-verified`. Retired means the
-hardware acknowledged both control commands, not that firmware was
-uploaded or a GPU DMA transfer was verified. A missing or unsupported
-VFCT/ATOM driver reservation prevents the test. Capture
-`amdgpu_psp_ring_admission` and `amdgpu_psp_ring_result`.
-
-## Implementation and boundaries
-
-- Reads the PCI identity and standalone BAR5 format, disables BAR
-  decoding for a bounded sizing transaction, verifies that the original
-  BAR and command are restored before access. If BAR restore fails,
-  decoding stays disabled rather than activating an unknown range.
-  No PCI bus-master enabling. Verify the aperture's size, alignment,
-  address bounds, and non-overlap with RAM, boot structures or framebuffer.
-- Maps BAR5 as a supervisor-only, non-writable, NX, cache-disabled range
-  through the kernel MMIO mapper, verifies every PTE including the physical
-  address, and reads only an allowlist of Renoir registers. A private
-  writable mapping of just the mailbox page permits the single root query.
-- Derives a candidate memory-controller aperture and physical UMA range
-  independently from both hubs. Only a wholly firmware-reserved range whose size agrees with
-  NBIO RCC_CONFIG_MEMSIZE is quarantined in the VRAM allocator.
-  The 512 MiB Dell hub aperture is a candidate, not proof of a
-  physical reservation. No claimed available VRAM until the
-  physical carveout, scanout and PSP reservations are independently proven.
-- IH v4 decoding filters the SDMA0 trap client/source, ring and VMID;
-  ring geometry rejects overflow or misalignment. An unrelated interrupt
-  cannot retire a pending SDMA fence. A sequence and patterned byte
-  verifier rejects mismatched or incomplete copied data. These helpers
-  are tested on the host but not connected to a live GPU IRQ route.
-
-The next hardware checkpoint requires an established PSP ownership and
-authenticated firmware upload path, PCI/IOMMU bus address ownership,
-verified physical VRAM carveout, exclusive GMC/GART and GPUVM
-programming including invalidation acknowledgements, SDMA halted-ring
-configuration and GPU IH DMA ring/MSI routing. Only a real interrupt
-plus matching writeback sequence and byte-correct destination may
-produce SDMA COPY TEST [PASS]. No CPU-copy fallback is permitted for
-that test. Until those pieces are bound, the existing unbound/disabled
-fields in /proc/graphics are intentional.
+Build the entire USB QFS image, including the desktop, utility,
+firmware and kernel, not just the ESP. Keep a working boot device
+and confirm the flash destination. Host C desktop regressions and
+native ELF verification passed in the editing environment. Rust
+compilation and bare-metal startup have not been verified there:
+the environment lacks rustc/cargo and Renoir hardware.
 
 ## Register/interface references
 
@@ -169,6 +147,10 @@ not copied Linux driver routines:
 - https://codebrowser.dev/linux/linux/drivers/gpu/drm/amd/include/asic_reg/sdma0/sdma0_4_0_offset.h.html
 - https://codebrowser.dev/linux/linux/drivers/gpu/drm/amd/include/asic_reg/oss/osssys_4_0_offset.h.html
 - https://codebrowser.dev/linux/linux/drivers/gpu/drm/amd/amdgpu/ih_v4_0.c.html
+- https://github.com/torvalds/linux/blob/v6.6/drivers/gpu/drm/amd/amdgpu/amdgpu_atomfirmware.c
+- https://github.com/torvalds/linux/blob/v6.6/drivers/gpu/drm/amd/amdgpu/amdgpu_gmc.c
+- https://github.com/torvalds/linux/blob/v6.6/drivers/gpu/drm/amd/amdgpu/amdgpu_psp.c
+- https://github.com/torvalds/linux/blob/v6.6/drivers/gpu/drm/amd/amdgpu/sdma_v4_0.c
 
 Host verification:
 ```sh

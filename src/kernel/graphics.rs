@@ -112,7 +112,7 @@ pub(crate) fn control(owner:u64,args:[u64;6])->crate::kernel::KernelResult<u64>{
     let zero=|i:usize|args[i..].iter().all(|&v|v==0);
     match args[0]{
         #[cfg(feature="hw-amdgpu")]
-        7..=11 => renoir::control(args),
+        7..=11 | 15..=16 => renoir::control(args),
         0 if zero(2)=>{
             let out=user_slice_mut(args[1],32)?;
             for (i,v) in geometry().into_iter().enumerate(){out[i*8..i*8+8].copy_from_slice(&v.to_le_bytes());}
@@ -149,11 +149,18 @@ pub(crate) fn control(owner:u64,args:[u64;6])->crate::kernel::KernelResult<u64>{
 pub(crate) fn diagnostics(out:&mut impl Write)->core::fmt::Result{
     let s=OBJECTS.lock().stats();
     let [w,h,pitch,bpp]=geometry();
-    writeln!(out,"interface: mirage-graphics-v1\nfeature_enabled: {ENABLED}\nbackend: cpu-transfer\ndisplay: {}\nwidth: {w}\nheight: {h}\npitch: {pitch}\nbits_per_pixel: {bpp}",
+    #[cfg(all(feature="hw-amdgpu-stage3",target_os="none",not(test),not(feature="emergency-boot")))]
+    let (accelerated,dma_copies,_)=crate::arch::x86_64::renoir_stage3::acceleration_stats();
+    #[cfg(not(all(feature="hw-amdgpu-stage3",target_os="none",not(test),not(feature="emergency-boot"))))]
+    let (accelerated,dma_copies)=(false,0u64);
+    let backend=if accelerated{"renoir-sdma-polled"}else{"cpu-transfer"};
+    writeln!(out,"interface: mirage-graphics-v1\nfeature_enabled: {ENABLED}\nbackend: {backend}\ndisplay: {}\nwidth: {w}\nheight: {h}\npitch: {pitch}\nbits_per_pixel: {bpp}",
         if w!=0{"firmware-framebuffer"}else{"unavailable"})?;
     writeln!(out,"objects: {}\nsystem_bytes: {}\npinned_dma_staging_bytes: {}\nallocations: {}\nreleases: {}\nsubmissions: {}\ncommands: {}\nfill_bytes: {}\ncpu_copy_bytes: {}\nuploaded_bytes: {}\ndownloaded_bytes: {}\ncompleted_fence: {}\npresents: {}\npresent_bytes: {}",
         s.objects,s.system_bytes,s.pinned_bytes,s.allocations,s.releases,s.submissions,s.commands,s.fill_bytes,s.copy_bytes,s.uploaded_bytes,s.downloaded_bytes,s.completed_fence,PRESENTS.load(Ordering::Relaxed),PRESENT_BYTES.load(Ordering::Relaxed))?;
-    writeln!(out,"hardware_acceleration: disabled\ngpu_vm: unavailable\nphysical_dma_submissions: 0\nvram_allocated_bytes: 0\ncommand_submission: synchronous-validated-cpu\nPCI graphics inventory (unclaimed, BAR bases only):")?;
+    writeln!(out,"hardware_acceleration: {}\ngpu_vm: unavailable\nphysical_dma_submissions: {dma_copies}\ncommand_submission: {}\nPCI graphics inventory:",
+        if accelerated{"sdma-scanout"}else{"disabled"},
+        if accelerated{"synchronous-polled-dma-and-validated-cpu"}else{"synchronous-validated-cpu"})?;
     #[cfg(feature="hw-amdgpu")]
     renoir::diagnostics(out)?;
     for d in INVENTORY.lock().iter().flatten(){

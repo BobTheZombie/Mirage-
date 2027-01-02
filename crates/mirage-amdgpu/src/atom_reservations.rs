@@ -58,8 +58,8 @@ fn end(e:Extent)->Result<u64,Error>{e.base.checked_add(e.bytes).ok_or(Error::Ran
 fn overlap(a:Extent,b:Extent)->Result<bool,Error>{
     Ok(a.bytes!=0 && b.bytes!=0 && a.base<end(b)? && b.base<end(a)?)
 }
-/// Parse explicitly supplied driver reservation only. No guessing a region
-/// from free-looking VRAM, zero-size entries, SR-IOV flags or unposted ROMs.
+/// Parse posted ATOM reservations. On v2.1 the driver size is a scratch
+/// requirement, not a requirement that firmware donate GPU memory.
 pub fn reservations(rom:&[u8],total:u64)->Result<Reservations,Error>{
     if total==0||total>64u64<<30||rom.get(..2)!=Some(&[0x55,0xaa]){
         return Err(Error::Malformed);
@@ -78,7 +78,10 @@ pub fn reservations(rom:&[u8],total:u64)->Result<Reservations,Error>{
     let driver=match rev {
         (2,1)=>{
             let size=u64::from(u16_at(usage,10)?)<<10;
-            Extent{base:fw.base.checked_sub(size).ok_or(Error::Range)?,bytes:size}
+            // A zero-size firmware area at address zero is valid on APUs.
+            // Do not turn a CPU scratch request into a fictitious VRAM range.
+            if fw.base<size { Extent{base:0,bytes:0} }
+            else { Extent{base:fw.base.checked_sub(size).ok_or(Error::Range)?,bytes:size} }
         }
         (2,2)=>{
             if usage.len()<20{return Err(Error::Malformed);}
@@ -86,14 +89,36 @@ pub fn reservations(rom:&[u8],total:u64)->Result<Reservations,Error>{
         }
         _=>return Err(Error::Unsupported),
     };
-    if driver.bytes==0{return Err(Error::NoDriverRegion);}
-    // A posted VBIOS's pre-OS reservation is at the top of the aperture.
-    // A zero firmware size is accepted only with explicit top address;
-    // start=0/size=0 is not evidence of an initialized reservation.
-    if end(fw)?!=total||end(driver)?>total{return Err(Error::Range);}
+    // Zero-sized reservations are legitimate, but neither they nor a scratch
+    // size alone admit any hardware memory. The caller must prove UMA ownership.
+    if end(fw)?>total||end(driver)?>total{return Err(Error::Range);}
     if overlap(fw,driver)?{return Err(Error::Overlap);}
     Ok(Reservations{revision:rev,firmware:fw,driver})
 }
+
+/// A private local VRAM arena, selected from a *separately* proven and
+/// quarantined APU UMA aperture. Always leave legacy VGA / pre-OS scratch,
+/// the top 16 MiB, the actual boot scanout and all ATOM extents untouched.
+/// The caller must also check every physical boot-map entry in the arena.
+pub const ARENA_ALIGN:u64=4*1024*1024;
+pub const ARENA_BYTES:u64=12*1024*1024;
+pub fn local_arena(r:Reservations,fb:Extent,total:u64,start:u64)->Result<Extent,Error>{
+    const GUARD:u64=16*1024*1024;
+    if fb.bytes==0||end(fb)?>total||end(r.firmware)?>total||end(r.driver)?>total{
+        return Err(Error::Range);
+    }
+    let limit=total.checked_sub(GUARD).ok_or(Error::Range)?;
+    let mut at=start.max(GUARD).checked_add(ARENA_ALIGN-1).ok_or(Error::Range)? & !(ARENA_ALIGN-1);
+    while at.checked_add(ARENA_BYTES).is_some_and(|e|e<=limit){
+        let a=Extent{base:at,bytes:ARENA_BYTES};
+        if !overlap(a,fb)?&&!overlap(a,r.firmware)?&&!overlap(a,r.driver)?{
+            return Ok(a);
+        }
+        at=at.checked_add(ARENA_ALIGN).ok_or(Error::Range)?;
+    }
+    Err(Error::NoDriverRegion)
+}
+
 /// Translate the boot framebuffer into a VRAM offset, using independently
 /// sized BAR0 or the firmware-reserved CPU physical UMA aperture.
 pub fn framebuffer_offset(uma:Extent,bar0:Option<Extent>,fb:Extent)->Result<Extent,Error>{
@@ -156,7 +181,7 @@ mod tests{
         assert!(ring_page(r,r.driver,512<<20).is_err());
         let mut bad=rom();set32(&mut bad,0x104,0x80000000);
         assert!(reservations(&bad,512<<20).is_err());
-        set32(&mut bad,0x104,0);
+        set32(&mut bad,0x104,512*1024);
         assert!(reservations(&bad,512<<20).is_err());
     }
     #[test]
@@ -187,6 +212,18 @@ mod tests{
         assert!(reservations(vfct_rom(&b,3,0,0).unwrap(),512<<20).is_ok());
         assert_eq!(vfct_rom(&b,2,0,0),Err(Error::Missing));
         b[104]^=1;assert_eq!(vfct_rom(&b,3,0,0),Err(Error::Malformed));
+    }
+    #[test]
+    fn local_arena_does_not_require_firmware_driver_scratch(){
+        let mut b=rom();set32(&mut b,0x104,0);set16(&mut b,0x108,0);set16(&mut b,0x10a,0);
+        let total=512<<20;
+        let r=reservations(&b,total).unwrap();
+        assert_eq!(r.driver.bytes,0);
+        let fb=Extent{base:16<<20,bytes:8<<20};
+        assert_eq!(local_arena(r,fb,total,0).unwrap().base,24<<20);
+        assert!(local_arena(r,fb,total,total-16*1024*1024).is_err());
+        let r=Reservations{firmware:Extent{base:24<<20,bytes:4<<20},..r};
+        assert_eq!(local_arena(r,fb,total,0).unwrap().base,28<<20);
     }
     #[test]
     fn framebuffer_alias_is_bounded(){
